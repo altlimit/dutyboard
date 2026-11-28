@@ -92,7 +92,28 @@ func (c Claude) Run(ctx context.Context, j Job) Outcome {
 	if err != nil {
 		return Outcome{Err: err}
 	}
+	j.Env = claudeEnv(j.Env)
 	return runProcess(ctx, j, claudeBinary(), args, nil, &claudeStream{dir: j.Dir, last: time.Now()})
+}
+
+// commandCeiling is how long one command in a session may run. Claude Code's own ceiling is ten
+// minutes, and a project's full test suite can take longer; a session cannot run it in the
+// background instead, because the session ends when it stops replying.
+const commandCeiling = 2 * time.Hour
+
+// claudeEnv raises Claude Code's ceiling on one command to commandCeiling, unless the machine's
+// owner has set it themselves.
+func claudeEnv(env []string) []string {
+	const key = "BASH_MAX_TIMEOUT_MS"
+	if _, set := os.LookupEnv(key); set {
+		return env
+	}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, key+"=") {
+			return env
+		}
+	}
+	return append(env, fmt.Sprintf("%s=%d", key, commandCeiling.Milliseconds()))
 }
 
 // claudeArgs builds the command line for a job, writing the session's MCP config into its SessionDir.

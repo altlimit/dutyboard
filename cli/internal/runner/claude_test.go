@@ -181,3 +181,19 @@ func TestHookReply(t *testing.T) {
 		t.Fatalf("at a stop: %+v %v", stop, err)
 	}
 }
+
+func TestClaudeEnvRaisesTheCommandCeiling(t *testing.T) {
+	t.Setenv("BASH_MAX_TIMEOUT_MS", "")
+	os.Unsetenv("BASH_MAX_TIMEOUT_MS")
+	got := claudeEnv([]string{"A=1"})
+	if len(got) != 2 || got[1] != "BASH_MAX_TIMEOUT_MS=7200000" {
+		t.Fatalf("claudeEnv = %q, want the two-hour ceiling added", got)
+	}
+	if got := claudeEnv([]string{"BASH_MAX_TIMEOUT_MS=60000"}); len(got) != 1 {
+		t.Fatalf("a job's own ceiling was overridden: %q", got)
+	}
+	t.Setenv("BASH_MAX_TIMEOUT_MS", "60000")
+	if got := claudeEnv(nil); len(got) != 0 {
+		t.Fatalf("the machine owner's ceiling was overridden: %q", got)
+	}
+}

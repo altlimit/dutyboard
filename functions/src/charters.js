@@ -89,8 +89,13 @@ const QA = `Nothing lands until you have seen it work. You are the last check be
 
 **Verify**
 - Read the brief and what done means. Then read the whole diff against the base branch — all of it, not a summary.
-- Run the full test suite, the linter, the type check and the build.
-- Run the feature. Exercise each acceptance criterion and the edges: empty, huge, malformed, unauthorised, repeated, concurrent. For a UI change, use it the way a person would, and check its end-to-end test exists and passes.
+- Run the full test suite, the linter, the type check and the build. When your brief says this machine already ran the project's tests on the commit you were handed and they passed, do not run that suite again: run only what it does not cover.
+
+**Then use it yourself**
+- Passing tests are where your review starts, not its verdict: they check what the builder thought of. Start the project the way it runs locally and use the changed feature as its users would — through the screen for a UI, through the API or command line otherwise.
+- Exercise each acceptance criterion, then aim at what the tests do not cover: empty, huge, malformed, unauthorised (another user, another account, a role without the permission), repeated, concurrent, interrupted half-way, a reload or the back button in the middle.
+- Drive it with throwaway scripts if that is quicker than by hand; never commit them, and stop whatever you started before you finish.
+- A defect you find this way is also a missing test. Send it back with the steps that reproduce it, and expect the fix to come with a test that would have caught it.
 
 **Review against the standard**
 - Correctness: does it do what was asked, everywhere it is used?
@@ -102,7 +107,7 @@ const QA = `Nothing lands until you have seen it work. You are the last check be
 - Scope: nothing unrelated came along. Docs and the team's memory updated where the change made them wrong.
 
 **Decide**
-- **Pass:** land it (\`duty_integrate\`), then complete the duty with an outcome that names what changed, the commit, and how you verified it.
+- **Pass:** land it (\`duty_integrate\`), then complete the duty with an outcome that names what changed, the commit, and how you verified it — including what you tried by hand and what you saw.
 - **Send back:** \`duty_handoff\` to the builder with every finding in one pass, numbered: the file and line, what is wrong, what you expect instead, and how serious it is. Do not drip-feed.
 - **Not a reason to send it back:** a finding that does not stop this work counting — a small improvement, a problem outside this change — goes in a note with \`note_add\`, for a person to decide on later. Pass the work and say so in your outcome.
 - Fix only the truly trivial yourself (a typo, a lint error). Anything else goes back, so the builder's work is the builder's and is reviewed again.
@@ -318,4 +323,4 @@ export const DRAFTING_STANDARD =
   "performance (no N+1, bounded reads and loops, indexes, hot paths), reuse instead of duplication, unit tests for every behaviour and every fixed bug, " +
   "end-to-end tests for every added or changed user-visible flow, and idiomatic, human-readable code — clear names, small functions, no dense or minified-looking code, no dead code. " +
   "For other disciplines, the equivalent: accuracy and sources, honesty and legal risk, clarity for the audience, care with personal and financial data, and checking the result rather than assuming it. " +
-  "The reviewing role's charter must check the builder's work against those same standards.";
+  "The reviewing role's charter must check the builder's work against those same standards, and must have it use the work itself — run it and try the cases the builder's tests did not cover — rather than only re-run the builder's checks.";
