@@ -1,5 +1,5 @@
 <script setup>
-import { nextTick, ref, watch } from "vue";
+import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 const props = defineProps({
   message: { type: String, default: "" },
@@ -11,9 +11,38 @@ const failed = ref(false);
 const container = ref(null);
 let returnFocus = null;
 
+function focusScope() {
+  return container.value?.closest('dialog, [role="tabpanel"], main');
+}
+
+function usableControl(target, scope) {
+  return target instanceof HTMLElement && scope?.contains(target) && target.tabIndex >= 0
+    && !target.matches(":disabled") && !target.closest("[inert], .save-feedback")
+    && target.getClientRects().length > 0 && getComputedStyle(target).visibility !== "hidden";
+}
+
+function rememberFocus(event) {
+  if (usableControl(event.target, focusScope())) returnFocus = event.target;
+}
+
+// Remember the control before an asynchronous save disables it and focus falls to BODY.
+onMounted(() => {
+  if (typeof document === "undefined") return;
+  rememberFocus({ target: document.activeElement });
+  document.addEventListener("focusin", rememberFocus);
+});
+onUnmounted(() => {
+  if (typeof document !== "undefined") document.removeEventListener("focusin", rememberFocus);
+});
+
 function dismiss() {
-  if (typeof document !== "undefined" && container.value?.contains(document.activeElement) && returnFocus?.isConnected) {
-    returnFocus.focus({ preventScroll: true });
+  if (typeof document !== "undefined" && container.value?.contains(document.activeElement)) {
+    const scope = focusScope();
+    // A successful save can remove its form. Keep the fallback inside the current modal/page.
+    const target = usableControl(returnFocus, scope) ? returnFocus : Array.from(
+      scope?.querySelectorAll("button, a[href], input, select, textarea, [tabindex]") || [],
+    ).find(control => usableControl(control, scope));
+    target?.focus({ preventScroll: true });
   }
   text.value = "";
 }
@@ -26,9 +55,6 @@ watch(() => [props.message, props.error, props.active], async (_, __, onCleanup)
   text.value = "";
   await nextTick();
   if (cancelled || !props.active) return;
-  if (typeof document !== "undefined" && !container.value?.contains(document.activeElement)) {
-    returnFocus = document.activeElement;
-  }
   failed.value = !!props.error;
   text.value = props.error || props.message;
 }, { immediate: true });

@@ -40,6 +40,20 @@ try {
       assert.equal(await feedback.evaluate(e => e.contains(document.activeElement)), false, "feedback does not steal focus");
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no horizontal overflow");
     }
+    async function dismissFeedback(scope) {
+      const scrollBefore = await scope.evaluate(e => [scrollX, scrollY, e.scrollLeft, e.scrollTop]);
+      const dismiss = feedback.getByRole("button", { name: "Dismiss notification" });
+      await dismiss.focus();
+      await dismiss.press("Enter");
+      await feedback.waitFor({ state: "hidden" });
+      assert.equal(await scope.evaluate(e => {
+        const focused = document.activeElement;
+        return e.contains(focused) && focused !== document.body && focused.tabIndex >= 0
+          && !focused.matches(":disabled") && focused.getClientRects().length > 0
+          && !focused.closest(".save-feedback");
+      }), true, "dismissal returns focus to a usable control in the same page or dialog");
+      assert.deepEqual(await scope.evaluate(e => [scrollX, scrollY, e.scrollLeft, e.scrollTop]), scrollBefore, "dismissal does not scroll");
+    }
     const save = page.locator("#panel-project").getByRole("button", { name: "Save", exact: true });
     await save.scrollIntoViewIfNeeded();
     await save.focus();
@@ -65,12 +79,11 @@ try {
       await visibleFeedback("Test save rejected", "alert");
     }
     await page.screenshot({ path: `/tmp/settings-feedback-${width}-${theme}.png` });
-    const dismiss = feedback.getByRole("button", { name: "Dismiss notification" });
-    await dismiss.focus();
-    await dismiss.press("Enter");
-    await feedback.waitFor({ state: "hidden" });
+    await dismissFeedback(page.locator("#panel-project"));
+    assert.equal(await save.evaluate(e => e === document.activeElement), true, "page save regains focus");
     await save.click();
     await visibleFeedback("Saved. Machines");
+    await dismissFeedback(page.locator("#panel-project"));
 
     await page.getByRole("tab", { name: "Rules", exact: true }).click();
     await page.getByRole("button", { name: "Edit rules" }).click();
@@ -108,17 +121,39 @@ try {
     await memory.getByRole("button", { name: "Edit", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Edit the team's memory", exact: true });
     await dialog.getByLabel("Memory, in markdown").fill(`Memory from ${width}px browser`);
-    await page.route("**/board/memory/write", route => route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: { message: "Test memory conflict" } }) }), { times: 1 });
+    await page.route("**/board/memory/write", route => route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: { message: "Test memory permission changed" } }) }), { times: 1 });
     await dialog.getByRole("button", { name: "Save memory" }).click();
-    await visibleFeedback("Test memory conflict", "alert");
+    await visibleFeedback("Test memory permission changed", "alert");
     assert.equal(await dialog.locator(".save-feedback--visible").count(), 1, "feedback belongs to modal top layer");
-    assert.equal(await dialog.locator("p.notice--error").innerText(), "Test memory conflict", "inline validation retained");
+    assert.equal(await dialog.locator("p.notice--error").innerText(), "Test memory permission changed", "inline validation retained");
     await page.screenshot({ path: `/tmp/settings-modal-${width}-${theme}.png` });
+    await dismissFeedback(dialog);
+    assert.equal(await dialog.getByRole("button", { name: "Save memory" }).evaluate(e => e === document.activeElement), true, "modal save regains focus");
     await dialog.getByRole("button", { name: "Save memory" }).click();
     await dialog.waitFor({ state: "hidden" });
     await visibleFeedback("The memory is saved.");
     assert.ok(await page.evaluate(() => scrollY > 400), "team result visible while scrolled");
     await page.screenshot({ path: `/tmp/settings-team-${width}-${theme}.png` });
+
+    const teamPanel = page.locator("#panel-team");
+    // Real repeated actions must issue fresh feedback even when the server returns identical text.
+    for (const action of ["retro", "draft"]) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (action === "draft") {
+          await page.getByRole("button", { name: "Have an agent draft one for this board" }).click();
+        }
+        const result = page.waitForResponse(r => r.url().endsWith(`/board/roster/${action}`));
+        await page.getByRole("button", { name: action === "retro" ? "Look back now" : "Draft a team", exact: true }).click();
+        const response = await result;
+        assert.equal(response.ok(), true);
+        const { existing } = await response.json();
+        const message = action === "retro"
+          ? (existing ? "A look back is already under way" : "A duty to look at what keeps being sent back")
+          : (existing ? "A team is already being drafted" : "A duty to draft this board's team");
+        await visibleFeedback(message);
+        await dismissFeedback(teamPanel);
+      }
+    }
 
     await page.getByRole("tab", { name: "Board access", exact: true }).click();
     const add = page.getByRole("button", { name: "Add board access" });
@@ -133,7 +168,7 @@ try {
     await visibleFeedback("Access removed.");
     assert.deepEqual(errors, []);
     await context.close();
-    console.log(`${width}px ${theme}: scrolled saves, repeat success/error, loading, recovery, dismissal, keyboard, rules, recurring, modal validation, team and access passed.`);
+    console.log(`${width}px ${theme}: scrolled saves, repeat success/error, loading, recovery, dismissal focus/scroll, repeated retro/draft, keyboard, rules, recurring, modal validation, team and access passed.`);
   }
 } finally {
   await browser.close();

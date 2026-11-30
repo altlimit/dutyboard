@@ -128,6 +128,7 @@ function turnOff() {
 async function requestDraft() {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     const res = await api("/board/roster/draft", { project_id: props.projectId, note: draftNote.value.trim() });
     draftDutyId.value = res.duty_id;
@@ -148,6 +149,7 @@ const saveSettings = () => set({ settings: wanted.value }, "Saved.");
 async function askRetro() {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     const res = await api("/board/roster/retro", { project_id: props.projectId });
     retroDutyId.value = res.duty_id;
