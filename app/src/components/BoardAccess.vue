@@ -1,4 +1,5 @@
 <script setup>
+import SaveFeedback from "./SaveFeedback.vue";
 import { computed, ref, watch } from "vue";
 import { api } from "../lib/altengine.js";
 const props = defineProps({ projectId: { type: String, required: true }, owner: Boolean });
@@ -59,8 +60,7 @@ const canOpen = id => boards.value.some(b => b.project_id === id);
 
 <template>
   <div class="stack">
-    <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
-    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <SaveFeedback :error="error" :message="notice" />
     <section class="panel stack" aria-labelledby="access-in-h">
       <div class="panel__head">
         <h2 id="access-in-h">Boards that can access this board</h2>

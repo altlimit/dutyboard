@@ -1,0 +1,80 @@
+#!/usr/bin/env node
+// Exercise the actual Vue component with an in-memory renderer; no browser dependency.
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { parse, compileScript } from "@vue/compiler-sfc";
+import { createRenderer, h, nextTick, reactive } from "vue";
+
+const source = await readFile(new URL("../app/src/components/SaveFeedback.vue", import.meta.url), "utf8");
+const { descriptor } = parse(source);
+const compiled = compileScript(descriptor, { id: "feedback-test", inlineTemplate: true }).content;
+const code = compiled.replaceAll('from "vue"', `from ${JSON.stringify(import.meta.resolve("vue"))}`);
+const { default: SaveFeedback } = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
+const node = (type, text = "") => ({ type, text, props: {}, children: [], parent: null });
+const renderer = createRenderer({
+  createElement: node,
+  createText: text => node("text", text),
+  createComment: text => node("comment", text),
+  setText: (n, text) => { n.text = text; },
+  setElementText: (n, text) => { n.text = text; n.children = []; },
+  patchProp: (n, key, _, value) => { n.props[key] = value; },
+  parentNode: n => n.parent,
+  nextSibling: n => n.parent?.children[n.parent.children.indexOf(n) + 1],
+  insert(n, parent, anchor) {
+    if (n.parent) n.parent.children.splice(n.parent.children.indexOf(n), 1);
+    n.parent = parent;
+    const at = anchor ? parent.children.indexOf(anchor) : -1;
+    if (at < 0) parent.children.push(n);
+    else parent.children.splice(at, 0, n);
+  },
+  remove(n) { n.parent.children.splice(n.parent.children.indexOf(n), 1); n.parent = null; },
+});
+const props = reactive({ message: "", error: "", active: true });
+const root = node("root");
+const app = renderer.createApp({ render: () => h(SaveFeedback, props) });
+app.mount(root);
+const settle = async () => { await nextTick(); await nextTick(); await nextTick(); };
+const find = (test, n = root) => test(n) ? n : n.children.map(child => find(test, child)).find(Boolean);
+const status = () => find(n => n.props.role === "status");
+const alert = () => find(n => n.props.role === "alert");
+await settle();
+const originalStatus = status();
+assert.equal(status().text, "");
+assert.equal(alert().text, "");
+assert.equal(status().props["aria-atomic"], "true");
+assert.equal(alert().props["aria-atomic"], "true");
+props.message = "Saved.";
+await settle();
+assert.equal(status(), originalStatus, "live region remains mounted");
+assert.equal(status().text, "Saved.");
+find(n => n.type === "button").props.onClick();
+await settle();
+assert.equal(status().text, "", "dismiss clears feedback");
+props.message = "";
+await settle();
+props.message = "Saved.";
+await settle();
+assert.equal(status().text, "Saved.", "same success returns on next save");
+props.error = "Failed.";
+await settle();
+assert.equal(alert().text, "Failed.");
+assert.equal(status().text, "", "failure suppresses stale success");
+props.error = "";
+props.message = "";
+await settle();
+props.error = "Failed.";
+await settle();
+assert.equal(alert().text, "Failed.", "same failure returns on next save");
+props.active = false;
+await settle();
+assert.equal(alert().text, "", "inactive page does not announce over a modal");
+props.active = true;
+props.error = "";
+props.message = "<script>literal user text</script>";
+await settle();
+assert.equal(status().text, props.message, "message is text, never markup");
+props.message = "Cancelled update";
+app.unmount();
+await settle();
+assert.equal(root.children.length, 0);
+console.log("Save feedback: persistent live regions, success/error, dismissal, repeats, modal suppression, literal text and cleanup passed.");

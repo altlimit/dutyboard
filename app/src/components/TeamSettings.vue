@@ -16,6 +16,7 @@ import { api } from "../lib/altengine.js";
 import { ago } from "../lib/duties.js";
 import { markdown } from "../lib/markdown.js";
 import { LEVELS, levelLabel, roleTraits } from "../lib/team.js";
+import SaveFeedback from "./SaveFeedback.vue";
 import DutyLink from "./DutyLink.vue";
 import SidePanel from "./SidePanel.vue";
 
@@ -194,11 +195,9 @@ const saveMemory = async () => {
 
 <template>
   <div class="stack">
-    <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
-    <p v-if="notice" class="notice" role="status">
-      {{ notice }}
+    <SaveFeedback :error="error" :message="notice" :active="!editing && memoryEdit === null">
       <DutyLink v-if="draftDutyId || retroDutyId" :project-id="projectId" :duty-id="retroDutyId || draftDutyId">See the duty</DutyLink>
-    </p>
+    </SaveFeedback>
 
     <p v-if="unsupported" class="notice">
       This DutyBoard is older than teams. Upgrade it — run <code class="mono">dutyboard</code> on a machine and accept the upgrade — then reload.
@@ -392,7 +391,8 @@ const saveMemory = async () => {
     <p v-else-if="!error" class="muted" role="status">Loading…</p>
 
     <SidePanel v-if="editing" :label="`Edit ${editing.name || 'role'}`" @close="editing = null">
-      <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
+      <SaveFeedback :error="error" />
+      <p v-if="error" class="notice notice--error">{{ error }}</p>
     <form class="stack" @submit.prevent="saveRole">
       <div class="field">
         <label for="role-name">Name</label>
@@ -422,7 +422,8 @@ const saveMemory = async () => {
     </form>
     </SidePanel>
     <SidePanel v-if="memoryEdit !== null" label="Edit the team's memory" @close="memoryEdit = null">
-      <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
+      <SaveFeedback :error="error" />
+      <p v-if="error" class="notice notice--error">{{ error }}</p>
     <form class="stack" @submit.prevent="saveMemory">
       <div class="field">
         <label for="memory-edit">Memory, in markdown</label>

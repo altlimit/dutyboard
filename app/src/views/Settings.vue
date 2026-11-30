@@ -1,4 +1,5 @@
 <script setup>
+import SaveFeedback from "../components/SaveFeedback.vue";
 import DutyLink from "../components/DutyLink.vue";
 import DutyAgentPriority from "../components/DutyAgentPriority.vue";
 import BoardNav from "../components/BoardNav.vue";
@@ -33,17 +34,16 @@ const created = computed(() => route.query.created || "");
 // The project and how agents run on it. Owner edits; a member reads the same form, disabled.
 const profile = ref(profileDraft());
 const hasProfile = ref(false);
-const profileNotice = ref("");
 
 async function saveProfile() {
   busy.value = true;
   error.value = "";
-  profileNotice.value = "";
+  notice.value = "";
   try {
     await api("/projects/profile", { project_id: props.projectId, ...profilePayload(profile.value) });
     savedRunner.value = profilePayload(profile.value).runner;
     hasProfile.value = true;
-    profileNotice.value = "Saved. Machines working this board use it from their next duty.";
+    notice.value = "Saved. Machines working this board use it from their next duty.";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -59,7 +59,6 @@ async function saveProfile() {
 const schedules = ref([]);
 const scheduleLimit = ref(0);
 const scheduleForm = ref(null); // a draft while adding or editing, null when neither
-const scheduleNotice = ref("");
 const myZone = browserZone();
 const zoneList = allZones();
 /** A zone nobody can resolve is a schedule that runs at the wrong hour and says nothing. */
@@ -100,20 +99,22 @@ async function loadSchedules() {
 }
 
 function newSchedule() {
+  error.value = "";
   scheduleForm.value = { ...scheduleDraft(), expire_after_days: Number(profile.value.expire_after_days) || 0 };
-  scheduleNotice.value = "";
+  notice.value = "";
 }
 
 function editSchedule(row) {
+  error.value = "";
   scheduleForm.value = scheduleDraft(row);
-  scheduleNotice.value = "";
+  notice.value = "";
 }
 
 async function saveSchedule() {
   const draft = scheduleForm.value;
   busy.value = true;
   error.value = "";
-  scheduleNotice.value = "";
+  notice.value = "";
   try {
     if (draft.agent_options?.length === 0) throw new Error("Add a model combination, or use board defaults.");
     const payload = schedulePayload(draft);
@@ -124,6 +125,7 @@ async function saveSchedule() {
     }
     scheduleForm.value = null;
     await loadSchedules();
+    notice.value = draft.schedule_id ? "Recurring duty saved." : "Recurring duty created.";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -134,9 +136,11 @@ async function saveSchedule() {
 async function toggleSchedule(row) {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     await api("/schedules/update", { project_id: props.projectId, schedule_id: row.schedule_id, enabled: !row.enabled });
     await loadSchedules();
+    notice.value = row.enabled ? "Recurring duty paused." : "Recurring duty resumed.";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -149,10 +153,10 @@ async function toggleSchedule(row) {
 async function runScheduleNow(row) {
   busy.value = true;
   error.value = "";
-  scheduleNotice.value = "";
+  notice.value = "";
   try {
     await api("/schedules/update", { project_id: props.projectId, schedule_id: row.schedule_id, next_due_at: Date.now() });
-    scheduleNotice.value = `"${row.title}" is due now — its duty appears on the board within a minute.`;
+    notice.value = `"${row.title}" is due now — its duty appears on the board within a minute.`;
     await loadSchedules();
   } catch (err) {
     error.value = err.message;
@@ -165,9 +169,11 @@ async function deleteSchedule(row) {
   if (!confirm(`Stop "${row.title}" repeating? Duties it has already filed stay on the board.`)) return;
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     await api("/schedules/delete", { project_id: props.projectId, schedule_id: row.schedule_id });
     await loadSchedules();
+    notice.value = "Recurring duty stopped.";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -188,9 +194,11 @@ async function loadRules() {
 async function acceptRules() {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     await api("/board/rules/accept", { project_id: props.projectId });
     await loadRules();
+    notice.value = "Rules accepted.";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -201,10 +209,12 @@ async function acceptRules() {
 async function saveRules() {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     await api("/board/rules/set", { project_id: props.projectId, body: rulesEdit.value });
     editingRules.value = false;
     await loadRules();
+    notice.value = "Rules saved.";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -246,6 +256,7 @@ async function loadRunners({ quiet = true } = {}) {
 async function makeRepo() {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     repoRequest.value = (await requestNewRepo(api, props.projectId, newRepo.value)).request;
   } catch (err) {
@@ -259,6 +270,7 @@ const retried = ref({});
 async function retryRunner(r) {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     const res = await api("/machines/retry", { machine_id: r.machine_id, project_id: props.projectId, reset_limits: runnerLimited(r) });
     const message = res.online === false
@@ -281,6 +293,7 @@ async function unlinkRunner(r) {
   if (!confirm(`Take ${r.machine_name} off this board? Duties it holds stay held until someone moves them.`)) return;
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     await api("/machines/unlink", { machine_id: r.machine_id, project_id: props.projectId });
     await loadRunners({ quiet: false });
@@ -294,11 +307,11 @@ async function unlinkRunner(r) {
 async function setAgents(m, allowed) {
   busy.value = true;
   error.value = "";
-  memberNotice.value = "";
+  notice.value = "";
   try {
     const res = await api("/board/members/agents", { project_id: props.projectId, uid: m.uid, can_run_agents: allowed });
     const who = m.name || m.identifier;
-    memberNotice.value = allowed
+    notice.value = allowed
       ? `${who} can now link their own machines to this board.`
       : `${who} can no longer run agents here${res.unlinked ? `; ${res.unlinked} of their machines were unlinked` : ""}.`;
     await loadMembers();
@@ -321,10 +334,10 @@ const freeMachines = computed(() => myMachines.value.filter((m) => !runners.valu
 async function workOn(m) {
   busy.value = true;
   error.value = "";
-  profileNotice.value = "";
+  notice.value = "";
   try {
     await api("/machine/request", { machine_id: m.machine_id, project_id: props.projectId });
-    profileNotice.value =
+    notice.value =
       noRepo(profile.value.workspace)
         ? `Asked ${m.name} to work this board. If it is online it takes its tasks within a minute.`
         : `Asked ${m.name} to work this board. If it is online it clones the repository and starts within a minute.`;
@@ -338,6 +351,7 @@ async function workOn(m) {
 const tokens = ref([]);
 const loading = ref(true);
 const error = ref("");
+const notice = ref("");
 const busy = ref(false);
 const name = ref("");
 const agentId = ref("");
@@ -351,7 +365,6 @@ const fresh = ref(null);
 const webhooksOn = ref(false);
 /** The token whose webhook is being edited, and the draft URL. */
 const hookEdit = ref(null);
-const hookNotice = ref("");
 const copied = ref(false);
 const confirmDelete = ref("");
 
@@ -366,7 +379,6 @@ const boardName = ref("");
 const members = ref([]);
 const maxMembers = ref(0);
 const memberEmail = ref("");
-const memberNotice = ref("");
 
 async function loadMembers() {
   const res = await api("/board/members/list", { project_id: props.projectId });
@@ -377,11 +389,11 @@ async function loadMembers() {
 async function addMember() {
   busy.value = true;
   error.value = "";
-  memberNotice.value = "";
+  notice.value = "";
   try {
     const res = await api("/board/members/add", { project_id: props.projectId, email: memberEmail.value });
     const who = res.member.name || res.member.identifier;
-    memberNotice.value = res.already
+    notice.value = res.already
       ? `${who} is already on this board.`
       : `Added ${who}. They see this board the next time they open DutyBoard.`;
     memberEmail.value = "";
@@ -398,10 +410,10 @@ async function removeMember(m) {
   if (!confirm(`Remove ${who} from this board? They can no longer change anything on it.`)) return;
   busy.value = true;
   error.value = "";
-  memberNotice.value = "";
+  notice.value = "";
   try {
     await api("/board/members/remove", { project_id: props.projectId, uid: m.uid });
-    memberNotice.value = `Removed ${who}.`;
+    notice.value = `Removed ${who}.`;
     await loadMembers();
   } catch (err) {
     error.value = err.message;
@@ -426,6 +438,7 @@ const reindexed = ref(null);
 async function reindex() {
   reindexing.value = true;
   error.value = "";
+  notice.value = "";
   reindexed.value = null;
   try {
     let total = 0;
@@ -504,6 +517,7 @@ async function load() {
 async function mint() {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   copied.value = false;
   try {
     fresh.value = await api("/tokens/mint", {
@@ -528,9 +542,11 @@ async function mint() {
 async function setPin(t, value) {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     await api("/tokens/update", { project_id: props.projectId, token_id: t.token_id, reserve_for: value });
     await load();
+    notice.value = "Token routing saved.";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -539,7 +555,8 @@ async function setPin(t, value) {
 }
 
 function editHook(t) {
-  hookNotice.value = "";
+  error.value = "";
+  notice.value = "";
   hookEdit.value = { token_id: t.token_id, name: t.name, url: (t.webhook && t.webhook.url) || "", had: !!t.webhook };
 }
 
@@ -547,7 +564,7 @@ function editHook(t) {
 async function hookCall(path, body, done) {
   busy.value = true;
   error.value = "";
-  hookNotice.value = "";
+  notice.value = "";
   try {
     done(await api(path, { project_id: props.projectId, token_id: hookEdit.value.token_id, ...body }));
     await load();
@@ -561,13 +578,13 @@ async function hookCall(path, body, done) {
 const saveHook = () =>
   hookCall("/tokens/webhook", { url: hookEdit.value.url }, () => {
     hookEdit.value.had = true;
-    hookNotice.value = "Saved. Every move of a duty this token files is sent there.";
+    notice.value = "Saved. Every move of a duty this token files is sent there.";
   });
 const removeHook = () => {
   if (!confirm(`Stop sending "${hookEdit.value.name}"'s duties to ${hookEdit.value.url}? Deliveries already queued still go out.`)) return;
   hookCall("/tokens/webhook", { url: null }, () => (hookEdit.value = null));
 };
-const testHook = () => hookCall("/tokens/webhook/test", {}, () => (hookNotice.value = "A ping is on its way."));
+const testHook = () => hookCall("/tokens/webhook/test", {}, () => (notice.value = "A ping is on its way."));
 
 const runnerName = (prefix) => {
   const r = runners.value.find((x) => x.agent_prefix === prefix);
@@ -586,6 +603,8 @@ const curlChanges = computed(
 async function revoke(t) {
   if (!confirm(`Revoke "${t.name}"? Anything using it stops working immediately${t.webhook ? ", and its webhook stops with it" : ""}.`)) return;
   busy.value = true;
+  error.value = "";
+  notice.value = "";
   try {
     await api("/tokens/revoke", { project_id: props.projectId, token_id: t.token_id });
     await load();
@@ -608,6 +627,7 @@ async function copy(text) {
 async function deleteBoard() {
   busy.value = true;
   error.value = "";
+  notice.value = "";
   try {
     await api("/projects/delete", { project_id: props.projectId, confirm: confirmDelete.value });
     router.push({ name: "boards" });
@@ -676,6 +696,10 @@ const tab = computed(() => {
   const wanted = String(route.query.tab || "");
   return tabs.value.some((t) => t.key === wanted) ? wanted : firstTab.value;
 });
+watch(() => [props.projectId, route.query.tab], () => {
+  error.value = "";
+  notice.value = "";
+});
 function selectTab(key, { focus = false } = {}) {
   router.replace({ query: { ...route.query, tab: key } });
   const el = document.getElementById(`tab-${key}`);
@@ -709,7 +733,7 @@ function tabKey(event) {
       </p>
     </div>
 
-    <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
+    <SaveFeedback :error="error" :message="notice" :active="!scheduleForm && !hookEdit" />
 
     <div class="settings">
     <div class="tabs" role="tablist" aria-label="Board settings" @keydown="tabKey">
@@ -746,7 +770,6 @@ function tabKey(event) {
           What the project is and how its work lands.
           <template v-if="!isOwner">Only the owner can change it: some of these are commands a machine runs.</template>
         </p>
-        <p v-if="profileNotice" class="notice" role="status" style="margin: 0">{{ profileNotice }}</p>
         <ProfileForm v-model="profile" :machines="runners" id-prefix="set" :mcp="false" :disabled="!isOwner || busy" />
         <div v-if="isOwner"><button class="primary" type="submit" :disabled="busy">Save</button></div>
       </form>
@@ -762,7 +785,6 @@ function tabKey(event) {
     >
       <form v-if="role" aria-labelledby="mcp-h" class="stack" @submit.prevent="saveProfile">
         <h2 id="mcp-h" style="margin: 0">MCP servers</h2>
-        <p v-if="profileNotice" class="notice" role="status" style="margin-bottom: 0">{{ profileNotice }}</p>
         <McpServers v-model="profile" id-prefix="set" titled :disabled="!isOwner || busy" />
         <p class="notice small" style="margin-bottom: 0">
           <strong>Where the secrets' values go:</strong> on
@@ -912,8 +934,6 @@ function tabKey(event) {
           duty cannot become a pile.
         </p>
 
-        <p v-if="scheduleNotice" class="notice" role="status" style="margin: 0">{{ scheduleNotice }}</p>
-
         <ul v-if="schedules.length" class="schedules">
           <li v-for="s in schedules" :key="s.schedule_id" class="stack" style="gap: 0.35rem">
             <div class="row" style="justify-content: space-between; align-items: baseline">
@@ -979,7 +999,8 @@ function tabKey(event) {
         <p v-else class="muted small" style="margin: 0">Nothing repeats on this board yet.</p>
 
         <SidePanel v-if="scheduleForm" :label="scheduleForm.schedule_id ? 'Recurring duty' : 'New recurring duty'" @close="scheduleForm = null">
-        <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
+        <SaveFeedback :error="error" :message="notice" />
+        <p v-if="error" class="notice notice--error">{{ error }}</p>
         <form class="stack" @submit.prevent="saveSchedule">
           <div class="field">
             <label for="sch-title">Title</label>
@@ -1090,8 +1111,6 @@ function tabKey(event) {
           People who work on this board besides {{ isOwner ? "you" : ownerName || "its owner" }}. They
           see every duty on it and can do anything but manage tokens, members, or delete the board.
         </p>
-
-        <p v-if="memberNotice" class="notice" role="status" style="margin: 0">{{ memberNotice }}</p>
 
         <ul v-if="members.length" class="members">
           <li v-for="m in members" :key="m.uid">
@@ -1336,7 +1355,8 @@ function tabKey(event) {
       </section>
 
       <SidePanel v-if="isOwner && hookEdit" :label="`Webhook for ${hookEdit.name}`" @close="hookEdit = null">
-      <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
+      <SaveFeedback :error="error" :message="notice" />
+      <p v-if="error" class="notice notice--error">{{ error }}</p>
       <form class="stack" @submit.prevent="saveHook">
         <p class="small muted" style="margin: 0">
           Every time a duty this token filed changes status, including when it is deleted, a signed
@@ -1353,7 +1373,6 @@ function tabKey(event) {
             secret, where the timestamp is <code class="mono">x-altengine-timestamp</code>.
           </p>
         </div>
-        <p v-if="hookNotice" class="small" role="status">{{ hookNotice }}</p>
         <div class="row">
           <button class="primary" type="submit" :disabled="busy || !hookEdit.url">Save</button>
           <template v-if="hookEdit.had">
