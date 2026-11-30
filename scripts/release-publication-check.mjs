@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, symlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -35,7 +35,8 @@ class Remote {
   }
   async api(path, method = 'GET', body) {
     if (path === '/releases' && method === 'POST') {
-      const r = { ...body, id: this.next++, assets: [], upload_url: 'https://uploads.github.com/repos/test/test/releases/10/assets{?name,label}' };
+      const id = this.next++;
+      const r = { ...body, id, assets: [], upload_url: `https://uploads.github.com/repos/test/test/releases/${id}/assets{?name,label}` };
       this.releases.push(r); return this.mutation(r);
     }
     if (path.startsWith('/releases/assets/') && method === 'DELETE') {
@@ -58,12 +59,25 @@ class Remote {
     r.assets.push(a); this.bytes.set(a.id, Buffer.from(bytes)); return this.mutation(a);
   }
   async download(asset) { return this.bytes.get(asset.id); }
+  // A release as an earlier run left it, with checksums.txt covering every file.
+  seedRelease(tag_name, files, flags = {}) {
+    const sums = Object.entries(files).map(([name, bytes]) => `${sha256(bytes)}  ${name}\n`).join('');
+    const release = { id: this.next++, tag_name, draft: false, prerelease: false, ...flags, assets: [] };
+    for (const [name, bytes] of Object.entries({ ...files, 'checksums.txt': Buffer.from(sums) })) {
+      const asset = { id: this.next++, name, size: bytes.length, state: 'uploaded' };
+      release.assets.push(asset); this.bytes.set(asset.id, Buffer.from(bytes));
+    }
+    this.releases.push(release);
+    return release;
+  }
 }
 // Keep the real GitHub adapter in recovery tests: successful DELETEs have no body, and a
 // failed upload can leave metadata whose binary download is unavailable.
 class HTTPRemote extends Remote {
   requests = [];
   failUpload = false;
+  listUploadAs = null;
+  onUpload = null;
   downloadStatus = null;
   beforeReleaseRead = null;
   fetch = async (input, options = {}) => {
@@ -96,7 +110,11 @@ class HTTPRemote extends Remote {
         this.bytes.delete(asset.id);
         return new Response(null, { status: 502 });
       }
-      return Response.json(stored, { status: 201 });
+      const response = Response.json(stored, { status: 201 });
+      // The upload can answer 201 while the asset list still reports it incomplete.
+      if (this.listUploadAs) { stored.state = this.listUploadAs; this.listUploadAs = null; }
+      this.onUpload?.();
+      return response;
     }
     if (method === 'GET' && (path === '/releases' || path === '/tags' || path.endsWith('/assets'))) return Response.json(await this.pages(path));
     if (method === 'GET') this.beforeReleaseRead?.();
@@ -118,6 +136,19 @@ try {
   writeFileSync(join(cliDir, 'DutyBoard-Desktop.exe.sha256'), `${sha256(readFileSync(join(cliDir, 'DutyBoard-Desktop.exe')))}  DutyBoard-Desktop.exe\n`);
   await run('checksums', null, cli, cliDir);
   assert.equal(await new GitHub('test/test', '', async () => new Response(null, { status: 204 })).api('/releases/assets/123', 'DELETE'), null);
+  // The upload URL comes from the API response; the token must never leave GitHub's upload host.
+  for (const upload_url of [
+    'https://evil.example/repos/test/test/releases/1/assets{?name,label}',
+    'http://uploads.github.com/repos/test/test/releases/1/assets{?name,label}',
+    'https://uploads.github.com.evil.example/repos/test/test/releases/1/assets{?name,label}',
+    'https://uploads.github.com@evil.example/repos/test/test/releases/1/assets{?name,label}',
+    'https://uploads.github.com/orgs/test/releases/1/assets{?name,label}',
+  ]) {
+    let fetches = 0;
+    const github = new GitHub('test/test', 'fixture', async () => { fetches++; return Response.json({ id: 1 }, { status: 201 }); });
+    await assert.rejects(github.upload({ upload_url }, 'asset.bin', Buffer.from('bytes')), /Invalid upload URL/);
+    assert.equal(fetches, 0, `no request, and so no token, reaches ${upload_url}`);
+  }
   const repaired = new HTTPRemote();
   const obsolete = await repaired.seedDraft(cli, requiredAssets(cli)[0], 'uploaded');
   await publish(repaired.adapter(), cli, cliDir);
@@ -171,6 +202,24 @@ try {
     await assert.rejects(publish(raced.adapter(), cli, cliDir), /changed during upload/);
     assert.equal(raced.writes, before, 'starter removal rechecks draft ownership');
   }
+  for (const state of ['open', 'starter']) {
+    const listed = new HTTPRemote(); listed.listUploadAs = state;
+    await assert.rejects(publish(listed.adapter(), cli, cliDir), /Incomplete uploaded release/);
+    assert.equal(listed.releases[0].draft, true, 'an incomplete listing keeps the draft private');
+    assert.equal(listed.latest, 'v2.39.0');
+    await publish(listed.adapter(), cli, cliDir);
+    assert.equal(listed.latest, cli.tag, `one rerun replaces an upload GitHub still lists as ${state}`);
+  }
+  const overtaken = new HTTPRemote();
+  overtaken.onUpload = () => {
+    if (overtaken.releases.some(r => r.tag_name === 'v2.63.0')) return;
+    overtaken.releases.push({ id: overtaken.next++, tag_name: 'v2.63.0', draft: false, assets: [] });
+    overtaken.latest = 'v2.63.0';
+  };
+  await assert.rejects(publish(overtaken.adapter(), cli, cliDir), /Newer release won/);
+  assert.ok(!overtaken.requests.some(r => r.method === 'PATCH'), 'a run overtaken during upload never promotes');
+  assert.equal(overtaken.latest, 'v2.63.0');
+  assert.equal(overtaken.releases.find(r => r.tag_name === cli.tag).draft, true);
 
   for (let boundary = 1; boundary <= requiredAssets(cli).length + 2; boundary++) {
     const remote = new Remote(); remote.failAt = boundary;
@@ -198,6 +247,18 @@ try {
   await assert.rejects(inspect(collision, cli), /exceed/);
   collision.optional = async () => ({ object: { type: 'commit', sha: 'b'.repeat(40) } });
   await assert.rejects(inspect(collision, cli), /Conflicting tag/);
+  const bare = new Remote(); bare.tags.push({ name: cli.tag });
+  bare.optional = async () => ({ object: { type: 'commit', sha: cli.sha } });
+  await assert.rejects(publish(bare, cli, cliDir), /Tag exists without our release provenance/);
+  assert.equal(bare.writes, 0, 'our own tag without our release is never adopted');
+  // The read-only inspect job cannot see this run's draft, so a superseded rerun has no release.
+  const overtakenCli = new Remote();
+  overtakenCli.releases.push({ id: 1, tag_name: 'v2.63.0', draft: false, assets: [] }); overtakenCli.tags.push({ name: 'v2.63.0' });
+  assert.equal((await inspect(overtakenCli, cli)).stale, true, 'a superseded CLI run reports stale and is skipped');
+  for (const higher of [[], [{ id: 1, tag_name: 'v2.63.0', draft: true, assets: [] }]]) {
+    const unreleased = new Remote(); unreleased.tags.push({ name: 'v2.63.0' }); unreleased.releases.push(...higher);
+    await assert.rejects(inspect(unreleased, cli), /exceed/, 'a higher tag without a newer published release still blocks');
+  }
   const alien = new Remote(); alien.releases.push({ tag_name: cli.tag, draft: true, body: provenance({ ...cli, run_id: '999' }) });
   await assert.rejects(inspect(alien, cli), /another run/);
   const stale = new Remote(); stale.releases.push({ tag_name: 'v2.63.0', draft: false });
@@ -223,32 +284,50 @@ try {
   const files = archiveFiles(deployBytes); files.set('board.mjs', Buffer.from('tampered'));
   assert.throws(() => validateDeploy(files, site.version), /hash/);
 
+  // A deploy bundle at any version; `hash` lets a test break the function hash.
+  const deployArchive = (version, body = code, hash = sha256(body)) => {
+    const dir = mkdtempSync(join(temp, 'bundle-')); mkdirSync(join(dir, 'console'));
+    const bundle = structuredClone(manifest); bundle.version = version; bundle.instances.functions.functions.board.module.sha256 = hash;
+    writeFileSync(join(dir, 'board.mjs'), body); writeFileSync(join(dir, 'console/index.html'), html); writeFileSync(join(dir, 'altengine.json'), JSON.stringify(bundle));
+    return tar(dir);
+  };
+
   const siteDir = join(temp, 'site'); mkdirSync(siteDir);
   const marketing = join(temp, 'marketing'); mkdirSync(marketing); writeFileSync(join(marketing, 'index.html'), 'marketing');
-  writeFileSync(join(siteDir, `dutyboard-deploy_${site.version}.tar.gz`), deployBytes);
-  const invalidMarketing = [Buffer.from('not gzip')];
-  for (const kind of ['missing-index', 'deploy-path', 'deploy-file', 'unsupported-path', 'link']) {
+  const deployName = `dutyboard-deploy_${site.version}.tar.gz`;
+  const marketingName = `dutyboard-site_${site.version}.tar.gz`;
+  writeFileSync(join(siteDir, deployName), deployBytes);
+  writeFileSync(join(siteDir, marketingName), tar(marketing));
+  await run('checksums', null, site, siteDir);
+  // Published releases are immutable, so invalid bytes must fail before any draft is created,
+  // touched or promoted, with or without this run's earlier draft.
+  const refusesBeforePublication = async (name, bytes, pattern) => {
+    const valid = readFileSync(join(siteDir, name));
+    writeFileSync(join(siteDir, name), bytes);
+    await run('checksums', null, site, siteDir);
+    for (const existingDraft of [false, true]) {
+      const invalid = new HTTPRemote();
+      if (existingDraft) await invalid.seedDraft(site, deployName, 'uploaded', deployBytes);
+      const before = invalid.writes;
+      await assert.rejects(publish(invalid.adapter(), site, siteDir), pattern);
+      assert.equal(invalid.writes, before, `invalid ${name} never creates or promotes a draft`);
+    }
+    writeFileSync(join(siteDir, name), valid);
+    await run('checksums', null, site, siteDir);
+  };
+  await refusesBeforePublication(marketingName, Buffer.from('not gzip'), /header/);
+  for (const [kind, pattern] of [['missing-index', /Invalid marketing/], ['deploy-path', /Invalid marketing/], ['deploy-file', /Invalid marketing/], ['unsupported-path', /Unsafe/], ['link', /links/]]) {
     const bad = join(temp, kind); mkdirSync(bad);
     writeFileSync(join(bad, kind === 'missing-index' ? 'readme.txt' : 'index.html'), 'fixture');
     if (kind === 'deploy-path') { mkdirSync(join(bad, 'deploy')); writeFileSync(join(bad, 'deploy/altengine.json'), '{}'); }
     if (kind === 'deploy-file') writeFileSync(join(bad, 'deploy'), 'fixture');
     if (kind === 'unsupported-path') writeFileSync(join(bad, 'bad name.txt'), 'fixture');
     if (kind === 'link') symlinkSync('index.html', join(bad, 'alias.html'));
-    invalidMarketing.push(tar(bad));
+    await refusesBeforePublication(marketingName, tar(bad), pattern);
   }
-  for (const bytes of invalidMarketing) {
-    writeFileSync(join(siteDir, `dutyboard-site_${site.version}.tar.gz`), bytes);
-    await run('checksums', null, site, siteDir);
-    for (const existingDraft of [false, true]) {
-      const invalid = new HTTPRemote();
-      if (existingDraft) await invalid.seedDraft(site, `dutyboard-deploy_${site.version}.tar.gz`, 'uploaded', deployBytes);
-      const before = invalid.writes;
-      await assert.rejects(publish(invalid.adapter(), site, siteDir));
-      assert.equal(invalid.writes, before, 'invalid marketing bytes never create or promote a draft');
-    }
-  }
-  writeFileSync(join(siteDir, `dutyboard-site_${site.version}.tar.gz`), tar(marketing));
-  await run('checksums', null, site, siteDir);
+  await refusesBeforePublication(deployName, Buffer.from('not gzip'), /header/);
+  await refusesBeforePublication(deployName, deployArchive('2.1.0'), /identity/);
+  await refusesBeforePublication(deployName, deployArchive(site.version, Buffer.from('tampered'), sha256(code)), /Function hash/);
   const remote = new HTTPRemote(); await publish(remote.adapter(), site, siteDir);
   assert.equal(remote.latest, 'v2.39.0', 'site never moves GitHub latest');
   const publicDir = join(temp, 'public');
@@ -259,11 +338,53 @@ try {
   remote.releases.push({ tag_name: 'site-v2.63.0', draft: false });
   await assert.rejects(run('guard-site', remote, site), /superseded/);
   remote.releases.pop();
+  const ownDraft = new Remote();
+  ownDraft.releases.push({ id: 1, tag_name: site.tag, target_commitish: site.sha, body: provenance(site), draft: true, assets: [] });
+  for (const unpublished of [new Remote(), ownDraft]) await assert.rejects(run('guard-site', unpublished, site), /unpublished/);
   const asset = remote.releases[0].assets.find(a => a.name.startsWith('dutyboard-deploy'));
   remote.bytes.set(asset.id, Buffer.from('corrupt archive'));
   await assert.rejects(restore(remote, { out: join(publicDir, 'deploy') }), /Checksum/);
   assert.ok(existsSync(join(publicDir, 'deploy/latest/altengine.json')), 'failed restore preserves previous tree');
-  console.log('HTTP recovery passed: bodyless deletion, starter/open upload retry, ownership races, immutable releases and marketing validation before publication');
+
+  // Every refusal leaves the previously served tree exactly as it was.
+  const refusesUntouched = async (action, pattern) => {
+    const out = mkdtempSync(join(temp, 'served-'));
+    writeFileSync(join(out, 'previous.html'), 'previous');
+    await assert.rejects(action(out), pattern);
+    assert.deepEqual(readdirSync(out), ['previous.html']);
+    assert.equal(readFileSync(join(out, 'previous.html'), 'utf8'), 'previous');
+  };
+  const bundle = (version, body) => ({ [`dutyboard-deploy_${version}.tar.gz`]: deployArchive(version, body) });
+  const overtakenSite = new HTTPRemote();
+  overtakenSite.seedRelease(site.tag, bundle(site.version));
+  overtakenSite.seedRelease('site-v2.63.0', bundle('2.63.0'));
+  await refusesUntouched(out => restore(overtakenSite.adapter(), { out, expectedTag: site.tag }), /superseded/);
+  const cliOnly = new HTTPRemote();
+  cliOnly.seedRelease('v2.62.0', { 'dutyboard-web_2.62.0.tar.gz': Buffer.from('web') });
+  for (const empty of [new HTTPRemote(), cliOnly]) await refusesUntouched(out => restore(empty.adapter(), { out }), /No deploy release/);
+  for (const flags of [{ draft: true }, { prerelease: true }]) {
+    const hidden = new HTTPRemote();
+    hidden.seedRelease(site.tag, { [marketingName]: tar(marketing) }, flags);
+    await refusesUntouched(out => restoreSite(hidden.adapter(), site.tag, out), /not public/);
+  }
+  // Migration: site releases own /deploy/latest/ even when legacy numbers are higher or equal,
+  // and both namespaces keep their versioned folders.
+  const migration = new HTTPRemote();
+  migration.seedRelease('v2.39.0', bundle('2.39.0'));
+  migration.seedRelease('site-v2.37.0', bundle('2.37.0'));
+  const migrated = join(temp, 'migrated');
+  await restore(migration.adapter(), { out: migrated });
+  assert.equal(JSON.parse(readFileSync(join(migrated, 'latest/altengine.json'))).version, '2.37.0', 'a lower site version still becomes latest');
+  for (const [folder, version] of [['v2.39.0', '2.39.0'], ['site-v2.37.0', '2.37.0']]) assert.equal(JSON.parse(readFileSync(join(migrated, folder, 'altengine.json'))).version, version);
+  const legacyCode = Buffer.from('export default { legacy: true }');
+  const sameVersion = new HTTPRemote();
+  sameVersion.seedRelease('v2.37.0', bundle('2.37.0', legacyCode));
+  sameVersion.seedRelease('site-v2.37.0', bundle('2.37.0'));
+  const same = join(temp, 'same-version');
+  await restore(sameVersion.adapter(), { out: same });
+  assert.deepEqual(readFileSync(join(same, 'latest/board.mjs')), code, 'the site bundle wins an equal legacy version');
+  assert.deepEqual(readFileSync(join(same, 'v2.37.0/board.mjs')), legacyCode);
+  console.log('HTTP recovery passed: bodyless deletion, starter/open upload retry, ownership races, immutable releases, archive validation before publication, superseded runs and deploy migration');
   const release = n => ({ tag_name: `site-v2.${n}.0`, assets: [{ name: `dutyboard-deploy_2.${n}.0.tar.gz` }, { name: 'checksums.txt' }] });
   const history = Array.from({ length: 8 }, (_, i) => release(i + 7));
   history.push(...Array.from({ length: 8 }, (_, i) => ({ ...release(i + 31), tag_name: `v2.${i + 31}.0` })), { tag_name: 'v2.99.0', assets: [] });

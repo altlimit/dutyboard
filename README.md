@@ -253,7 +253,8 @@ Builds and signatures finish before a draft is created. Drafts carry product, ru
 commit provenance; only that same run may repair its draft. Published assets and tags are immutable
 in this automation. Completed reruns skip builds/publication; a failed site activation restores the
 same published bytes. Separate serialized workflow groups and stale-run checks prevent an old rerun
-moving either latest pointer backwards. On a failed-job rerun, intermediate artifacts are retained
+moving either latest pointer backwards; a run superseded by a newer published release of its product
+skips building and publication. On a failed-job rerun, intermediate artifacts are retained
 for seven days; after expiry, rerun all jobs. Roll back with a new main commit/new run, keeping old
 published tags/assets intact.
 

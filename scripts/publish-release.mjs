@@ -21,7 +21,9 @@ export async function inspect(api, id) {
   if (ref && !release) throw new Error('Tag exists without our release provenance');
   if (release && !release.draft && !ref) throw new Error('Published release has no tag');
   const stale = newerRelease(releases, id);
-  if (!release && id.product === 'cli') {
+  // A superseded run never publishes, so report it as stale and let the workflow skip it. The
+  // read-only inspect job cannot see this run's own draft, so `release` is unset on its reruns.
+  if (!release && !stale && id.product === 'cli') {
     const tags = await api.pages('/tags');
     if (tags.some(t => {
       const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(t.name);
