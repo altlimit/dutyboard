@@ -1,80 +1,133 @@
-# Publish www.dutyboard.com — the marketing site, and the deploy folders the deploy link reads — to an
-# altengine static instance.
-#
-# dutyboard.com serves no console and knows no deployment: every DutyBoard's console is deployed to
-# that deployment's own static site from its manifest. The manifests themselves are published here, at
-# /deploy/v<version>/ and /deploy/latest/. This runs when site/ (or what it publishes) changes, and
-# after every release (release.yml asks for it).
-#
-# IT SKIPS UNTIL IT IS CONFIGURED. With no ALTENGINE_KEY secret the job says what is missing and
-# passes, rather than painting main red for a deploy nobody has set up.
-#
-#   secret ALTENGINE_KEY              an API key with `write` on the static instance, and nothing
-#                                     else.
-#   var    ALTENGINE_STATIC_INSTANCE  the static instance (default: dutyboard)
-
+# Keep this filename: its independent counter versions site/deploy, and the board watches it.
+# Existing instances upgrade through /deploy/latest/altengine.json; CLI latest is untouched.
 name: deploy site
-
 on:
   push:
     branches: [main]
     paths:
+      - "app/**"
+      - "functions/**"
+      - "backend/**"
       - "site/**"
       - "agent/OPERATING.md"
+      - "package.json"
+      - "package-lock.json"
+      - "scripts/build-version.mjs"
+      - "scripts/build-deploy.mjs"
       - "scripts/deploy-site.mjs"
       - "scripts/fetch-deploys.mjs"
+      - "scripts/release-api.mjs"
+      - "scripts/release-archive.mjs"
+      - "scripts/release-product.mjs"
+      - "scripts/release-publication-check.mjs"
+      - "scripts/publish-release.mjs"
       - ".github/workflows/deploy-site.yml"
   workflow_dispatch:
-
-# One deploy at a time, and never cancelled: activation is the last of three calls, and a run
-# killed between the upload and the activate leaves a deployment nothing points at.
+permissions:
+  contents: read
 concurrency:
   group: deploy-site
   cancel-in-progress: false
-
+env:
+  DUTYBOARD_BUILD_VERSION: 2.${{ github.run_number }}.0
+  DUTYBOARD_RELEASE_TRACK: site
 jobs:
-  deploy:
+  inspect:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      published: ${{ steps.state.outputs.published }}
+      stale: ${{ steps.state.outputs.stale }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      # sitegen is a Go binary, pinned: this job publishes a website, and "whatever the site
-      # generator does this week" is not a thing to find out during a deploy. Bump deliberately.
+      - id: state
+        run: node scripts/publish-release.mjs inspect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  build:
+    needs: inspect
+    if: needs.inspect.outputs.published != 'true' && needs.inspect.outputs.stale != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: "1.26.11"
       - run: |
           go install github.com/altlimit/sitegen@v1.0.38
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      # No npm install: building the site and deploy-site.mjs need only node and sitegen.
-      - name: Build
-        run: npm run build:site
-
-      # The deploy link's manifest, function and console, from the recent releases: the site is
-      # replaced whole, so every build brings them back.
-      - name: Deploy folders
+      - run: npm ci
+      - run: npm run build
+      - run: node scripts/build-deploy.mjs
+      - run: for f in scripts/*-check.mjs; do node "$f"; done
+      - name: Package the deploy bundle and marketing build for immutable retries
+        run: |
+          mkdir -p release
+          tar --format=ustar -czf "release/dutyboard-deploy_${DUTYBOARD_BUILD_VERSION}.tar.gz" -C dist/deploy .
+          tar --format=ustar -czf "release/dutyboard-site_${DUTYBOARD_BUILD_VERSION}.tar.gz" -C site/public .
+          node scripts/publish-release.mjs checksums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site-release
+          overwrite: true
+          path: release/*
+          retention-days: 7
+          if-no-files-found: error
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: site-release
+          path: release
+      - run: node scripts/publish-release.mjs publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  deploy:
+    needs: [inspect, publish]
+    if: >-
+      always() && needs.inspect.result == 'success' && needs.inspect.outputs.stale != 'true' &&
+      (needs.publish.result == 'success' || needs.inspect.outputs.published == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Restore published bytes and retained history
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DUTYBOARD_SITE_TAG: site-v${{ env.DUTYBOARD_BUILD_VERSION }}
         run: node scripts/fetch-deploys.mjs
-
-      - id: gate
+      - name: Activate on altengine
         env:
-          KEY: ${{ secrets.ALTENGINE_KEY }}
-        run: echo "ready=$([ -n "$KEY" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-
-      # Hashes the build, uploads only what the platform does not already have, then activates.
-      - name: Deploy to altengine static
-        if: steps.gate.outputs.ready == 'true'
-        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ALTENGINE_KEY: ${{ secrets.ALTENGINE_KEY }}
           ALTENGINE_URL: ${{ vars.ALTENGINE_URL || 'https://api.altengine.net' }}
           DUTYBOARD_STATIC_INSTANCE: ${{ vars.ALTENGINE_STATIC_INSTANCE || secrets.ALTENGINE_STATIC_INSTANCE || 'dutyboard' }}
-        run: npm run deploy:site
-
-      - name: Nothing to deploy to
-        if: steps.gate.outputs.ready != 'true'
-        run: echo "::notice::Built, not deployed — set the ALTENGINE_KEY secret to publish."
+        run: |
+          if [ -z "$ALTENGINE_KEY" ]; then
+            echo "::error::Release archive published; static site NOT published. Configure ALTENGINE_KEY, then rerun this job."
+            echo "Release archive published; static activation is unpublished because ALTENGINE_KEY is missing." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          node scripts/publish-release.mjs guard-site
+          npm run deploy:site

@@ -28,6 +28,9 @@ import { execFileSync } from "node:child_process";
 import { readFile, lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { GitHub } from "./release-api.mjs";
+import { identity } from "./release-product.mjs";
+import { run as releaseCommand } from "./publish-release.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -123,6 +126,7 @@ async function walk(dir) {
 async function api(method, path, body) {
   const res = await fetch(`${URL_BASE}${path}`, {
     method,
+    signal: AbortSignal.timeout(60_000),
     headers: {
       authorization: `Bearer ${KEY}`,
       ...(body === undefined ? {} : { "content-type": "application/json" }),
@@ -165,12 +169,21 @@ async function put(upload, file) {
     if (k.toLowerCase() === "content-length") continue;
     headers[k] = v;
   }
-  const res = await fetch(upload.upload_url, {
-    method: upload.method || "PUT",
-    headers,
-    body: await readFile(file.local),
-  });
-  if (!res.ok) throw new Error(`uploading ${file.path}: ${res.status} ${res.statusText}`);
+  const body = await readFile(file.local);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(upload.upload_url, {
+        method: upload.method || "PUT", headers, body, signal: AbortSignal.timeout(60_000),
+      });
+      await res.body?.cancel();
+      if (res.ok) return;
+      if (res.status < 500 && res.status !== 429) throw new Error(`uploading ${file.path}: ${res.status}`);
+      if (attempt === 2) throw new Error(`uploading ${file.path}: retries exhausted`);
+    } catch (err) {
+      if (attempt === 2 || /uploading/.test(err.message)) throw err;
+    }
+    await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
+  }
 }
 
 /** Upload a page of files, `PARALLEL` at a time. Errors are collected rather than aborting
@@ -245,7 +258,8 @@ let cursor = created.cursor || null;
 let done = 0;
 // Until the cursor is null, not until a page comes back empty: those are the same thing
 // today and only one of them is the contract.
-for (;;) {
+for (let pageNumber = 0; ; pageNumber++) {
+  if (pageNumber >= 1000) throw new Error("Static upload pagination exceeded limit");
   if (uploads.length) {
     await putAll(uploads, byHash, () => {
       done += 1;
@@ -272,6 +286,11 @@ if (NO_ACTIVATE) {
   process.exit(0);
 }
 
+// A stale rerun must not move the static pointer after a newer run published. The workflow
+// concurrency group serializes the guard and activation with other site runs.
+if (process.env.GITHUB_ACTIONS === "true") {
+  await releaseCommand("guard-site", new GitHub(process.env.GITHUB_REPOSITORY, process.env.GH_TOKEN), identity());
+}
 const live = await api("POST", `/v1/static/${encodeURIComponent(INSTANCE)}/deployments/${id}/activate`).catch((err) => {
   console.error(`✖ ${err.message}`);
   process.exit(1);

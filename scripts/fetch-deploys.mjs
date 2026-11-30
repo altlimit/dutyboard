@@ -1,89 +1,84 @@
 #!/usr/bin/env node
-// Put the released deploy folders into the site, so the deploy link has something to read:
-//
-//   site/public/deploy/v2.37.0/altengine.json   (and board.mjs, console/…)
-//   site/public/deploy/latest/…                 a copy of the newest
-//
-//   npm run build:site && node scripts/fetch-deploys.mjs [--keep 5] [--local dist/deploy]
-//
-// The site is replaced whole on every deploy, so each build brings back the recent releases' folders
-// from the releases themselves (dutyboard-deploy_<version>.tar.gz, made by scripts/build-deploy.mjs
-// in the release workflow). A deployment made from latest/ upgrades from latest/; the versioned
-// folders are there for anyone who wants to deploy, or stay on, one release.
-//
-// --local adds a folder built here as latest/ — for trying a deploy before it is released.
-//
-// Needs only node and tar. GH_TOKEN, if set, is used for the GitHub API (it is public either way).
+// Restore five legacy combined releases and five independent site releases, all verified before
+// replacing deploy/. New site folders never share a namespace with legacy /deploy/v2.N.0/.
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GitHub } from './release-api.mjs';
+import { numberOf } from './release-product.mjs';
+import { archiveFiles, checksums, verifyChecksum, validateDeploy, extractFiles } from './release-archive.mjs';
 
-import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const args = process.argv.slice(2);
-const flag = (name, fallback) => {
-  const i = args.indexOf(name);
-  return i === -1 ? fallback : args[i + 1];
-};
-const keep = Number(flag("--keep", "5"));
-const local = flag("--local", "");
-const repo = process.env.GITHUB_REPOSITORY || "altlimit/dutyboard";
-const out = join(root, "site/public/deploy");
-
-const headers = { accept: "application/vnd.github+json", "user-agent": "dutyboard-site-build" };
-if (process.env.GH_TOKEN) headers.authorization = `Bearer ${process.env.GH_TOKEN}`;
-
-async function releases() {
-  const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=30`, { headers });
-  if (!res.ok) throw new Error(`listing releases: ${res.status} ${await res.text()}`);
-  const all = await res.json();
-  const out = [];
-  for (const r of all) {
+export function selectDeploys(releases, keep = 5) {
+  if (!Number.isInteger(keep) || keep < 1 || keep > 5) throw new Error('Retention must be 1..5 per product');
+  const groups = { legacy: [], site: [] };
+  for (const r of releases) {
     if (r.draft || r.prerelease) continue;
-    const asset = (r.assets || []).find((a) => /^dutyboard-deploy_.+\.tar\.gz$/.test(a.name));
-    if (asset) out.push({ version: r.tag_name.replace(/^v/, ""), url: asset.browser_download_url });
-    if (out.length >= keep) break;
+    const match = /^(site-)?v(2\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/.exec(r.tag_name);
+    if (!match) continue;
+    const [, prefix, version] = match;
+    if (prefix && numberOf(r.tag_name, 'site') === null) continue;
+    const name = `dutyboard-deploy_${version}.tar.gz`;
+    const asset = r.assets?.find(a => a.name === name);
+    if (!asset && !prefix) continue; // New plain-v releases are CLI-only.
+    if (!asset || !r.assets.some(a => a.name === 'checksums.txt')) throw new Error(`Incomplete deploy release ${r.tag_name}`);
+    groups[prefix ? 'site' : 'legacy'].push({ release: r, version, folder: r.tag_name, asset });
   }
-  return out; // newest first, as GitHub lists them
+  for (const values of Object.values(groups)) values.sort((a, b) => {
+    const av = a.version.split('.').map(Number);
+    const bv = b.version.split('.').map(Number);
+    return bv[1] - av[1] || bv[2] - av[2];
+  });
+  return { legacy: groups.legacy.slice(0, keep), site: groups.site.slice(0, keep) };
 }
-
-async function unpack(url, into) {
-  const res = await fetch(url, { headers: { "user-agent": headers["user-agent"] } });
-  if (!res.ok) throw new Error(`${url}: ${res.status}`);
-  const tmp = mkdtempSync(join(tmpdir(), "dutyboard-deploy-"));
-  const tgz = join(tmp, "deploy.tar.gz");
-  writeFileSync(tgz, Buffer.from(await res.arrayBuffer()));
-  mkdirSync(into, { recursive: true });
-  execFileSync("tar", ["-xzf", tgz, "-C", into]);
-  rmSync(tmp, { recursive: true, force: true });
-  if (!existsSync(join(into, "altengine.json"))) throw new Error(`${url} has no altengine.json`);
+export async function verifiedArchive(api, release, name) {
+  const asset = release.assets.find(a => a.name === name);
+  const sum = release.assets.find(a => a.name === 'checksums.txt');
+  if (!asset || !sum) throw new Error(`Missing release archive or checksums: ${name}`);
+  const sums = checksums(await api.download(sum));
+  const bytes = await api.download(asset);
+  verifyChecksum(bytes, name, sums);
+  return archiveFiles(bytes);
 }
-
-rmSync(out, { recursive: true, force: true });
-mkdirSync(out, { recursive: true });
-
-let newest = null;
-try {
-  for (const r of await releases()) {
-    await unpack(r.url, join(out, `v${r.version}`));
-    newest ||= r.version;
-    console.log(`  deploy/v${r.version}/`);
-  }
-} catch (err) {
-  // A site build must not fail because GitHub was slow: the marketing pages still go out, and the
-  // next build brings the deploy folders back.
-  console.warn(`! could not fetch the released deploy folders: ${err.message}`);
+export async function restore(api, { out = 'site/public/deploy', keep = 5, expectedTag } = {}) {
+  const releases = await api.pages('/releases');
+  const selected = selectDeploys(releases, keep);
+  const newest = selected.site[0] || selected.legacy[0];
+  if (!newest) throw new Error('No deploy release found; refusing empty deploy history');
+  if (expectedTag && newest.folder !== expectedTag) throw new Error('Site run superseded or missing from release history');
+  const temp = mkdtempSync(join(tmpdir(), 'dutyboard-deploy-'));
+  try {
+    for (const item of [...selected.legacy, ...selected.site]) {
+      const files = await verifiedArchive(api, item.release, item.asset.name);
+      validateDeploy(files, item.version);
+      extractFiles(files, join(temp, item.folder));
+      console.log(`  deploy/${item.folder}/`);
+    }
+    cpSync(join(temp, newest.folder), join(temp, 'latest'), { recursive: true });
+    // Leave the current tree untouched if any history download or validation fails.
+    rmSync(out, { force: true, recursive: true });
+    mkdirSync(out, { recursive: true });
+    cpSync(temp, out, { recursive: true });
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+  return newest;
 }
-
-if (local) {
-  cpSync(join(root, local), join(out, "latest"), { recursive: true });
-  const v = JSON.parse(readFileSync(join(out, "latest/altengine.json"), "utf8")).version;
-  console.log(`  deploy/latest/  ← ${local} (v${v}, not released)`);
-} else if (newest) {
-  cpSync(join(out, `v${newest}`), join(out, "latest"), { recursive: true });
-  console.log(`  deploy/latest/  = v${newest}`);
-} else {
-  console.warn("! no release carries a deploy folder yet: deploy/latest/ is empty");
+export async function restoreSite(api, tag, out = 'site/public') {
+  if (numberOf(tag, 'site') === null) throw new Error('Invalid site tag');
+  const release = await api.api(`/releases/tags/${tag}`);
+  if (release.draft || release.prerelease) throw new Error('Site release is not public');
+  const files = await verifiedArchive(api, release, `dutyboard-site_${tag.slice(6)}.tar.gz`);
+  if (!files.has('index.html') || [...files.keys()].some(n => n.startsWith('deploy/'))) throw new Error('Invalid marketing archive');
+  const temp = mkdtempSync(join(tmpdir(), 'dutyboard-site-'));
+  try {
+    extractFiles(files, temp);
+    rmSync(out, { force: true, recursive: true });
+    mkdirSync(out, { recursive: true });
+    cpSync(temp, out, { recursive: true });
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const api = new GitHub(process.env.GITHUB_REPOSITORY || 'altlimit/dutyboard', process.env.GH_TOKEN);
+  const tag = process.env.DUTYBOARD_SITE_TAG;
+  if (tag) await restoreSite(api, tag);
+  await restore(api, { expectedTag: tag });
 }

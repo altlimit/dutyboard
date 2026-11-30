@@ -1,0 +1,222 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { gzipSync } from 'node:zlib';
+import { GitHub, requestBytes } from './release-api.mjs';
+import { identity, provenance, requiredAssets, newerRelease } from './release-product.mjs';
+import { inspect, publish, run } from './publish-release.mjs';
+import { archiveFiles, checksums, sha256, validateDeploy } from './release-archive.mjs';
+import { selectDeploys, restore, restoreSite } from './fetch-deploys.mjs';
+
+const env = { DUTYBOARD_RELEASE_TRACK: 'cli', DUTYBOARD_BUILD_VERSION: '2.62.0', GITHUB_RUN_NUMBER: '62', GITHUB_RUN_ID: '1234', GITHUB_SHA: 'a'.repeat(40), GITHUB_REF: 'refs/heads/main', GITHUB_EVENT_NAME: 'push' };
+const cli = identity(env);
+const site = identity({ ...env, DUTYBOARD_RELEASE_TRACK: 'site' });
+assert.notEqual(cli.tag, site.tag, 'equal workflow counters use distinct tags');
+for (const override of [{ GITHUB_REF: 'refs/pull/1/merge' }, { GITHUB_EVENT_NAME: 'pull_request' }, { GITHUB_RUN_NUMBER: '01' }, { GITHUB_RUN_NUMBER: '65536', DUTYBOARD_BUILD_VERSION: '2.65536.0' }, { GITHUB_SHA: '../bad' }, { DUTYBOARD_BUILD_VERSION: '2.61.0' }]) assert.throws(() => identity({ ...env, ...override }));
+
+// Stateful public API double: inject loss of the response AFTER every mutation. A retry must
+// reconcile the remote state, whether the last call created a draft, uploaded bytes or published.
+class Remote {
+  constructor() { this.releases = []; this.tags = [{ name: 'v2.39.0' }]; this.bytes = new Map(); this.next = 10; this.writes = 0; this.failAt = 0; this.latest = 'v2.39.0'; }
+  mutation(value) { if (++this.writes === this.failAt) throw new Error('connection lost after write'); return structuredClone(value); }
+  async pages(path) {
+    if (path === '/releases') return structuredClone(this.releases);
+    if (path === '/tags') return this.tags;
+    const r = this.releases.find(r => path === `/releases/${r.id}/assets`);
+    if (r) return structuredClone(r.assets);
+    throw new Error(`Unexpected pages ${path}`);
+  }
+  async optional(path) {
+    const r = this.releases.find(r => path === `/git/ref/tags/${r.tag_name}` && !r.draft);
+    return r ? { object: { type: 'commit', sha: r.target_commitish } } : null;
+  }
+  async api(path, method = 'GET', body) {
+    if (path === '/releases' && method === 'POST') {
+      const r = { ...body, id: this.next++, assets: [], upload_url: 'https://uploads.github.com/repos/test/test/releases/10/assets{?name,label}' };
+      this.releases.push(r); return this.mutation(r);
+    }
+    if (path.startsWith('/releases/assets/') && method === 'DELETE') {
+      const id = Number(path.split('/').pop());
+      for (const r of this.releases) r.assets = r.assets.filter(a => a.id !== id);
+      this.bytes.delete(id); return this.mutation(null);
+    }
+    const r = this.releases.find(r => path === `/releases/${r.id}` || path === `/releases/tags/${r.tag_name}`);
+    if (!r) throw new Error(`Unexpected API ${path}`);
+    if (method === 'GET') return structuredClone(r);
+    assert.equal(method, 'PATCH');
+    Object.assign(r, body);
+    if (body.make_latest === 'true') this.latest = r.tag_name;
+    return this.mutation(r);
+  }
+  async upload(release, name, bytes) {
+    const r = this.releases.find(r => r.id === release.id);
+    assert.equal(r.draft, true, 'published assets are immutable');
+    const a = { id: this.next++, name, size: bytes.length };
+    r.assets.push(a); this.bytes.set(a.id, Buffer.from(bytes)); return this.mutation(a);
+  }
+  async download(asset) { return this.bytes.get(asset.id); }
+}
+const temp = mkdtempSync(join(tmpdir(), 'release-check-'));
+try {
+  const cliDir = join(temp, 'cli'); mkdirSync(cliDir);
+  for (const name of requiredAssets(cli)) writeFileSync(join(cliDir, name), `fixture ${name}`);
+  writeFileSync(join(cliDir, 'DutyBoard-Desktop.exe.sha256'), `${sha256(readFileSync(join(cliDir, 'DutyBoard-Desktop.exe')))}  DutyBoard-Desktop.exe\n`);
+  await run('checksums', null, cli, cliDir);
+  for (let boundary = 1; boundary <= requiredAssets(cli).length + 2; boundary++) {
+    const remote = new Remote(); remote.failAt = boundary;
+    await assert.rejects(publish(remote, cli, cliDir), /connection lost/);
+    if (remote.releases[0]?.draft) assert.equal(remote.latest, 'v2.39.0');
+    remote.failAt = 0;
+    await publish(remote, cli, cliDir);
+    assert.equal(remote.latest, cli.tag);
+    const writes = remote.writes;
+    await publish(remote, cli, '/does-not-exist');
+    assert.equal(remote.writes, writes, 'published rerun does not rebuild/read local files or mutate');
+  }
+  const missing = new Remote();
+  rmSync(join(cliDir, 'DutyBoard-Setup.exe'));
+  await assert.rejects(publish(missing, cli, cliDir));
+  assert.equal(missing.writes, 0, 'no draft/latest change without the signed installer');
+  writeFileSync(join(cliDir, 'DutyBoard-Setup.exe'), 'resigned installer');
+  await run('checksums', null, cli, cliDir);
+  const retry = new Remote(); retry.failAt = 3;
+  await assert.rejects(publish(retry, cli, cliDir)); retry.failAt = 0;
+  writeFileSync(join(cliDir, requiredAssets(cli)[0]), 'new build bytes');
+  await run('checksums', null, cli, cliDir);
+  await publish(retry, cli, cliDir); // Own draft repairs only.
+  const collision = new Remote(); collision.tags.push({ name: cli.tag });
+  await assert.rejects(inspect(collision, cli), /exceed/);
+  collision.optional = async () => ({ object: { type: 'commit', sha: 'b'.repeat(40) } });
+  await assert.rejects(inspect(collision, cli), /Conflicting tag/);
+  const alien = new Remote(); alien.releases.push({ tag_name: cli.tag, draft: true, body: provenance({ ...cli, run_id: '999' }) });
+  await assert.rejects(inspect(alien, cli), /another run/);
+  const stale = new Remote(); stale.releases.push({ tag_name: 'v2.63.0', draft: false });
+  await assert.rejects(publish(stale, cli, cliDir), /newer/);
+  assert.equal(stale.writes, 0);
+  assert.equal(newerRelease([{ tag_name: 'site-v2.999.0' }], cli), false);
+
+  const source = join(temp, 'source'); mkdirSync(join(source, 'console'), { recursive: true });
+  const code = Buffer.from('export default {}'); const html = Buffer.from('<html>fixture</html>');
+  const manifest = { altengine: 1, name: 'dutyboard', version: site.version, instances: { functions: { functions: { board: { module: { url: './board.mjs', sha256: sha256(code) } } } }, console: { site: { base: './console/', files: { '/index.html': { size: html.length, hash: sha256(html) } } } } } };
+  writeFileSync(join(source, 'board.mjs'), code); writeFileSync(join(source, 'console/index.html'), html); writeFileSync(join(source, 'altengine.json'), JSON.stringify(manifest));
+  const tar = dir => execFileSync('tar', ['--format=ustar', '-czf', '-', '-C', dir, '.']);
+  const deployBytes = tar(source);
+  validateDeploy(archiveFiles(deployBytes), site.version);
+  assert.throws(() => validateDeploy(archiveFiles(deployBytes), '2.1.0'), /identity/);
+  assert.throws(() => archiveFiles(Buffer.from('bad gzip')));
+  assert.throws(() => checksums(Buffer.from('a'.repeat(64) + '  ../bad\n')));
+  symlinkSync('/etc/passwd', join(source, 'unsafe'));
+  assert.throws(() => archiveFiles(tar(source)), /links/); rmSync(join(source, 'unsafe'));
+  const traversal = execFileSync('tar', ['--format=ustar', '--transform=s,board.mjs,../escape,', '-czf', '-', '-C', source, 'board.mjs']);
+  assert.throws(() => archiveFiles(traversal), /Unsafe/);
+  assert.throws(() => archiveFiles(gzipSync(Buffer.alloc(512))), /empty/);
+  const files = archiveFiles(deployBytes); files.set('board.mjs', Buffer.from('tampered'));
+  assert.throws(() => validateDeploy(files, site.version), /hash/);
+
+  const siteDir = join(temp, 'site'); mkdirSync(siteDir);
+  const marketing = join(temp, 'marketing'); mkdirSync(marketing); writeFileSync(join(marketing, 'index.html'), 'marketing');
+  writeFileSync(join(siteDir, `dutyboard-deploy_${site.version}.tar.gz`), deployBytes);
+  writeFileSync(join(siteDir, `dutyboard-site_${site.version}.tar.gz`), tar(marketing));
+  await run('checksums', null, site, siteDir);
+  const remote = new Remote(); await publish(remote, site, siteDir);
+  assert.equal(remote.latest, 'v2.39.0', 'site never moves GitHub latest');
+  const publicDir = join(temp, 'public');
+  await restoreSite(remote, site.tag, publicDir);
+  await restore(remote, { out: join(publicDir, 'deploy'), expectedTag: site.tag });
+  assert.equal(JSON.parse(readFileSync(join(publicDir, 'deploy/latest/altengine.json'))).version, site.version);
+  assert.equal(readFileSync(join(publicDir, 'index.html'), 'utf8'), 'marketing');
+  remote.releases.push({ tag_name: 'site-v2.63.0', draft: false });
+  await assert.rejects(run('guard-site', remote, site), /superseded/);
+  remote.releases.pop();
+  const asset = remote.releases[0].assets.find(a => a.name.startsWith('dutyboard-deploy'));
+  remote.bytes.set(asset.id, Buffer.from('corrupt archive'));
+  await assert.rejects(restore(remote, { out: join(publicDir, 'deploy') }), /Checksum/);
+  assert.ok(existsSync(join(publicDir, 'deploy/latest/altengine.json')), 'failed restore preserves previous tree');
+  const release = n => ({ tag_name: `site-v2.${n}.0`, assets: [{ name: `dutyboard-deploy_2.${n}.0.tar.gz` }, { name: 'checksums.txt' }] });
+  const history = Array.from({ length: 8 }, (_, i) => release(i + 7));
+  history.push(...Array.from({ length: 8 }, (_, i) => ({ ...release(i + 31), tag_name: `v2.${i + 31}.0` })), { tag_name: 'v2.99.0', assets: [] });
+  const picked = selectDeploys(history);
+  assert.equal(picked.site.length, 5); assert.equal(picked.legacy.length, 5);
+  assert.equal(picked.site[0].folder, 'site-v2.14.0'); assert.equal(picked.legacy[0].folder, 'v2.38.0');
+  assert.throws(() => selectDeploys([release(10)], 100));
+
+  // Exercise the actual static deployment entrypoint: retry an idempotent upload, then verify
+  // the last-moment guard can refuse activation even after all bytes were staged.
+  for (const mode of ['ready', 'stale', 'activation-fails']) {
+    const probe = `
+      import assert from 'node:assert/strict';
+      const release = ${JSON.stringify({ ...site, tag_name: site.tag, body: provenance(site), draft: false })};
+      let uploads = 0, activations = 0;
+      globalThis.fetch = async (url, options = {}) => {
+        assert.ok(options.signal instanceof AbortSignal);
+        const path = String(url);
+        if (path.includes('api.github.com')) {
+          if (path.includes('/git/ref/')) return Response.json({ object: { type: 'commit', sha: release.sha } });
+          return Response.json([release, ...(${JSON.stringify(mode)} === 'stale' ? [{ tag_name: 'site-v2.63.0', draft: false }] : [])]);
+        }
+        if (path.endsWith('/deployments')) {
+          const files = JSON.parse(options.body).files;
+          const file = Object.values(files)[0];
+          return Response.json({ deployment_id: 'deploy-test', missing_count: 1, file_count: 1, uploads: [{ path_hash: file.hash, upload_url: 'https://storage.example/upload', method: 'PUT' }] });
+        }
+        if (path.endsWith('/upload')) {
+          uploads++;
+          return new Response('', { status: uploads === 1 ? 503 : 200 });
+        }
+        if (path.endsWith('/activate')) {
+          assert.equal(uploads, 2);
+          activations++;
+          assert.notEqual(${JSON.stringify(mode)}, 'stale');
+          return Response.json({ url: 'https://site.example', file_count: 1, total_bytes: 9 }, { status: ${JSON.stringify(mode)} === 'activation-fails' ? 502 : 200 });
+        }
+        throw new Error('Unexpected URL');
+      };
+      await import(${JSON.stringify(new URL('./deploy-site.mjs', import.meta.url).href)});
+      assert.equal(activations, 1);
+    `;
+    const options = { env: { ...process.env, ...env, DUTYBOARD_RELEASE_TRACK: 'site', GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'test/repo', GH_TOKEN: 'test', ALTENGINE_KEY: 'test', ALTENGINE_URL: 'https://platform.example', DUTYBOARD_SITE_DIR: marketing }, stdio: 'pipe' };
+    if (mode === 'ready') execFileSync(process.execPath, ['--input-type=module', '-e', probe], options);
+    else assert.throws(() => execFileSync(process.execPath, ['--input-type=module', '-e', probe], options), mode === 'stale' ? /superseded/ : /502/);
+  }
+
+  let calls = 0;
+  const pager = new GitHub('test/repo', '', async (url) => { calls++; return Response.json(url.includes('page=2') ? [] : Array.from({ length: 100 }, (_, id) => ({ id }))); });
+  assert.equal((await pager.pages('/releases')).length, 100); assert.equal(calls, 2);
+  calls = 0;
+  const endless = new GitHub('test/repo', '', async () => { calls++; return Response.json(Array(100).fill({})); });
+  await assert.rejects(endless.pages('/releases'), /pagination/); assert.equal(calls, 20);
+  calls = 0;
+  await assert.rejects(requestBytes('https://example.com', { fetcher: async (_url, opts) => { calls++; assert.ok(opts.signal instanceof AbortSignal); throw new Error('timeout'); } }), /timeout/);
+  assert.equal(calls, 3);
+  calls = 0;
+  await assert.rejects(requestBytes('https://example.com', { method: 'POST', fetcher: async () => { calls++; throw new Error('timeout'); } }), /timeout/);
+  assert.equal(calls, 1, 'ambiguous mutations are not retried blindly');
+  await assert.rejects(requestBytes('https://example.com', { limit: 1, fetcher: async () => new Response('large') }), /byte limit/);
+} finally { rmSync(temp, { force: true, recursive: true }); }
+
+// Contract tests of the actual trigger lists, including root exceptions and permissions.
+const cliWorkflow = readFileSync('.github/workflows/release.yml', 'utf8');
+const siteWorkflow = readFileSync('.github/workflows/deploy-site.yml', 'utf8');
+const paths = text => [...text.matchAll(/^      - "([^"]+)"$/gm)].map(m => m[1]);
+const watches = (text, path) => paths(text).some(pattern => pattern.endsWith('/**') ? path.startsWith(pattern.slice(0, -2)) : pattern === path);
+for (const [path, c, s] of [['cli/internal/app/app.go', true, false], ['app/src/App.vue', false, true], ['functions/build.mjs', false, true], ['backend/access.json', false, true], ['site/src/index.html', false, true], ['package-lock.json', false, true], ['scripts/build-version.mjs', false, true], ['agent/OPERATING.md', false, true], ['.goreleaser.yaml', true, false], ['scripts/stage-cli-assets.mjs', true, false], ['.github/workflows/release.yml', true, false], ['.github/workflows/deploy-site.yml', false, true], ['scripts/publish-release.mjs', true, true]]) {
+  assert.equal(watches(cliWorkflow, path), c, `CLI: ${path}`); assert.equal(watches(siteWorkflow, path), s, `site: ${path}`);
+}
+for (const workflow of [cliWorkflow, siteWorkflow]) {
+  assert.ok(workflow.includes('branches: [main]'));
+  assert.ok(workflow.includes('DUTYBOARD_BUILD_VERSION: 2.${{ github.run_number }}.0'));
+  assert.equal((workflow.match(/contents: write/g) || []).length, 1);
+  assert.ok(!workflow.includes('actions: write') && !workflow.includes('tags:') && !workflow.includes('--clobber'));
+}
+assert.match(cliWorkflow, /GORELEASER_CURRENT_TAG: v\$\{\{ env.DUTYBOARD_BUILD_VERSION \}\}/);
+assert.match(cliWorkflow, /needs: \[release, desktop-sign\]/);
+assert.match(cliWorkflow, /throw 'Signing configuration is required/);
+assert.match(cliWorkflow, /Get-AuthenticodeSignature/);
+assert.match(siteWorkflow, /DUTYBOARD_SITE_TAG: site-v/);
+assert.ok(!readFileSync('.goreleaser.yaml', 'utf8').includes('dutyboard-deploy'));
+assert.ok(readFileSync('site/src/index.html', 'utf8').includes('/releases/latest/download/DutyBoard-Setup.exe'));
+assert.ok(readFileSync('.github/workflows/ci.yml', 'utf8').includes('Install, install over it, uninstall'));
+console.log('release publication passed: independent paths, identities, draft recovery at every write, immutable reruns, signing gate, stale pointers, verified archives and bounded network failures');

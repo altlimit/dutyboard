@@ -171,7 +171,7 @@ keyring, so two homes on one account do not share a machine key.
 ### Deploying and upgrading
 
 DutyBoard is deployed from its manifest — [altengine's "Deploy to altengine"](https://www.altengine.net/docs/deploy-to-altengine/).
-Each release publishes one at `https://www.dutyboard.com/deploy/v<version>/altengine.json`, beside the
+Each site release publishes one at `https://www.dutyboard.com/deploy/site-v<version>/altengine.json`, beside the
 function and the console it deploys, and the newest at `/deploy/latest/`
 ([`scripts/build-deploy.mjs`](scripts/build-deploy.mjs) builds it). The deploy link points at
 `latest`:
@@ -182,8 +182,9 @@ https://console.altengine.net/deploy?manifest=https%3A%2F%2Fwww.dutyboard.com%2F
 
 altengine's *Check for updates* re-reads the address a deployment was last deployed from, so one
 made from `latest` always hears about the newest release. The versioned folders are for pinning: a
-deployment made from `/deploy/v<version>/altengine.json` stays on that release until someone deploys
-it from another address.
+deployment made from `/deploy/site-v<version>/altengine.json` stays on that release until someone deploys
+it from another address. Five legacy `/deploy/v<version>/` folders and five site folders are retained
+separately during migration; old release assets are never replaced.
 
 `dutyboard --provision-only` prints it, and opens it where there is a browser. It makes, or upgrades:
 
@@ -214,14 +215,55 @@ still apply. If an older or unreachable server cannot report release status, the
 version without upgrade advice.
 
 Builds accept `DUTYBOARD_BUILD_VERSION=2.123.0` and `DUTYBOARD_RELEASE_TRACK=site|cli`.
-The default is the root `package.json` version and `site`, preserving current local and tag builds.
+The default is the root `package.json` version and `site` for local builds.
 Version fields must be canonical decimal numbers from 0 to 65535 (the Windows resource limit).
 Use the same inputs for function, console, staging and deploy builds. `node scripts/build-cli.mjs`
 stamps CLI ldflags; desktop builds use the same input, with explicit `--version` taking precedence.
 CLI-track embedded assets are same-checkout local-emulator snapshots; their `/release` reports no
 hosted update. Source provisioning reads the built function's stamp, falling back to `package.json`
-for older checkouts. Hosted provisioning stays in altengine. These build inputs prepare independent
-releases; the existing tag and publication triggers have not changed.
+for older checkouts. Hosted provisioning stays in altengine.
+
+**Automatic releases on main.** The existing `release.yml` and `deploy-site.yml` workflows each use
+`2.<github.run_number>.0`. Their counters are independent, with no offset and no version commit.
+Automation creates plain `v2.N.0` tags for CLI/desktop and `site-v2.N.0` tags for site/deploy; people
+no longer need to push tags. A workflow rerun keeps its number and source SHA.
+
+- `cli/**`, `.goreleaser.yaml`, `scripts/build-cli.mjs`, `scripts/stage-cli-assets.mjs` and the CLI
+  workflow trigger CLI/desktop. These root files are deliberate CLI-config exceptions.
+- `app/**`, `functions/**`, `backend/**`, `site/**`, `agent/OPERATING.md`, root npm manifests and
+  explicit web/deploy helpers trigger site. Shared web inputs (including `build-version.mjs`) enter
+  CLI's same-checkout embedded snapshot at its next CLI release; they do not trigger CLI by themselves.
+- The shared publication helpers (`release-api.mjs`, `release-archive.mjs`, `release-product.mjs`,
+  `release-publication-check.mjs`, `publish-release.mjs`) trigger both. Each workflow watches itself.
+  Mixed commits publish both independently. Broad pull-request/main CI remains in place.
+
+CLI latest advances only after all six binary archives, the matching `dutyboard-web_<version>.tar.gz`,
+checksums, signed desktop app and signed installer are ready. Azure signing settings are required:
+missing settings or an invalid signature fail publication and leave the previous complete latest
+release available. Existing source installs still download their own CLI version's web archive;
+CLI releases no longer contain deploy archives. The stable latest installer and desktop update URLs
+continue to refer to CLI releases.
+
+Site releases never become GitHub latest. They publish checksummed deploy and marketing archives,
+restore retained history, and then activate the static site. `ALTENGINE_KEY` belongs only to the
+static job. Missing configuration explicitly fails activation after reporting that the release
+archive is available but the site is unpublished. Rerun that job after fixing configuration.
+
+Builds and signatures finish before a draft is created. Drafts carry product, run ID, run number and
+commit provenance; only that same run may repair its draft. Published assets and tags are immutable
+in this automation. Completed reruns skip builds/publication; a failed site activation restores the
+same published bytes. Separate serialized workflow groups and stale-run checks prevent an old rerun
+moving either latest pointer backwards. On a failed-job rerun, intermediate artifacts are retained
+for seven days; after expiry, rerun all jobs. Roll back with a new main commit/new run, keeping old
+published tags/assets intact.
+
+**Availability during migration.** Initial site numbers can be below an installed `2.39/2.40`.
+Older numeric-only DutyBoard banners may not advertise the transition until the site counter catches
+up; explicitly open the deploy link to upgrade the existing instance. A successful marketing workflow
+does not upgrade existing instances. Owners still upgrade each hosted board, and machines need an
+updated CLI/desktop binary for the independent-product version advice. Native signing, Windows
+installer execution and hosted publication/activation are verified by their CI jobs after landing;
+local builds and mocked publication checks cannot establish those external results.
 
 **A DutyBoard made before the link** — by `dutyboard --provision-only` with an API key, under the
 same instance names — is upgraded by the same link: deploy it under its existing name, and altengine

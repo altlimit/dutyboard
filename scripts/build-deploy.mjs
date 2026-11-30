@@ -4,7 +4,7 @@
 //
 //   npm run build:fn && npm run build:app && node scripts/build-deploy.mjs [--out dist/deploy]
 //
-// The folder is published per release at https://www.dutyboard.com/deploy/v<version>/ (and
+// The folder is published per release at https://www.dutyboard.com/deploy/site-v<version>/ (and
 // /deploy/latest/), and a deploy link points at its altengine.json:
 //
 //   https://console.altengine.net/deploy?manifest=https%3A%2F%2Fwww.dutyboard.com%2Fdeploy%2Flatest%2Faltengine.json
