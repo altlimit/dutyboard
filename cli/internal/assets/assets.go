@@ -79,6 +79,19 @@ func FromSource(repo string) (*Bundle, error) {
 	if _, err := os.Stat(filepath.Join(repo, "functions", "dist", "bundle.js")); err != nil {
 		return nil, fmt.Errorf("the function is not built in %s — run `npm run build:fn` first", repo)
 	}
+	// New builds record the selected version; old source checkouts still use package.json.
+	stamp, err := os.ReadFile(filepath.Join(repo, "functions", "dist", "build-info.json"))
+	if err == nil {
+		var info struct {
+			Version string `json:"version"`
+		}
+		if json.Unmarshal(stamp, &info) != nil || info.Version == "" {
+			return nil, fmt.Errorf("invalid function build stamp in %s", repo)
+		}
+		meta.Version = info.Version
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	return &Bundle{
 		Version: meta.Version,
 		Source:  repo,

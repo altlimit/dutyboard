@@ -75,20 +75,20 @@ func (s *Setup) ChooseFolder(from string) (string, error) {
 	return path, err
 }
 
-// DeploymentStatus is the DutyBoard this machine works for, next to the one this app would deploy.
+// DeploymentStatus is the board and the hosted update it reports.
 type DeploymentStatus struct {
 	Reachable bool   `json:"reachable"`
 	Version   string `json:"version"` // what is deployed
-	Ours      string `json:"ours"`    // what this app deploys
-	// Behind is the app carrying a later version than is deployed. Upgrading is done in a browser by
+	Ours      string `json:"ours"`    // latest hosted release, when known
+	// Behind is the board reporting a hosted update. Upgrading is done in a browser by
 	// whoever deployed it, at UpgradeLink; this machine only says so.
 	Behind      bool   `json:"behind"`
 	UpgradeLink string `json:"upgradeLink"`
-	// AppIsOlder is the other way round: the deployment is ahead, and it is this app that needs updating.
+	// AppIsOlder remains false for older frontend bindings. Desktop updates use the signed updater.
 	AppIsOlder bool `json:"appIsOlder"`
 }
 
-// Deployment compares the DutyBoard this machine is paired with to the one this app carries.
+// Deployment asks the board for its hosted update status.
 func (s *Setup) Deployment(ctx context.Context) DeploymentStatus {
 	cfg, err := state.LoadConfig()
 	if err != nil || cfg.Server == "" {
@@ -99,12 +99,12 @@ func (s *Setup) Deployment(ctx context.Context) DeploymentStatus {
 		return DeploymentStatus{}
 	}
 	return DeploymentStatus{
-		Reachable:  true,
-		Version:    d.Version,
-		Ours:       d.Ours,
+		Reachable:   true,
+		Version:     d.Version,
+		Ours:        d.Ours,
 		Behind:      d.Behind,
 		UpgradeLink: app.DeployLink(d.App),
-		AppIsOlder: d.Ahead,
+		AppIsOlder:  false,
 	}
 }
 

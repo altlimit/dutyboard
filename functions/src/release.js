@@ -8,7 +8,7 @@
 // Best-effort throughout. A deployment whose function may not reach the site (one provisioned before
 // it was allowed to), or a site that is down, answers `latest: null`, and the console says nothing.
 
-import { VERSION } from "./version.js";
+import { VERSION, RELEASE_TRACK } from "./version.js";
 
 export const MANIFEST_URL = "https://www.dutyboard.com/deploy/latest/altengine.json";
 const FRESH_MS = 6 * 3600_000;
@@ -30,6 +30,8 @@ export function compareVersions(a, b) {
 }
 
 async function fetchLatest(url) {
+  // Older runtimes cannot bound a fetch. Report unknown instead of throwing or waiting forever.
+  if (typeof AbortController === "undefined" || typeof setTimeout !== "function") return null;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
@@ -45,8 +47,11 @@ async function fetchLatest(url) {
 }
 
 /** `GET /release` — this deployment's version, the newest released, and whether that is newer. */
-export async function releaseStatus(env, cfg, now = Date.now(), current = VERSION) {
+export async function releaseStatus(env, cfg, now = Date.now(), current = VERSION, track = RELEASE_TRACK) {
   const url = env.DUTYBOARD_MANIFEST_URL || MANIFEST_URL;
+  if (track === "cli") {
+    return { current, latest: null, update_available: false, app: cfg.app || null, manifest_url: url, checked_at: now };
+  }
   if (!memo || now - memo.at > (memo.ok ? FRESH_MS : RETRY_MS)) {
     const latest = await fetchLatest(url);
     memo = { at: now, latest, ok: latest !== null };

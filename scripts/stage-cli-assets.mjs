@@ -9,13 +9,17 @@
 // a copy, not a build: it refuses to run on a tree that has not been built, rather than embedding a
 // function or console from whenever `npm run build` last happened to run.
 
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { buildInfo, checkBuildInfo } from "./build-version.mjs";
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "cli", "internal", "assets", "web");
-const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+const stamp = buildInfo();
+const { version } = stamp;
+for (const dir of ["functions/dist", "app/dist"]) checkBuildInfo(join(root, dir, "build-info.json"), stamp);
 
 const need = [
   ["functions/dist/bundle.js", "npm run build:fn"],

@@ -1,4 +1,4 @@
-// One version, from package.json.
+// This product's validated build version; package.json is the local/tag-build fallback.
 //
 // It used to be written out three times — package.json, the /health response, and the MCP
 // serverInfo — and two of those were copies nobody would think to update at release. A
@@ -10,6 +10,9 @@
 // through the bundler — scripts/smoke.mjs reads the route table that way — where the
 // define does not exist and "dev" is the honest answer.
 export const VERSION = typeof __DUTYBOARD_VERSION__ === "string" ? __DUTYBOARD_VERSION__ : "dev";
+
+// Source imports and older bundles retain the hosted release behavior.
+export const RELEASE_TRACK = typeof __DUTYBOARD_RELEASE_TRACK__ === "string" ? __DUTYBOARD_RELEASE_TRACK__ : "site";
 
 /** Whether release `a` is older than release `b`. A build with no release number is never older. */
 export function olderRelease(a, b) {

@@ -117,8 +117,8 @@ dutyboard
 That is the whole setup, as a checklist that asks only about what is not done yet:
 
 1. **Your DutyBoard.** With none connected, give it your console's address — or choose *Set up my own
-   on altengine*, which opens the deploy link first. With one connected, it compares the version your
-   DutyBoard runs with this binary's, and says where to upgrade it when it is behind.
+   on altengine*, which opens the deploy link first. With one connected, it asks your
+   DutyBoard's `/release` endpoint whether a hosted update is available and says where to upgrade.
 2. **This machine**, paired with a code you approve in the console.
 3. **Starting by itself** — at login, or at boot on a server — and restarted when what is running is
    not this binary.
@@ -152,7 +152,7 @@ installed apps, which is where it is removed from. Removing it leaves what it ke
   `dutyboard`, so the machine is started by one of them, not both.
 - On a machine that already runs `dutyboard` from a command-line install, the app says so and offers
   to run it instead.
-- When the app carries a later version than your DutyBoard, it says so and links to the upgrade, which
+- When your DutyBoard reports a hosted update, the app says so and links to the upgrade, which
   whoever deployed it runs in their browser.
 
 **It keeps itself up to date.** A few times a day it looks for a newer release, downloads it, and
@@ -208,9 +208,20 @@ changes the board, the API or the console needs the first too.
 
 **Whether they agree** is on the console's **Machines** page, under *Versions*: this console's own
 build, what the board function reports, and what each machine is running right now — a machine
-reports its version on every call, not the one it happened to pair with. They are released together
-and updated separately, and when one lags the symptom is a feature that is simply missing rather
-than broken, which is slow to work out any other way.
+reports its version on every call, not the one it happened to pair with. The console and function should match; machine CLI/desktop versions are independent and may
+be higher or lower. Only a console/function mismatch is flagged. Fixed minimum CLI feature gates
+still apply. If an older or unreachable server cannot report release status, the CLI shows the known
+version without upgrade advice.
+
+Builds accept `DUTYBOARD_BUILD_VERSION=2.123.0` and `DUTYBOARD_RELEASE_TRACK=site|cli`.
+The default is the root `package.json` version and `site`, preserving current local and tag builds.
+Version fields must be canonical decimal numbers from 0 to 65535 (the Windows resource limit).
+Use the same inputs for function, console, staging and deploy builds. `node scripts/build-cli.mjs`
+stamps CLI ldflags; desktop builds use the same input, with explicit `--version` taking precedence.
+CLI-track embedded assets are same-checkout local-emulator snapshots; their `/release` reports no
+hosted update. Source provisioning reads the built function's stamp, falling back to `package.json`
+for older checkouts. Hosted provisioning stays in altengine. These build inputs prepare independent
+releases; the existing tag and publication triggers have not changed.
 
 **A DutyBoard made before the link** — by `dutyboard --provision-only` with an API key, under the
 same instance names — is upgraded by the same link: deploy it under its existing name, and altengine

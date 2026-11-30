@@ -15,8 +15,12 @@ builds:
       - CGO_ENABLED=0
     goos: [linux, darwin, windows]
     goarch: [amd64, arm64]
+    hooks:
+      pre:
+        - cmd: node scripts/build-version.mjs {{ .Version }}
+          dir: .
     ldflags:
-      - -s -w -X github.com/altlimit/dutyboard/cli/internal/app.Version={{ .Version }}
+      - -s -w -X github.com/altlimit/dutyboard/cli/internal/app.Version={{ if .Env.DUTYBOARD_BUILD_VERSION }}{{ .Env.DUTYBOARD_BUILD_VERSION }}{{ else }}{{ .Version }}{{ end }}
 
 archives:
   - id: dutyboard

@@ -1,11 +1,7 @@
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
-import { readFileSync } from "node:fs";
-
-// One version for everything — the tag, the binary, what /health reports, and this console. It is
-// read from the repository's package.json at build time, the same file the release workflow checks,
-// so a console cannot claim a version nothing else was built at.
-const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+import { buildInfo } from "../scripts/build-version.mjs";
+const stamp = buildInfo();
 
 // The console — a plain static SPA, no server and no secrets, everything ships to the browser.
 //
@@ -16,8 +12,11 @@ export default defineConfig({
   // Relative asset URLs, so the same build works at a site's root, under a path, or opened from a
   // preview server — the page never has to know where it was put.
   base: "./",
-  plugins: [vue()],
-  define: { __DUTYBOARD_VERSION__: JSON.stringify(VERSION) },
+  plugins: [vue(), {
+    name: "build-stamp",
+    generateBundle() { this.emitFile({ type: "asset", fileName: "build-info.json", source: JSON.stringify(stamp) + "\n" }); },
+  }],
+  define: { __DUTYBOARD_VERSION__: JSON.stringify(stamp.version) },
   build: {
     outDir: "dist",
     emptyOutDir: true,

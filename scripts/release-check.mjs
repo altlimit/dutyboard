@@ -40,3 +40,26 @@ await releaseStatus({}, cfg, 10 * 60_000, VERSION);
 assert.equal(calls, 3, "a failure is retried sooner, not every load");
 
 console.log("release passed: versions compare as numbers, the answer is remembered, and a failure says nothing.");
+
+// A CLI-local snapshot never contacts or compares with the hosted release stream.
+for (const current of ["2.1.0", "2.600.0", "dev"]) {
+  const before = calls;
+  const local = await releaseStatus({}, cfg, 123, current, "cli");
+  assert.deepEqual(local, { current, latest: null, update_available: false, app: "dutyboard", manifest_url: "https://www.dutyboard.com/deploy/latest/altengine.json", checked_at: 123 });
+  assert.equal(calls, before);
+}
+_resetRelease();
+answer = { version: "not-a-version" };
+assert.equal((await releaseStatus({}, cfg, 0, VERSION)).latest, null);
+console.log("release tracks passed: CLI snapshots never fetch hosted updates; invalid manifests say nothing.");
+
+_resetRelease();
+const originalAbort = globalThis.AbortController;
+try {
+  globalThis.AbortController = undefined;
+  const before = calls;
+  const unknown = await releaseStatus({}, cfg, 0, VERSION);
+  assert.equal(unknown.latest, null);
+  assert.equal(unknown.update_available, false);
+  assert.equal(calls, before, "old runtimes do not start an unbounded fetch");
+} finally { globalThis.AbortController = originalAbort; }

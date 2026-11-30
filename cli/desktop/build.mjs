@@ -20,18 +20,19 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { buildVersion, checkCLIAssets } from "../../scripts/build-version.mjs";
+
 const here = dirname(fileURLToPath(import.meta.url));
-const root = join(here, "..", "..");
 const arg = (name) => {
   const i = process.argv.indexOf(name);
+  if (i !== -1 && (!process.argv[i + 1] || process.argv[i + 1].startsWith("--"))) throw new Error(`Missing value for ${name}`);
   return i === -1 ? null : process.argv[i + 1];
 };
-const version = (arg("--version") || JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version).replace(/^v/, "");
+const version = buildVersion(arg("--version")?.replace(/^v/, ""));
+checkCLIAssets(version);
 const arch = arg("--arch") || "amd64";
 const out = resolve(arg("--out") || join(here, "dist", "DutyBoard-Desktop.exe"));
-// Windows wants four numbers; a version's pre-release tail ("-rc.1") is not one of them.
-const [major = "0", minor = "0", patch = "0"] = version.split("-")[0].split(".");
-const version4 = `${+major}.${+minor}.${+patch}.0`;
+const version4 = `${version}.0`;
 
 const target = { ...process.env, GOOS: "windows", GOARCH: arch, CGO_ENABLED: "0" };
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";

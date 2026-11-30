@@ -28,6 +28,8 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statS
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { buildInfo, checkBuildInfo } from "./build-version.mjs";
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
 const flag = (name, fallback) => {
@@ -36,7 +38,9 @@ const flag = (name, fallback) => {
 };
 const out = join(root, flag("--out", "dist/deploy"));
 
-const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
+const stamp = buildInfo();
+const { version } = stamp;
+for (const dir of ["functions/dist", "app/dist"]) checkBuildInfo(join(root, dir, "build-info.json"), stamp);
 const json = (p) => JSON.parse(readFileSync(join(root, p), "utf8"));
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 

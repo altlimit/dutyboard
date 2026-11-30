@@ -13,8 +13,7 @@ const busy = ref(false);
 const problem = ref("");
 const logEl = ref<HTMLElement | null>(null);
 
-// The DutyBoard this machine works for, next to the version this app carries. When the app's is later,
-// the machine says so and links to where whoever deployed it upgrades it, in their browser.
+// The board reports hosted upgrades independently of the signed desktop updater.
 const deployment = ref<DeploymentStatus | null>(null);
 
 async function checkDeployment() {
@@ -163,15 +162,12 @@ onUnmounted(() => {
       <div>
         <strong>DutyBoard v{{ deployment.ours }} is out.</strong>
         <p>
-          Your DutyBoard is on v{{ deployment.version }}. Whoever deployed it upgrades it in altengine, from their browser;
+          Your DutyBoard is on v{{ deployment.version }}; hosted v{{ deployment.ours }} is available. Whoever deployed it upgrades it in altengine, from their browser;
           it changes the board and the console for everyone on it, and this machine keeps working meanwhile.
         </p>
       </div>
       <button id="upgrade-now" class="primary" @click="Setup.Open(deployment.upgradeLink)">Open the upgrade</button>
     </section>
-    <p v-else-if="deployment?.appIsOlder" id="app-older" class="notice notice--warn">
-      Your DutyBoard is on v{{ deployment.version }} and this app is v{{ deployment.ours }}. Update the app to match it.
-    </p>
 
     <section class="panel">
       <p v-if="status.state === State.External">
@@ -187,6 +183,10 @@ onUnmounted(() => {
       <p v-if="problem" class="error">{{ problem }}</p>
 
       <dl class="facts">
+        <template v-if="deployment?.reachable">
+          <dt>Board version</dt>
+          <dd id="board-version">{{ deployment.version || "Unknown" }}</dd>
+        </template>
         <dt>Projects folder</dt>
         <dd>
           <code id="projects">{{ status.projects }}</code>

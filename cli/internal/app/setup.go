@@ -3,12 +3,9 @@ package app
 import (
 	"context"
 	"fmt"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/altlimit/dutyboard/cli/internal/assets"
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
 	"github.com/altlimit/dutyboard/cli/internal/provision"
@@ -22,42 +19,41 @@ import (
 // The checklist is `dutyboard` run by a person: each step finds out whether it is already done, and
 // asks only when it is not — so running it again on a machine that is set up asks nothing.
 //
-//  1. the DutyBoard this machine is paired with is there, and as new as this binary;
+//  1. the DutyBoard this machine is paired with is there, with its hosted update status;
 //  2. the machine is paired (pairMachine);
 //  3. dutyboard starts by itself, and what is running is this binary;
 //  4. what duties need from this machine — agents signed in, gh, a commit author — is printed;
 //  5. the rest is in the console, which it opens on this machine's checklist.
 
-// Deployment is how the DutyBoard a machine is paired with compares to the one this binary deploys.
+// Deployment describes the board and its own release stream. Machine versions are independent.
 type Deployment struct {
 	Version string // what is deployed
-	Ours    string // what this binary deploys; "" when it cannot say
-	Behind  bool   // the deployment is older: this binary can upgrade it
-	Ahead   bool   // the deployment is newer: it is this binary that needs updating
+	Ours    string // latest hosted version; "" when unknown
+	Behind  bool   // the board reports a hosted update
+	Ahead   bool   // retained for callers; independent products never set this
 	Console string // where the deployment says its console is
 	App     string // its name in altengine, when it was deployed from the link: what an upgrade names
 }
 
-// CheckDeployment asks the DutyBoard cfg is paired with what version it is, and compares. It asks
-// nothing of a person, so a terminal and a window can both use it.
-func CheckDeployment(ctx context.Context, cfg *state.Config, source string) (*Deployment, error) {
+// CheckDeployment reads the board version and its hosted update decision. The source argument is
+// retained for callers; local provisioning verifies health against bundle.Version in provision.Run.
+func CheckDeployment(ctx context.Context, cfg *state.Config, _ string) (*Deployment, error) {
 	health, err := provision.Health(ctx, cfg.Server)
 	if err != nil {
 		return nil, err
 	}
-	ours := bundleVersion(source)
-	return &Deployment{
-		Version: health.Version,
-		Ours:    ours,
-		Behind:  versionLess(health.Version, ours),
-		Ahead:   versionLess(ours, health.Version),
-		Console: health.ConsoleURL,
-		App:     health.App,
-	}, nil
+	d := &Deployment{Version: health.Version, Console: health.ConsoleURL, App: health.App}
+	status, err := board.New(cfg.Server, "").Release(ctx)
+	// A deployment changing between requests cannot give a consistent answer. Keep health's
+	// known version, and offer no advice until a later check succeeds.
+	if err == nil && status.Current == health.Version && status.Latest != nil {
+		d.Ours = *status.Latest
+		d.Behind = *status.UpdateAvailable
+	}
+	return d, nil
 }
 
-// checkDeployment compares the DutyBoard this machine is paired with to the one this binary deploys,
-// and offers to upgrade it. Reaching it is not required: a machine can still work while it is down.
+// checkDeployment shows hosted updates. Reaching the board is not required to keep working.
 func checkDeployment(ctx context.Context, u *ui.UI, cfg *state.Config, f Flags) error {
 	d, err := CheckDeployment(ctx, cfg, f.Source)
 	if err != nil {
@@ -78,73 +74,10 @@ func checkDeployment(ctx context.Context, u *ui.UI, cfg *state.Config, f Flags) 
 		// on with the DutyBoard as it is meanwhile.
 		u.Say("Your DutyBoard is v%s; v%s is out. Upgrading changes the board and the console for everyone on it.", d.Version, d.Ours)
 		u.Say("Whoever deployed it upgrades it at %s", DeployLink(d.App))
-	case d.Ahead:
-		u.Warn("your DutyBoard is v%s and this dutyboard is v%s — update it: alt update altlimit/dutyboard", d.Version, d.Ours)
 	default:
-		u.OK("DutyBoard v%s, up to date", d.Version)
+		u.OK("DutyBoard v%s at %s", d.Version, cfg.Server)
 	}
 	return nil
-}
-
-// bundleVersion is the DutyBoard this binary would deploy, found without downloading anything: a
-// checkout named on the command line, the assets it carries, a checkout it is run in, else its own
-// version — a release carries the assets of the same release. "" when it cannot say.
-func bundleVersion(source string) string {
-	if source != "" {
-		if b, err := assets.FromSource(source); err == nil {
-			return b.Version
-		}
-	}
-	if b, ok := assets.Embedded(); ok && b.Version != "" {
-		return b.Version
-	}
-	if wd, err := os.Getwd(); err == nil {
-		if repo, ok := assets.FindSource(wd); ok {
-			if b, err := assets.FromSource(repo); err == nil {
-				return b.Version
-			}
-		}
-	}
-	if Version == "dev" {
-		return ""
-	}
-	return strings.TrimPrefix(Version, "v")
-}
-
-// versionLess compares dotted versions numerically: 2.9.0 < 2.10.0. One that is not a version is never
-// less than anything, so nothing is offered on a guess.
-func versionLess(a, b string) bool {
-	pa, oka := parseVersion(a)
-	pb, okb := parseVersion(b)
-	if !oka || !okb {
-		return false
-	}
-	for i := 0; i < 3; i++ {
-		if pa[i] != pb[i] {
-			return pa[i] < pb[i]
-		}
-	}
-	return false
-}
-
-func parseVersion(v string) ([3]int, bool) {
-	var out [3]int
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if i := strings.IndexAny(v, "-+"); i >= 0 {
-		v = v[:i]
-	}
-	parts := strings.Split(v, ".")
-	if len(parts) == 0 || len(parts) > 3 {
-		return out, false
-	}
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 {
-			return out, false
-		}
-		out[i] = n
-	}
-	return out, true
 }
 
 // acceptRequests asks about setups the console asked for that this machine, set to ask first, is

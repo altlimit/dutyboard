@@ -25,18 +25,10 @@ const busy = ref(false);
 const notice = ref("");
 const setupFor = ref({}); // machine_id → { project_id, path }
 
-// The three halves of a DutyBoard — this console, the board function, and each machine — are
-// released together and updated separately. When one lags, the symptom is a feature that is simply
-// missing, which is a slow thing to work out from the outside. So they are put side by side.
+// Console and function are one product; machines have an independent release stream.
 const boardVersion = ref("");
-// The newest DutyBoard released, when the board can say (see lib/version.js releaseStatus).
 const release = ref(null);
-const behind = computed(() => {
-  const out = [];
-  if (differs(CONSOLE_VERSION, boardVersion.value)) out.push("the board itself");
-  for (const m of machines.value) if (differs(m.cli_version, CONSOLE_VERSION)) out.push(m.name);
-  return out;
-});
+const mismatch = computed(() => differs(CONSOLE_VERSION, boardVersion.value));
 
 const consoleVersion = CONSOLE_VERSION;
 
@@ -544,12 +536,12 @@ onUnmounted(() => {
       </li>
     </ul>
 
-    <details v-if="!loading" class="versions small" :open="behind.length > 0 || !!release?.update_available">
+    <details v-if="!loading" class="versions small" :open="mismatch || !!release?.update_available">
       <summary>
         Versions:
         <template v-if="release?.update_available">v{{ release.latest }} is out</template>
-        <template v-else-if="behind.length">not everything is on {{ consoleVersion }}</template>
-        <template v-else-if="boardVersion">everything is on {{ consoleVersion }}</template>
+        <template v-else-if="mismatch">console and board versions differ</template>
+        <template v-else-if="boardVersion === consoleVersion">console and board {{ consoleVersion }}</template>
         <template v-else>console {{ consoleVersion }}</template>
       </summary>
       <div class="stack">
@@ -564,14 +556,15 @@ onUnmounted(() => {
           DutyBoard v{{ release.latest }} is the newest release. Whoever deployed this one updates the board and the
           console in altengine —
           <a :href="deployLink(release.app || config.app)" target="_blank" rel="noopener noreferrer">update your DutyBoard</a>
-          — and machines update themselves.
+          — machines update separately.
         </p>
         <p v-else-if="release?.latest" class="muted" style="margin: 0">v{{ release.latest }} is the newest release.</p>
-        <p v-if="behind.length" class="hint" style="margin: 0">
-          Behind: {{ behind.join(", ") }}. A feature that is missing rather than broken is usually this. Update a
-          machine where it runs; the board and this console are upgraded in altengine by whoever deployed them —
+        <p v-if="mismatch" class="hint" style="margin: 0">
+          The console and board function versions differ. Reload the console after an upgrade;
+          the board and console are upgraded together in altengine by whoever deployed them —
           <a :href="deployLink(config.app)" target="_blank" rel="noopener noreferrer">upgrade your DutyBoard</a>.
         </p>
+        <p class="muted" style="margin: 0">Machine CLI versions are independent of the console and board.</p>
         <p style="margin: 0">
           API URL, for pairing a machine: <code class="mono">{{ config.api }}</code>
           <button type="button" class="link small" @click="copy(config.api)">Copy</button>

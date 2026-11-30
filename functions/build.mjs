@@ -8,9 +8,11 @@
 // fails now, with a filename and a line number, instead of after a deploy.
 
 import { build } from "esbuild";
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { buildInfo } from "../scripts/build-version.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const outfile = join(here, "dist", "bundle.js");
@@ -18,8 +20,8 @@ const outfile = join(here, "dist", "bundle.js");
 // The platform's own cap. Hitting it means a dependency crept in that should not have.
 const MAX_BYTES = 1024 * 1024;
 
-// package.json is the single source of the version; see functions/src/version.js.
-const pkg = JSON.parse(await readFile(join(here, "..", "package.json"), "utf8"));
+// The function and console use the same validated build inputs.
+const stamp = buildInfo();
 
 await mkdir(join(here, "dist"), { recursive: true });
 await build({
@@ -32,7 +34,7 @@ await build({
   target: "es2022",
   minify: false, // a readable stack in the error groups is worth more than the bytes
   legalComments: "none",
-  define: { __DUTYBOARD_VERSION__: JSON.stringify(pkg.version) },
+  define: { __DUTYBOARD_VERSION__: JSON.stringify(stamp.version), __DUTYBOARD_RELEASE_TRACK__: JSON.stringify(stamp.track) },
 });
 
 const { size } = await stat(outfile);
@@ -58,3 +60,5 @@ if (!/export\s*\{[^}]*\bas default\b|export default/.test(code)) {
   process.exit(1);
 }
 console.log(`✔ functions/dist/bundle.js  ${(size / 1024).toFixed(1)} KiB`);
+
+await writeFile(join(here, "dist", "build-info.json"), JSON.stringify(stamp) + "\n");
