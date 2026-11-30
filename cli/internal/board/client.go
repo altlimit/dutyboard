@@ -465,12 +465,13 @@ func (c *Client) Unlink(ctx context.Context, projectID string) error {
 
 // PollBoard is one board in /machine/poll.
 type PollBoard struct {
-	ProjectID    string `json:"project_id"`
-	Name         string `json:"name"`
-	Parallel     int    `json:"parallel"`
-	Machines     int    `json:"machines"`
-	RulesVersion int    `json:"rules_version"`
-	Active       []struct {
+	NextEligibleAt int64  `json:"next_eligible_at,omitempty"`
+	ProjectID      string `json:"project_id"`
+	Name           string `json:"name"`
+	Parallel       int    `json:"parallel"`
+	Machines       int    `json:"machines"`
+	RulesVersion   int    `json:"rules_version"`
+	Active         []struct {
 		AgentOptions []AgentOption `json:"agent_options"`
 		DutyID       string        `json:"duty_id"`
 		AgentID      string        `json:"agent_id"`
@@ -483,6 +484,8 @@ type PollBoard struct {
 		DutyID       string        `json:"duty_id"`
 		Title        string        `json:"title"`
 		Priority     string        `json:"priority"`
+		DelaySeconds int64         `json:"delay_seconds,omitempty"`
+		EligibleAt   int64         `json:"eligible_at,omitempty"`
 		Kind         string        `json:"kind"`
 		Role         string        `json:"role"`
 		Reserved     bool          `json:"reserved"`
@@ -499,6 +502,7 @@ type QuotaRetry struct {
 }
 
 type Poll struct {
+	ServerNow    int64                 `json:"server_now,omitempty"`
 	AgentOptions []AgentOption         `json:"agent_options"`
 	QuotaRetries map[string]QuotaRetry `json:"quota_retries"`
 	Paused       bool                  `json:"paused"`
@@ -599,6 +603,8 @@ func (c *Client) ReportRepo(ctx context.Context, requestID, repoURL string) erro
 
 // Duty is a duty as /duty/get and /duty/claim return it.
 type Duty struct {
+	DelaySeconds     int64         `json:"delay_seconds,omitempty"`
+	EligibleAt       int64         `json:"eligible_at,omitempty"`
 	AgentOptions     []AgentOption `json:"agent_options"`
 	SourceNoteID     string        `json:"source_note_id"`
 	SourceNoteIDs    []string      `json:"source_note_ids"`

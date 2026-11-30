@@ -325,6 +325,29 @@ async function main() {
   }
   check(`three agents race for one duty, ${ROUNDS} times, and exactly one wins each`, soleWinner === ROUNDS, soleWinner);
 
+  {
+    // A delayed duty must survive an early claim unchanged, then use the real claim mutex.
+    const delayPid = `smoke-delayed-${Date.now()}`;
+    await call("/projects/create", { name: "Delayed race", project_id: delayPid, runner: { parallel: 1 } }, human);
+    const delayAgent = (await call("/tokens/mint", { project_id: delayPid, name: "delayed racers" }, human)).token;
+    const delayed = await call("/duty/enqueue", { project_id: delayPid, title: "Delayed race", brief: "One retry", priority: "delayed", delay_seconds: 2, external_ref: "delayed-race" }, human);
+    const early = await call("/duty/claim", { duty_id: delayed.duty_id, agent_id: "delayed-one" }, delayAgent, { expectStatus: true });
+    check("early delayed claim returns 409 and the server deadline", early.status === 409 && early.json.error?.details?.eligible_at === delayed.eligible_at, early);
+    const beforeDelay = await dsGet("duties", delayed.duty_id, human);
+    check("early claim keeps duty queued without holder or lane", beforeDelay.status === "queued" && !beforeDelay.holder && !beforeDelay.lane, beforeDelay);
+    const delayPoll = await call("/duty/poll", { agent_id: "delayed-one", limit: 10 }, delayAgent);
+    check("poll excludes a future duty", !delayPoll.runnable_duties.some(d => d.id === delayed.duty_id));
+    const repeatedDelay = await call("/duty/enqueue", { project_id: delayPid, title: "Delayed race", brief: "One retry", priority: "delayed", delay_seconds: 10, external_ref: "delayed-race" }, human);
+    check("repeated filing keeps original delay", repeatedDelay.eligible_at === delayed.eligible_at && repeatedDelay.delay_seconds === 2);
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, delayed.eligible_at - Date.now())));
+    const delayedRace = await Promise.all(["delayed-one", "delayed-two"].map(agent_id => call("/duty/claim", { duty_id: delayed.duty_id, agent_id }, delayAgent, { expectStatus: true })));
+    check("two claimers at expiry have exactly one winner", delayedRace.filter(r => r.status === 200).length === 1 && delayedRace.filter(r => r.status === 409).length === 1, delayedRace.map(r => r.status));
+    const delayedWinner = await dsGet("duties", delayed.duty_id, human);
+    check("expired delayed duty has one holder and lane", delayedWinner.status === "active" && !!delayedWinner.holder && !!delayedWinner.lane, delayedWinner);
+
+    await call("/projects/delete", { project_id: delayPid, confirm: delayPid }, human);
+  }
+
   // The mirror, which was far worse: ONE agent claiming TWO duties at the same instant.
   // The unique index on agents.active_duty_id does not catch it — two different duty ids
   // are two different values — so it needs its own constraint on duties.holder. Before
@@ -1690,6 +1713,12 @@ async function main() {
     check("an owner can mint a submit token", submitter.scope === "submit" && /^db_/.test(submitter.token), submitter);
     const sub = submitter.token;
     const worker = (await call("/tokens/mint", { project_id: apiBoard, name: "worker", default_agent_id: "w" }, human)).token;
+
+    const delayedSubmit = await call("/duty/enqueue", { title: "Retry CI", brief: "Once", priority: "delayed", delay_seconds: 60 }, sub);
+    check("submit token can file a delayed duty", delayedSubmit.eligible_at > Date.now() && delayedSubmit.delay_seconds === 60);
+    const delayInjection = await call("/duty/enqueue", { title: "Injected", brief: "Once", priority: "delayed", delay_seconds: 60, eligible_at: 1 }, sub, { expectStatus: true });
+    check("submit token cannot choose its own deadline", delayInjection.status === 400);
+    await call("/duty/cancel", { duty_id: delayedSubmit.duty_id, reason: "Checked" }, sub);
 
     const filed = await call("/duty/enqueue", { title: "Build 42", brief: "Run build 42 and report.", external_ref: "build-42", metadata: { run: 42 } }, sub);
     check("a submit token files a duty", filed.status === "queued" && filed.external_ref === "build-42" && !filed.existing, filed);

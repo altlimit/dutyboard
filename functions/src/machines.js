@@ -938,24 +938,35 @@ export async function pollMachine(ctx, body) {
     await runDueSchedules(ctx, { projectKey: l.project_id, limit: 2 }).catch(() => ({}));
   }
 
+  const now = Date.now();
   const boards = await Promise.all(
     links.map(async (l) => {
       const project = projects.get(l.project_id);
       if (!project || runnerTooOld(ctx, project, caller.machineRow.name)) return null;
-      const [active, runnable, machines, roster] = await Promise.all([
+      const [active, runnable, machines, roster, upcoming] = await Promise.all([
         activeDuties(ctx, project.key),
-        runnableDuties(ctx, project.key, caller.agentPrefix, limit, project),
+        runnableDuties(ctx, project.key, caller.agentPrefix, limit, project, now),
         // Whether anyone else could resume this machine's parked work — which decides whether that
         // work is worth snapshotting to the repository's remote when it parks.
         ctx.store.countAtMost("machine_links", [{ field: "project_id", op: "=", value: project.key }], MAX_LINKS_PER_BOARD),
         // On a board with a team, a duty's role decides which of this machine's combinations work it.
         hasRoster(project) ? rosterInForce(ctx, project.key) : null,
+        ctx.store.query("duties", {
+          where: [
+            { field: "project_id", op: "=", value: project.key },
+            { field: "status", op: "=", value: "queued" },
+            { field: "eligible_at", op: ">", value: now },
+          ],
+          order: [{ field: "eligible_at", dir: "asc" }],
+          limit: 1,
+        }),
       ]);
       const role = (d) => (roleFor(roster, d) || {}).id || null;
       const mine = (d) => d.assigned_agent_id === caller.agentPrefix || (d.assigned_agent_id || "").startsWith(caller.agentPrefix + "/");
       return {
         project_id: project.key,
         name: project.name,
+        next_eligible_at: upcoming.rows[0]?.eligible_at ?? null,
         parallel: (project.runner && project.runner.parallel) || null,
         machines,
         rules_version: project.rules_version || 0,
@@ -967,6 +978,8 @@ export async function pollMachine(ctx, body) {
           risk: d.risk || "normal",
           title: d.title,
           priority: d.priority,
+          delay_seconds: d.delay_seconds ?? null,
+          eligible_at: d.eligible_at ?? null,
           kind: d.kind || "work",
           reserved: !!d.reserved_for,
           resumes: !!(d.affinity && d.affinity.machine_id === caller.machineId),
@@ -978,6 +991,7 @@ export async function pollMachine(ctx, body) {
   const requests = await openRequests(ctx, [caller.machineId]);
   return {
     machine_id: caller.machineId,
+    server_now: now,
     paused: !!caller.machineRow.paused,
     quota_retries: caller.machineRow.quota_retries || {},
     agent_options: enabledAgentOptions(caller.machineRow.agent_options),

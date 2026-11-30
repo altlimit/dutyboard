@@ -31,7 +31,7 @@ import { dutyAgentOptions } from "./profile.js";
 import { scheduleId } from "./ids.js";
 import { putOp } from "./store.js";
 import { requireHuman, resolveProject } from "./identity.js";
-import { PRIORITIES, RANK, UNFINISHED, MAX_OPEN_DUTIES, expireDays, seedDuty, stripMeta } from "./duties.js";
+import { STANDARD_PRIORITIES as PRIORITIES, RANK, UNFINISHED, MAX_OPEN_DUTIES, expireDays, seedDuty, stripMeta } from "./duties.js";
 import { notifyNeedsYou } from "./notify.js";
 
 /**
@@ -316,6 +316,7 @@ export async function updateSchedule(ctx, body) {
   if (ctx.caller.kind === "agent") await mustHoldSomething(ctx, project);
 
   const now = Date.now();
+  if (has(body, "delay_seconds") || has(body, "eligible_at")) throw badRequest("recurring duties do not accept one-time delays");
   const next = { ...strip(row) };
   const wanted = {
     title: has(body, "title") ? body.title : row.title,
@@ -501,6 +502,7 @@ export async function syncScheduleZones(ctx, body) {
 
 /** The fields a create and an update both work out, so the two cannot drift apart. */
 function scheduleFields(ctx, body, now) {
+  if (has(body, "delay_seconds") || has(body, "eligible_at")) throw badRequest("recurring duties do not accept one-time delays");
   const priority = oneOf(body.priority, "priority", PRIORITIES, "next");
   const offset = offsetOf(body.offset_min, 0);
   const cronText = str(body.cron, "cron", { required: true, max: 120 });

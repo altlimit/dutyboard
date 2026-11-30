@@ -52,8 +52,11 @@ watch(board, loadBoard);
 
 /** How long a finished duty stays, as the board's settings say a new one should start. */
 const defaultExpiry = () => (profile.value && profile.value.expire_after_days) || 0;
-const blankDraft = () => ({ title: "", brief: "", priority: "next", agent_options: null, expire_after_days: defaultExpiry() });
+const blankDraft = () => ({ title: "", brief: "", priority: "next", delay_seconds: "", agent_options: null, expire_after_days: defaultExpiry() });
 const draft = ref(blankDraft());
+watch(() => draft.value.priority, (priority) => {
+  if (priority !== "delayed") draft.value.delay_seconds = "";
+});
 watch(profile, () => {
   if (!draft.value.title && !draft.value.brief) draft.value.expire_after_days = defaultExpiry();
 });
@@ -137,6 +140,10 @@ async function attachAll(dutyId, chosen) {
 }
 
 async function add() {
+  if (draft.value.priority === "delayed" && (!Number.isSafeInteger(draft.value.delay_seconds) || draft.value.delay_seconds < 1 || draft.value.delay_seconds > 31536000)) {
+    error.value = "Delay must be a whole number of seconds from 1 through 31536000.";
+    return;
+  }
   if (draft.value.agent_options?.length === 0) {
     error.value = "Add a model combination, or use board defaults.";
     return;
@@ -150,6 +157,7 @@ async function add() {
       title: draft.value.title,
       brief: draft.value.brief,
       priority: draft.value.priority,
+      ...(draft.value.priority === "delayed" ? { delay_seconds: draft.value.delay_seconds } : {}),
       agent_options: draft.value.agent_options,
       expire_after_days: draft.value.expire_after_days,
       // The files go up once it exists; a runner that claims it first waits for this many.
@@ -234,6 +242,11 @@ const submitLabel = computed(() => {
           <select :id="`${idPrefix}-priority`" v-model="draft.priority">
             <option v-for="p in PRIORITIES" :key="p.key" :value="p.key">{{ p.label }} — {{ p.hint }}</option>
           </select>
+        </div>
+        <div v-if="draft.priority === 'delayed'" class="field">
+          <label :for="`${idPrefix}-delay`">Delay in seconds</label>
+          <input :id="`${idPrefix}-delay`" v-model.number="draft.delay_seconds" type="number" min="1" max="31536000" step="1" required :aria-describedby="`${idPrefix}-delay-hint`" />
+          <p :id="`${idPrefix}-delay-hint`" class="hint">Starts when filed. Eligible as Next when the delay elapses; runs once.</p>
         </div>
         <div class="field">
           <label :for="`${idPrefix}-expire`">Once it is done</label>

@@ -259,7 +259,13 @@ duty_checkpoint(
 
 Never poll, sleep in a loop, or stay in a session to see what happens later: a scheduled job
 firing, a deploy settling, a page changing. Check what you can now, finish, and say plainly what
-has not been seen working yet. What must happen later or keep happening is a recurring duty (see
+has not been seen working yet. For a one-time retry or follow-up, file ordinary work with
+`duty_enqueue({priority:"delayed", delay_seconds:60, title, brief, external_ref})`.
+The integer duration must be `1..31536000` seconds. Its server deadline starts at filing; once
+elapsed it competes as Next, oldest first. It does not interrupt your duty or repeat itself.
+Each attempt needs a distinct stable `external_ref`; retrying a request with the same ref keeps
+the original deadline. Suggestions still require approval. Existing duties cannot gain or extend
+a delay; file new work instead. What must keep happening is a recurring duty (see
 *Work that comes round again*).
 
 Work out what the person is after, and treat the steps in a brief or an answer as a way to get

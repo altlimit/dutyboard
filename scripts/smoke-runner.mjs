@@ -236,6 +236,18 @@ async function main() {
     await until("worktree removed", () => !worktrees().includes(hello.duty_id), 10_000);
     check("its worktree is gone once it is done", !worktrees().includes(hello.duty_id), worktrees());
 
+    // No change event is published at expiry: the daemon must wake itself, not wait for fallback.
+    const retry = await call("/duty/enqueue", { project_id: boardId, title: "One-time delayed retry", brief: "Finish this retry once.", priority: "delayed", delay_seconds: 4 }, human);
+    const retryDone = await until("short delayed retry", async () => {
+      const duty = await get(retry.duty_id);
+      return duty.status === "done" && duty;
+    }, 30_000);
+    const retryStart = events(log).find(e => e.event === "start" && e.dutyId === retry.duty_id);
+    check("delayed retry dispatches without the fallback poll", !!retryDone && Date.now() - retry.eligible_at < 30_000, retryDone);
+    check("retry never starts before eligibility", retryStart?.at >= retry.eligible_at, retryStart?.at);
+    check("retry keeps its original deadline", retryDone?.eligible_at === retry.eligible_at, retryDone);
+    check("retry starts exactly once", !!retryStart && events(log).filter(e => e.event === "start" && e.dutyId === retry.duty_id).length === 1);
+
     // --- one duty, both of the board's repositories -----------------------------------
     check("setup opened the board's other repository too", events(log).some((e) => e.event === "start" && e.dutyId === link.setup_duty_id && /\*\*tools\*\* — .*open at/.test(e.instructions || "")));
     const multi = await call("/duty/enqueue", { project_id: boardId, title: "[multi] Change both repositories", brief: "One line in each." }, human);

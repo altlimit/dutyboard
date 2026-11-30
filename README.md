@@ -627,6 +627,25 @@ duties keep using the defaults. **Use board defaults** restores inheritance. Eac
 skips combinations it has not enabled; priorities apply within that machine. Add more choices on
 Machines first. Changes to an active duty apply at its next agent session.
 
+For a one-time retry, `/duty/enqueue` (MCP `duty_enqueue`) accepts
+`{"priority":"delayed","delay_seconds":60}` alongside the title, brief and an `external_ref`.
+The duration must be a JSON integer from 1 through 31536000; other priorities reject it.
+The server returns `eligible_at` in epoch milliseconds and the original `delay_seconds`.
+It starts at filing, never interrupts the current duty, and becomes eligible as Next at the
+deadline, oldest creation first. Reusing the external reference returns the original deadline.
+Approval and all other claim requirements still apply. Existing duty edits can retain or remove
+a delay, but cannot add or extend one; reopening clears it. Recurring schedules do not accept it.
+
+Machine polling returns `server_now` and each board's `next_eligible_at` so updated daemons wake
+without waiting for fallback polling. Older daemons remain safe but may dispatch late. No backfill
+is needed. After delayed rows exist, a server rollback must retain the eligibility guard (and can
+disable new delayed filing), or pending duties could run early.
+
+The optional `node scripts/delayed-browser.mjs` check exercises creation, validation, elapsed
+labels and editing at desktop and 390px widths against a seeded local emulator and dev server.
+Set `DUTYBOARD_PLAYWRIGHT_MODULE` to an already installed Playwright `index.mjs` when Playwright
+is outside the repository. `scripts/delayed-check.mjs` runs with the regular Node checks.
+
 The duty and schedule APIs accept `agent_options: [{"agent":"codex","model":"your-model-id","effort":"high"}]`.
 Omit the field on updates to keep the saved selection, or send `null` to inherit board defaults.
 An override needs 1–30 distinct combinations. A recurring schedule copies its override to each
@@ -1236,9 +1255,9 @@ finishes.
   trip and the parent sits in `blocked` forever.
 - **The queue is priority, then FIFO.** `immediate_blocker` → `next` → `backlog`, and
   oldest-first within each. A resolution raises its duty to `immediate_blocker`, which is
-  what "back at the top" means. **The Queued column is ordered the same way**, so the card
-  at the top of it is the duty an agent will actually claim next — the board and the
-  scheduler are asserted to agree. `Needs you` is oldest-first for the same reason:
+  what "back at the top" means. **The Queued column is ordered the same way**.
+  Future deadlines and other claim requirements may make agents skip rows; elapsed delayed
+  duties compete with Next. The board and scheduler use the same priority and age ordering. `Needs you` is oldest-first for the same reason:
   the question waiting longest is the one that has been blocking someone longest.
 - **Only a human resolves.** An agent posting `kind: "resolution"` is refused, or the
   decision log stops meaning what it says.

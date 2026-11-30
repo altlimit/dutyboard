@@ -46,6 +46,10 @@ await denied(() => callLinkedBoard(ctx({ ...worker, scope: "submit" }), request(
 await denied(() => callLinkedBoard(ctx(owner), request("duty_list")));
 
 await setBoardAccess(ctx(owner), { project_id: "b", source_project_id: "a", level: "write" });
+const delayedLinked = await call("duty_enqueue", { title: "Retry B once", brief: "Check once", priority: "delayed", delay_seconds: 60, external_ref: "delayed" });
+assert.equal(table("duties").get(delayedLinked.duty_id).project_id, "b");
+assert.equal((await call("duty_get", { duty_id: delayedLinked.duty_id })).duty.eligible_at, delayedLinked.eligible_at);
+await denied(() => call("duty_enqueue", { title: "Injected", brief: "no", priority: "delayed", delay_seconds: 60, eligible_at: 1 }));
 const filed = await call("duty_enqueue", { title: "A asks B", brief: "Do this", external_ref: "same" });
 assert.equal(table("duties").get(filed.duty_id).origin_board_id, "a");
 assert.equal((await call("duty_enqueue", { title: "Retry", brief: "same", external_ref: "same" })).duty_id, filed.duty_id);
@@ -56,6 +60,7 @@ await denied(() => call("duty_enqueue", { title: "no", brief: "no", kind: "setup
 await denied(() => call("duty_enqueue", { title: "no", brief: "no", parent_id: bDuty.duty_id }));
 
 await setBoardAccess(ctx(owner), { project_id: "b", source_project_id: "a", level: "full" });
+await denied(() => call("duty_claim", { duty_id: delayedLinked.duty_id }));
 const claimed = await call("duty_claim", { duty_id: filed.duty_id, agent_id: "impersonate-local-agent" });
 assert.ok(claimed.duty.assigned_agent_id.startsWith("link/a/"));
 assert.notEqual(claimed.duty.assigned_agent_id, "impersonate-local-agent");

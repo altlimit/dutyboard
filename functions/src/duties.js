@@ -56,7 +56,39 @@ import { noteScheduleOutcome, noteQuietRun, rememberRoute } from "./schedules.js
 import { runnerPrefixes } from "./tokens.js";
 
 export const STATUSES = ["note", "queued", "active", "needs_decision", "blocked", "done", "failed"];
-export const PRIORITIES = ["immediate_blocker", "next", "backlog"];
+export const STANDARD_PRIORITIES = ["immediate_blocker", "next", "backlog"];
+export const PRIORITIES = [...STANDARD_PRIORITIES, "delayed"];
+export const MAX_DELAY_SECONDS = 31536000;
+
+// Only filing new work may introduce a deadline. Existing deadlines can only be removed.
+function rejectDelayFields(body) {
+  if (Object.hasOwn(body, "eligible_at")) throw badRequest("eligible_at is server-owned");
+  if (Object.hasOwn(body, "delay_seconds")) throw badRequest("delay_seconds is only accepted when filing delayed work");
+}
+
+function filingDelay(body, priority, kind) {
+  if (Object.hasOwn(body, "eligible_at")) throw badRequest("eligible_at is server-owned");
+  if (priority !== "delayed") {
+    rejectDelayFields(body);
+    return null;
+  }
+  if (kind !== "work") throw badRequest("only new work duties can be delayed");
+  if (!Number.isSafeInteger(body.delay_seconds) || body.delay_seconds < 1 || body.delay_seconds > MAX_DELAY_SECONDS) {
+    throw badRequest(`delay_seconds must be an integer from 1 through ${MAX_DELAY_SECONDS}`);
+  }
+  return intIn(body.delay_seconds, "delay_seconds", 1, MAX_DELAY_SECONDS);
+}
+
+function delayBlocker(duty, now) {
+  const deadline = duty.eligible_at;
+  // Check stored deadlines even when a resolution has changed the visible priority.
+  if (deadline != null && (!Number.isSafeInteger(deadline) || deadline <= 0)) return "invalid delayed duty deadline";
+  if (duty.priority === "delayed" && (!Number.isSafeInteger(deadline) || deadline <= 0 ||
+      !Number.isSafeInteger(duty.delay_seconds) || duty.delay_seconds < 1 || duty.delay_seconds > MAX_DELAY_SECONDS)) {
+    return "invalid delayed duty deadline or duration";
+  }
+  return deadline > now ? `duty is delayed until ${deadline}` : null;
+}
 export const THREAD_KINDS = ["question", "resolution", "checkpoint", "note"];
 
 /**
@@ -105,7 +137,7 @@ const MAX_ACTIVE_READ = 50;
 
 /** Priority is an enum to people and a sort key to the scheduler. Alphabetical order of
  *  the names is wrong (`backlog` < `immediate_blocker`), so the rank is stored alongside. */
-export const RANK = { immediate_blocker: 0, next: 1, backlog: 2 };
+export const RANK = { immediate_blocker: 0, next: 1, delayed: 1, backlog: 2 };
 
 /**
  * The three fields the console's agent strip shows, carried on the event that changed them.
@@ -217,7 +249,7 @@ export async function pollDuties(ctx, body) {
  * machine that is still around to resume it. Poll and claim apply the same rules through
  * `claimBlocker`, so nothing is offered that the claim would then refuse.
  */
-export async function runnableDuties(ctx, projectKey, agentId, limit, project = null) {
+export async function runnableDuties(ctx, projectKey, agentId, limit, project = null, now = Date.now()) {
   const teamed = hasRoster(project || (await ctx.store.get("projects", projectKey)));
   const settingUp = await hasUnfinished(ctx, projectKey, [{ field: "kind", op: "=", value: "setup" }]);
   const eligible = [];
@@ -233,11 +265,10 @@ export async function runnableDuties(ctx, projectKey, agentId, limit, project = 
         { field: "prio_rank", dir: "asc" },
         { field: "created_at", dir: "asc" },
       ],
-      limit: limit + RUNNABLE_OVERFETCH,
+      limit: Math.min(limit + RUNNABLE_OVERFETCH, MAX_OPEN_DUTIES - scanned),
       ...(cursor ? { cursor } : {}),
     });
     const present = await presenceFor(ctx, page.rows);
-    const now = Date.now();
     eligible.push(...page.rows.filter((d) => !claimBlocker(ctx, d, agentId, present, now, teamed) && (!settingUp || d.kind === "setup")));
     cursor = page.cursor;
     scanned += page.rows.length;
@@ -390,6 +421,8 @@ export function rosterTooOld(ctx, duty, teamed) {
 }
 
 function claimBlocker(ctx, duty, agentId, present, now, teamed = false) {
+  const delayed = delayBlocker(duty, now);
+  if (delayed) return delayed;
   if (dutyRunnerTooOld(ctx, duty)) return "this duty's model priority requires dutyboard 2.30.0 or later";
   if (rosterTooOld(ctx, duty, teamed)) return `this board has a team, which needs dutyboard ${ROSTER_MIN_RELEASE} or later on the machine`;
   if (teamed && duty.agent_options == null && (duty.kind || "work") === "work" && ctx.caller.machineId) {
@@ -571,7 +604,7 @@ export async function claimDuty(ctx, body) {
   // it has a team — all of which a claim needs and `projectOfDuty` deliberately does not read.
   const board = await ctx.store.get("projects", project.key);
   const blocker = claimBlocker(ctx, duty, agentId, await presenceFor(ctx, [duty]), now, hasRoster(board));
-  if (blocker) throw conflict(blocker, { reserved_for: duty.reserved_for || null, affinity: duty.affinity || null });
+  if (blocker) throw conflict(blocker, { eligible_at: duty.eligible_at ?? null, reserved_for: duty.reserved_for || null, affinity: duty.affinity || null });
   if (duty.kind !== "setup" && (await hasUnfinished(ctx, project.key, [{ field: "kind", op: "=", value: "setup" }]))) {
     // Worded like the exclusive refusal below, which a daemon already reads as "the board is busy".
     throw conflict("a machine's setup has the board to itself until it finishes", { waiting_for: "setup" });
@@ -929,6 +962,9 @@ export async function suggestDuty(ctx, body) {
  */
 export async function enqueueDuty(ctx, body, internal = {}) {
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store);
+  const priority = oneOf(body.priority, "priority", PRIORITIES, "next");
+  const kind = internal.note ? "note" : internal.reviewNotes ? "note_review" : oneOf(body.kind, "kind", KINDS, "work");
+  const delaySeconds = filingDelay(body, priority, kind);
   const submit = ctx.caller.scope === "submit";
   const agentId = submit ? "" : agentIdFrom(ctx, body, { required: false });
   // A review can only file suggestions, even if it uses the ordinary enqueue tool.
@@ -993,9 +1029,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   }
 
   const now = Date.now();
-  const priority = oneOf(body.priority, "priority", PRIORITIES, "next");
   // A submit token is no agent: it holds nothing, so there is nothing for an interrupt to block.
-  const kind = internal.note ? "note" : internal.reviewNotes ? "note_review" : oneOf(body.kind, "kind", KINDS, "work");
   if (submit) {
     // What it files is work, standing on its own. Setup and rules duties change what every other
     // duty runs against; a parent or a spawning duty would tie it to work it cannot see.
@@ -1028,6 +1062,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     split_from: role && body.role && held ? held.key : null,
     priority,
     prio_rank: RANK[priority],
+    ...(delaySeconds == null ? {} : { delay_seconds: delaySeconds, eligible_at: now + delaySeconds * 1000 }),
     origin_board_id: ctx.caller.crossBoard?.source || null,
     origin_duty_id: ctx.caller.crossBoard?.sourceDutyID || null,
     origin: submit ? "api" : ctx.caller.kind === "agent" ? "agent" : "human",
@@ -1119,7 +1154,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     });
   }
 
-  return { duty_id: id, status: duty.status, priority, kind, reserved_for: reservedFor, blocked_duty_id: blocked, external_ref: externalRef };
+  return { duty_id: id, status: duty.status, priority, kind, delay_seconds: duty.delay_seconds ?? null, eligible_at: duty.eligible_at ?? null, reserved_for: reservedFor, blocked_duty_id: blocked, external_ref: externalRef };
 }
 
 /**
@@ -1160,6 +1195,8 @@ const filedAlready = (duty) => ({
   duty_id: duty.key,
   status: duty.status,
   priority: duty.priority,
+  delay_seconds: duty.delay_seconds ?? null,
+  eligible_at: duty.eligible_at ?? null,
   kind: duty.kind || "work",
   reserved_for: duty.reserved_for || null,
   blocked_duty_id: null,
@@ -1223,6 +1260,9 @@ async function reservation(ctx, body, projectKey) {
  * board, one per link).
  */
 export function seedDuty(project, { title, brief, kind, priority = "next", reservedFor = null, now = Date.now(), fields = {} }) {
+  oneOf(priority, "priority", STANDARD_PRIORITIES);
+  rejectDelayFields(fields);
+  if (fields.priority != null) oneOf(fields.priority, "priority", STANDARD_PRIORITIES);
   const id = dutyId();
   const op = putOp("duties", id, {
     project_id: project.key,
@@ -1987,7 +2027,8 @@ export async function reopenDuty(ctx, body) {
 
   // Front of the queue by default: work that was delivered and does not work is the most
   // urgent thing on most boards, and it is why somebody is looking at this screen.
-  const priority = oneOf(body.priority, "priority", PRIORITIES, "immediate_blocker");
+  rejectDelayFields(body);
+  const priority = oneOf(body.priority, "priority", STANDARD_PRIORITIES, "immediate_blocker");
   const terminal = duty.status;
   // Work a person sent back starts again with whoever reads new duties first, who has the note saying
   // why and decides who should take it — and it counts against every role it had passed through.
@@ -2011,6 +2052,8 @@ export async function reopenDuty(ctx, body) {
       status: "queued",
       priority,
       prio_rank: RANK[priority],
+      delay_seconds: null,
+      eligible_at: null,
       // What it claimed, kept — but not as `outcome_summary`, which on this board means
       // "this is finished and here is what happened". Leaving it there would put an outcome
       // on a queued duty and show a green Outcome panel above a duty nobody has redone.
@@ -2113,6 +2156,7 @@ export async function updateDuty(ctx, body) {
   const duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   const now = Date.now();
+  rejectDelayFields(body);
   const next = { ...stripMeta(duty), updated_at: now };
 
   if (Object.hasOwn(body, "agent_options")) next.agent_options = dutyAgentOptions(body.agent_options);
@@ -2120,7 +2164,12 @@ export async function updateDuty(ctx, body) {
   if (body.brief != null) next.brief = str(body.brief, "brief", { required: true, max: 4000 });
   if (body.priority != null) {
     next.priority = oneOf(body.priority, "priority", PRIORITIES);
-    next.prio_rank = RANK[next.priority];
+    if (next.priority === "delayed" && duty.priority !== "delayed") throw badRequest("file new work to set a delay");
+    if (next.priority !== "delayed") {
+      next.delay_seconds = null;
+      next.eligible_at = null;
+    }
+    if (next.priority !== "delayed") next.prio_rank = RANK[next.priority];
   }
   if (body.status != null) {
     next.status = oneOf(body.status, "status", STATUSES);
@@ -2439,6 +2488,8 @@ function briefOf(duty, { full = false } = {}) {
     title: duty.title,
     brief: full ? duty.brief : clip(duty.brief, BRIEF_IN_POLL),
     priority: duty.priority,
+    delay_seconds: duty.delay_seconds ?? null,
+    eligible_at: duty.eligible_at ?? null,
     origin: duty.origin,
     kind: duty.kind || "work",
     agent_options: duty.agent_options ?? null,

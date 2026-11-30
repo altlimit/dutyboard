@@ -6,7 +6,8 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { api, getDocs, query, subscribeLive } from "../lib/altengine.js";
 import { dutyRoleId, roleNameFromId, duration } from "../lib/team.js";
-import { ALL_STATUSES, PRIORITIES, THREAD_KIND_LABELS, ago, exactTime, expiryChoices, originLabel, priorityLabel, statusLabel } from "../lib/duties.js";
+import { useClock } from "../lib/useClock.js";
+import { ALL_STATUSES, PRIORITIES, delayLabel, THREAD_KIND_LABELS, ago, exactTime, expiryChoices, originLabel, priorityLabel, statusLabel } from "../lib/duties.js";
 import { activityByDuty, activityLine, optionLabel } from "../lib/runners.js";
 import NoteActions from "../components/NoteActions.vue";
 import QuotaRetry from "../components/QuotaRetry.vue";
@@ -28,6 +29,7 @@ const router = useRouter();
 const PAGE = 25;
 
 const duty = ref(null);
+const clock = useClock();
 const usage = ref(null); // the duty_usage row: agent session time on this duty
 const boardRunner = ref(null);
 /** Whether the board has a team, and who reads new duties first — from its profile. */
@@ -57,6 +59,7 @@ const note = ref("");
 const sendBack = ref("");
 const posting = ref(false);
 const editing = ref(false);
+const KEEP_DELAY = "keep_delay";
 const edit = ref({ title: "", brief: "", priority: "next", status: "queued" });
 
 let socket = null;
@@ -172,7 +175,7 @@ function resetEdit() {
   edit.value = {
     title: duty.value.title,
     brief: duty.value.brief,
-    priority: duty.value.priority,
+    priority: duty.value.eligible_at != null && duty.value.priority !== "delayed" ? KEEP_DELAY : duty.value.priority,
     agent_options: duty.value.agent_options?.map((o) => ({ ...o })) ?? null,
     status: duty.value.status,
     expire_after_days: duty.value.expire_after_days || 0,
@@ -280,7 +283,8 @@ const addNote = () =>
 const saveEdits = () =>
   act(async () => {
     if (edit.value.agent_options?.length === 0) throw new Error("Add a model combination, or use board defaults.");
-    await api("/duty/update", { duty_id: props.dutyId, ...edit.value });
+    const { priority, ...fields } = edit.value;
+    await api("/duty/update", { duty_id: props.dutyId, ...fields, ...(priority === KEEP_DELAY ? {} : { priority }) });
     editing.value = false;
   }, "Saved.");
 
@@ -409,7 +413,8 @@ onUnmounted(() => {
           <div v-if="duty.kind !== 'note'" class="field">
             <label for="e-priority">Priority</label>
             <select id="e-priority" v-model="edit.priority">
-              <option v-for="p in PRIORITIES" :key="p.key" :value="p.key">{{ p.label }}</option>
+              <option v-if="duty.eligible_at != null && duty.priority !== 'delayed'" :value="KEEP_DELAY">Keep delay ({{ priorityLabel(duty.priority) }})</option>
+              <option v-for="p in PRIORITIES.filter(p => p.key !== 'delayed' || duty.priority === 'delayed')" :key="p.key" :value="p.key">{{ p.label }}</option>
             </select>
           </div>
           <div v-if="duty.kind !== 'note' && !duty.approval_required" class="field">
@@ -440,6 +445,10 @@ onUnmounted(() => {
         </form>
       </div>
 
+      <p v-if="duty.eligible_at != null || duty.priority === 'delayed'" class="hint">
+        {{ delayLabel(duty, clock) }} · {{ duty.delay_seconds }} seconds · {{ exactTime(duty.eligible_at) }}.
+        <span v-if="editing">Keep the delay selected to retain this deadline, or choose a normal priority to remove it. File a new duty for a new delay.</span>
+      </p>
       <p v-if="!editing && duty.kind !== 'note'" class="hint">Model priority: {{ duty.agent_options?.length ? duty.agent_options.map(optionLabel).join(' → ') : roleLabel ? `chosen for ${roleLabel}'s level by the machine that works it` : 'Board defaults' }}</p>
       <Attachments :duty-id="dutyId" :items="attachments" :busy="posting" :accept-paste="editing" @changed="load" />
 

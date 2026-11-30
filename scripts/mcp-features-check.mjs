@@ -104,3 +104,15 @@ assert.deepEqual(modelSchedule.agent_options, options);
 await call("duty_schedule_update", { schedule_id: modelSchedule.schedule_id, agent_options: null });
 assert.equal((await store.get("schedules", modelSchedule.schedule_id)).agent_options, null);
 console.log("MCP duty model overrides: schemas, enqueue, reads and recurring create/update passed.");
+
+for (const name of ["duty_enqueue", "duty_suggest"]) {
+  const fields = tools.find(t => t.name === name).inputSchema.properties;
+  assert.ok(fields.priority.enum.includes("delayed"));
+  assert.deepEqual([fields.delay_seconds.type, fields.delay_seconds.minimum, fields.delay_seconds.maximum], ["integer", 1, 31536000]);
+}
+for (const name of ["duty_schedule_create", "duty_schedule_update"]) assert.ok(!tools.find(t => t.name === name).inputSchema.properties.priority.enum.includes("delayed"));
+const retry = await call("duty_enqueue", { title: "Retry", brief: "Once", priority: "delayed", delay_seconds: 60, external_ref: "retry" });
+assert.equal((await call("duty_get", { duty_id: retry.duty_id })).duty.eligible_at, retry.eligible_at);
+await refused("duty_claim", { duty_id: retry.duty_id });
+for (const args of [{ priority: "delayed" }, { priority: "delayed", delay_seconds: "60" }, { delay_seconds: 60 }, { priority: "delayed", delay_seconds: 60, eligible_at: 1 }]) await refused("duty_enqueue", { title: "Bad retry", brief: "Once", ...args });
+console.log("MCP delayed: filing schema, strict handler validation, projection, early claim and separate recurring enums passed.");

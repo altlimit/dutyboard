@@ -1,8 +1,9 @@
 <script setup>
 import { computed, inject } from "vue";
+import { useClock } from "../lib/useClock.js";
 import QuotaRetry from "./QuotaRetry.vue";
 import { dutyRoleId, roleNameFromId } from "../lib/team.js";
-import { ago, originLabel, priorityLabel } from "../lib/duties.js";
+import { ago, delayLabel, exactTime, originLabel, priorityLabel } from "../lib/duties.js";
 import { activityLine } from "../lib/runners.js";
 import { plain } from "../lib/markdown.js";
 import { user } from "../lib/session.js";
@@ -14,12 +15,12 @@ const props = defineProps({
   projectId: { type: String, required: true },
   activity: { type: Object, default: null }, // { machine, state, detail } while a machine works it
 });
+const clock = useClock();
 const now = computed(() => (props.duty.status === "active" && props.activity ? activityLine(props.activity) : ""));
 
 const d = computed(() => props.duty);
-// A blocker is the only priority worth calling out on a card; the other two are the
-// normal case and would be noise on every card on the board.
-const showPriority = computed(() => d.value.priority === "immediate_blocker");
+// Normal priorities need no extra badge; delays explain why a queued duty waits.
+const showPriority = computed(() => ["immediate_blocker", "delayed"].includes(d.value.priority));
 
 // On a board with a team: which role has this duty. The board page provides the team; a card shown
 // anywhere else simply has no role to name.
@@ -40,7 +41,7 @@ const role = computed(() => {
       <span class="duty__title">{{ d.title }}</span>
 
       <span class="duty__meta">
-        <span v-if="showPriority" class="badge badge--immediate_blocker">{{ priorityLabel(d.priority) }}</span>
+        <span v-if="showPriority" class="badge" :class="`badge--${d.priority}`">{{ priorityLabel(d.priority) }}</span>
         <span v-if="d.kind === 'setup' || d.kind === 'rules'" class="badge badge--active">{{ d.kind }}</span>
         <span v-if="d.kind === 'roster'" class="badge badge--active" title="Drafts the board's team for its owner to accept">team</span>
         <span v-if="role" class="badge badge--role" :title="d.status === 'active' ? `${role} is working it` : `With ${role}`">{{ role }}</span>
@@ -58,6 +59,9 @@ const role = computed(() => {
         <span class="nowrap">{{ ago(d.updated_at) }}</span>
       </span>
 
+      <span v-if="d.eligible_at != null || d.priority === 'delayed'" class="duty__now">
+        {{ delayLabel(d, clock) }} · {{ d.delay_seconds }} seconds · {{ exactTime(d.eligible_at) }}
+      </span>
       <span v-if="now" class="duty__now" :title="`On ${activity.machine}`">{{ now }}</span>
 
       <span v-if="d.status === 'needs_decision' && d.last_question" class="duty__ask">{{ plain(d.last_question) }}</span>

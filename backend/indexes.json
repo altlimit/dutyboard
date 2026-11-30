@@ -21,6 +21,10 @@
   ],
   "duties": [
     {
+      "fields": ["project_id", "status", "eligible_at"],
+      "for": "server: earliest future deadline for the machine wake timer"
+    },
+    {
       "fields": [
         "project_id",
         "status",
@@ -53,7 +57,7 @@
         "prio_rank",
         "created_at"
       ],
-      "for": "console: the Queued column, in the order the scheduler will take them — the same order as the index above it, so the top of that column is the duty an agent claims next"
+      "for": "console: the Queued column, in the order the scheduler will take them — the same order as the index above it, future deadlines and other claim gates may skip cards"
     },
     {
       "fields": [

@@ -17,7 +17,7 @@
 // look to most clients like the server broke.
 
 import { HttpError, badRequest, json, readBoundedText } from "./http.js";
-import { listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
+import { listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
 import { getRoster, submitRoster, LEVELS, RISKS, MAX_CHARTER_CHARS, MAX_ROLES } from "./roster.js";
 import { getMemory, writeMemory, MAX_MEMORY_CHARS } from "./memory.js";
 import { deleteAttachment, attachToDuty, listAttachments, MAX_BYTES, MAX_INLINE_BYTES } from "./attachments.js";
@@ -89,10 +89,12 @@ THE PROJECT ITSELF
 board_profile says what this project is — its type, repository, toolchain, test command, how it deploys — and board_rules gives the rules a person has put in force for it. Follow those rules in every duty. A duty of kind 'setup' is how a machine gets ready for the project: record what you found with board_profile_propose. A duty of kind 'rules' asks you to write the rules: hand them in with board_rules_submit, and a person decides whether they take effect. A duty of kind 'roster' asks you to draft the board's team: hand it in with board_roster_submit, and a person decides the same way. A duty of kind 'retro' asks you to read what the team's reviewers keep sending back and propose the smallest changes to charters (board_roster_submit) or rules (board_rules_submit) that would have prevented it; a person decides on each. Rules are what the project requires; a role's charter is how that role works; both apply, and where they disagree the rules win.
 
 WORK THAT COMES ROUND AGAIN
-Some work is never finished, only due again — a weekly post, a monthly check of something that drifts. duty_schedule_list shows what this board already repeats; duty_schedule_create makes a duty recur on a cron expression, and each one it files tells the next how the last went. Only while you hold an active duty. It is also the only way to do anything later: never poll, sleep or stay in a session waiting for something to happen or to keep something up to date. When a duty asks for something to stay current or be watched, that is a person asking, so set one up and say so in your outcome; when nobody asked, propose it in a checkpoint rather than commit the board to work indefinitely.`;
+Some work is never finished, only due again — a weekly post, a monthly check of something that drifts. duty_schedule_list shows what this board already repeats; duty_schedule_create makes a duty recur on a cron expression, and each one it files tells the next how the last went. Only while you hold an active duty. For a one-time retry or follow-up, duty_enqueue with priority delayed and delay_seconds (integer 1..31536000) starts a server deadline at filing; once elapsed the duty competes as Next without interrupting or repeating. Use a distinct stable external_ref for each attempt; a repeated request retains the original deadline. Never poll, sleep or stay in a session waiting for something to happen or to keep something up to date. When a duty asks for something to stay current or be watched, that is a person asking, so set one up and say so in your outcome; when nobody asked, propose it in a checkpoint rather than commit the board to work indefinitely.`;
 
 /** For a `submit` token — software outside the board, filing work and following it. Not the
  *  protocol above: it works nothing, so nearly all of that would be instructions it cannot follow. */
+const delaySchema = { type: "integer", minimum: 1, maximum: MAX_DELAY_SECONDS, description: "Required only with delayed: seconds from filing until eligible (1–31536000). Server-owned deadline; cannot extend an existing duty. Approval still required for suggestions." };
+
 const SUBMIT_INSTRUCTIONS = `This connection files work on a DutyBoard and follows it; the board's own agents do the work. duty_enqueue files a duty — give it a brief a person or agent with no other context can act on, and an external_ref (your own id for the request) so a retry answers the duty already filed instead of filing it twice. duty_get reads one as it stands now; duty_changes lists those you filed that moved since a time you pass back; a finished duty's outcome_summary says what was done. duty_attach gives a duty its input files. duty_cancel takes back one nobody has started. You see only the duties this connection filed.`;
 
 const s = (description, extra = {}) => ({ type: "string", description, ...extra });
@@ -158,6 +160,7 @@ const TOOLS = [
       question: s("Optional clarification or approval question for the person."),
       source_note_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 50, description: "Notes from this review that support this proposal. Required for reviews containing more than one note; one source is inferred for legacy single-note reviews." },
       priority: s("Priority after approval.", { enum: PRIORITIES }),
+      delay_seconds: delaySchema,
       external_ref: s("Stable reference for this suggestion within the review, to avoid duplicates."),
       agent_id: s("The agent holding the review."),
     }, required: ["title", "brief"] }, handler: suggestDuty,
@@ -195,7 +198,7 @@ const TOOLS = [
     name: "duty_enqueue",
     title: "Add work you discovered",
     description:
-      "Put newly discovered work on the board. Use priority 'immediate_blocker' when you cannot continue without it: the duty you are holding moves to blocked behind the new one, you are freed to claim it, and finishing it puts the parent back at the front of the queue automatically. Use 'next' or 'backlog' only when the duty you hold asks you to file work or a person told you to; something you merely noticed goes in note_add instead, where it costs nothing until a person wants it. While holding a note_review, this creates an approval-required suggestion instead; prefer duty_suggest, which also accepts a question.",
+      "Put newly discovered work on the board. Use priority 'immediate_blocker' when you cannot continue without it: the duty you are holding moves to blocked behind the new one, you are freed to claim it, and finishing it puts the parent back at the front of the queue automatically. Use 'next' or 'backlog' only when the duty you hold asks you to file work or a person told you to; something you merely noticed goes in note_add instead, where it costs nothing until a person wants it. For a one-time retry use priority delayed and delay_seconds, for example 60: it becomes eligible as Next after 60 seconds without interrupting the held duty or repeating. Use a distinct external_ref per attempt; retrying the same ref keeps the original deadline. While holding a note_review, this creates an approval-required suggestion instead; prefer duty_suggest, which also accepts a question.",
     inputSchema: {
       type: "object",
       properties: {
@@ -203,6 +206,7 @@ const TOOLS = [
         title: s("One line naming the work."),
         brief: s("What needs doing and why, in a few sentences. This is what a future agent reads with no other context."),
         priority: s("How it schedules.", { enum: PRIORITIES, default: "next" }),
+        delay_seconds: delaySchema,
         spawned_by: s("The duty you were working on when you found this."),
         source_note_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 50, description: "During a note review, notes supporting this proposal. Required for multi-note reviews; prefer duty_suggest." },
         agent_id: s("Which agent you are. Defaults to the id configured on this connection."),
@@ -584,7 +588,7 @@ const TOOLS = [
         title: s("One line naming the work, used as each filed duty's title."),
         brief: s("What needs doing, every time it comes round. Written for an agent with no other context."),
         cron: s("Five fields — minute, hour, day of the month, month, day of the week. '0 9 * * 1' is 9am every Monday."),
-        priority: s("How each filed duty schedules.", { enum: PRIORITIES, default: "next" }),
+        priority: s("How each filed duty schedules.", { enum: STANDARD_PRIORITIES, default: "next" }),
         reserved_for: s("A machine's agent prefix, if the work can only be done on that machine."),
         expire_after_days: { type: "integer", minimum: 0, maximum: 365, description: "Remove each duty it files from the board this many days after it is done, for runs nobody needs the record of. 0, the default, keeps them." },
         check: s("Optional. A shell command the machine runs before waking an agent for each run, in the board's folder. Exit 0 printing nothing means there is nothing to do: no session starts and the run leaves no duty behind. Any output, or a failing exit, wakes an agent with that output in its brief. $DUTYBOARD_STATE_DIR is a folder kept between runs, for remembering what it has already seen."),
@@ -623,7 +627,7 @@ const TOOLS = [
         title: s("A new title for the duties it files."),
         brief: s("A new brief."),
         cron: s("A new five-field repeat."),
-        priority: s("How each filed duty schedules.", { enum: PRIORITIES }),
+        priority: s("How each filed duty schedules.", { enum: STANDARD_PRIORITIES }),
         enabled: { type: "boolean", description: "False pauses it; true starts it again." },
         expire_after_days: { type: "integer", minimum: 0, maximum: 365, description: "Remove each duty it files this many days after it is done; 0 keeps them. Applies to the duties it files from now on." },
         check: s("An empty string removes it. A shell command the machine runs before waking an agent for each run, in the board's folder. Exit 0 printing nothing means there is nothing to do: no session starts and the run leaves no duty behind. Any output, or a failing exit, wakes an agent with that output in its brief. $DUTYBOARD_STATE_DIR is a folder kept between runs, for remembering what it has already seen."),

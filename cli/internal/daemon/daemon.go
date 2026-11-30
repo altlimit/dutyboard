@@ -93,6 +93,7 @@ type Daemon struct {
 	limitWakeAt  time.Time
 	quotaRetries map[string]string
 	paused       bool
+	eligibility  eligibilityWake // owned by Run/tick, never session goroutines
 	sweepDue     bool
 	sweptAt      time.Time
 
@@ -187,6 +188,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.stop = cancel
 	d.ctx = ctx
 	defer cancel()
+	defer d.eligibility.stop()
 
 	if err := d.refresh(ctx); err != nil {
 		if board.IsStatus(err, 401) {
@@ -231,6 +233,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 			if err != nil && ctx.Err() == nil {
 				return fmt.Errorf("the local MCP bridge stopped: %w", err)
 			}
+		case <-d.eligibility.channel():
+			d.eligibility.fired()
+			d.wake()
 		case <-d.wakeCh:
 			// Events come in bursts — a person files five duties, an interrupt moves two — and one
 			// poll after the burst answers all of them.
@@ -467,6 +472,11 @@ func (d *Daemon) onEvent(ev live.Event) {
 // tick is one look at every board: settings, setup requests, and whatever can start now.
 func (d *Daemon) tick(ctx context.Context) error {
 	p, err := d.api.Poll(ctx)
+	if err != nil {
+		d.eligibility.failed()
+	} else {
+		d.eligibility.update(p)
+	}
 	if board.IsStatus(err, 401) {
 		_ = state.DeleteCredential(state.MachineKey)
 		return ErrRevoked

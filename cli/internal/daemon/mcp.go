@@ -378,7 +378,7 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 				if s.run.Kind == "note_review" {
 					t["description"] = "Propose work from the note being reviewed. During this review, every enqueue is linked to the source note and stays in Needs you until a person approves it. Prefer duty_suggest to include a clarification question. Use a stable external_ref for retries. Never implement the proposal."
 				} else {
-					t["description"] = "File work discovered outside this duty. Use next or backlog to file it and continue. immediate_blocker parks your assigned duty behind the new one: stop this session, and the daemon will schedule the blocker. The daemon supplies spawned_by for provenance. Use external_ref to deduplicate retries."
+					t["description"] = "File work discovered outside this duty. Use next or backlog to file it and continue. immediate_blocker parks your assigned duty behind the new one: stop this session, and the daemon will schedule the blocker. The daemon supplies spawned_by for provenance. For a one-time retry use priority delayed with delay_seconds (integer 1–31536000); it becomes eligible as Next after that delay without interrupting or repeating. Use a distinct external_ref per attempt; reusing a ref preserves the original deadline."
 				}
 			case "duty_checkpoint":
 				t["description"] = "Record a milestone or ask a question on your assigned duty. To request a human decision, use set_status needs_decision, a concrete message and suggested_options, then stop this session. The daemon resumes it when a person answers; do not wait or claim other work."

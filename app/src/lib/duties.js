@@ -6,11 +6,8 @@
 /**
  * How each column is ordered, and why it is not all the same.
  *
- * `queued` is ordered exactly as the SCHEDULER orders it — priority rank, then oldest —
- * because the top of that column is a promise: it is the duty an agent will actually claim
- * next. It used to be newest-first like everything else, and on a busy board that made the
- * column a plausible-looking lie. The agent would take duty 0 while the board showed 245 at
- * the top, and the hint above it said "highest priority first".
+ * `queued` follows the scheduler's priority rank and creation age. Future delayed duties
+ * remain visible in that order; agents skip them and any other unmet claim requirements.
  *
  * `needs_decision` is oldest-first because the question waiting longest is the one that has
  * been blocking someone longest, and newest-first buries it.
@@ -50,7 +47,7 @@ export const STATUS_COLUMNS = [
     label: "Needs you",
     hint: "Questions and suggested duties awaiting your answer or approval.",
   },
-  { key: "queued", label: "Queued", hint: "Waiting for an agent to claim it, in the order an agent will take them." },
+  { key: "queued", label: "Queued", hint: "Ordered by priority and age. Agents skip duties whose delay or other claim requirements are still pending." },
   { key: "active", label: "In progress", hint: "Claimed by an agent right now." },
   { key: "blocked", label: "Blocked", hint: "Waiting on a child duty an agent spawned." },
   { key: "done", label: "Done", hint: "Finished, with a permanent outcome summary. Open one to send it back if it did not work." },
@@ -68,6 +65,7 @@ export const STATUS_COLUMNS = [
 export const PRIORITIES = [
   { key: "immediate_blocker", label: "Blocker", hint: "Interrupts: taken before anything else." },
   { key: "next", label: "Next", hint: "The normal queue." },
+  { key: "delayed", label: "Delayed", hint: "Eligible as Next after a one-time delay." },
   { key: "backlog", label: "Backlog", hint: "Picked up when nothing else is waiting." },
 ];
 
@@ -163,3 +161,15 @@ export function localWhen(ms) {
 }
 
 export const exactTime = (ms) => (ms ? new Date(ms).toLocaleString() : "");
+
+/** Delay labels keep sub-minute waits distinct from eligibility. */
+export function delayLabel(duty, now = Date.now()) {
+  if (duty.eligible_at == null && duty.priority !== "delayed") return "";
+  if (!Number.isSafeInteger(duty.eligible_at) || duty.eligible_at <= 0) return "Invalid delay — needs correction";
+  const seconds = Math.ceil((duty.eligible_at - now) / 1000);
+  if (seconds <= 0) return "Delay elapsed";
+  if (seconds < 60) return `Available in ${seconds}s`;
+  if (seconds < 3600) return `Available in ${Math.ceil(seconds / 60)}m`;
+  if (seconds < 86400) return `Available in ${Math.ceil(seconds / 3600)}h`;
+  return `Available in ${Math.ceil(seconds / 86400)}d`;
+}
