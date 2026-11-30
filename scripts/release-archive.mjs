@@ -99,6 +99,12 @@ export function validateDeploy(files, version) {
   if (!site.files['/index.html']) throw new Error('Missing console index');
   return manifest;
 }
+// Use the same contract before immutable publication and when restoring a published site.
+export function validateMarketing(files) {
+  if (!files.has('index.html') || [...files.keys()].some(n => n === 'deploy' || n.startsWith('deploy/'))) {
+    throw new Error('Invalid marketing archive');
+  }
+}
 export function verifyDirectory(names, dir, product) {
   const sums = checksums(readFileSync(join(dir, 'checksums.txt')));
   for (const name of names) {

@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GitHub } from './release-api.mjs';
 import { numberOf } from './release-product.mjs';
-import { archiveFiles, checksums, verifyChecksum, validateDeploy, extractFiles } from './release-archive.mjs';
+import { archiveFiles, checksums, verifyChecksum, validateDeploy, validateMarketing, extractFiles } from './release-archive.mjs';
 
 export function selectDeploys(releases, keep = 5) {
   if (!Number.isInteger(keep) || keep < 1 || keep > 5) throw new Error('Retention must be 1..5 per product');
@@ -67,7 +67,7 @@ export async function restoreSite(api, tag, out = 'site/public') {
   const release = await api.api(`/releases/tags/${tag}`);
   if (release.draft || release.prerelease) throw new Error('Site release is not public');
   const files = await verifiedArchive(api, release, `dutyboard-site_${tag.slice(6)}.tar.gz`);
-  if (!files.has('index.html') || [...files.keys()].some(n => n.startsWith('deploy/'))) throw new Error('Invalid marketing archive');
+  validateMarketing(files);
   const temp = mkdtempSync(join(tmpdir(), 'dutyboard-site-'));
   try {
     extractFiles(files, temp);

@@ -4,7 +4,13 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GitHub } from './release-api.mjs';
 import { identity, provenance, owns, requiredAssets, newerRelease } from './release-product.mjs';
-import { sha256, verifyDirectory, archiveFiles, validateDeploy } from './release-archive.mjs';
+import { sha256, verifyDirectory, archiveFiles, validateDeploy, validateMarketing } from './release-archive.mjs';
+
+// GitHub documents `open` (upload in progress) and, after an upload 502, an empty `starter`
+// asset whose binary may not exist. Only these explicit states skip the byte comparison;
+// any other unreadable asset aborts instead of authorizing deletion.
+const INCOMPLETE_ASSET_STATES = new Set(['starter', 'open']);
+const incomplete = asset => INCOMPLETE_ASSET_STATES.has(asset.state);
 
 export async function inspect(api, id) {
   const releases = await api.pages('/releases');
@@ -31,7 +37,10 @@ export async function publish(api, id, dir) {
   if (state.stale) throw new Error('A newer release is already published');
   const names = requiredAssets(id);
   verifyDirectory(names, dir, id.product);
-  if (id.product === 'site') validateDeploy(archiveFiles(readFileSync(join(dir, `dutyboard-deploy_${id.version}.tar.gz`))), id.version);
+  if (id.product === 'site') {
+    validateDeploy(archiveFiles(readFileSync(join(dir, `dutyboard-deploy_${id.version}.tar.gz`))), id.version);
+    validateMarketing(archiveFiles(readFileSync(join(dir, `dutyboard-site_${id.version}.tar.gz`))));
+  }
   // The draft's target_commitish creates the tag only on publication. A failed build or signing
   // job cannot create a release; a failed upload leaves only this run's resumable draft.
   let release = state.release || await api.api('/releases', 'POST', {
@@ -43,7 +52,7 @@ export async function publish(api, id, dir) {
     const bytes = readFileSync(join(dir, name));
     const old = assets.find(a => a.name === name);
     if (old) {
-      if (sha256(await api.download(old)) === sha256(bytes)) continue;
+      if (!incomplete(old) && sha256(await api.download(old)) === sha256(bytes)) continue;
       // Only our still-private draft may be repaired, including non-deterministic signatures.
       const current = await api.api(`/releases/${release.id}`);
       if (!current.draft || !owns(current, id)) throw new Error('Release changed during upload');
@@ -54,7 +63,7 @@ export async function publish(api, id, dir) {
   const complete = await api.pages(`/releases/${release.id}/assets`);
   for (const name of names) {
     const asset = complete.find(a => a.name === name);
-    if (!asset || sha256(await api.download(asset)) !== sha256(readFileSync(join(dir, name)))) throw new Error(`Incomplete uploaded release: ${name}`);
+    if (!asset || incomplete(asset) || sha256(await api.download(asset)) !== sha256(readFileSync(join(dir, name)))) throw new Error(`Incomplete uploaded release: ${name}`);
   }
   const final = await inspect(api, id);
   if (final.stale) throw new Error('Newer release won; leaving this draft private');

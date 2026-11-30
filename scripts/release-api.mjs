@@ -13,6 +13,8 @@ export async function requestBytes(url, { token, method = 'GET', body, accept = 
         err.status = res.status;
         throw err;
       }
+      // Successful asset deletion returns 204 with no stream to consume.
+      if (!res.body) return Buffer.alloc(0);
       const chunks = [];
       let size = 0;
       for await (const chunk of res.body) {

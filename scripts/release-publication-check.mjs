@@ -59,12 +59,119 @@ class Remote {
   }
   async download(asset) { return this.bytes.get(asset.id); }
 }
+// Keep the real GitHub adapter in recovery tests: successful DELETEs have no body, and a
+// failed upload can leave metadata whose binary download is unavailable.
+class HTTPRemote extends Remote {
+  requests = [];
+  failUpload = false;
+  downloadStatus = null;
+  beforeReleaseRead = null;
+  fetch = async (input, options = {}) => {
+    const url = new URL(input);
+    const path = url.pathname.replace('/repos/test/test', '');
+    const method = options.method || 'GET';
+    const body = Buffer.isBuffer(options.body) ? options.body : options.body ? JSON.parse(options.body) : undefined;
+    this.requests.push({ method, path });
+    if (path.startsWith('/git/ref/')) {
+      const ref = await this.optional(path);
+      return Response.json(ref || {}, { status: ref ? 200 : 404 });
+    }
+    if (path.startsWith('/releases/assets/')) {
+      const id = Number(path.split('/').pop());
+      if (method === 'DELETE') {
+        await this.api(path, method);
+        return new Response(null, { status: 204 });
+      }
+      if (this.downloadStatus || !this.bytes.has(id)) return new Response(null, { status: this.downloadStatus || 404 });
+      return new Response(this.bytes.get(id));
+    }
+    if (url.hostname === 'uploads.github.com') {
+      assert.equal(method, 'POST');
+      const release = this.releases.find(r => path === `/releases/${r.id}/assets`);
+      const asset = await this.upload(release, url.searchParams.get('name'), this.failUpload ? Buffer.alloc(0) : body);
+      const stored = release.assets.find(a => a.id === asset.id);
+      stored.state = this.failUpload ? 'starter' : 'uploaded';
+      if (this.failUpload) {
+        this.failUpload = false;
+        this.bytes.delete(asset.id);
+        return new Response(null, { status: 502 });
+      }
+      return Response.json(stored, { status: 201 });
+    }
+    if (method === 'GET' && (path === '/releases' || path === '/tags' || path.endsWith('/assets'))) return Response.json(await this.pages(path));
+    if (method === 'GET') this.beforeReleaseRead?.();
+    return Response.json(await this.api(path, method, body));
+  };
+  adapter() { return new GitHub('test/test', 'fixture', this.fetch); }
+  async seedDraft(id, name, state, bytes = Buffer.from('previous build')) {
+    const draft = await this.api('/releases', 'POST', { tag_name: id.tag, target_commitish: id.sha, body: provenance(id), draft: true });
+    const asset = await this.upload(draft, name, bytes);
+    this.releases[0].assets[0].state = state;
+    if (state !== 'uploaded') this.bytes.delete(asset.id);
+    return asset;
+  }
+}
 const temp = mkdtempSync(join(tmpdir(), 'release-check-'));
 try {
   const cliDir = join(temp, 'cli'); mkdirSync(cliDir);
   for (const name of requiredAssets(cli)) writeFileSync(join(cliDir, name), `fixture ${name}`);
   writeFileSync(join(cliDir, 'DutyBoard-Desktop.exe.sha256'), `${sha256(readFileSync(join(cliDir, 'DutyBoard-Desktop.exe')))}  DutyBoard-Desktop.exe\n`);
   await run('checksums', null, cli, cliDir);
+  assert.equal(await new GitHub('test/test', '', async () => new Response(null, { status: 204 })).api('/releases/assets/123', 'DELETE'), null);
+  const repaired = new HTTPRemote();
+  const obsolete = await repaired.seedDraft(cli, requiredAssets(cli)[0], 'uploaded');
+  await publish(repaired.adapter(), cli, cliDir);
+  assert.equal(repaired.latest, cli.tag);
+  assert.ok(!repaired.bytes.has(obsolete.id));
+  const replacement = repaired.releases[0].assets.find(a => a.name === obsolete.name);
+  assert.deepEqual(repaired.bytes.get(replacement.id), readFileSync(join(cliDir, obsolete.name)));
+  const written = repaired.writes;
+  await publish(repaired.adapter(), cli, '/nonexistent');
+  assert.equal(repaired.writes, written, 'HTTP adapter preserves published bytes');
+
+  const interrupted = new HTTPRemote(); interrupted.failUpload = true;
+  await assert.rejects(publish(interrupted.adapter(), cli, cliDir), /502/);
+  const starter = interrupted.releases[0].assets[0];
+  assert.equal(starter.state, 'starter'); assert.equal(starter.size, 0);
+  assert.equal(interrupted.latest, 'v2.39.0');
+  await publish(interrupted.adapter(), cli, cliDir);
+  assert.equal(interrupted.latest, cli.tag, 'one rerun repairs an interrupted starter upload');
+  assert.ok(!interrupted.requests.some(r => r.method === 'GET' && r.path === `/releases/assets/${starter.id}`), 'starter cleanup does not depend on unavailable binary content');
+  assert.ok(interrupted.requests.some(r => r.method === 'DELETE' && r.path === `/releases/assets/${starter.id}`));
+
+  const publishedWrites = interrupted.writes;
+  interrupted.releases[0].assets[0].state = 'starter';
+  await publish(interrupted.adapter(), cli, '/nonexistent');
+  assert.equal(interrupted.writes, publishedWrites, 'even incomplete published assets stay immutable');
+
+  const unavailable = new HTTPRemote();
+  await unavailable.seedDraft(cli, requiredAssets(cli)[0], 'uploaded');
+  unavailable.downloadStatus = 404;
+  const writesBefore = unavailable.writes;
+  await assert.rejects(publish(unavailable.adapter(), cli, cliDir), /404/);
+  assert.equal(unavailable.writes, writesBefore, 'download failure is not permission to delete');
+  const opened = new HTTPRemote();
+  const open = await opened.seedDraft(cli, requiredAssets(cli)[0], 'open', Buffer.alloc(0));
+  await publish(opened.adapter(), cli, cliDir);
+  assert.equal(opened.latest, cli.tag, 'one run repairs an open asset left on our draft');
+  assert.ok(!opened.requests.some(r => r.method === 'GET' && r.path === `/releases/assets/${open.id}`));
+  const unknown = new HTTPRemote();
+  await unknown.seedDraft(cli, requiredAssets(cli)[0], 'processing');
+  const unknownWrites = unknown.writes;
+  await assert.rejects(publish(unknown.adapter(), cli, cliDir), /404/);
+  assert.equal(unknown.writes, unknownWrites, 'only documented incomplete states skip the byte comparison');
+  for (const change of ['published', 'ownership']) {
+    const raced = new HTTPRemote();
+    await raced.seedDraft(cli, requiredAssets(cli)[0], 'starter', Buffer.alloc(0));
+    raced.beforeReleaseRead = () => {
+      if (change === 'published') raced.releases[0].draft = false;
+      else raced.releases[0].body = provenance({ ...cli, run_id: '999' });
+    };
+    const before = raced.writes;
+    await assert.rejects(publish(raced.adapter(), cli, cliDir), /changed during upload/);
+    assert.equal(raced.writes, before, 'starter removal rechecks draft ownership');
+  }
+
   for (let boundary = 1; boundary <= requiredAssets(cli).length + 2; boundary++) {
     const remote = new Remote(); remote.failAt = boundary;
     await assert.rejects(publish(remote, cli, cliDir), /connection lost/);
@@ -119,13 +226,34 @@ try {
   const siteDir = join(temp, 'site'); mkdirSync(siteDir);
   const marketing = join(temp, 'marketing'); mkdirSync(marketing); writeFileSync(join(marketing, 'index.html'), 'marketing');
   writeFileSync(join(siteDir, `dutyboard-deploy_${site.version}.tar.gz`), deployBytes);
+  const invalidMarketing = [Buffer.from('not gzip')];
+  for (const kind of ['missing-index', 'deploy-path', 'deploy-file', 'unsupported-path', 'link']) {
+    const bad = join(temp, kind); mkdirSync(bad);
+    writeFileSync(join(bad, kind === 'missing-index' ? 'readme.txt' : 'index.html'), 'fixture');
+    if (kind === 'deploy-path') { mkdirSync(join(bad, 'deploy')); writeFileSync(join(bad, 'deploy/altengine.json'), '{}'); }
+    if (kind === 'deploy-file') writeFileSync(join(bad, 'deploy'), 'fixture');
+    if (kind === 'unsupported-path') writeFileSync(join(bad, 'bad name.txt'), 'fixture');
+    if (kind === 'link') symlinkSync('index.html', join(bad, 'alias.html'));
+    invalidMarketing.push(tar(bad));
+  }
+  for (const bytes of invalidMarketing) {
+    writeFileSync(join(siteDir, `dutyboard-site_${site.version}.tar.gz`), bytes);
+    await run('checksums', null, site, siteDir);
+    for (const existingDraft of [false, true]) {
+      const invalid = new HTTPRemote();
+      if (existingDraft) await invalid.seedDraft(site, `dutyboard-deploy_${site.version}.tar.gz`, 'uploaded', deployBytes);
+      const before = invalid.writes;
+      await assert.rejects(publish(invalid.adapter(), site, siteDir));
+      assert.equal(invalid.writes, before, 'invalid marketing bytes never create or promote a draft');
+    }
+  }
   writeFileSync(join(siteDir, `dutyboard-site_${site.version}.tar.gz`), tar(marketing));
   await run('checksums', null, site, siteDir);
-  const remote = new Remote(); await publish(remote, site, siteDir);
+  const remote = new HTTPRemote(); await publish(remote.adapter(), site, siteDir);
   assert.equal(remote.latest, 'v2.39.0', 'site never moves GitHub latest');
   const publicDir = join(temp, 'public');
-  await restoreSite(remote, site.tag, publicDir);
-  await restore(remote, { out: join(publicDir, 'deploy'), expectedTag: site.tag });
+  await restoreSite(remote.adapter(), site.tag, publicDir);
+  await restore(remote.adapter(), { out: join(publicDir, 'deploy'), expectedTag: site.tag });
   assert.equal(JSON.parse(readFileSync(join(publicDir, 'deploy/latest/altengine.json'))).version, site.version);
   assert.equal(readFileSync(join(publicDir, 'index.html'), 'utf8'), 'marketing');
   remote.releases.push({ tag_name: 'site-v2.63.0', draft: false });
@@ -135,6 +263,7 @@ try {
   remote.bytes.set(asset.id, Buffer.from('corrupt archive'));
   await assert.rejects(restore(remote, { out: join(publicDir, 'deploy') }), /Checksum/);
   assert.ok(existsSync(join(publicDir, 'deploy/latest/altengine.json')), 'failed restore preserves previous tree');
+  console.log('HTTP recovery passed: bodyless deletion, starter/open upload retry, ownership races, immutable releases and marketing validation before publication');
   const release = n => ({ tag_name: `site-v2.${n}.0`, assets: [{ name: `dutyboard-deploy_2.${n}.0.tar.gz` }, { name: 'checksums.txt' }] });
   const history = Array.from({ length: 8 }, (_, i) => release(i + 7));
   history.push(...Array.from({ length: 8 }, (_, i) => ({ ...release(i + 31), tag_name: `v2.${i + 31}.0` })), { tag_name: 'v2.99.0', assets: [] });
