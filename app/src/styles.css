@@ -744,15 +744,16 @@ video.file__shot { width: 7rem; }
 .rel { margin: 0.6rem 0 0; padding-left: 0.85rem; border-left: 2px solid var(--border); }
 
 /* --- misc --------------------------------------------------------------- */
-.livedot {
+.livedot, .secretdot {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
   font-size: 0.8rem;
   color: var(--text-dim);
 }
-.livedot::before {
+.livedot::before, .secretdot::before {
   content: "";
+  flex: none;
   width: 0.5rem;
   height: 0.5rem;
   border-radius: 50%;
@@ -760,6 +761,11 @@ video.file__shot { width: 7rem; }
 }
 .livedot--live::before { background: var(--ok); }
 .livedot--reconnecting::before { background: var(--warn); }
+/* Whether a machine has a secret's value. Always beside its word ("set", "missing") or sr-only text:
+   the colour alone tells a colour-blind reader nothing. Waiting and unknown keep the neutral dot. */
+.secretdot--set::before { background: var(--ok); }
+.secretdot--missing { color: var(--danger); }
+.secretdot--missing::before { background: var(--danger); }
 
 .token {
   font-family: var(--mono);

@@ -14,6 +14,8 @@ import { newRepoDraft, noRepo, profileDraft, profilePayload, requestNewRepo, run
 import BoardAccess from "../components/BoardAccess.vue";
 import ProfileForm from "../components/ProfileForm.vue";
 import McpServers from "../components/McpServers.vue";
+import SecretMachines from "../components/SecretMachines.vue";
+import { secretState, storingRequest } from "../lib/secrets.js";
 import DeployConnect from "../components/DeployConnect.vue";
 import MachineInstall from "../components/MachineInstall.vue";
 import NewRepoFields from "../components/NewRepoFields.vue";
@@ -40,10 +42,14 @@ async function saveProfile() {
   error.value = "";
   notice.value = "";
   try {
-    await api("/projects/profile", { project_id: props.projectId, ...profilePayload(profile.value) });
-    savedRunner.value = profilePayload(profile.value).runner;
+    const payload = profilePayload(profile.value);
+    await api("/projects/profile", { project_id: props.projectId, ...payload });
+    savedRunner.value = payload.runner;
     hasProfile.value = true;
+    const before = savedMcp.value;
+    savedMcp.value = payload.profile.mcp_servers;
     notice.value = "Saved. Machines working this board use it from their next duty.";
+    askToSeeNewSecrets(before);
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -335,6 +341,95 @@ async function loadMachines() {
   myMachines.value = (await api("/machines/list").catch(() => ({ machines: [] }))).machines || [];
   if (!newRepo.value.machine_id) newRepo.value.machine_id = newRepoDraft("", myMachines.value).machine_id;
 }
+// MCP secrets: where each name the board has saved stands on your own machines that work it.
+const savedMcp = ref([]); // the board's MCP servers as last saved: a machine knows only these
+const boardMachines = computed(() => myMachines.value.filter((m) => m.links.some((l) => l.project_id === props.projectId)));
+const savedSecrets = computed(() => savedMcp.value.flatMap((s) => (s.secrets || []).map((name) => ({ server: s.name, name }))));
+const isSavedSecret = (server, name) => savedSecrets.value.some((s) => s.server === server && s.name === name);
+
+/** A machine reads the board's servers again only every half hour, and refuses a value for a name it
+ *  has not read. So after a save that names a new secret, your machines on the board are asked now. */
+function askToSeeNewSecrets(before) {
+  const had = new Set(before.flatMap((s) => (s.secrets || []).map((name) => `${s.name}/${name}`)));
+  if (!savedSecrets.value.some((s) => !had.has(`${s.server}/${s.name}`))) return;
+  for (const m of boardMachines.value) if (m.online) askToCheck(m, { quiet: true });
+}
+async function askToCheck(m, { quiet = false } = {}) {
+  try {
+    await api("/machines/retry", { machine_id: m.machine_id });
+    if (!quiet) notice.value = `Asked ${m.name} to look again — it shows here in a few seconds.`;
+  } catch (err) {
+    if (!quiet) error.value = err.message;
+  }
+  followSecrets();
+}
+
+// Neither a value stored nor a name seen is announced on the board's channel, so while one is awaited
+// the page reads your machines again, for a few minutes at most.
+const sentSecrets = ref({}); // machine_id → a request sent from here, until its machine has reported since
+const secretsAwaited = computed(
+  () =>
+    Object.keys(sentSecrets.value).length > 0 ||
+    boardMachines.value.some((m) => storingRequest(m) || (m.online && savedSecrets.value.some((s) => secretState(m, props.projectId, s.server, s.name) === "unseen"))),
+);
+let secretsTimer = null;
+let secretsTries = 0;
+function followSecrets() {
+  secretsTries = 0;
+  if (!secretsTimer) secretsTimer = setInterval(secretsTick, 4000);
+}
+function stopSecrets() {
+  clearInterval(secretsTimer);
+  secretsTimer = null;
+}
+watch(secretsAwaited, (awaited) => awaited && followSecrets());
+onUnmounted(stopSecrets);
+
+function secretRequested(m, request) {
+  sentSecrets.value = { ...sentSecrets.value, [m.machine_id]: request };
+  notice.value = `Sent to ${m.name}, encrypted. It says here when it is stored.`;
+  followSecrets();
+}
+
+async function secretsTick() {
+  if (document.hidden) return;
+  secretsTries += 1;
+  const next = { ...sentSecrets.value };
+  await Promise.all(
+    Object.entries(next).map(async ([id, r]) => {
+      if (r.status === "done") return;
+      try {
+        const { request } = await api("/machine/request/get", { request_id: r.request_id });
+        if (request.status === "failed") {
+          error.value = request.result || "It did not work.";
+          delete next[id];
+        } else if (request.status === "done") {
+          notice.value = `Done: ${request.result}.`;
+          next[id] = { ...request, ticks: 0 };
+        } else next[id] = request;
+      } catch {
+        /* the next pass tries again */
+      }
+    }),
+  );
+  try {
+    myMachines.value = (await api("/machines/list")).machines || [];
+  } catch {
+    /* the next pass tries again */
+  }
+  // A stored value shows once its machine reports again; one that replaced a value changes nothing it
+  // reports, so a few passes is as long as that is waited for.
+  for (const [id, r] of Object.entries(next)) {
+    if (r.status !== "done") continue;
+    const m = myMachines.value.find((x) => x.machine_id === id);
+    const reported = (m && m.readiness && m.readiness.reported_at) || 0;
+    if (reported >= r.updated_at || r.ticks >= 4) delete next[id];
+    else next[id] = { ...r, ticks: r.ticks + 1 };
+  }
+  sentSecrets.value = next;
+  if (!secretsAwaited.value || secretsTries >= 75) stopSecrets();
+}
+
 const freeMachines = computed(() => myMachines.value.filter((m) => !runners.value.some((r) => r.machine_id === m.machine_id)));
 
 async function workOn(m) {
@@ -497,6 +592,7 @@ async function load() {
     hasProfile.value = !!(board.project && (board.project.profile || board.project.runner));
     savedRunner.value = board.project?.runner || null;
     profile.value = profileDraft(board.project && board.project.profile, board.project && board.project.runner);
+    savedMcp.value = (board.project && board.project.profile && board.project.profile.mcp_servers) || [];
     runners.value = board.runners || [];
     await Promise.all([
       loadMembers(),
@@ -791,12 +887,21 @@ function tabKey(event) {
     >
       <form v-if="role" aria-labelledby="mcp-h" class="stack" @submit.prevent="saveProfile">
         <h2 id="mcp-h" style="margin: 0">MCP servers</h2>
-        <McpServers v-model="profile" id-prefix="set" titled :disabled="!isOwner || busy" />
-        <p class="notice small" style="margin-bottom: 0">
-          <strong>Where the secrets' values go:</strong> on
-          <router-link :to="{ name: 'runners' }">your Machines page</router-link>, open a machine that works this board — its
-          Checklist shows <em>MCP secrets</em> with a field for each one, once the machine has checked in after you save here.
-        </p>
+        <McpServers v-model="profile" id-prefix="set" titled :disabled="!isOwner || busy">
+          <template #secret="{ server, secret }">
+            <SecretMachines
+              :board="projectId"
+              :server="server.name"
+              :name="secret"
+              :header="server.kind === 'url'"
+              :machines="boardMachines"
+              :saved="isSavedSecret(server.name, secret)"
+              :sent="sentSecrets"
+              @requested="secretRequested"
+              @check="askToCheck"
+            />
+          </template>
+        </McpServers>
         <div v-if="isOwner"><button class="primary" type="submit" :disabled="busy">Save</button></div>
       </form>
     </div>

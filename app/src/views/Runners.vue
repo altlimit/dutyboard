@@ -12,6 +12,7 @@ import PairMachine from "../components/PairMachine.vue";
 import SidePanel from "../components/SidePanel.vue";
 import { useDutyPanel } from "../lib/useDutyPanel.js";
 import { AGENTS, runnerLimited, runStateLabel, readinessStatus } from "../lib/runners.js";
+import { machineSecrets } from "../lib/secrets.js";
 import { CONSOLE_VERSION, deployLink, differs, releaseStatus, serviceVersion } from "../lib/version.js";
 
 // Your machines: the computers running `dutyboard` for you, what each is working on, and the
@@ -66,11 +67,18 @@ const chosenTab = ref({}); // machine_id → tab key
 const machineTabs = (m) => [
   { key: "ready", label: "Checklist", count: m.readiness ? waitingOn(m).length : 0, alert: !!(m.readiness && waitingOn(m).length) },
   { key: "boards", label: "Boards", count: m.links.length, alert: m.links.some((l) => l.problem) },
+  // Only once a board it works names a secret: the machine reports none before that.
+  ...(secretsOf(m) ? [{ key: "secrets", label: "Secrets", count: secretsOf(m).missing.length, alert: secretsOf(m).missing.length > 0 }] : []),
   { key: "agents", label: "Agents" },
   { key: "settings", label: "Settings" },
 ];
-/** The tab a machine opens on: its checklist while something there is to fix, else its boards. */
-const tabOf = (m) => chosenTab.value[m.machine_id] || (focus.value === m.machine_id || (m.readiness && waitingOn(m).length) ? "ready" : "boards");
+/** The tab a machine opens on: its checklist while something there is to fix, else its boards. A tab
+ *  chosen earlier that has since gone (Secrets, once no board names one) falls back the same way. */
+function tabOf(m) {
+  const chosen = chosenTab.value[m.machine_id];
+  if (chosen && machineTabs(m).some((t) => t.key === chosen)) return chosen;
+  return focus.value === m.machine_id || (m.readiness && waitingOn(m).length) ? "ready" : "boards";
+}
 function selectTab(m, key, { focus: move = false } = {}) {
   chosenTab.value = { ...chosenTab.value, [m.machine_id]: key };
   if (move) nextTick(() => document.getElementById(`mtab-${m.machine_id}-${key}`)?.focus());
@@ -84,6 +92,11 @@ function tabKey(m, event) {
   selectTab(m, keys[(to + keys.length) % keys.length], { focus: true });
 }
 const running = (m) => m.links.reduce((n, l) => n + l.runs.length, 0);
+/** The MCP secrets its boards name, as `{ missing, stored }`; null when none do. */
+const secretsOf = (m) => {
+  const s = machineSecrets(m);
+  return s && (s.missing.length || s.stored.length) ? s : null;
+};
 
 // What duties need from a machine, as it last said: the items its boards wait on first, then the rest.
 const readiness = (m) => (m.readiness && m.readiness.items) || [];
@@ -415,14 +428,11 @@ onUnmounted(() => {
                       </template>
                     </template>
                   </div>
-                  <MachineSecrets
-                    v-else-if="it.key === 'mcp_secrets' && ((it.secrets || []).length || (it.stored || []).length)"
-                    :machine="m"
-                    :secrets="it.secrets || []"
-                    :stored="it.stored || []"
-                    :disabled="busy"
-                    @requested="secretsRequested(m, $event)"
-                  />
+                  <p v-else-if="it.key === 'mcp_secrets' && secretsOf(m)" class="small" style="margin: 0.2rem 0 0">
+                    <button type="button" class="link small" @click="selectTab(m, 'secrets', { focus: true })">
+                      {{ secretsOf(m).missing.length ? "Set them" : "See them" }} under Secrets<span class="sr-only"> for {{ m.name }}</span>
+                    </button>
+                  </p>
                   <div v-else-if="it.actions && it.actions.length && it.state === 'todo'" class="row" style="margin-top: 0.3rem">
                     <button
                       v-if="it.actions.includes('install')"
@@ -512,6 +522,24 @@ onUnmounted(() => {
                 <p class="hint">It clones the board's repository into its projects folder and starts on its duties.</p>
               </div>
             </form>
+          </section>
+
+          <section
+            v-else-if="tabOf(m) === 'secrets'"
+            :id="`mpanel-${m.machine_id}-secrets`"
+            role="tabpanel"
+            :aria-labelledby="`mtab-${m.machine_id}-secrets`"
+            tabindex="0"
+            class="stack"
+          >
+            <MachineSecrets
+              :machine="m"
+              :secrets="secretsOf(m).missing"
+              :stored="secretsOf(m).stored"
+              :storing="!!toolRequest(m, 'mcp_secrets')"
+              :disabled="busy"
+              @requested="secretsRequested(m, $event)"
+            />
           </section>
 
           <div v-else-if="tabOf(m) === 'agents'" :id="`mpanel-${m.machine_id}-agents`" role="tabpanel" :aria-labelledby="`mtab-${m.machine_id}-agents`" tabindex="0">
