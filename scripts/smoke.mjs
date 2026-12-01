@@ -1008,9 +1008,11 @@ async function main() {
   );
   await call("/projects/profile", { project_id: mBoard, profile: { default_branch: "main" } }, human);
   const secretsSaved = (await call("/board/profile", { project_id: mBoard }, human)).profile.secrets;
+  // Field by field: the datastore does not keep an object's keys in the order they were written.
+  const declaredAs = (secrets) => (secrets || []).map((s) => `${s.name}:${s.as}:${s.note}`).join("|");
   check(
     "board secrets are kept by name, and a save that does not send them keeps them",
-    JSON.stringify(secretsSaved) === JSON.stringify([{ name: "NPM_TOKEN", as: "env", note: "publishes the package" }, { name: "DEPLOY_KEY", as: "file", note: "" }]),
+    declaredAs(secretsSaved) === "NPM_TOKEN:env:publishes the package|DEPLOY_KEY:file:",
     secretsSaved,
   );
   const badEmail =await call("/projects/profile", { project_id: mBoard, profile: { git: { author_email: "not an email" } } }, human, { expectStatus: true });
@@ -1408,7 +1410,8 @@ async function main() {
   check("a machine cannot report a board secret by a name no board may declare", badKeeps.status === 400, badKeeps.json);
   await call("/machine/readiness", { items: [claudeReady, keeps], seal_key: smokeSealKey }, mkey);
   const keepsView = ((((await call("/machines/list", {}, human)).machines.find((m) => m.machine_id === paired.machine_id) || {}).readiness || {}).items || []).find((it) => it.key === "board_secrets") || {};
-  check("the owner sees which board secrets the machine has, by name", JSON.stringify(keepsView.board_secrets) === JSON.stringify(keeps.board_secrets), keepsView);
+  const keptAs = (entries) => (entries || []).map((s) => `${s.board}:${s.name}:${s.as}:${s.set}`).join("|");
+  check("the owner sees which board secrets the machine has, by name", keptAs(keepsView.board_secrets) === `${mBoard}:NPM_TOKEN:env:false`, keepsView);
   const notTheirs = await askBoardSecrets({}, bystanderToken);
   check("nobody but the machine's owner sends it board secrets", notTheirs.status === 404, notTheirs.json);
   const staleKey = await askBoardSecrets({ seal_key: "B" + "C".repeat(86) });
