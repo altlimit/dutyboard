@@ -138,6 +138,59 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/;
 const TOOL_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
+/** How the credentials boards use begin: OpenAI, GitHub, Slack, altengine and DutyBoard's own keys. */
+const CREDENTIAL_PREFIXES = ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "ak_", "db_", "dbm_"];
+const startsLikeCredential = (s) => CREDENTIAL_PREFIXES.some((p) => s.startsWith(p));
+
+/**
+ * Whether free text holds a credential rather than a mention of one: a word that starts like one and
+ * runs on for 8 characters more. "Starts with sk-" describes a key; "sk-live4f2a9c…" is one.
+ */
+function holdsCredential(text) {
+  return text.split(/[^A-Za-z0-9_-]+/).some((word) => {
+    const prefix = CREDENTIAL_PREFIXES.find((p) => word.startsWith(p));
+    return !!prefix && word.length - prefix.length >= 8;
+  });
+}
+
+/** Credentials an owner names on a board; each machine that works it keeps the values itself. */
+export const MAX_BOARD_SECRETS = 30;
+/** `env`: the value in a variable. `file`: the path of a private file holding it. */
+export const SECRET_KINDS = ["env", "file"];
+const BOARD_SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+// A board secret becomes a variable in a command's environment on every machine that works the
+// board, members' machines included. These names decide how a command is found, loaded and run, or
+// are DutyBoard's own, so an owner naming a secret after one could change what runs on someone
+// else's computer.
+const RESERVED_SECRET_PREFIXES = ["DUTYBOARD_", "LD_", "DYLD_"];
+const RESERVED_SECRET_NAMES = new Set(["PATH", "HOME", "USER", "SHELL", "PWD", "TMPDIR", "TEMP", "TMP", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH"]);
+
+/** A board secret's name, as the profile declares it and a machine reports it. */
+export function boardSecretName(v, field) {
+  const name = str(v, field, { required: true, max: 64 });
+  if (!BOARD_SECRET_NAME.test(name)) {
+    throw badRequest(`'${field}' must be capital letters, digits and underscores, starting with a letter, like 'NPM_TOKEN'`);
+  }
+  if (RESERVED_SECRET_NAMES.has(name) || RESERVED_SECRET_PREFIXES.some((p) => name.startsWith(p))) {
+    throw badRequest(`'${field}' cannot be '${name}' — that name changes how commands run on the machines that work this board`);
+  }
+  return name;
+}
+
+/**
+ * One board secret: `{ name, as, note }`. NEVER A VALUE: every member and agent reads the profile.
+ * The values are set on each machine, or sealed to it from the console (docs/design/board-secrets.md).
+ */
+function boardSecret(v, f) {
+  const o = obj(v, f);
+  const name = boardSecretName(o.name, `${f}.name`);
+  const note = str(o.note, `${f}.note`, { max: 300 });
+  if (holdsCredential(note)) {
+    throw badRequest(`'${f}.note' looks like it holds a credential — say what '${name}' is for, and set its value on each machine instead`);
+  }
+  return { name, as: oneOf(o.as, `${f}.as`, SECRET_KINDS, "env"), note };
+}
+
 /**
  * One MCP server: a command each machine starts, or a URL it connects to — never both.
  *
@@ -162,7 +215,7 @@ function mcpServer(v, f) {
   for (const [k, val] of Object.entries(obj(o.env, `${f}.env`))) {
     if (!ENV_NAME.test(k)) throw badRequest(`'${f}.env' has a name that is not an environment variable: '${k}'`);
     const s = str(val, `${f}.env.${k}`, { max: 500 });
-    if (/(token|secret|password|passwd|api[_-]?key|private[_-]?key)/i.test(k) || /^(sk-|ghp_|github_pat_|xox[bp]-|ak_|db_|dbm_)/.test(s)) {
+    if (/(token|secret|password|passwd|api[_-]?key|private[_-]?key)/i.test(k) || startsLikeCredential(s)) {
       throw badRequest(`'${f}.env.${k}' looks like a credential — list it in '${f}.secrets' and set it on each machine instead`);
     }
     env[k] = s;
@@ -286,6 +339,17 @@ export function mergeProfile(stored, input) {
       names.add(s.name);
     }
     next.mcp_servers = servers;
+  }
+  if (has(p, "secrets")) {
+    // Replaced whole, like the MCP servers, and only when sent: a machine forgets the value of a name
+    // the board stops declaring, so a save that dropped them by accident would erase credentials.
+    const secrets = list(p.secrets, "profile.secrets", { max: MAX_BOARD_SECRETS, item: boardSecret });
+    const names = new Set();
+    for (const s of secrets) {
+      if (names.has(s.name)) throw badRequest(`two board secrets are named '${s.name}'`);
+      names.add(s.name);
+    }
+    next.secrets = secrets;
   }
   if (has(p, "worktree")) next.worktree = worktreeSettings(p.worktree, "profile.worktree");
   if (has(p, "repos")) {
@@ -431,6 +495,7 @@ export async function updateProfile(ctx, body) {
 export async function proposeProfile(ctx, body) {
   const { duty, project } = await heldDutyOfKind(ctx, body, "setup");
   const input = {};
+  // Never `secrets` or `mcp_servers`: which credentials a session is given is the owner's to say.
   for (const k of ["toolchain", "deploy", "worktree", "test_command"]) if (has(body, k)) input[k] = body[k];
   const board = await ctx.store.get("projects", project.key);
   if (has(body, "repos")) {

@@ -27,7 +27,7 @@ import { requireHuman, requireMachine, resolveProject, memberKey, linkKey } from
 import { liveConfigured, mintMachineLive, machinesPresent, publishMachine } from "./live.js";
 import { olderRelease } from "./version.js";
 import { runnableDuties, dutyRunnerTooOld, MAX_OPEN_DUTIES, activeDuties, seedDuty, stripMeta, blockBehindSetup } from "./duties.js";
-import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl } from "./profile.js";
+import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl, boardSecretName, SECRET_KINDS } from "./profile.js";
 import { createProjectFor } from "./projects.js";
 import { runDueSchedules } from "./schedules.js";
 import { hasRoster, rosterInForce, roleFor, dutyOptions, levelOf, ROSTER_MIN_RELEASE } from "./roster.js";
@@ -854,6 +854,28 @@ function missingSecrets(value, field) {
   });
 }
 
+const MAX_BOARD_SECRET_ENTRIES = 200;
+
+/**
+ * The board secrets a machine knows of: `[{ board, name, as, set }]`. Names, and whether it has a
+ * value — never the value. A field of its own, beside `secrets` and `stored`, so a function from
+ * before it drops it and keeps the rest of the report.
+ */
+function boardSecretsOf(value, field) {
+  if (!Array.isArray(value) || value.length > MAX_BOARD_SECRET_ENTRIES) throw badRequest(`'${field}' must be an array of at most ${MAX_BOARD_SECRET_ENTRIES} entries`);
+  return value.map((v, i) => {
+    const f = `${field}[${i}]`;
+    if (v == null || typeof v !== "object" || Array.isArray(v)) throw badRequest(`'${f}' must be an object`);
+    if (typeof v.set !== "boolean") throw badRequest(`'${f}.set' must be true or false`);
+    return {
+      board: str(v.board, `${f}.board`, { required: true, max: 60 }),
+      name: boardSecretName(v.name, `${f}.name`),
+      as: oneOf(v.as, `${f}.as`, SECRET_KINDS),
+      set: v.set,
+    };
+  });
+}
+
 /** A P-256 public key as a machine reports it: the uncompressed point, base64url. */
 function sealKeyFrom(value) {
   const key = str(value, "seal_key", { max: 120 });
@@ -868,11 +890,12 @@ function readinessView(r) {
 }
 
 /**
- * `POST /machine/readiness` — `{ items: [{ key, label, state, needed?, boards?, detail?, fix?, actions? }], checked_at? }`.
+ * `POST /machine/readiness` — `{ items: [{ key, label, state, needed?, boards?, detail?, fix?, actions?, board_secrets? }], checked_at? }`.
  *
  * What duties need from this machine, machine-wide: the agents and whether each is signed in, the
- * GitHub CLI, a commit author, a deploy key, its boards' MCP secrets. The whole list, replacing the
- * last. Kept in a row of its own rather than on the machine's, which other calls rewrite whole.
+ * GitHub CLI, a commit author, a deploy key, its boards' MCP secrets and board secrets. The whole
+ * list, replacing the last. Kept in a row of its own rather than on the machine's, which other calls
+ * rewrite whole. An item with the key `board_secrets` is also how a daemon says it can keep them.
  *
  * Only names and states — never a secret: the machine says a deploy key is missing, not what it is.
  */
@@ -899,6 +922,8 @@ export async function reportReadiness(ctx, body) {
       secrets: missingSecrets(it.secrets, `items[${i}].secrets`),
       // Which it already has, also by name only, so the console can offer to replace one.
       stored: missingSecrets(it.stored, `items[${i}].stored`),
+      // Only on the item that carries it, so a report from an older daemon is stored as it always was.
+      ...(it.board_secrets != null ? { board_secrets: boardSecretsOf(it.board_secrets, `items[${i}].board_secrets`) } : {}),
     };
   });
   const now = Date.now();
@@ -1081,9 +1106,9 @@ function newRepo(v, description) {
  */
 export async function requestSetup(ctx, body) {
   const machine = await ownMachine(ctx, body);
-  const kind = oneOf(body.kind, "kind", ["setup", "create_repo", "install_tool", "sign_in", "mcp_secrets"], "setup");
+  const kind = oneOf(body.kind, "kind", ["setup", "create_repo", "install_tool", "sign_in", "mcp_secrets", "board_secrets"], "setup");
   if (kind === "install_tool" || kind === "sign_in") return requestToolWork(ctx, machine, kind, body);
-  if (kind === "mcp_secrets") return requestSecrets(ctx, machine, body);
+  if (kind === "mcp_secrets" || kind === "board_secrets") return requestSecrets(ctx, machine, kind, body);
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store, { ownerOnly: kind === "create_repo" });
   if (!(await mayRunAgents(ctx, project, ctx.caller.uid))) throw forbidden("the board's owner has not let you run agents on it");
   const hasRepo = !!(project.profile && project.profile.repo_url);
@@ -1185,12 +1210,31 @@ async function requestToolWork(ctx, machine, kind, body) {
 
 /** The first `dutyboard` that keeps a sealing key and can open what the console encrypts to it. */
 const SEALED_RUNNER = ROSTER_MIN_RELEASE;
-/** A sealed envelope: an ephemeral key, a nonce and the ciphertext of a few dozen short values. */
-const MAX_SEALED_CHARS = 24000;
+/**
+ * A sealed envelope: an ephemeral key, a nonce and the ciphertext. MCP secrets are a few dozen short
+ * values; board secrets may be files, so theirs has more room.
+ */
+const MAX_SEALED_CHARS = { mcp_secrets: 24000, board_secrets: 96000 };
 
 /**
- * An `mcp_secrets` request: `{ machine_id, kind, sealed }`. Values for the MCP secrets a machine is
- * missing, typed in the console by the machine's owner.
+ * Board secrets go only to a daemon that said it can keep them: its last readiness report has an item
+ * `board_secrets`. Not a release number, because a CLI release's number is not known until it lands.
+ * A daemon from before would read the request as a setup and fail it.
+ */
+async function requireBoardSecrets(ctx, machine) {
+  const ready = await ctx.store.get("machine_readiness", machine.machine_id);
+  if (!(ready && (ready.items || []).some((it) => it.key === "board_secrets"))) {
+    throw conflict(`${machine.name} runs a dutyboard that cannot keep board secrets yet — update it: on it, run \`alt update altlimit/dutyboard && dutyboard --service\``);
+  }
+  if (!machine.seal_key) {
+    throw conflict(`${machine.name} has not published a key to encrypt to — it must be online, and its log says why it could not make one`);
+  }
+}
+
+/**
+ * An `mcp_secrets` or `board_secrets` request: `{ machine_id, kind, sealed, seal_key }`. Values for a
+ * machine's MCP secrets or board secrets, typed in the console by the machine's owner. A board
+ * secrets envelope opens to `{ v: 1, secrets: [{ board, name, value }] }`; this server never sees it.
  *
  * `sealed` is ciphertext. The browser encrypted it to the machine's own public key, whose private
  * half never leaves the machine's keyring — so what is stored here, briefly, until the machine takes
@@ -1198,17 +1242,18 @@ const MAX_SEALED_CHARS = 24000;
  * That is what lets a credential that is NOT single-use travel this way at all. The machine's
  * owner's alone, like a sign-in: it changes what software on their computer is trusted with.
  */
-async function requestSecrets(ctx, machine, body) {
-  if (olderRelease(machine.cli_version, SEALED_RUNNER) || !machine.seal_key) {
+async function requestSecrets(ctx, machine, kind, body) {
+  if (kind === "board_secrets") await requireBoardSecrets(ctx, machine);
+  else if (olderRelease(machine.cli_version, SEALED_RUNNER) || !machine.seal_key) {
     throw conflict(`${machine.name} has not published a key to encrypt to — it must be online and on dutyboard ${SEALED_RUNNER} or later. Until then, set them on the machine with \`dutyboard --mcp-secrets\`.`);
   }
-  const sealed = str(body.sealed, "sealed", { required: true, max: MAX_SEALED_CHARS });
+  const sealed = str(body.sealed, "sealed", { required: true, max: MAX_SEALED_CHARS[kind] });
   if (!/^[A-Za-z0-9_.-]+$/.test(sealed)) throw badRequest("'sealed' must be the encrypted envelope the console made, not the values themselves");
   if (str(body.seal_key, "seal_key", { max: 120 }) !== machine.seal_key) {
     throw conflict(`${machine.name}'s key changed since this page loaded — reload and enter them again`);
   }
   const open = await ctx.store.query("machine_requests", { where: [{ field: "machine_id", op: "=", value: machine.machine_id }], limit: 50 });
-  if (open.rows.some((r) => r.kind === "mcp_secrets" && underWay(r))) throw conflict(`${machine.name} is already storing secrets — wait for it to finish`);
+  if (open.rows.some((r) => r.kind === kind && underWay(r))) throw conflict(`${machine.name} is already storing secrets — wait for it to finish`);
 
   const now = Date.now();
   const id = requestId();
@@ -1216,8 +1261,8 @@ async function requestSecrets(ctx, machine, body) {
     machine_id: machine.machine_id,
     project_id: "",
     owner_uid: machine.owner_uid,
-    kind: "mcp_secrets",
-    tool: "mcp_secrets",
+    kind,
+    tool: kind,
     path: "",
     repo_url: "",
     status: "pending",

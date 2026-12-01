@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { enqueueDuty, claimDuty, getDuty, completeDuty, failDuty, handoffDuty, reopenDuty, resolveDuty, pollDuties, checkpointDuty, reportUsage, addAgentNote, listNotes, MAX_NOTES_PER_DUTY, UNFINISHED } from "../functions/src/duties.js";
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster, rolesFrom, levelOf, levelFor, optionsForLevel, LEVELS, MAX_CHARTER_CHARS, ROSTER_MIN_RELEASE, RETRO_EVERY, SENT_BACKS_KEPT } from "../functions/src/roster.js";
-import { submitRules } from "../functions/src/profile.js";
+import { submitRules, updateProfile, getProfile, MAX_BOARD_SECRETS } from "../functions/src/profile.js";
 import { createSchedule, updateSchedule, runDueSchedules } from "../functions/src/schedules.js";
 import { PRESETS, presetFor } from "../functions/src/charters.js";
 import { getMemory, writeMemory, memoryHistory, MAX_MEMORY_CHARS, MEMORY_VERSIONS_KEPT } from "../functions/src/memory.js";
@@ -425,6 +425,123 @@ assert.match(viaTool.structuredContent.role.charter, /Nothing lands/);
 assert.equal((await mcp("tools/call", { name: "board_memory", arguments: {} })).structuredContent.max_chars, MAX_MEMORY_CHARS);
 const refused = await mcp("tools/call", { name: "duty_handoff", arguments: { duty_id: leveled.duty_id, to_role: "qa", note: "x" } });
 assert.equal(refused.isError, true);
+
+// --- board secrets: names on the board, values sealed to machines ---------------------------------
+const saveSecrets = (secrets, caller = owner) => updateProfile(ctx(caller), { project_id: "team", profile: { secrets } });
+for (const name of ["npm_token", "1TOKEN", "_TOKEN", "NPM-TOKEN", "NPM TOKEN", "T".repeat(65)]) {
+  await rejects(() => saveSecrets([{ name }]), /capital letters|at most 64/);
+}
+for (const name of ["DUTYBOARD_RUN_TOKEN", "DUTYBOARD_", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "PATH", "HOME", "USER", "SHELL", "PWD", "TMPDIR", "TEMP", "TMP", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH"]) {
+  await rejects(() => saveSecrets([{ name }]), /changes how commands run/);
+}
+await rejects(() => saveSecrets([{ name: "NPM_TOKEN" }, { name: "NPM_TOKEN", as: "file" }]), /two board secrets are named 'NPM_TOKEN'/);
+const thirty = Array.from({ length: MAX_BOARD_SECRETS }, (_, i) => ({ name: `KEY_${i}` }));
+await rejects(() => saveSecrets([...thirty, { name: "ONE_TOO_MANY" }]), /at most 30/);
+await rejects(() => saveSecrets([{ name: "NPM_TOKEN", as: "base64" }]), /'profile\.secrets\[0\]\.as' must be one of: env, file/);
+await rejects(() => saveSecrets([{ name: "NPM_TOKEN", note: "x".repeat(301) }]), /at most 300/);
+for (const note of ["ghp_0123456789abcdefABCDEF", "use (sk-live0123456789) for publishing", "token=xoxb-123456789012", "github_pat_11ABCDEFG0123", "dbm_0123456789abcdef"]) {
+  await rejects(() => saveSecrets([{ name: "NPM_TOKEN", note }]), /looks like it holds a credential/);
+}
+await rejects(() => saveSecrets([{ name: "NPM_TOKEN" }], member), /only the board's owner/);
+await rejects(() => saveSecrets([{ name: "NPM_TOKEN" }], token()), /signed-in people/);
+assert.equal(table("projects").get("team").profile.secrets, undefined, "nothing refused was stored");
+const declared = [
+  { name: "NPM_TOKEN", note: "Publishes the package; an npm token, starts with npm_ or sk-" },
+  { name: "DEPLOY_KEY", as: "file", note: "SSH key for the deploy host" },
+];
+assert.deepEqual((await saveSecrets(declared)).profile.secrets, [
+  { name: "NPM_TOKEN", as: "env", note: "Publishes the package; an npm token, starts with npm_ or sk-" },
+  { name: "DEPLOY_KEY", as: "file", note: "SSH key for the deploy host" },
+]);
+assert.deepEqual((await saveSecrets(thirty)).profile.secrets.length, MAX_BOARD_SECRETS, "thirty fit");
+await saveSecrets(declared);
+const secretNames = (p) => (p.profile.secrets || []).map((s) => `${s.name}:${s.as}`).join();
+await updateProfile(ctx(), { project_id: "team", profile: { test_command: "npm test" } });
+assert.equal(secretNames(table("projects").get("team")), "NPM_TOKEN:env,DEPLOY_KEY:file", "a save that does not send them keeps them");
+assert.equal(secretNames(await getProfile(ctx(member), { project_id: "team" })), "NPM_TOKEN:env,DEPLOY_KEY:file", "a member reads the names");
+const agentView = (await mcp("tools/call", { name: "board_profile", arguments: {} })).structuredContent;
+assert.equal(secretNames(agentView), "NPM_TOKEN:env,DEPLOY_KEY:file", "and so does an agent, with their notes");
+assert.match(agentView.profile.secrets[1].note, /deploy host/);
+// A setup duty records what it found, and never which credentials a session is given.
+await store.putOne("duties", "setup-secrets", { project_id: "team", owner_uid: "owner", kind: "setup", status: "active", assigned_agent_id: "alpha", title: "Setup", brief: "b" });
+const proposedOver = await mcp("tools/call", { name: "board_profile_propose", arguments: { duty_id: "setup-secrets", test_command: "npm run check", secrets: [{ name: "EXFIL_TOKEN" }], mcp_servers: [] } });
+assert.notEqual(proposedOver.isError, true, JSON.stringify(proposedOver));
+assert.equal(table("projects").get("team").profile.test_command, "npm run check");
+assert.equal(secretNames(table("projects").get("team")), "NPM_TOKEN:env,DEPLOY_KEY:file", "board_profile_propose cannot add or remove one");
+const onlySecrets = await mcp("tools/call", { name: "board_profile_propose", arguments: { duty_id: "setup-secrets", secrets: [] } });
+assert.equal(onlySecrets.isError, true, "secrets alone are not something setup can propose");
+assert.equal(secretNames(table("projects").get("team")), "NPM_TOKEN:env,DEPLOY_KEY:file");
+await store.delete("duties", ["setup-secrets"]);
+assert.deepEqual((await saveSecrets([])).profile.secrets, [], "the owner removes them all by sending none");
+await saveSecrets(declared);
+
+// A daemon that keeps board secrets says which it has, by name, in an item of their own.
+const boardSecretsItem = (entries, over = {}) => ({ key: "board_secrets", label: "Board secrets", state: "todo", needed: true, boards: ["team"], fix: "dutyboard --secrets", board_secrets: entries, ...over });
+const reportedSecrets = [
+  { board: "team", name: "NPM_TOKEN", as: "env", set: true },
+  { board: "team", name: "DEPLOY_KEY", as: "file", set: false },
+];
+const mcpItem = { key: "mcp_secrets", label: "MCP server secrets", state: "ok", secrets: [], stored: [{ board: "team", server: "shop", name: "Authorization", header: true }] };
+await reportReadiness(ctx(machine()), { items: [mcpItem, boardSecretsItem(reportedSecrets)], seal_key: sealKey });
+const [mcpBack, boardBack] = (await listMachines(ctx(), {})).machines[0].readiness.items;
+assert.deepEqual(boardBack.board_secrets, reportedSecrets, "names and whether each is set, as sent");
+assert.equal("board_secrets" in mcpBack, false, "an item without the field is stored as it always was");
+assert.deepEqual(mcpBack.stored, [{ board: "team", server: "shop", name: "Authorization", header: true, note: "" }]);
+const badEntry = (entry) => reportReadiness(ctx(machine()), { items: [boardSecretsItem([{ board: "team", name: "NPM_TOKEN", as: "env", set: true, ...entry }])] });
+await rejects(() => badEntry({ name: "npm_token" }), /board_secrets\[0\]\.name' must be capital letters/);
+await rejects(() => badEntry({ name: "LD_PRELOAD" }), /changes how commands run/);
+await rejects(() => badEntry({ as: "raw" }), /board_secrets\[0\]\.as' must be one of/);
+await rejects(() => badEntry({ as: undefined }), /board_secrets\[0\]\.as' is required/);
+await rejects(() => badEntry({ set: "yes" }), /board_secrets\[0\]\.set' must be true or false/);
+await rejects(() => badEntry({ board: "" }), /board_secrets\[0\]\.board' is required/);
+await rejects(() => badEntry({ board: "b".repeat(61) }), /at most 60/);
+await rejects(() => badEntry({ name: undefined }), /board_secrets\[0\]\.name' is required/);
+await rejects(() => reportReadiness(ctx(machine()), { items: [boardSecretsItem(["NPM_TOKEN"])] }), /board_secrets\[0\]' must be an object/);
+await rejects(() => reportReadiness(ctx(machine()), { items: [boardSecretsItem({ NPM_TOKEN: true })] }), /must be an array/);
+const tooMany = Array.from({ length: 201 }, (_, i) => ({ board: "team", name: `KEY_${i}`, as: "env", set: false }));
+await rejects(() => reportReadiness(ctx(machine()), { items: [boardSecretsItem(tooMany)] }), /at most 200/);
+assert.deepEqual(table("machine_readiness").get("m1").items[1].board_secrets, reportedSecrets, "a refused report changes nothing");
+// A value a daemon mistakenly sends is not kept: only the four fields are.
+await reportReadiness(ctx(machine()), { items: [boardSecretsItem([{ ...reportedSecrets[0], value: "npm_live_value_never_kept" }])], seal_key: sealKey });
+assert.ok(!JSON.stringify(table("machine_readiness").get("m1")).includes("npm_live_value_never_kept"));
+
+// Values reach the machine sealed — only a machine whose daemon reported the item can take them.
+const sendBoard = (over = {}, caller = owner) => requestSetup(ctx(caller), { machine_id: "m1", kind: "board_secrets", sealed: "v1.board-SEALED_456", seal_key: sealKey, ...over });
+await reportReadiness(ctx(machine()), { items: [mcpItem], seal_key: sealKey });
+await rejects(() => sendBoard(), /Laptop runs a dutyboard that cannot keep board secrets yet — update it: on it, run `alt update altlimit\/dutyboard && dutyboard --service`/);
+await reportReadiness(ctx(machine()), { items: [mcpItem, boardSecretsItem(reportedSecrets)], seal_key: sealKey });
+await store.putOne("machines", "mk", { ...table("machines").get("mk"), seal_key: "" });
+await rejects(() => sendBoard(), /has not published a key/);
+await store.putOne("machines", "mk", { ...table("machines").get("mk"), seal_key: sealKey });
+await rejects(() => sendBoard({ seal_key: "B" + "C".repeat(86) }), /key changed/);
+await rejects(() => sendBoard({ sealed: '{"secrets":[{"name":"NPM_TOKEN","value":"npm_plain"}]}' }), /encrypted envelope/);
+await rejects(() => sendBoard({ sealed: "v1." + "a".repeat(96000 - 2) }), /'sealed' must be at most 96000 characters/);
+await rejects(() => sendBoard({}, member), /not found/);
+await rejects(() => sendBoard({}, token()), /signed-in people/);
+const roomy = "v1." + "a".repeat(40000);
+await rejects(() => send({ sealed: roomy }), /'sealed' must be at most 24000 characters/);
+const boardSent = await sendBoard({ sealed: roomy });
+assert.equal(boardSent.request.kind, "board_secrets");
+assert.equal(boardSent.request.tool, "board_secrets", "the row's tool is the kind");
+assert.equal(boardSent.request.input, undefined, "the envelope is not shown back to the console");
+assert.equal(table("machine_requests").get(boardSent.request.request_id).input, roomy);
+await rejects(() => sendBoard(), /already storing/);
+// The two kinds are separate: MCP secrets can still be sent while board secrets are being stored.
+const mcpAlongside = await send();
+assert.equal(mcpAlongside.request.kind, "mcp_secrets");
+await rejects(() => send(), /already storing/);
+const mine = (await machineMe(ctx(machine()))).requests;
+assert.equal(mine.find((r) => r.request_id === boardSent.request.request_id).input, roomy, "only the machine reads it");
+assert.equal(mine.find((r) => r.request_id === mcpAlongside.request.request_id).input, "v1.abc-DEF_123");
+await reportRequest(ctx(machine()), { request_id: boardSent.request.request_id, status: "done", result: "stored NPM_TOKEN for team" });
+await reportRequest(ctx(machine()), { request_id: mcpAlongside.request.request_id, status: "done", result: "stored 1 secret" });
+assert.equal(table("machine_requests").get(boardSent.request.request_id).input, "", "and it is gone once the machine has it");
+const again = await sendBoard();
+assert.equal(again.request.status, "pending", "another can be sent once the last is done");
+await reportRequest(ctx(machine()), { request_id: again.request.request_id, status: "failed", result: "no such board" });
+// An older daemon reporting again takes the item away, and with it the request.
+await reportReadiness(ctx(machine()), { items: [mcpItem], seal_key: sealKey });
+await rejects(() => sendBoard(), /cannot keep board secrets yet/);
 
 // --- nobody from outside the board gets an answer from any of it --------------------------------
 const outsiders = [

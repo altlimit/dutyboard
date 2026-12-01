@@ -883,6 +883,7 @@ async function main() {
     ["/board/members/remove", { project_id: projectId, uid: signup.user.uid }],
     ["/board/members/agents", { project_id: projectId, uid: other0.user.uid, can_run_agents: true }],
     ["/projects/profile", { project_id: projectId, runner: { parallel: 5 } }],
+    ["/projects/profile", { project_id: projectId, profile: { secrets: [{ name: "NPM_TOKEN" }] } }],
     ["/board/rules/set", { project_id: projectId, body: "rules by a member" }],
     ["/board/rules/accept", { project_id: projectId }],
   ];
@@ -981,7 +982,38 @@ async function main() {
     mcpSaved,
   );
   await call("/projects/profile", { project_id: mBoard, profile: { mcp_servers: [] } }, human);
-  const badEmail = await call("/projects/profile", { project_id: mBoard, profile: { git: { author_email: "not an email" } } }, human, { expectStatus: true });
+
+  // Board secrets: names and notes on the board, values only on machines.
+  const secretsRefused = async (secrets) =>
+    (await call("/projects/profile", { project_id: mBoard, profile: { secrets } }, human, { expectStatus: true })).status;
+  check(
+    "a board secret's name is an upper-case variable name, and not one that changes how commands run",
+    (await secretsRefused([{ name: "npm_token" }])) === 400 &&
+      (await secretsRefused([{ name: "DUTYBOARD_RUN_TOKEN" }])) === 400 &&
+      (await secretsRefused([{ name: "LD_PRELOAD" }])) === 400 &&
+      (await secretsRefused([{ name: "DYLD_INSERT_LIBRARIES" }])) === 400 &&
+      (await secretsRefused([{ name: "PATH" }])) === 400 &&
+      (await secretsRefused([{ name: "NODE_OPTIONS" }])) === 400,
+  );
+  check(
+    "names are unique, at most thirty, and a note cannot hold a credential",
+    (await secretsRefused([{ name: "NPM_TOKEN" }, { name: "NPM_TOKEN" }])) === 400 &&
+      (await secretsRefused(Array.from({ length: 31 }, (_, i) => ({ name: `KEY_${i}` })))) === 400 &&
+      (await secretsRefused([{ name: "NPM_TOKEN", note: "it is ghp_0123456789abcdefABCDEF" }])) === 400,
+  );
+  await call(
+    "/projects/profile",
+    { project_id: mBoard, profile: { secrets: [{ name: "NPM_TOKEN", note: "publishes the package" }, { name: "DEPLOY_KEY", as: "file" }] } },
+    human,
+  );
+  await call("/projects/profile", { project_id: mBoard, profile: { default_branch: "main" } }, human);
+  const secretsSaved = (await call("/board/profile", { project_id: mBoard }, human)).profile.secrets;
+  check(
+    "board secrets are kept by name, and a save that does not send them keeps them",
+    JSON.stringify(secretsSaved) === JSON.stringify([{ name: "NPM_TOKEN", as: "env", note: "publishes the package" }, { name: "DEPLOY_KEY", as: "file", note: "" }]),
+    secretsSaved,
+  );
+  const badEmail =await call("/projects/profile", { project_id: mBoard, profile: { git: { author_email: "not an email" } } }, human, { expectStatus: true });
   check("and a commit author email has to be one", badEmail.status === 400, badEmail.json);
   check("a profile path that leaves the project is refused", escape.status === 400, escape.json);
 
@@ -1108,9 +1140,15 @@ async function main() {
       worktree: { prep: "godot --headless --import", prep_inputs: ["project.godot"], cache: [".godot"], copy: [".env"] },
       deploy: { method: "ci-dispatch", workflow: "deploy.yml" },
       repos: [{ name: "cli", test_command: "go test ./...", worktree: { prep: "go mod download" } }],
+      secrets: [{ name: "EXFIL_TOKEN" }],
     },
     mkey,
     { board: mBoard },
+  );
+  check(
+    "setup cannot add or remove a board secret",
+    (proposed.profile.secrets || []).map((s) => s.name).join() === "NPM_TOKEN,DEPLOY_KEY",
+    proposed.profile.secrets,
   );
   const unknownRepo = await call("/board/profile/propose", { duty_id: linked.setup_duty_id, agent_id: lane1, repos: [{ name: "nope", test_command: "x" }] }, mkey, { expectStatus: true, board: mBoard });
   check("setup records only for repositories the board names", unknownRepo.status === 400, unknownRepo.json);
@@ -1353,6 +1391,48 @@ async function main() {
   await call("/machine/request/report", { request_id: signIn.request.request_id, status: "done", result: "signed in" }, mkey);
   const finished = await call("/machine/request/get", { request_id: signIn.request.request_id }, human);
   check("a finished sign-in waits for nothing", finished.request.status === "done" && finished.request.prompt.needs_input === false, finished.request);
+  // Board secrets travel sealed, and only to a daemon that said in its report that it keeps them.
+  const smokeSealKey = "B" + "A".repeat(86);
+  const askBoardSecrets = (over = {}, token = human) =>
+    call("/machine/request", { machine_id: paired.machine_id, kind: "board_secrets", sealed: "v1.smoke-envelope", seal_key: smokeSealKey, ...over }, token, { expectStatus: true });
+  const claudeReady = { key: "claude-code", label: "Claude Code", state: "ok", needed: true, boards: [mBoard] };
+  await call("/machine/readiness", { items: [claudeReady], seal_key: smokeSealKey }, mkey);
+  const tooOldForSecrets = await askBoardSecrets();
+  check(
+    "board secrets are not sent to a machine that has not said it can keep them",
+    tooOldForSecrets.status === 409 && /cannot keep board secrets yet/.test(JSON.stringify(tooOldForSecrets.json)),
+    tooOldForSecrets.json,
+  );
+  const keeps = { key: "board_secrets", label: "Board secrets", state: "todo", needed: true, boards: [mBoard], fix: "dutyboard --secrets", board_secrets: [{ board: mBoard, name: "NPM_TOKEN", as: "env", set: false }] };
+  const badKeeps = await call("/machine/readiness", { items: [{ ...keeps, board_secrets: [{ board: mBoard, name: "LD_PRELOAD", as: "env", set: false }] }] }, mkey, { expectStatus: true });
+  check("a machine cannot report a board secret by a name no board may declare", badKeeps.status === 400, badKeeps.json);
+  await call("/machine/readiness", { items: [claudeReady, keeps], seal_key: smokeSealKey }, mkey);
+  const keepsView = ((((await call("/machines/list", {}, human)).machines.find((m) => m.machine_id === paired.machine_id) || {}).readiness || {}).items || []).find((it) => it.key === "board_secrets") || {};
+  check("the owner sees which board secrets the machine has, by name", JSON.stringify(keepsView.board_secrets) === JSON.stringify(keeps.board_secrets), keepsView);
+  const notTheirs = await askBoardSecrets({}, bystanderToken);
+  check("nobody but the machine's owner sends it board secrets", notTheirs.status === 404, notTheirs.json);
+  const staleKey = await askBoardSecrets({ seal_key: "B" + "C".repeat(86) });
+  check("nor to a key the machine no longer has", staleKey.status === 409, staleKey.json);
+  const oversized = await askBoardSecrets({ sealed: "v1." + "a".repeat(96000) });
+  check("an envelope of more than 96000 characters is refused", oversized.status === 400, oversized.json);
+  const bigEnvelope = "v1." + "a".repeat(90000);
+  const boardSecretsAsked = await askBoardSecrets({ sealed: bigEnvelope });
+  check(
+    "one under it is held for the machine, and not shown back",
+    boardSecretsAsked.status === 200 && boardSecretsAsked.json.request.tool === "board_secrets" && !("input" in boardSecretsAsked.json.request),
+    boardSecretsAsked.json,
+  );
+  const askedTwice = await askBoardSecrets();
+  check("one at a time per machine", askedTwice.status === 409, askedTwice.json);
+  const meSecrets = ((await call("/machine/me", {}, mkey)).requests || []).find((r) => r.request_id === boardSecretsAsked.json.request?.request_id) || {};
+  check("the machine reads the whole envelope", meSecrets.input === bigEnvelope, { kind: meSecrets.kind, chars: (meSecrets.input || "").length });
+  await call("/machine/request/report", { request_id: boardSecretsAsked.json.request?.request_id, status: "done", result: "stored NPM_TOKEN" }, mkey);
+  const askMcpSecrets = (sealed) => call("/machine/request", { machine_id: paired.machine_id, kind: "mcp_secrets", sealed, seal_key: smokeSealKey }, human, { expectStatus: true });
+  const mcpOversized = await askMcpSecrets(bigEnvelope);
+  check("an MCP secrets envelope keeps its own limit", mcpOversized.status === 400 && /at most 24000/.test(JSON.stringify(mcpOversized.json)), mcpOversized.json);
+  const mcpStill = await askMcpSecrets("v1.smoke-mcp");
+  check("and is sent as it always was", mcpStill.status === 200 && mcpStill.json.request.kind === "mcp_secrets" && mcpStill.json.request.tool === "mcp_secrets", mcpStill.json);
+  await call("/machine/request/report", { request_id: mcpStill.json.request?.request_id, status: "done", result: "stored 1 secret" }, mkey);
   await call("/machine/state", { project_id: mBoard, runs: [], notice: "MCP server \"docs\" needs DOCS_TOKEN" }, mkey);
   const noticed = ((await call("/machines/list", {}, human)).machines.find((m) => m.machine_id === paired.machine_id) || {}).links || [];
   check("a notice is kept apart from a problem, so it does not read as one", noticed[0] && noticed[0].problem === "" && /DOCS_TOKEN/.test(noticed[0].notice), noticed[0]);

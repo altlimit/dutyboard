@@ -477,7 +477,7 @@ const TOOLS = [
     name: "board_profile",
     title: "What this project is",
     description:
-      "The board's profile — project type, repository, stack, toolchain, test command, how it deploys, how a worktree for it is prepared — and its runner settings, plus the version of the rules in force. runner.use_machine_defaults true inherits the current machine's enabled combinations and order. Otherwise runner.options is the board priority override; older boards use runner.agent/model/effort. A saved options list is inactive while machine defaults are enabled. This is configuration, not live availability or remaining usage. Only owners change runner settings. Read it before a setup or rules duty, and whenever you need the project's real commands rather than guessing them.",
+      "The board's profile — project type, repository, stack, toolchain, test command, how it deploys, how a worktree for it is prepared, the names of its secrets (profile.secrets: never a value, which only machines hold) — and its runner settings, plus the version of the rules in force. runner.use_machine_defaults true inherits the current machine's enabled combinations and order. Otherwise runner.options is the board priority override; older boards use runner.agent/model/effort. A saved options list is inactive while machine defaults are enabled. This is configuration, not live availability or remaining usage. Only owners change runner settings. Read it before a setup or rules duty, and whenever you need the project's real commands rather than guessing them.",
     inputSchema: { type: "object", properties: {} },
     handler: getProfile,
   },

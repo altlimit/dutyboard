@@ -147,7 +147,9 @@ token is in it too.
     able to change how commands load on a member's machine by naming a secret.
   - `as`: `"env"` (default) or `"file"`.
   - `note`: up to 300 characters, what it is and when to use it. Refused when a word in it looks
-    like a credential (the prefixes `mcpServer` already refuses in `env`).
+    like a credential: it starts with one of the prefixes `mcpServer` already refuses in `env`
+    (`sk-`, `ghp_`, `github_pat_`, `xoxb-`, `xoxp-`, `ak_`, `db_`, `dbm_`) and runs on for 8
+    characters or more, so "starts with sk-" is a description and "sk-live4f2a9c…" is a key.
   - Replaced whole, like `mcp_servers`. Owner only (`/projects/profile`). Not among the fields
     `proposeProfile` accepts, so no agent can add or remove one.
 - **On a machine**: `state.SetCredential(state.BoardSecret(board, name), value)` — the keyring, or
@@ -194,9 +196,12 @@ A new item, present when a linked board declares secrets:
   "board_secrets": [{ "board": "shop", "name": "NPM_TOKEN", "as": "env", "set": true }] }
 ```
 
-`board_secrets` is a new field on an item: at most 200 entries, each validated (`board` ≤ 60,
-`name` as above, `as` one of two, `set` boolean). A function from before this drops the field and
-keeps the rest, so a newer daemon never fails its report against an older board. The item's
+`board_secrets` is a new field on an item: at most 200 entries, each validated (`board` required,
+≤ 60; `name` as above; `as` required, one of two; `set` a boolean). Any other field on an entry is
+dropped. One bad entry refuses the whole report, so the daemon sends only names its boards declare.
+The field is stored only on an item that sends it, so every other item is stored as before. A
+function from before this drops the field and keeps the rest, so a newer daemon never fails its
+report against an older board. The item's
 presence is also the capability: it is how the function knows this daemon can take the request
 below. Release numbers cannot be used for that — a CLI release's number is not known until it
 lands. A missing value is a `todo` on the checklist and a `notice` on the link, not a `problem`:
@@ -211,11 +216,16 @@ shortened with the link's other notices to the 300 characters the board keeps.
 `{ machine_id, kind: "board_secrets", sealed, seal_key }`. `requestSecrets` takes the kind.
 
 - Caller: the machine's owner (`ownMachine`), as now.
-- Refused with a conflict unless the machine has a `seal_key` **and** its last readiness report has
-  an item `board_secrets`: "… runs a dutyboard that cannot keep board secrets yet — update it".
-- `sealed`: the same envelope as today, at most 96000 characters for this kind, holding
-  `{ "v": 1, "secrets": [{ "board", "name", "value" }] }`.
-- One `board_secrets` request under way per machine. The row's `tool` is the kind.
+- Refused with a conflict unless its last readiness report has an item `board_secrets` ("… runs a
+  dutyboard that cannot keep board secrets yet — update it: on it, run `alt update
+  altlimit/dutyboard && dutyboard --service`") **and** the machine has a `seal_key` ("… has not
+  published a key to encrypt to — it must be online, and its log says why it could not make one").
+  The machine's `cli_version` is not consulted for this kind.
+- `sealed`: the same envelope as today, at most 96000 characters for this kind (24000 stays for
+  `mcp_secrets`), holding `{ "v": 1, "secrets": [{ "board", "name", "value" }] }`.
+- One `board_secrets` request under way per machine; an `mcp_secrets` one may be under way beside
+  it. The row's `tool` is the kind. A daemon from before this would read the request as a setup and
+  fail it; because of the item, that happens only to one rolled back between reporting and taking it.
 - The daemon (`workSecrets`, by kind) opens it, refuses any name its linked boards' profiles do not
   declare and any value outside the limits above, stores, reports names and boards only, reloads.
 
