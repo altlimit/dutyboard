@@ -1015,7 +1015,7 @@ async function main() {
     declaredAs(secretsSaved) === "NPM_TOKEN:env:publishes the package|DEPLOY_KEY:file:",
     secretsSaved,
   );
-  const badEmail =await call("/projects/profile", { project_id: mBoard, profile: { git: { author_email: "not an email" } } }, human, { expectStatus: true });
+  const badEmail = await call("/projects/profile", { project_id: mBoard, profile: { git: { author_email: "not an email" } } }, human, { expectStatus: true });
   check("and a commit author email has to be one", badEmail.status === 400, badEmail.json);
   check("a profile path that leaves the project is refused", escape.status === 400, escape.json);
 
