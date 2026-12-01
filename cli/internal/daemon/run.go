@@ -540,8 +540,10 @@ func optionName(o board.AgentOption) string {
 }
 
 // fellBack is the live line for a duty that went on with another option after one reached its limit.
+// It is clipped under the server's 300-character limit on a run's fallback: two long model ids
+// would otherwise get the whole state report refused.
 func fellBack(limited, next board.AgentOption) string {
-	return optionName(limited) + " at its limit, now on " + optionName(next)
+	return clip(optionName(limited)+" at its limit, now on "+optionName(next), 299)
 }
 
 // prepareRole keeps one role's conversation from being resumed by another. A different role on the

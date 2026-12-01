@@ -7,9 +7,11 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
 )
@@ -73,6 +75,13 @@ func TestUsageLimitIsLiveStatusNotAThreadNote(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.runs) != 1 || f.runs[0].Fallback != "claude-code (opus) at its limit, now on codex" || f.runs[0].Detail != "reading files" {
 		t.Fatalf("fallback not reported beside activity: %+v", f.runs)
+	}
+}
+
+func TestFallbackFitsTheServerLimit(t *testing.T) {
+	long := board.AgentOption{Agent: "claude-code", Model: strings.Repeat("m", 160)}
+	if got := fellBack(long, long); utf8.RuneCountInString(got) > 300 {
+		t.Fatalf("fallback is %d characters; /machine/state refuses more than 300", utf8.RuneCountInString(got))
 	}
 }
 
