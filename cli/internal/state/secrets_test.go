@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/zalando/go-keyring"
@@ -100,6 +101,117 @@ func TestAHomeThatWasAlwaysSomewhereElseGoesOnFindingItsSecrets(t *testing.T) {
 	}
 	if v, err := Credential(MachineKey); err == nil {
 		t.Fatalf("a removed key came back: %q", v)
+	}
+}
+
+// A keyring that refuses a value too large for it, as Windows' does over 2560 bytes.
+func smallKeyring(t *testing.T) {
+	t.Helper()
+	keyringSet = func(service, user, password string) error {
+		if len(password) > 2560 {
+			return keyring.ErrSetDataTooBig
+		}
+		return keyring.Set(service, user, password)
+	}
+	t.Cleanup(func() { keyringSet = keyring.Set })
+}
+
+func TestAValueTheKeyringRefusesReplacesTheOneItKept(t *testing.T) {
+	account(t)
+	home := t.TempDir()
+	t.Setenv("DUTYBOARD_HOME", home)
+	smallKeyring(t)
+	name := BoardSecret("shop", "SIGNING_KEY")
+
+	if err := SetCredential(name, "small-old-value"); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := keyring.Get(keyringService(), name); err != nil || v != "small-old-value" {
+		t.Fatalf("a small value went to the keyring: %q, %v", v, err)
+	}
+
+	big := strings.Repeat("k", 3000)
+	if err := SetCredential(name, big); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := Credential(name); err != nil || v != big {
+		t.Fatalf("after the keyring refused the new value, Credential answers %d characters starting %q, %v", len(v), firstOf(v), err)
+	}
+	if _, err := keyring.Get(keyringService(), name); err == nil {
+		t.Fatal("the keyring still holds the old value")
+	}
+
+	// And back: a small value goes to the keyring again, and the file forgets the large one.
+	if err := SetCredential(name, "small-new-value"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := Credential(name); v != "small-new-value" {
+		t.Fatalf("after a small value again: %q", firstOf(v))
+	}
+	if b, _ := os.ReadFile(filepath.Join(home, "credentials.json")); strings.Contains(string(b), big) {
+		t.Fatal("credentials.json still holds the large value")
+	}
+}
+
+func firstOf(s string) string {
+	if len(s) > 20 {
+		return s[:20]
+	}
+	return s
+}
+
+func TestBoardSecretsAreListedByNameOnly(t *testing.T) {
+	account(t)
+	home := t.TempDir()
+	t.Setenv("DUTYBOARD_HOME", home)
+	t.Setenv("DUTYBOARD_NO_KEYRING", "1")
+
+	for _, s := range []StoredSecret{{"shop", "NPM_TOKEN"}, {"blog", "API_KEY"}, {"shop", "NPM_TOKEN"}} {
+		if err := SetBoardSecret(s.Board, s.Name, "value-of-"+s.Name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list, err := StoredBoardSecrets()
+	if err != nil || len(list) != 2 || list[0] != (StoredSecret{"blog", "API_KEY"}) || list[1] != (StoredSecret{"shop", "NPM_TOKEN"}) {
+		t.Fatalf("StoredBoardSecrets = %+v, %v", list, err)
+	}
+	if v, _ := Credential(BoardSecret("shop", "NPM_TOKEN")); v != "value-of-NPM_TOKEN" {
+		t.Fatalf("read back %q", v)
+	}
+	path := filepath.Join(home, "secrets.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "value-of-") {
+		t.Fatalf("secrets.json holds a value: %s", b)
+	}
+	if fi, _ := os.Stat(path); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Fatalf("secrets.json is %v, want 0600", fi.Mode().Perm())
+	}
+
+	if err := DeleteBoardSecret("shop", "NPM_TOKEN"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Credential(BoardSecret("shop", "NPM_TOKEN")); err == nil {
+		t.Fatal("a deleted value is still there")
+	}
+	if list, _ := StoredBoardSecrets(); len(list) != 1 || list[0].Name != "API_KEY" {
+		t.Fatalf("after deleting one: %+v", list)
+	}
+}
+
+func TestADamagedCredentialsFileIsNotQuoted(t *testing.T) {
+	account(t)
+	home := t.TempDir()
+	t.Setenv("DUTYBOARD_HOME", home)
+	t.Setenv("DUTYBOARD_NO_KEYRING", "1")
+	if err := os.WriteFile(filepath.Join(home, "credentials.json"), []byte(`{"machine-key": Zsecret}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Credential(MachineKey)
+	if err == nil || !strings.Contains(err.Error(), "is damaged at byte") || strings.Contains(err.Error(), "'Z'") {
+		t.Fatalf("err = %v", err)
 	}
 }
 

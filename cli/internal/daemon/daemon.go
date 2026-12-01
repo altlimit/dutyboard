@@ -66,6 +66,11 @@ type Daemon struct {
 	log   *log.Logger
 	exe   string
 
+	// refreshMu keeps one refresh — reading this machine's boards, then forgetting the secrets they no
+	// longer name — from interleaving with another, or with storing secrets checked against the boards.
+	// Taken before mu, never while holding it.
+	refreshMu sync.Mutex
+
 	mu           sync.Mutex
 	me           *board.Me
 	workspaces   map[string]string          // board → linked folder
@@ -320,8 +325,11 @@ func (d *Daemon) relinkLive() {
 	}
 }
 
-// refresh re-reads this machine's settings, links and linked folders.
+// refresh re-reads this machine's settings, links and linked folders, then forgets the board secrets
+// its boards no longer name.
 func (d *Daemon) refresh(ctx context.Context) error {
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
 	me, err := d.api.Me(ctx)
 	if err != nil {
 		return err
@@ -331,7 +339,6 @@ func (d *Daemon) refresh(ctx context.Context) error {
 		return err
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.me = me
 	d.workspaces = map[string]string{}
 	for _, w := range ws {
@@ -340,6 +347,13 @@ func (d *Daemon) refresh(ctx context.Context) error {
 	d.views = map[string]board.BoardView{}
 	for _, l := range me.Links {
 		d.views[l.ProjectID] = l
+	}
+	d.mu.Unlock()
+	// Only here, after a refresh that succeeded: one that failed must not read as every board gone.
+	if d.pruneBoardSecrets(me.Links) {
+		d.mu.Lock()
+		d.readiness.due = true
+		d.mu.Unlock()
 	}
 	return nil
 }
@@ -449,12 +463,12 @@ func (d *Daemon) onEvent(ev live.Event) {
 	case "board":
 		// A profile or rules change: re-read settings, but the channels this machine listens on are
 		// the same, so the socket stays as it is.
-		board := strings.TrimPrefix(ev.Channel, "board.")
+		board, what := strings.TrimPrefix(ev.Channel, "board."), ev.Str("what")
 		d.mu.Lock()
 		delete(d.rules, board)
 		// A recurring duty that was just written or re-timed has its zone confirmed on the next
 		// pass rather than at the top of the next hour.
-		if ev.Str("what") == "schedules" {
+		if what == "schedules" {
 			delete(d.zoneChecked, board)
 		}
 		d.mu.Unlock()
@@ -463,6 +477,12 @@ func (d *Daemon) onEvent(ev live.Event) {
 			defer cancel()
 			if err := d.refresh(ctx); err != nil {
 				d.log.Printf("reloading settings: %v", err)
+			} else if what == "profile" {
+				// The secrets the board and its MCP servers name may have changed, and the checklist says
+				// which this machine has: send it again now, from the profile just read.
+				d.mu.Lock()
+				d.readiness.due = true
+				d.mu.Unlock()
 			}
 			d.wake()
 		}()

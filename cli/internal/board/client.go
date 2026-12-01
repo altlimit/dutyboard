@@ -222,6 +222,9 @@ type Profile struct {
 	MCPServers []MCPServer      `json:"mcp_servers"`
 	// Repos are the board's repositories besides its main one, above.
 	Repos []Repo `json:"repos"`
+	// Secrets are the credentials the board names, never their values. A board from before them sends
+	// none. Read them through BoardView.DeclaredSecrets, which keeps only what this machine may hold.
+	Secrets []BoardSecret `json:"secrets"`
 }
 
 // WorktreeSettings are how a fresh checkout of a repository is made ready to work in.

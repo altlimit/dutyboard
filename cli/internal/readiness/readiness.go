@@ -1,5 +1,5 @@
 // Package readiness is what this machine has of the things duties need from it: the agents, signed
-// in; the GitHub CLI; a commit author; a deploy key; the secrets its boards' MCP servers name.
+// in; the GitHub CLI; a commit author; a deploy key; the secrets its boards and their MCP servers name.
 //
 // It is machine-wide, not per board. The terminal prints it after setting the machine up, and the
 // daemon reports it to the console, which shows it as the machine's checklist. A board's own blocking
@@ -55,7 +55,22 @@ type Item struct {
 	// Stored are the MCP secrets this machine already has, by name, so the console can offer to
 	// replace one. Never a value.
 	Stored []MissingSecret `json:"stored,omitempty"`
+	// BoardSecrets are the secrets this machine's boards name and whether it has each. A field of its
+	// own, sent only on the board_secrets item: a board from before it validates Secrets and Stored, and
+	// refuses the whole report over an entry it does not know, but drops a field it does not know.
+	BoardSecrets []BoardSecretState `json:"board_secrets,omitempty"`
 }
+
+// BoardSecretState is one secret a board names and whether this machine has its value. Never the value.
+type BoardSecretState struct {
+	Board string `json:"board"`
+	Name  string `json:"name"`
+	As    string `json:"as"`
+	Set   bool   `json:"set"`
+}
+
+// maxBoardSecretStates is as many entries as the board takes in one item.
+const maxBoardSecretStates = 200
 
 // MissingSecret names one secret an MCP server on a board needs and this machine does not have.
 type MissingSecret struct {
@@ -139,6 +154,9 @@ func Check(ctx context.Context, linked []board.BoardView, enabled []board.AgentO
 		items = append(items, it)
 	}
 	if it, ok := mcpSecretsItem(linked); ok {
+		items = append(items, it)
+	}
+	if it, ok := boardSecretsItem(linked); ok {
 		items = append(items, it)
 	}
 
@@ -327,6 +345,41 @@ func mcpSecretsItem(linked []board.BoardView) (Item, bool) {
 	}
 	// Set from the console, sealed to this machine's key, or typed here.
 	it.State, it.Fix = Todo, "dutyboard --mcp-secrets"
+	it.Detail = "not set on this machine: " + strings.Join(missing, ", ")
+	return it, true
+}
+
+// boardSecretsItem is present when a board this machine works names a secret of its own. Its presence
+// is also how the board learns this dutyboard can keep them, and so may be sent their values.
+func boardSecretsItem(linked []board.BoardView) (Item, bool) {
+	it := Item{Key: "board_secrets", Label: "Board secrets"}
+	var missing []string
+	for _, b := range linked {
+		declared := b.DeclaredSecrets()
+		if len(declared) == 0 {
+			continue
+		}
+		it.Boards = append(it.Boards, b.ProjectID)
+		for _, s := range declared {
+			v, _ := state.Credential(state.BoardSecret(b.ProjectID, s.Name))
+			if v == "" {
+				missing = append(missing, b.ProjectID+" "+s.Name)
+			}
+			if len(it.BoardSecrets) < maxBoardSecretStates {
+				it.BoardSecrets = append(it.BoardSecrets, BoardSecretState{Board: b.ProjectID, Name: s.Name, As: s.As, Set: v != ""})
+			}
+		}
+	}
+	if len(it.Boards) == 0 {
+		return it, false
+	}
+	it.Needed = true
+	if len(missing) == 0 {
+		it.State, it.Detail = OK, "all set on this machine"
+		return it, true
+	}
+	// Missing values do not stop the board being worked: its sessions are told which they lack.
+	it.State, it.Fix = Todo, "dutyboard --secrets"
 	it.Detail = "not set on this machine: " + strings.Join(missing, ", ")
 	return it, true
 }

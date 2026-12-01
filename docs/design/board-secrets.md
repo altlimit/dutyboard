@@ -85,7 +85,9 @@ dutyboard with-secrets NAME [NAME…] -- command [args…]
   machine. A refusal names the names, never a value. Each grant writes one line to the daemon log:
   board, duty title, names.
 - `mask` is every secret value of the board (board secrets and MCP-server secrets), so output is
-  masked for all of them, not only the ones injected.
+  masked for all of them, not only the ones injected. They come from `boardSecretValues` in
+  `cli/internal/daemon/secrets.go`, built in piece 3: a board secret labelled by its name, an MCP
+  secret by `server/NAME`, and only names the board declares now.
 - The command is started directly, not through a shell, with the session's environment plus one
   variable per name. `as: "env"`: the value. `as: "file"`: the path of a 0600 file holding the
   value, in a private folder the wrapper makes with `os.MkdirTemp` and removes when the command ends
@@ -152,16 +154,28 @@ token is in it too.
   `credentials.json`. Names stored are also listed in `secrets.json` (0600, names only), because a
   keyring cannot be listed and pruning needs to know what is there.
   - `env` values: one line, 8 to 8192 characters. `file` values: 8 to 16384 characters, any lines.
+    Both must be text (valid UTF-8): `credentials.json` would quietly change other bytes. Characters
+    are counted, not bytes.
+  - The daemon reads a profile's secrets through `BoardView.DeclaredSecrets`: each name once, `as`
+    empty read as `env`, and a name that breaks the rules above or an `as` it does not know skipped —
+    the same rules as the function, so a board that let one through still cannot set `PATH` here.
   - Fix while there: `SetCredential` falling back to the file (keyring refused, e.g. too large)
-    must delete the keyring's copy first, or `Credential` goes on answering the old value.
+    must delete the keyring's copy first, or `Credential` goes on answering the old value. If the
+    keyring will not let go of it either, the store fails rather than leave two answers.
+  - `dutyboard --secrets` and the daemon are two processes writing `secrets.json`; two writes at the
+    same instant can lose a name. Each refresh lists again any declared name that has a value and is
+    not listed, so it is still forgotten when its board drops it.
 - **Set and rotated** from the console (sealed, below) or on the machine with `dutyboard --secrets`
   (asks for what is missing; `@path` reads a value from a file, which is also how files kept on disk
-  today are moved in; `-` removes). Setting again replaces. A session already running sees the new
+  today are moved in, and an `env` secret drops the line break the file ends with; `-` removes).
+  Setting again replaces. A session already running sees the new
   value on its next `with-secrets`.
 - **Deleted** when the owner removes the name from the board, or the board is unlinked from the
   machine: on the next successful refresh of its boards, the daemon deletes every stored value whose
   board is no longer linked or whose board's profile no longer names it, and logs the names. It
-  prunes nothing when the refresh failed or a profile is absent.
+  prunes nothing when the refresh failed, and nothing of a linked board whose profile is absent.
+  Refreshes do not overlap each other or a `board_secrets` request being stored, so a refresh that
+  read the boards before a name was added cannot forget a value stored for it after.
 - **Per machine.** A value is given to each machine that works the board; the console seals to
   several of the person's machines in one go. A machine added later shows red until it is given the
   values. Rejected: the server keeping values (even encrypted with a key of its own) so new machines
@@ -189,6 +203,8 @@ lands. A missing value is a `todo` on the checklist and a `notice` on the link, 
 the machine goes on working the board, and sessions are told which names it lacks.
 
 The daemon reports again promptly after a board's profile changes and after it stores or prunes.
+It sends at most 200 entries. The link's notice names the missing values and `dutyboard --secrets`,
+shortened with the link's other notices to the 300 characters the board keeps.
 
 ### Sending values (`POST /machine/request`)
 

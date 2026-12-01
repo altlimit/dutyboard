@@ -1,7 +1,9 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -52,18 +54,39 @@ var fileMu sync.Mutex
 // ErrNoCredential is a credential that was never stored.
 var ErrNoCredential = errors.New("not stored")
 
+// keyringSet is keyring.Set. Tests put a keyring in its place that refuses what a real one does.
+var keyringSet = keyring.Set
+
 // SetCredential stores a secret in the OS keyring, or in credentials.json (0600) where there is no
 // keyring — a headless Linux box or WSL without a secret service, which is common for exactly the
-// machines this runs on.
+// machines this runs on — or where the keyring refuses the value, as one too large for it.
 func SetCredential(name, value string) error {
 	if os.Getenv("DUTYBOARD_NO_KEYRING") == "" {
-		if err := keyring.Set(keyringService(), name, value); err == nil {
+		if err := keyringSet(keyringService(), name, value); err == nil {
 			// A stale copy in the file would outlive a rotation in the keyring.
 			_ = deleteFileCredential(name)
 			return nil
 		}
+		// Credential asks the keyring first, so a copy it kept from before would go on being the answer
+		// and the value written to the file below would never be read.
+		deleteKeyringCredential(name)
+		if keyringHolds(name) {
+			return errors.New("the keyring refused the new value and would not remove the old one")
+		}
 	}
 	return setFileCredential(name, value)
+}
+
+// keyringHolds reports whether the keyring answers name under a name Credential reads it by.
+func keyringHolds(name string) bool {
+	if _, err := keyring.Get(keyringService(), name); err == nil {
+		return true
+	}
+	if !inheritsLegacy() {
+		return false
+	}
+	_, err := keyring.Get(legacyKeyring, name)
+	return err == nil
 }
 
 // Credential reads a stored secret.
@@ -92,12 +115,18 @@ func Credential(name string) (string, error) {
 
 // DeleteCredential removes a secret from wherever it is.
 func DeleteCredential(name string) error {
+	deleteKeyringCredential(name)
+	return deleteFileCredential(name)
+}
+
+// deleteKeyringCredential removes a secret from the keyring, under every name Credential reads it by.
+// Not there, or no keyring at all, is not a failure.
+func deleteKeyringCredential(name string) {
 	_ = keyring.Delete(keyringService(), name)
 	if inheritsLegacy() {
 		// Or the next read would find it under the old name and bring it back.
 		_ = keyring.Delete(legacyKeyring, name)
 	}
-	return deleteFileCredential(name)
 }
 
 func fileCredentials() (map[string]string, error) {
@@ -105,6 +134,11 @@ func fileCredentials() (map[string]string, error) {
 	err := readJSON(Path("credentials.json"), &creds)
 	if errors.Is(err, os.ErrNotExist) {
 		return creds, nil
+	}
+	var syntax *json.SyntaxError
+	if errors.As(err, &syntax) {
+		// Its message quotes the file, and the file is secrets: say where, not what.
+		return creds, fmt.Errorf("%s is damaged at byte %d", Path("credentials.json"), syntax.Offset)
 	}
 	return creds, err
 }

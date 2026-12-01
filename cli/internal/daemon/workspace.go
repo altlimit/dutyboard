@@ -87,9 +87,16 @@ func (d *Daemon) ensureWorkspaces(ctx context.Context) {
 			notices = append(notices, n)
 		}
 		notices = append(notices, missing...)
-		d.setNotice(ctx, v.ProjectID, strings.Join(notices, "; "))
+		if n := boardSecretsNotice(v); n != "" {
+			notices = append(notices, n)
+		}
+		// The board refuses the machine's whole report on a notice over its limit.
+		d.setNotice(ctx, v.ProjectID, shorten(strings.Join(notices, "; "), maxNotice))
 	}
 }
+
+// maxNotice is the longest notice the board keeps.
+const maxNotice = 300
 
 func (d *Daemon) setNotice(ctx context.Context, boardID, notice string) {
 	d.mu.Lock()

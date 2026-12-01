@@ -42,6 +42,7 @@ type Flags struct {
 	Service       bool
 	DeployKey     bool
 	MCPSecrets    bool
+	Secrets       bool
 	Stop          bool
 	// SignOut revokes the altengine key an older dutyboard kept here to provision with, and forgets it.
 	SignOut bool
@@ -86,6 +87,7 @@ func Main(args []string) int {
 	fs.BoolVar(&f.Service, "service", false, "set dutyboard to start by itself (at boot on a server) without asking, start it, and exit")
 	fs.BoolVar(&f.DeployKey, "deploy-key", false, "set the altengine key this machine deploys projects with, then exit")
 	fs.BoolVar(&f.MCPSecrets, "mcp-secrets", false, "set the secrets your boards' MCP servers need on this machine, then exit")
+	fs.BoolVar(&f.Secrets, "secrets", false, "set the values of the secrets your boards name on this machine (@path reads one from a file), then exit")
 	fs.BoolVar(&f.SignOut, "sign-out", false, "revoke and forget the altengine key an older dutyboard kept here to provision with")
 	fs.BoolVar(&f.Stop, "stop", false, "stop the dutyboard running on this machine; the duties it holds resume when it starts again")
 	fs.Usage = func() {
@@ -118,6 +120,8 @@ func Main(args []string) int {
 		err = SetDeployKey(ctx, u, f)
 	case f.MCPSecrets:
 		err = SetMCPSecrets(ctx, u)
+	case f.Secrets:
+		err = SetBoardSecrets(ctx, u)
 	case f.SignOut:
 		if err = SignOutAltengine(ctx); err == nil {
 			u.OK("signed out of altengine — no key is kept on this machine")
@@ -332,17 +336,7 @@ func SetMCPSecrets(ctx context.Context, u *ui.UI) error {
 	if !u.Interactive {
 		return errors.New("--mcp-secrets asks for the values: run it in a terminal")
 	}
-	cfg, err := state.LoadConfig()
-	if err != nil {
-		return err
-	}
-	mk, _ := state.Credential(state.MachineKey)
-	if cfg.Server == "" || mk == "" {
-		return errors.New("this machine is not paired with a DutyBoard yet — run `dutyboard` first")
-	}
-	linked := board.New(cfg.Server, mk)
-	linked.Version = Version
-	boards, err := linked.Boards(ctx)
+	boards, err := linkedBoards(ctx)
 	if err != nil {
 		return err
 	}
@@ -353,9 +347,6 @@ func SetMCPSecrets(ctx context.Context, u *ui.UI) error {
 	}
 	var all []*secret
 	for _, b := range boards {
-		if !b.Linked || b.Profile == nil {
-			continue
-		}
 		for _, s := range b.Profile.MCPServers {
 			kind := "environment variable"
 			if s.URL != "" {
@@ -457,6 +448,31 @@ func SetMCPSecrets(ctx context.Context, u *ui.UI) error {
 		}
 	}
 	return reloadDaemon(u)
+}
+
+// linkedBoards are the boards this machine works whose settings it can read, as its board says now.
+func linkedBoards(ctx context.Context) ([]board.BoardView, error) {
+	cfg, err := state.LoadConfig()
+	if err != nil {
+		return nil, err
+	}
+	mk, _ := state.Credential(state.MachineKey)
+	if cfg.Server == "" || mk == "" {
+		return nil, errors.New("this machine is not paired with a DutyBoard yet — run `dutyboard` first")
+	}
+	api := board.New(cfg.Server, mk)
+	api.Version = Version
+	boards, err := api.Boards(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var linked []board.BoardView
+	for _, b := range boards {
+		if b.Linked && b.Profile != nil {
+			linked = append(linked, b)
+		}
+	}
+	return linked, nil
 }
 
 // stopRunning stops the daemon running on this machine, if there is one. With say, it explains when

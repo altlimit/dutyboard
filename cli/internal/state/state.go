@@ -4,6 +4,7 @@
 //	~/.dutyboard/                    %LOCALAPPDATA%\DutyBoard on Windows; DUTYBOARD_HOME overrides
 //	  config.json                    which DutyBoard, this machine's identity, limits
 //	  credentials.json               only when the OS keyring is unavailable (0600)
+//	  secrets.json                   the names of the board secrets kept here, never a value (0600)
 //	  workspaces.json                linked folders
 //	  tools/  worktrees/  logs/  run/  cache/
 package state

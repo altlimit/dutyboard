@@ -44,6 +44,16 @@ func (d *Daemon) checkReadiness(ctx context.Context) {
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
+		// Asked for again while this one was being made — secrets just stored, a profile just changed:
+		// the next tick makes it, rather than the next poll half an hour away.
+		defer func() {
+			d.mu.Lock()
+			again := r.due
+			d.mu.Unlock()
+			if again {
+				d.wake()
+			}
+		}()
 		rep := readiness.Check(ctx, links, enabled)
 		rep.Items = fitForBoard(rep.Items)
 		body, _ := json.Marshal(rep.Items)
