@@ -93,9 +93,17 @@ dutyboard with-secrets NAME [NAME…] -- command [args…]
   value, in a private folder the wrapper makes with `os.MkdirTemp` and removes when the command ends
   or the wrapper is signalled.
 - stdout and stderr pass through the masker; stdin is passed through; the exit code is the
-  command's; SIGINT and SIGTERM are forwarded. The child inherits the session's mark, so stopping
-  the session still stops it.
+  command's (128 + the signal's number for one a signal ended, as a shell says it); SIGINT and
+  SIGTERM are forwarded. The child inherits the session's mark and stays in the session's process
+  group, so stopping the session still stops it (it may be told twice). On Windows nothing is
+  forwarded: a console event reaches the child itself, and a stopped session is ended with
+  `taskkill /T`, which leaves the wrapper no moment to remove the file folder.
+- The wrapper's own refusals exit 2 (no token, bad arguments, a refused name, no daemon); a command
+  it cannot find exits 127, one it cannot start 126. Output something the command left running in
+  the background still holds is waited for 5 seconds after it exits.
 - It never accepts or prints a value, and never puts one on a command line.
+- The mask's label for the run token is `DUTYBOARD_RUN_TOKEN`. A rules, roster or retro session is
+  refused like a note review; a duty with no kind (an older board's) counts as work.
 
 What the agent types: `dutyboard with-secrets NPM_TOKEN -- npm publish`, or, to use the variable
 inside a command line, single quotes so the session's own shell does not expand it:
@@ -106,13 +114,23 @@ The session prompt gives the binary's absolute path (`d.exe`), as `Job.Hook` alr
 
 - `redact.New([]Entry{Label, Value})`. Values shorter than 8 characters are ignored (they cannot be
   told from ordinary text; board secrets may not be that short).
-- For each value these forms are matched: the value itself; its JSON-string-escaped form; its
-  base64 (standard and URL-safe, padded and not); its percent-encoded form; and, for a value of
-  several lines, each line of 16 characters or more.
-- A match becomes `[secret:LABEL]`. Longer forms win over shorter ones.
+- For each value these forms are matched: the value itself; its JSON-string-escaped form (as
+  JavaScript, Python with `\u` escapes, Go with `<>&` escaped, and PHP with `\/` write it); its
+  base64 (standard and URL-safe, padded and not), and the characters that encode only the value at
+  each of the three offsets it can start at, so a token inside a larger encoded text (an HTTP Basic
+  credential) is found; its percent-encoded form (`QueryEscape`, with `%20` for a space,
+  `encodeURIComponent`, `PathEscape`); and, for a value of several lines, each line of 16
+  characters or more, without the spaces around it.
+- The whitespace around a value (a file's last line break) is not part of its plain form: printed,
+  it is the output's own line structure, and `$(cat file)` drops it. The encoded forms are matched
+  with and without it. The 8-character floor applies to what is inside it.
+- A match becomes `[secret:LABEL]`. Longer forms win over shorter ones; matches of two values that
+  overlap become one, labelled for the longer, so no byte of either shows.
 - `String`, `Bytes`, and a streaming `Writer` that holds back only the longest tail that could be
   the start of a value, so a value split across two writes is masked and a quiet stream is not
-  stalled. `Contains` reports the first label found, for refusals.
+  stalled; `Close` passes on what is held. There is no timer: a tail that could start a value waits
+  for the next write or `Close`, because passing half of a value on is half a leak. `Contains`
+  reports the first label found, for refusals.
 
 ### What the session is told
 

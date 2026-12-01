@@ -345,7 +345,7 @@ func (d *Daemon) relistBoardSecrets(links []board.BoardView, stored []state.Stor
 			if listed[secretKey{b.ProjectID, s.Name}] {
 				continue
 			}
-			if v, _ := state.Credential(state.BoardSecret(b.ProjectID, s.Name)); v == "" {
+			if !hasBoardSecret(b.ProjectID, s.Name) {
 				continue
 			}
 			if err := state.IndexBoardSecret(b.ProjectID, s.Name); err != nil {
@@ -355,12 +355,18 @@ func (d *Daemon) relistBoardSecrets(links []board.BoardView, stored []state.Stor
 	}
 }
 
+// hasBoardSecret reports whether this machine keeps a value for a board's secret.
+func hasBoardSecret(boardID, name string) bool {
+	v, _ := state.Credential(state.BoardSecret(boardID, name))
+	return v != ""
+}
+
 // boardSecretsNotice says which of a board's secrets this machine has no value for. The board is still
 // worked — its sessions are told which they lack — so this is a notice on the link, never a problem.
 func boardSecretsNotice(v board.BoardView) string {
 	var unset []string
 	for _, s := range v.DeclaredSecrets() {
-		if val, _ := state.Credential(state.BoardSecret(v.ProjectID, s.Name)); val == "" {
+		if !hasBoardSecret(v.ProjectID, s.Name) {
 			unset = append(unset, s.Name)
 		}
 	}

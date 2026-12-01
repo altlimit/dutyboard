@@ -23,6 +23,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,6 +46,35 @@ type Handler interface {
 	// Notes is what a person has written on the duty of the session holding runToken since that
 	// session was last shown it, as the session is to read it; "" when there is nothing.
 	Notes(ctx context.Context, runToken string) string
+	// Secrets answers `dutyboard with-secrets`: the values of the named board secrets for one command
+	// of the session holding runToken, and every value of its board to mask. A refusal names names,
+	// never a value.
+	Secrets(ctx context.Context, runToken string, names []string) (*Grant, error)
+}
+
+// MaxSecretNames is as many secrets as one command may be given: as many as a board can declare.
+const MaxSecretNames = 30
+
+// Grant is what `dutyboard with-secrets` is given for one command.
+type Grant struct {
+	Secrets []Secret `json:"secrets"`
+	// Mask is every value of the session's board, and its run token: masked in the command's output
+	// whether or not the command was given it.
+	Mask []Masked `json:"mask"`
+}
+
+// Secret is one board secret's value, and how the command is given it: board.SecretEnv or
+// board.SecretFile.
+type Secret struct {
+	Name  string `json:"name"`
+	As    string `json:"as"`
+	Value string `json:"value"`
+}
+
+// Masked is a value to mask, and the label that stands in its place.
+type Masked struct {
+	Label string `json:"label"`
+	Value string `json:"value"`
 }
 
 // Endpoint is run/daemon.json.
@@ -66,6 +96,7 @@ type request struct {
 	Cwd      string          `json:"cwd,omitempty"`
 	Message  json.RawMessage `json:"message,omitempty"`
 	ID       string          `json:"id,omitempty"`
+	Names    []string        `json:"names,omitempty"`
 }
 
 type response struct {
@@ -87,13 +118,15 @@ func Serve(ctx context.Context, h Handler, version string) error {
 	if err := os.MkdirAll(state.Path("run"), 0o700); err != nil {
 		return err
 	}
-	if err := state.WriteJSON(endpointPath(), ep, 0o600); err != nil {
+	// The file written is the one removed, wherever DUTYBOARD_HOME points by then.
+	path := endpointPath()
+	if err := state.WriteJSON(path, ep, 0o600); err != nil {
 		return err
 	}
 	go func() {
 		<-ctx.Done()
 		ln.Close()
-		_ = os.Remove(endpointPath())
+		removeEndpoint(path, ep.Secret)
 	}()
 	for {
 		c, err := ln.Accept()
@@ -105,6 +138,18 @@ func Serve(ctx context.Context, h Handler, version string) error {
 		}
 		go serveConn(ctx, c, h, ep.Secret)
 	}
+}
+
+// removeEndpoint removes the endpoint file a daemon wrote, unless another daemon has written its own
+// there since: removing that would leave the running daemon unreachable, and the next start would run a
+// second daemon beside it, resuming the same duties.
+func removeEndpoint(path, secret string) {
+	var ep Endpoint
+	b, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(b, &ep) != nil || ep.Secret != secret {
+		return
+	}
+	_ = os.Remove(path)
 }
 
 func serveConn(ctx context.Context, c net.Conn, h Handler, secret string) {
@@ -141,6 +186,14 @@ func serveConn(ctx context.Context, c net.Conn, h Handler, secret string) {
 		case "notes":
 			text, _ := json.Marshal(h.Notes(ctx, req.RunToken))
 			_ = enc.Encode(response{Reply: text})
+		case "secrets":
+			var res response
+			if grant, err := h.Secrets(ctx, req.RunToken, req.Names); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Reply, _ = json.Marshal(grant)
+			}
+			_ = enc.Encode(res)
 		case "ping":
 			_ = enc.Encode(response{})
 		default:
@@ -246,6 +299,26 @@ func (c *Client) Accept(id string) error {
 		return errors.New(res.Error)
 	}
 	return nil
+}
+
+// Secrets asks the daemon for the named board secrets, for one command of the session holding
+// runToken.
+func (c *Client) Secrets(runToken string, names []string) (*Grant, error) {
+	res, err := c.do(request{Op: "secrets", RunToken: runToken, Names: names})
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasPrefix(res.Error, "unknown op") {
+		return nil, errors.New("the dutyboard running on this machine is older than this command and cannot give secrets — restart it once it is updated")
+	}
+	if res.Error != "" {
+		return nil, errors.New(res.Error)
+	}
+	var grant Grant
+	if err := json.Unmarshal(res.Reply, &grant); err != nil {
+		return nil, err
+	}
+	return &grant, nil
 }
 
 // Stop asks the daemon to shut down, and waits up to `within` for it to be gone.

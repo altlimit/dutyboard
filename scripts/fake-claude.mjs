@@ -16,7 +16,7 @@
 // own work, which must be refused — and a reviewer verifies what the builder left in the same
 // worktree, then lands it or, for a [bounce] duty, sends it back once.
 
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -461,6 +461,16 @@ if (title.includes("[deploy]")) {
   finish("deployed");
 }
 
+// A board that declares secrets: give one to a command through `dutyboard with-secrets`, as the
+// prompt says, and ask for one the board does not declare. What the command prints is what the model
+// would read.
+const withSecrets = (...argv) => {
+  const r = spawnSync(server.command, ["with-secrets", ...argv], { encoding: "utf8" });
+  return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+};
+const secrets = instructions.includes("# Secrets on this board")
+  ? { given: withSecrets("SMOKE_TOKEN", "--", "sh", "-c", 'echo "token=$SMOKE_TOKEN"'), refused: withSecrets("NOPE", "--", "sh", "-c", "echo ran") }
+  : null;
 const claim = await tool("duty_claim", { duty_id: dutyId });
 const notMine = await tool("duty_complete", { duty_id: "duty_NOTMINE", outcome_summary: "not mine" });
 const early = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "too early" });
@@ -474,6 +484,7 @@ record({
   event: "done",
   dutyId,
   guards: { claim: claim.isError, notMine: notMine.isError, early: early.isError },
+  secrets,
   integrate: integrated.data,
   completeError: completed.isError ? completed.text : null,
 });

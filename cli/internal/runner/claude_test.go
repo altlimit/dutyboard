@@ -161,8 +161,8 @@ func TestShellCommandQuotes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows paths are passed with forward slashes and hold no quotes")
 	}
-	if got := shellCommand([]string{`/a/$HOME/"x"`, "hook"}); got != `"/a/\$HOME/\"x\"" "hook"` {
-		t.Fatalf("shellCommand = %s", got)
+	if got := ShellCommand([]string{`/a/$HOME/"x"`, "hook"}); got != `"/a/\$HOME/\"x\"" "hook"` {
+		t.Fatalf("ShellCommand = %s", got)
 	}
 }
 

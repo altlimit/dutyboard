@@ -455,3 +455,48 @@ func TestRetroDutyPrompt(t *testing.T) {
 		}
 	}
 }
+
+// A board that declares secrets tells its sessions what each is, whether this machine has it, the
+// command that gives one, and how never to handle one.
+func TestSecretsSection(t *testing.T) {
+	in := Input{
+		Duty:   board.Duty{ID: "duty_1", Title: "Publish", Brief: "B", Kind: "work"},
+		Board:  board.BoardView{Profile: &board.Profile{Type: "library"}},
+		Branch: "duty/duty_1", Worktree: "/w", Mode: "push",
+	}
+	without, err := System(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(without, "with-secrets") || strings.Contains(without, "# Secrets") {
+		t.Fatalf("a board with no secrets is told about them:\n%s", without)
+	}
+
+	in.Secrets = []Secret{
+		{Name: "NPM_TOKEN", As: "env", Note: "publishes the package", Set: true},
+		{Name: "SIGNING_KEY", As: "file", Set: false},
+	}
+	in.WithSecrets = `"/opt/dutyboard/bin/dutyboard" with-secrets`
+	system, err := System(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"# Secrets on this board",
+		"- `NPM_TOKEN` — publishes the package\n",
+		"- `SIGNING_KEY` (a file: the variable holds its path) — **not set on this machine**\n",
+		"\"/opt/dutyboard/bin/dutyboard\" with-secrets NAME [NAME…] -- command [args…]",
+		`"/opt/dutyboard/bin/dutyboard" with-secrets API_KEY -- sh -c 'curl -H "Authorization: Bearer $API_KEY" https://…'`,
+		"Use a secret only through `with-secrets`",
+		"Never print, echo, copy or write one to a file, commit one, or post one on the board, and never read one any other way.",
+		"ask on the board for the owner to set it under board settings → Secrets",
+		"Never ask for the value itself.",
+	} {
+		if !strings.Contains(system, want) {
+			t.Errorf("the secrets section does not say %q:\n%s", want, system)
+		}
+	}
+	if strings.Contains(system, "NPM_TOKEN` — publishes the package — **not set") {
+		t.Error("a secret this machine has is called not set")
+	}
+}

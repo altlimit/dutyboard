@@ -41,6 +41,11 @@ type Input struct {
 	Fresh       bool   // the repository has nothing in it yet: setup builds the project's first version
 	PrepFailed  string // the board's prep command failed in this worktree: what ran and what it said
 	MCPServers  []MCPServer
+	// Secrets are the board's own secrets, for a session that may give them to a command; none when the
+	// board declares none. WithSecrets is the command that gives them: this dutyboard, quoted, and its
+	// subcommand.
+	Secrets     []Secret
+	WithSecrets string
 	Repos       []Repo // the board's other repositories, when it has any
 	Files       *Files // set on a board with no repository
 	Check       string // what the schedule's check said, when it is why the session was started
@@ -108,6 +113,14 @@ type MCPServer struct {
 	Name  string
 	Tools []string // the tools it may use; empty for all of them
 	Note  string   // what the board's owner says it is for
+}
+
+// Secret is one of the board's secrets as a session is told of it: never its value.
+type Secret struct {
+	Name string
+	As   string // board.SecretEnv or board.SecretFile
+	Note string // what the board's owner says it is and when to use it
+	Set  bool   // this machine has a value for it
 }
 
 // Repo is one of a board's other repositories, as a session is told about it.

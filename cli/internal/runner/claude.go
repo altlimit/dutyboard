@@ -242,7 +242,7 @@ func writeClaudeMCPConfig(j Job) (string, error) {
 // writeClaudeSettings gives the session the job's hook: after every tool, and when it is about to
 // stop. Claude Code adds these settings to the user's own rather than replacing them.
 func writeClaudeSettings(j Job) (string, error) {
-	hook := []any{map[string]any{"type": "command", "command": shellCommand(j.Hook), "timeout": 30}}
+	hook := []any{map[string]any{"type": "command", "command": ShellCommand(j.Hook), "timeout": 30}}
 	settings := map[string]any{"hooks": map[string]any{
 		"PostToolUse": []any{map[string]any{"matcher": "*", "hooks": hook}},
 		"Stop":        []any{map[string]any{"hooks": hook}},
@@ -258,10 +258,10 @@ func writeClaudeSettings(j Job) (string, error) {
 	return p, os.WriteFile(p, b, 0o600)
 }
 
-// shellCommand is a command line a hook's shell runs as these arguments: each one double-quoted,
-// which bash and cmd both read. Forward slashes on Windows, where a backslash would be an escape to
-// the bash Claude Code runs hooks with.
-func shellCommand(argv []string) string {
+// ShellCommand is a command line a hook's shell, or a session's, runs as these arguments: each one
+// double-quoted, which bash and cmd both read. Forward slashes on Windows, where a backslash would be
+// an escape to the bash Claude Code runs hooks and commands with.
+func ShellCommand(argv []string) string {
 	out := make([]string, len(argv))
 	for i, a := range argv {
 		if runtime.GOOS == "windows" {

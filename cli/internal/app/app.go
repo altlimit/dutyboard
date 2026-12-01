@@ -21,6 +21,7 @@ import (
 	"github.com/altlimit/dutyboard/cli/internal/service"
 	"github.com/altlimit/dutyboard/cli/internal/state"
 	"github.com/altlimit/dutyboard/cli/internal/ui"
+	"github.com/altlimit/dutyboard/cli/internal/withsecrets"
 )
 
 // Version is set at release by -ldflags "-X github.com/altlimit/dutyboard/cli/internal/app.Version=…".
@@ -69,6 +70,12 @@ func Main(args []string) int {
 	if len(args) > 0 && args[0] == "hook" {
 		localmcp.Hook(os.Stdin, os.Stdout, runner.HookReply)
 		return 0
+	}
+
+	// `dutyboard with-secrets` is run by a session to give one command the board's secrets, masked in
+	// what it prints.
+	if len(args) > 0 && args[0] == "with-secrets" {
+		return withsecrets.Main(args[1:])
 	}
 
 	var f Flags

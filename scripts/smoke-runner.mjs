@@ -117,6 +117,7 @@ async function main() {
           { name: "helper", command: "node", args: ["-e", "0"], env: { HELPER_MODE: "smoke" }, secrets: ["HELPER_TOKEN"], tools: ["ping"], note: "A helper for the smoke test" },
           { name: "absent", url: "https://mcp.example.com/mcp", secrets: ["Authorization"], note: "Nobody set its secret here" },
         ],
+        secrets: [{ name: "SMOKE_TOKEN", note: "A board secret for the smoke test" }],
       },
       runner: { parallel: 1, agent: "claude-code" },
     },
@@ -130,10 +131,17 @@ async function main() {
   execFileSync("mkdir", ["-p", home]);
   writeFileSync(join(home, "config.json"), JSON.stringify({ server: API, altengine: BASE, machine_id: paired.machine_id, machine_name: paired.name, agent_prefix: paired.agent_prefix, projects_root: join(work, "projects") }));
   // The emulator takes any altengine key; a stored one is what lets a session deploy through the daemon.
-  // So is a secret for one of the board's MCP servers — set here as `dutyboard --mcp-secrets` would.
+  // So is a secret for one of the board's MCP servers, and one for the board itself — set here as
+  // `dutyboard --mcp-secrets` and `dutyboard --secrets` would.
+  const boardSecretValue = "smoke-board-value-4f2a9c";
   writeFileSync(
     join(home, "credentials.json"),
-    JSON.stringify({ "machine-key": paired.machine_key, "altengine-key": "dev", [`mcp:${boardId}:helper:HELPER_TOKEN`]: "s3cret" }),
+    JSON.stringify({
+      "machine-key": paired.machine_key,
+      "altengine-key": "dev",
+      [`mcp:${boardId}:helper:HELPER_TOKEN`]: "s3cret",
+      [`secret:${boardId}:SMOKE_TOKEN`]: boardSecretValue,
+    }),
   );
 
   // A repository with a remote. `linked` stands for the person's own checkout: the daemon must never
@@ -230,6 +238,17 @@ async function main() {
       doneEvent && doneEvent.guards.claim && doneEvent.guards.notMine && doneEvent.guards.early,
       doneEvent?.guards,
     );
+    check(
+      "the session is told the board's secrets and the command that gives one",
+      /- `SMOKE_TOKEN` — A board secret for the smoke test\n/.test(startEvent?.instructions || "") && startEvent.instructions.includes(`"${bin}" with-secrets NAME`),
+      startEvent?.instructions,
+    );
+    const given = doneEvent?.secrets?.given;
+    check("a command given a board secret through with-secrets prints it masked", given?.code === 0 && given.stdout === "token=[secret:SMOKE_TOKEN]\n", given);
+    check("and the value is nowhere in what the session read", !JSON.stringify(doneEvent?.secrets || {}).includes(boardSecretValue));
+    const refused = doneEvent?.secrets?.refused;
+    check("a name the board does not declare is refused, and the command does not run", refused?.code === 2 && /declares no secret NOPE/.test(refused.stderr) && !refused.stdout.includes("ran"), refused);
+    check("the daemon logs the grant by name", /gave SMOKE_TOKEN to a command of "Add a hello file"/.test(daemonOut) && !daemonOut.includes(boardSecretValue));
     check("its work landed on the remote's main branch", sh("git", ["--git-dir", remote, "show", `main:work-${hello.duty_id}.txt`]).includes(hello.duty_id));
     check("and the outcome names the commit", done && done.outcome_summary.includes(doneEvent?.integrate?.commit || "missing"), done?.outcome_summary);
     const worktrees = () => (existsSync(join(home, "worktrees", boardId)) ? readdirSync(join(home, "worktrees", boardId)).filter((n) => !n.startsWith(".")) : []);

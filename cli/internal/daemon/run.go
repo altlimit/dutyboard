@@ -371,6 +371,9 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		for _, s := range servers {
 			in.MCPServers = append(in.MCPServers, prompt.MCPServer{Name: s.Name, Tools: s.Tools, Note: noteOf(v, s.Name)})
 		}
+		if usesSecrets(run.Kind) {
+			in.Secrets, in.WithSecrets = promptSecrets(v), runner.ShellCommand([]string{d.exe})+" with-secrets"
+		}
 		if run.Kind == "setup" || run.Kind == "rules" {
 			kind := ""
 			if v.Profile != nil {

@@ -1,0 +1,118 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/altlimit/dutyboard/cli/internal/board"
+	"github.com/altlimit/dutyboard/cli/internal/localmcp"
+	"github.com/altlimit/dutyboard/cli/internal/prompt"
+)
+
+// runTokenLabel stands in for a session's run token where it is masked.
+const runTokenLabel = "DUTYBOARD_RUN_TOKEN"
+
+// usesSecrets reports whether a session of this kind may give a command the board's secrets: one that
+// works a duty or sets the board up. A note review, or a session that drafts the board's rules or team
+// or looks back on its work, runs nothing that needs one.
+func usesSecrets(kind string) bool {
+	return kind == "" || kind == "work" || kind == "setup"
+}
+
+// Secrets answers `dutyboard with-secrets` (docs/design/board-secrets.md): the values of names for one
+// command of the session holding runToken, and every value of its board, with the token, to mask in
+// what that command prints. Only for a live work or setup session, only names its own board declares,
+// and only when this machine has a value for every one. A refusal names names, never a value.
+func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*localmcp.Grant, error) {
+	d.mu.Lock()
+	run := d.tokens[runToken]
+	d.mu.Unlock()
+	switch {
+	case runToken == "" || run == nil:
+		return nil, errors.New("this is not a session the dutyboard daemon is running — it may have been stopped")
+	case run.byBoard.Load():
+		return nil, errors.New("this duty was moved on the board and this session is being stopped: stop now")
+	case !usesSecrets(run.Kind):
+		return nil, fmt.Errorf("a %s session is not given secrets", strings.ReplaceAll(run.Kind, "_", " "))
+	case len(names) == 0:
+		return nil, errors.New("name at least one secret")
+	case len(names) > localmcp.MaxSecretNames:
+		return nil, fmt.Errorf("at most %d secrets can be given to one command", localmcp.MaxSecretNames)
+	}
+
+	v := d.view(run.Board)
+	declared := map[string]board.BoardSecret{}
+	var declaredNames []string
+	for _, s := range v.DeclaredSecrets() {
+		declared[s.Name] = s
+		declaredNames = append(declaredNames, s.Name)
+	}
+	all := boardSecretValues(v)
+	// A board secret is labelled by its name. An MCP server's is labelled server/NAME, which no board
+	// secret's name can be, so looking a name up here finds only the board's own.
+	values := map[string]string{}
+	for _, s := range all {
+		values[s.Label] = s.Value
+	}
+
+	var grant localmcp.Grant
+	var unknown, unset, given []string
+	asked := map[string]bool{}
+	for _, name := range names {
+		if asked[name] {
+			continue
+		}
+		asked[name] = true
+		spec, ok := declared[name]
+		switch {
+		case !ok:
+			unknown = append(unknown, sayName(name))
+		case values[name] == "":
+			unset = append(unset, name)
+		default:
+			grant.Secrets = append(grant.Secrets, localmcp.Secret{Name: name, As: spec.As, Value: values[name]})
+			given = append(given, name)
+		}
+	}
+	if len(unknown) > 0 {
+		return nil, fmt.Errorf("board %s declares no secret %s; it declares %s", run.Board, strings.Join(unknown, ", "), listOrNone(declaredNames))
+	}
+	if len(unset) > 0 {
+		return nil, fmt.Errorf("this machine has no value for %s — ask on the board for the owner to set it under board settings → Secrets, never for the value itself", strings.Join(unset, ", "))
+	}
+
+	for _, s := range all {
+		grant.Mask = append(grant.Mask, localmcp.Masked{Label: s.Label, Value: s.Value})
+	}
+	grant.Mask = append(grant.Mask, localmcp.Masked{Label: runTokenLabel, Value: run.Token})
+	d.log.Printf("%s: gave %s to a command of %q", run.Board, strings.Join(given, ", "), clip(run.Title, 60))
+	return &grant, nil
+}
+
+// sayName is a name a session asked for, as a refusal repeats it. What could not be a secret's name is
+// not repeated: a session that put a value where a name goes must not have it said back.
+func sayName(name string) string {
+	if !board.ValidSecretName(name) {
+		return "(a name no secret can have)"
+	}
+	return name
+}
+
+func listOrNone(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
+}
+
+// promptSecrets are a board's secrets as its sessions are told of them: each name, how it is given, its
+// note, and whether this machine has a value — never the value.
+func promptSecrets(v board.BoardView) []prompt.Secret {
+	var out []prompt.Secret
+	for _, s := range v.DeclaredSecrets() {
+		out = append(out, prompt.Secret{Name: s.Name, As: s.As, Note: s.Note, Set: hasBoardSecret(v.ProjectID, s.Name)})
+	}
+	return out
+}

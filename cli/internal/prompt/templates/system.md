@@ -124,6 +124,26 @@ Use these; never download another copy.
 {{end}}
 {{- end}}
 
+{{- if .Secrets}}
+
+# Secrets on this board
+
+The board names these credentials. This machine keeps their values, and you never see them:
+
+{{range .Secrets}}- `{{.Name}}`{{if eq .As "file"}} (a file: the variable holds its path){{end}}{{if .Note}} — {{.Note}}{{end}}{{if not .Set}} — **not set on this machine**{{end}}
+{{end}}
+Give a command the secrets it needs with `with-secrets`. It puts each one in that command's environment and nowhere else, and masks every secret of the board in what the command prints:
+
+```
+{{.WithSecrets}} NAME [NAME…] -- command [args…]
+```
+
+To use one inside a command line, run a shell under it with the line in single quotes, so your own shell does not expand the variable first: `{{.WithSecrets}} API_KEY -- sh -c 'curl -H "Authorization: Bearer $API_KEY" https://…'`
+
+- Use a secret only through `with-secrets`. Never print, echo, copy or write one to a file, commit one, or post one on the board, and never read one any other way.
+- When the duty needs a secret this machine does not have, ask on the board for the owner to set it under board settings → Secrets (`duty_checkpoint` with `set_status: "needs_decision"`), and stop. Never ask for the value itself.
+{{- end}}
+
 {{- with .Board.Runner}}{{if .Instructions}}
 
 # From the board's owner
