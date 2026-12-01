@@ -464,11 +464,15 @@ function connect(mint) {
 
 /**
  * A duty deleted in the panel: re-read the column it was in. Its live event is this tab's echo and
- * never arrives. `queued` too, because deleting a setup lets go of the duties that waited on it.
+ * never arrives. `blocked` and `queued` too, because deleting a setup moves the duties that waited
+ * on it from one to the other — and on a paged board each column is its own query. Search results
+ * are not re-read: they are the search index's answer, so the duty is dropped from them here.
  */
 function onDeleted(dutyId) {
+  if (hits.value) hits.value = hits.value.filter((h) => h.duty_id !== dutyId);
+  if (attachFailed.value && attachFailed.value.dutyId === dutyId) attachFailed.value = null;
   const from = columnHolding(dutyId);
-  refresh(new Set([from, "queued"].filter(Boolean)), { agents: from === "active" });
+  refresh(new Set([from, "blocked", "queued"].filter(Boolean)), { agents: from === "active" });
 }
 
 /** A duty the form filed: say so if some of its files did not make it, and show it in its column. */

@@ -13,13 +13,24 @@ const email = process.env.DUTYBOARD_DEMO_EMAIL || "demo@dutyboard.test";
 const password = process.env.DUTYBOARD_DEMO_PASSWORD || "dutyboard-demo-account";
 const auth = await fetch(`${base}/v1/auth/dutyboard-auth/signin`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ identifier: email, password }) }).then(r => r.json());
 assert.ok(auth.id_token, "seed demo account first");
-async function api(path, body) {
-  const res = await fetch(`${base}/fn/dutyboard/board${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${auth.id_token}` }, body: JSON.stringify(body) });
+async function api(path, body, token = auth.id_token) {
+  const res = await fetch(`${base}/fn/dutyboard/board${path}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
   assert.ok(res.ok, `${path}: ${res.status}`);
   return res.json();
 }
 const board = `delete-drawer-${Date.now()}`;
 await api("/projects/create", { project_id: board, name: "Delete from the drawer" });
+
+/**
+ * A board past the working set, so each column is read on its own, with "Parent waiting" blocked
+ * on "Child blocker": deleting the child moves the parent from Blocked to Queued.
+ */
+const paged = `delete-drawer-paged-${Date.now()}`;
+await api("/projects/create", { project_id: paged, name: "Delete on a paged board" });
+for (let i = 0; i < 205; i += 25) {
+  await Promise.all(Array.from({ length: Math.min(25, 205 - i) }, (_, j) => api("/duty/enqueue", { project_id: paged, title: `Filler ${i + j}`, brief: "x" })));
+}
+const agent = (await api("/tokens/mint", { project_id: paged, name: "delete drawer agent", default_agent_id: "e2e-agent" })).token;
 
 async function queued(title) {
   return (await api("/duty/enqueue", { project_id: board, title, brief: "Delete me from the panel." })).duty_id;
@@ -91,6 +102,53 @@ try {
       });
       assert.equal(await page.evaluate(() => window.__notReloaded), true, `${view.name}: no reload`);
       assert.ok(!new URL(page.url()).hash.includes("duty="), `${view.name}: panel closed in the address`);
+    }
+
+    if (width === 1280) {
+      const drawer = page.getByRole("dialog", { name: "Duty", exact: true });
+      const column = key => page.locator(`section.column[aria-labelledby="col-${key}"]`);
+
+      // A search showing: its results are the list behind the panel, and the columns are hidden. The
+      // emulator has no search index, so the board says it has one and the search answers a real duty.
+      const found = `Delete from search ${width}`;
+      const foundId = await queued(found);
+      await api("/duty/update", { duty_id: foundId, status: "done" });
+      await page.route("**/board/open", async route => {
+        const res = await route.fetch();
+        await route.fulfill({ response: res, json: { ...(await res.json()), search: true } });
+      });
+      await page.route("**/duty/search", route => route.fulfill({ json: { hits: [{ duty_id: foundId, title: found, status: "done", finished_at: Date.now() }] } }));
+      await open(`/b/${board}`);
+      await page.locator("#b-search").fill(found);
+      await page.locator("#b-search").press("Enter");
+      const hit = page.locator("ul.hits li").filter({ hasText: found });
+      await hit.locator("a").first().click();
+      await drawer.getByRole("heading", { name: found }).waitFor();
+      await page.evaluate(() => (window.__notReloaded = true));
+      await drawer.getByRole("button", { name: "Edit", exact: true }).click();
+      await drawer.getByRole("button", { name: "Delete", exact: true }).click();
+      await drawer.waitFor({ state: "hidden" });
+      await hit.waitFor({ state: "detached", timeout: 5000 });
+      assert.match(await page.locator("#hits-h").innerText(), /^0 finished duties/, "search: none left");
+      assert.equal(await page.evaluate(() => window.__notReloaded), true, "search: no reload");
+      await page.unroute("**/board/open");
+      await page.unroute("**/duty/search");
+
+      // A paged board: the duty the delete lets go of leaves Blocked as well as arriving in Queued.
+      const parent = await api("/duty/enqueue", { project_id: paged, title: "Parent waiting", brief: "x" }).then(r => r.duty_id);
+      await api("/duty/claim", { duty_id: parent, agent_id: "e2e-agent" }, agent);
+      const child = await api("/duty/enqueue", { project_id: paged, title: "Child blocker", brief: "x", priority: "immediate_blocker" }, agent).then(r => r.duty_id);
+      assert.equal((await api("/duty/get", { duty_id: parent })).duty.status, "blocked", "paged: parent waits on the child");
+      await open(`/b/${paged}?duty=${child}`);
+      await drawer.getByRole("heading", { name: "Child blocker" }).waitFor();
+      await column("blocked").getByText("Parent waiting").waitFor();
+      await drawer.getByRole("button", { name: "Edit", exact: true }).click();
+      await drawer.getByRole("button", { name: "Delete", exact: true }).click();
+      await drawer.waitFor({ state: "hidden" });
+      await column("queued").getByText("Parent waiting").waitFor({ timeout: 5000 });
+      await column("blocked").getByText("Parent waiting").waitFor({ state: "detached", timeout: 5000 });
+      assert.equal(await page.locator("section.column").getByText("Parent waiting").count(), 1, "paged: parent listed once");
+      assert.equal(await page.locator("section.column").getByText("Child blocker").count(), 0, "paged: child gone");
     }
 
     // Closing the panel without deleting leaves the duty where it was and reads nothing again.
