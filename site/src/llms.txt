@@ -91,7 +91,8 @@ have the machine install an agent or the GitHub CLI and sign in to it — the pe
 tool's own site, and no credential passes through DutyBoard. A deploy key comes from **Connect** in the
 board's settings (the machine signs in with altengine for its boards' deploy targets and keeps the
 key) or `dutyboard --deploy-key`; MCP server secrets are set on the machine itself
-(`dutyboard --mcp-secrets`) or from **Machines → Set them here**, where they are encrypted in the
+(`dutyboard --mcp-secrets`) or from the console — a machine's **Secrets** tab on **Machines**, or
+under each name in the board's **Settings → MCP servers** — where they are encrypted in the
 browser to a key only that machine holds, so the board carries them without being able to read
 them. See the README's
 "Running agents on your machine": https://github.com/altlimit/dutyboard

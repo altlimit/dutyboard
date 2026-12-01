@@ -511,9 +511,10 @@ on it and accepts.
 
 A **deploy key** is connected from the console the same way a sign-in is (*Connect altengine*), or
 typed on the machine (`dutyboard --deploy-key`). **MCP secrets** can be typed in the console too,
-under *Set them here* on the checklist — encrypted in your browser for that one machine, so the board
-that carries them cannot read them (see *MCP servers for a board's sessions*) — or on the machine
-(`dutyboard --mcp-secrets`). The checklist says which are missing.
+on the machine's *Secrets* tab or under each name in the board's settings — encrypted in your browser
+for that one machine, so the board that carries them cannot read them (see *MCP servers for a
+board's sessions*) — or on the machine (`dutyboard --mcp-secrets`). The Secrets tab says which are
+set and which are missing.
 
 A board worked by a machine names its **repository URL**, and the machine keeps its own clone of it
 at `<root>/<board>/`. It never works in, or adds branches to, a checkout you use. Point a board at
@@ -780,9 +781,10 @@ keyring. There are two ways to give them to it:
 dutyboard --mcp-secrets     # on the machine: asks for the secrets its boards need and it lacks
 ```
 
-Or from the console, on the **Machines** page: the checklist names each secret the machine is
-missing, and **Set them here** takes their values. They are encrypted in your browser to a key only
-that machine holds — it makes a P-256 key pair, keeps the private half in its keyring and publishes
+Or from the console: a machine's **Secrets** tab on the **Machines** page lists every secret its
+boards name, set or missing, with **Set** or **Replace** on each; the board's **Settings** → **MCP
+servers** shows the same under each name, for your own machines that work the board. They are
+encrypted in your browser to a key only that machine holds — it makes a P-256 key pair, keeps the private half in its keyring and publishes
 the public half — and only the ciphertext is sent. DutyBoard carries it to the machine and holds it
 until the machine takes it, a few seconds; it cannot read it, and neither can its datastore's
 backups or anyone else on the board. The machine stores only values for secrets one of its boards
