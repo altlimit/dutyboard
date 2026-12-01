@@ -47,6 +47,7 @@ type Run struct {
 
 	mu         sync.Mutex
 	st, det    string
+	fallback   string            // which option reached its usage limit and which one took over; see hitLimit
 	team       *board.Team       // who this session is on the board's team; nil on a board with none
 	choice     board.AgentOption // the agent, model and effort the current session runs with
 	integrated *worktree.Result
@@ -80,6 +81,18 @@ func (r *Run) detail() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.det
+}
+
+func (r *Run) setFallback(line string) {
+	r.mu.Lock()
+	r.fallback = line
+	r.mu.Unlock()
+}
+
+func (r *Run) fallbackLine() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fallback
 }
 
 func (r *Run) setTeam(t *board.Team) {
@@ -305,6 +318,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 	}
 	var newRole bool
 	resume, newRole = prepareRole(&rec, roleID(duty), resume)
+	var limitedOn *board.AgentOption // the option the last session stopped on for its usage limit
 
 	for {
 		if rctx.Err() != nil {
@@ -330,6 +344,10 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			return
 		}
 		v = withChoice(policy, choice)
+		if limitedOn != nil {
+			run.setFallback(fellBack(*limitedOn, choice))
+			limitedOn = nil
+		}
 		var switched bool
 		resume, switched = prepareChoice(&rec, choice, resume)
 		if newRole {
@@ -464,10 +482,9 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 				if until.IsZero() || !until.After(time.Now()) {
 					until = time.Now().Add(30 * time.Minute)
 				}
-				d.markLimited(choice, until)
 				_ = state.SaveRunRecord(run.DutyID, &rec)
-				d.log.Printf("%s/%s reached its usage limit until %s; trying the next configured option", choice.Agent, choice.Model, until.Format(time.RFC3339))
-				_ = d.api.Checkpoint(dctx, run.Board, run.DutyID, run.Agent, "note", fmt.Sprintf("%s (%s) reached its usage limit. The runner will try the next enabled option; existing work is kept.", choice.Agent, choice.Model), "", false)
+				d.hitLimit(dctx, run, choice, until)
+				limitedOn = &choice
 				fresh.Notes = duty.Notes
 				duty, resume = fresh, true
 				continue
@@ -501,6 +518,30 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			return
 		}
 	}
+}
+
+// hitLimit puts an option that reached its usage limit on cooldown and says so in the log and in the
+// run's live status. It is never written to the duty's thread: the next session reads the thread as
+// part of its brief, and a run of limit notes there is only noise to it.
+func (d *Daemon) hitLimit(ctx context.Context, run *Run, choice board.AgentOption, until time.Time) {
+	d.markLimited(choice, until)
+	d.log.Printf("%s/%s reached its usage limit until %s; trying the next configured option", choice.Agent, choice.Model, until.Format(time.RFC3339))
+	run.set("waiting", optionName(choice)+" reached its usage limit; trying the next configured option")
+	d.report(ctx, run.Board)
+}
+
+// optionName is an agent and its model as a person reads them. An option without a model runs the
+// CLI's own default, which is left unsaid rather than shown as an empty "()".
+func optionName(o board.AgentOption) string {
+	if o.Model == "" {
+		return o.Agent
+	}
+	return o.Agent + " (" + o.Model + ")"
+}
+
+// fellBack is the live line for a duty that went on with another option after one reached its limit.
+func fellBack(limited, next board.AgentOption) string {
+	return optionName(limited) + " at its limit, now on " + optionName(next)
 }
 
 // prepareRole keeps one role's conversation from being resumed by another. A different role on the

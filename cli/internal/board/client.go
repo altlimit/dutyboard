@@ -557,6 +557,9 @@ type Run struct {
 	DutyID string `json:"duty_id"`
 	State  string `json:"state"`
 	Detail string `json:"detail,omitempty"`
+	// Fallback says which agent and model reached its usage limit and which one the duty went on
+	// with. It is live status, kept beside Detail because activity lines replace Detail.
+	Fallback string `json:"fallback,omitempty"`
 }
 
 // ReportState replaces what this machine says it is doing on a board, what — if anything — stops it

@@ -752,7 +752,7 @@ func (d *Daemon) report(ctx context.Context, boardID string) {
 	var runs []board.Run
 	for _, r := range d.runs {
 		if r.Board == boardID {
-			runs = append(runs, board.Run{DutyID: r.DutyID, State: r.state(), Detail: r.detail()})
+			runs = append(runs, board.Run{DutyID: r.DutyID, State: r.state(), Detail: r.detail(), Fallback: r.fallbackLine()})
 		}
 	}
 	problem, notice := d.problems[boardID], d.notices[boardID]

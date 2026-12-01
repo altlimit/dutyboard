@@ -781,7 +781,7 @@ export async function unlinkMachine(ctx, body) {
 }
 
 /**
- * `POST /machine/state` — `{ project_id, runs: [{ duty_id, state, detail? }], problem?, notice? }`.
+ * `POST /machine/state` — `{ project_id, runs: [{ duty_id, state, detail?, fallback? }], problem?, notice? }`.
  *
  * The whole list for one board, replacing the last one: a daemon reports what it is doing there
  * now, not a stream of changes the server would have to fold. Sent when something changes, never
@@ -795,11 +795,18 @@ export async function reportState(ctx, body) {
   if (!Array.isArray(body.runs)) throw badRequest("'runs' must be an array");
   if (body.runs.length > MAX_RUNS) throw badRequest(`'runs' may have at most ${MAX_RUNS} entries`);
   const now = Date.now();
-  const runs = body.runs.map((r, i) => ({
-    duty_id: str(r && r.duty_id, `runs[${i}].duty_id`, { required: true, max: 64 }),
-    state: oneOf(r && r.state, `runs[${i}].state`, RUN_STATES),
-    detail: str(r && r.detail, `runs[${i}].detail`, { max: 300 }),
-  }));
+  const runs = body.runs.map((r, i) => {
+    const run = {
+      duty_id: str(r && r.duty_id, `runs[${i}].duty_id`, { required: true, max: 64 }),
+      state: oneOf(r && r.state, `runs[${i}].state`, RUN_STATES),
+      detail: str(r && r.detail, `runs[${i}].detail`, { max: 300 }),
+    };
+    // Which agent and model reached its usage limit and which one took over. Live status only: it
+    // is never written to the duty's thread, which the next session reads as its brief.
+    const fallback = str(r && r.fallback, `runs[${i}].fallback`, { max: 300 });
+    if (fallback) run.fallback = fallback;
+    return run;
+  });
   // What stops this machine working the board at all — a clone that failed, a pull-request board with
   // no GitHub CLI — as opposed to anything about one duty. Empty when nothing is wrong. A machine too
   // old for the board says something else, which is not the problem; it is told what is.

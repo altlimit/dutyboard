@@ -382,6 +382,7 @@ onUnmounted(() => {
           <span class="livedot" :class="activity.online === false ? 'livedot--off' : 'livedot--live'">{{ activity.machine }}</span>
           {{ activityLine(activity) }}
         </p>
+        <p v-if="activity?.fallback && duty.status === 'active'" class="duty__now duty__now--page muted">{{ activity.fallback }}</p>
         <QuotaRetry v-if="duty.status === 'active'" :activity="activity" :project-id="projectId" :owner-uid="duty.owner_uid" />
       </div>
 

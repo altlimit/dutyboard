@@ -145,6 +145,21 @@ export function runsByDuty(runnersByBoard) {
   return out;
 }
 
+/**
+ * What the machine holding a running duty says about it on the Dashboard, where that is more than
+ * "working": `{ tone, text }`, or null when no machine reports it. A duty that went on with another
+ * agent after one reached its usage limit says which, from the run's `fallback`.
+ */
+export function runNote(r) {
+  if (!r) return null;
+  if (r.state === "limited") return { tone: "warn", text: "waiting out a usage limit" };
+  if (r.state === "waiting") return { tone: "warn", text: r.detail || "waiting" };
+  if (r.state === "error") return { tone: "warn", text: r.detail || "the machine reported an error" };
+  const where = r.state === "integrating" ? `integrating on ${r.machine}` : r.state === "parked" ? `parked on ${r.machine}` : `on ${r.machine}`;
+  const tone = r.state === "parked" ? "off" : "live";
+  return { tone, text: r.fallback ? `${where} · ${r.fallback}` : where };
+}
+
 /** The machines online across every board, each counted once however many boards it works. */
 export function machinesOnline(runnersByBoard) {
   const ids = new Set();

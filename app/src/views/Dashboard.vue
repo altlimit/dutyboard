@@ -6,7 +6,7 @@ import DutyLink from "../components/DutyLink.vue";
 import { computed, ref } from "vue";
 import { aggregate, query } from "../lib/altengine.js";
 import { ago, localWhen, until } from "../lib/duties.js";
-import { TREND_DAYS, finishesByDay, finishesRequest, lastDays, machinesOnline, runsByDuty, totals } from "../lib/boards.js";
+import { TREND_DAYS, finishesByDay, finishesRequest, lastDays, machinesOnline, runNote as noteFor, runsByDuty, totals } from "../lib/boards.js";
 import { plain } from "../lib/markdown.js";
 import { MIN_JUDGED, RECORD_DAYS, duration, percent, roleRecord, roleRecordRequest, topRoles } from "../lib/team.js";
 import { useBoards } from "../lib/useBoards.js";
@@ -88,16 +88,7 @@ const failed7 = computed(() => (trend.value ? lastDays(trend.value, 7, "failed")
 const finished14 = computed(() => (trend.value ? lastDays(trend.value, TREND_DAYS, "done") : 0));
 
 /** What the machine holding a running duty says about it, where that is more than "working". */
-function runNote(d) {
-  const r = runs.value[d.key];
-  if (!r) return null;
-  if (r.state === "limited") return { tone: "warn", text: "waiting out a usage limit" };
-  if (r.state === "waiting") return { tone: "warn", text: r.detail || "waiting" };
-  if (r.state === "error") return { tone: "warn", text: r.detail || "the machine reported an error" };
-  if (r.state === "integrating") return { tone: "live", text: `integrating on ${r.machine}` };
-  if (r.state === "parked") return { tone: "off", text: `parked on ${r.machine}` };
-  return { tone: "live", text: `on ${r.machine}` };
-}
+const runNote = (d) => noteFor(runs.value[d.key]);
 </script>
 
 <template>

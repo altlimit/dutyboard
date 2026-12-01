@@ -11,7 +11,9 @@ import assert from "node:assert/strict";
 import { enqueueDuty, claimDuty, completeDuty, failDuty, cancelDuty, reopenDuty, updateDuty, sweepOldFinishes, FINISHES_KEPT_MS } from "../functions/src/duties.js";
 import { createSchedule, updateSchedule, upcomingSchedules } from "../functions/src/schedules.js";
 import { listUpcoming } from "../functions/src/projects.js";
-import { finishesByDay, finishesRequest, lastDays, machinesOnline, runsByDuty, totals, TREND_DAYS } from "../app/src/lib/boards.js";
+import { reportState } from "../functions/src/machines.js";
+import { finishesByDay, finishesRequest, lastDays, machinesOnline, runNote, runsByDuty, totals, TREND_DAYS } from "../app/src/lib/boards.js";
+import { activityByDuty } from "../app/src/lib/runners.js";
 import { until } from "../app/src/lib/duties.js";
 import { testStore } from "./test-store.mjs";
 
@@ -167,6 +169,27 @@ await check("machines are counted once however many boards they work", () => {
   assert.equal(machinesOnline(runners), 1);
   assert.equal(runsByDuty(runners).d1.state, "limited");
   assert.equal(runsByDuty(runners).d1.machine, "m1");
+});
+
+await check("a usage-limit fallback is live run status beside the machine", async () => {
+  table("projects").set("pb", { key: "pb", owner_uid: "owner" });
+  table("machine_links").set("pb:m1", { key: "pb:m1", project_id: "pb", machine_id: "m1" });
+  const ctx = { store, caller: { machineId: "m1", machineRow: { name: "m1", cli_version: "2.63.0" } }, publish: async () => {} };
+  const fallback = "claude-code (opus) at its limit, now on codex";
+  await reportState(ctx, { project_id: "pb", runs: [{ duty_id: "d1", state: "working", detail: "reading files", fallback }, { duty_id: "d2", state: "working" }] });
+  const runs = table("machine_links").get("pb:m1").runs;
+  assert.equal(runs[0].fallback, fallback);
+  assert.equal("fallback" in runs[1], false);
+  await assert.rejects(() => reportState(ctx, { project_id: "pb", runs: [{ duty_id: "d1", state: "working", fallback: "x".repeat(301) }] }));
+
+  const links = { pb: [{ machine_id: "m1", machine_name: "m1", online: true, runs }] };
+  assert.deepEqual(runNote(runsByDuty(links).d1), { tone: "live", text: `on m1 · ${fallback}` });
+  assert.deepEqual(runNote(runsByDuty(links).d2), { tone: "live", text: "on m1" });
+  assert.equal(activityByDuty(links.pb).d1.fallback, fallback);
+  assert.equal(activityByDuty(links.pb).d2.fallback, "");
+  assert.deepEqual(runNote({ state: "limited", machine: "m1", fallback }), { tone: "warn", text: "waiting out a usage limit" });
+  assert.deepEqual(runNote({ state: "parked", machine: "m1" }), { tone: "off", text: "parked on m1" });
+  assert.equal(runNote(undefined), null);
 });
 
 await check("time until a run, in words", () => {

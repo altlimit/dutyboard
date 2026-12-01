@@ -108,7 +108,7 @@ export const runStateLabel = (s) => RUN_STATES[s] || s;
 export const typeLabel = (key) => (PROJECT_TYPES.find((t) => t.key === key) || { label: key || "—" }).label;
 
 /**
- * What each machine says it is doing, by duty: `{ [duty_id]: { machine, state, detail } }`. Built
+ * What each machine says it is doing, by duty: `{ [duty_id]: { machine, state, detail, fallback } }`. Built
  * from `/board/runners`, which a runner event says to re-read.
  */
 export const runnerLimited = (r) => (r.runs || []).some((x) => x.state === "limited") || /All configured agent options are at their usage limit/.test(r.notice || "");
@@ -116,7 +116,7 @@ export const runnerLimited = (r) => (r.runs || []).some((x) => x.state === "limi
 export function activityByDuty(runners) {
   const out = {};
   for (const r of runners || []) {
-    for (const x of r.runs || []) out[x.duty_id] = { machine: r.machine_name, machineId: r.machine_id, machineOwnerUid: r.owner_uid, online: r.online, state: x.state, detail: x.detail || "" };
+    for (const x of r.runs || []) out[x.duty_id] = { machine: r.machine_name, machineId: r.machine_id, machineOwnerUid: r.owner_uid, online: r.online, state: x.state, detail: x.detail || "", fallback: x.fallback || "" };
   }
   return out;
 }
