@@ -462,6 +462,15 @@ function connect(mint) {
   );
 }
 
+/**
+ * A duty deleted in the panel: re-read the column it was in. Its live event is this tab's echo and
+ * never arrives. `queued` too, because deleting a setup lets go of the duties that waited on it.
+ */
+function onDeleted(dutyId) {
+  const from = columnHolding(dutyId);
+  refresh(new Set([from, "queued"].filter(Boolean)), { agents: from === "active" });
+}
+
 /** A duty the form filed: say so if some of its files did not make it, and show it in its column. */
 async function onAdded({ duty_id, title, failed }) {
   attachFailed.value = failed.length ? { dutyId: duty_id, title, lines: failed } : null;
@@ -573,7 +582,7 @@ onUnmounted(() => {
         @cancel="showForm = false"
       />
     </SidePanel>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="onDeleted" @close="closeDuty" />
 
     <section v-if="agents.length" aria-labelledby="agents-h">
       <h2 id="agents-h" class="sr-only">Agents on this board</h2>

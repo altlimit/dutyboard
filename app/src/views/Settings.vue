@@ -84,6 +84,12 @@ async function showHistory(row, { more = false } = {}) {
   history.value = { ...history.value, [row.schedule_id]: { duties, cursor: res.next_cursor || null } };
 }
 
+/** A duty deleted in the panel: gone from what the schedules filed and from the runs the machines last reported. */
+function dropDuty(dutyId) {
+  for (const r of runners.value) r.runs = r.runs.filter((x) => x.duty_id !== dutyId);
+  for (const h of Object.values(history.value)) if (h) h.duties = h.duties.filter((d) => d.duty_id !== dutyId);
+}
+
 async function loadSchedules() {
   const res = await api("/schedules/list", { project_id: props.projectId });
   schedules.value = res.schedules || [];
@@ -1435,6 +1441,6 @@ function tabKey(event) {
       <BoardAccess :project-id="projectId" :owner="isOwner" />
     </section>
     </div>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="dropDuty" @close="closeDuty" />
   </div>
 </template>

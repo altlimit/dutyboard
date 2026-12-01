@@ -21,7 +21,9 @@ const props = defineProps({
   // Shown inside the office, in a panel over it: no board navigation, and deleting it closes the panel.
   embedded: { type: Boolean, default: false },
 });
-const emit = defineEmits(["close"]);
+// `deleted` (with the duty's id) tells the page behind the panel to drop it: the delete's own live
+// event is this tab's echo, which subscribeLive ignores, so the page would not hear of it otherwise.
+const emit = defineEmits(["close", "deleted"]);
 const router = useRouter();
 
 /** One page of the decision log. Newest first, because almost every visit is about the
@@ -301,11 +303,17 @@ async function cancelDuty() {
 async function remove() {
   if (!confirm(`Delete "${duty.value.title}" and its thread? This cannot be undone.`)) return;
   const destination = duty.value.kind === "note" ? "notes" : "board";
-  await act(async () => {
-    await api("/duty/delete", { duty_id: props.dutyId });
-    if (props.embedded) emit("close");
-    else router.push({ name: destination, params: { projectId: props.projectId } });
-  });
+  // No reload: there is nothing left to read.
+  await act(
+    async () => {
+      await api("/duty/delete", { duty_id: props.dutyId });
+      if (!props.embedded) return router.push({ name: destination, params: { projectId: props.projectId } });
+      emit("deleted", props.dutyId);
+      emit("close");
+    },
+    "",
+    { reload: false },
+  );
 }
 
 watch(

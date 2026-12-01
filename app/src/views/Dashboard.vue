@@ -64,7 +64,7 @@ async function loadDashboard() {
   if (team.status === "fulfilled") roles.value = topRoles(roleRecord(team.value.groups), ROLES_SHOWN);
 }
 
-const { all, nameOf, loading, error, counts, runners, upcoming } = useBoards({ onStatus: loadDashboard });
+const { all, nameOf, loading, error, counts, runners, upcoming, loadStatus } = useBoards({ onStatus: loadDashboard });
 // A duty, or what is next on a schedule, read over the dashboard in a panel (see useDutyPanel).
 const { reading, readingSchedule, openDuty, openSchedule, closeDuty, closeSchedule } = useDutyPanel();
 /** "Up next": a plain click reads the recurring duty over the dashboard; a modified one opens its settings. */
@@ -286,7 +286,7 @@ function runNote(d) {
       </div>
 
     </template>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="loadStatus" @close="closeDuty" />
     <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
   </div>
 </template>

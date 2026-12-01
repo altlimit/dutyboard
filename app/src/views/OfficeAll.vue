@@ -14,7 +14,7 @@ import QuickDuty from "../components/QuickDuty.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 
-const { all, loading, error, counts, runners, upcoming, loadRunners } = useBoards({ onRefresh: () => loadOffice() });
+const { all, loading, error, counts, runners, upcoming, loadRunners, loadStatus } = useBoards({ onRefresh: () => loadOffice() });
 
 /** Rooms the building draws. Past this a person has a campus, and the busiest boards get the rooms. */
 const MAX_ROOMS = 24;
@@ -113,6 +113,11 @@ function onEvent(frame) {
   if (ev.t === "notes") return;
   if (!dutyTimer) dutyTimer = setTimeout(() => ((dutyTimer = null), loadOfficeDuties().catch(() => {})), 500);
 }
+/** A duty deleted in the panel. Its live event is this tab's echo and never arrives, so read again here. */
+function onDeleted() {
+  loadStatus();
+  loadOfficeDuties().catch(() => {});
+}
 function watchLive() {
   if (socket) socket.close();
   socket = null;
@@ -166,7 +171,7 @@ onUnmounted(() => {
           @schedule="openSchedule"
         />
         <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="loadOfficeDuties" @open="openDuty" />
-        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
+        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="onDeleted" @close="closeDuty" />
         <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
       </template>
     </template>
