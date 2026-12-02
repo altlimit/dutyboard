@@ -12,6 +12,7 @@ import OfficeBuilding from "../components/OfficeBuilding.vue";
 import OfficeRoom from "../components/OfficeRoom.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
 import QuickDuty from "../components/QuickDuty.vue";
+import DeskDrawer from "../components/DeskDrawer.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
@@ -212,7 +213,7 @@ function onEvent(frame) {
 }
 
 /** A duty deleted or changed in the panel. Its live event is this tab's echo and never arrives, so read again here. */
-useDutyWrites({ changed: loadDuties, deleted: loadDuties });
+useDutyWrites({ changed: loadDuties, deleted: loadDuties, answered: loadDuties });
 
 watch(
   () => props.projectId,
@@ -246,10 +247,9 @@ const quick = ref(null);
 
 // The duty read over the office — or the recurring duty the on-call desk is waiting for — kept in the
 // address so Back closes it and a reload opens it again (see useDutyPanel).
-const panel = useDutyPanel({ projectId: computed(() => props.projectId) });
-const { reading, readingSchedule, closeDuty, closeSchedule } = panel;
-const openDuty = (dutyId) => panel.openDuty({ projectId: props.projectId, dutyId });
-const openSchedule = ({ scheduleId }) => panel.openSchedule({ projectId: props.projectId, scheduleId });
+const { readingDesk, openDesk, closeDesk, reading, readingSchedule, openDuty, openSchedule, closeDuty, closeSchedule } =
+  useDutyPanel({ projectId: computed(() => props.projectId) });
+const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
 </script>
 
 <template>
@@ -285,11 +285,11 @@ const openSchedule = ({ scheduleId }) => panel.openSchedule({ projectId: props.p
       <div class="office">
         <section aria-labelledby="floor-h" style="min-width: 0">
           <h2 id="floor-h" class="sr-only">The team</h2>
-          <OfficeBuilding :boards="rooms" :duties="duties" :recent="recent" :next="next" :activity="activity" single @ask="openDuty" @open="({ dutyId }) => openDuty(dutyId)" @schedule="openSchedule" @add="() => quick && quick.open(projectId)" />
+          <OfficeBuilding :boards="rooms" :duties="duties" :recent="recent" :next="next" :activity="activity" single @ask="openHere" @desk="({ key }) => openDesk(key)" @add="() => quick && quick.open(projectId)" />
         </section>
 
         <aside class="rooms">
-          <WaitingOnYou ref="waiting" class="waiting-room" @open="({ dutyId }) => openDuty(dutyId)" :duties="needsYou" :boards="{ [projectId]: rooms[0] || {} }" single @answered="loadDuties" />
+          <WaitingOnYou ref="waiting" class="waiting-room" @open="openDuty" :duties="needsYou" :boards="{ [projectId]: rooms[0] || {} }" single @answered="loadDuties" />
 
           <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
           <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
@@ -298,8 +298,24 @@ const openSchedule = ({ scheduleId }) => panel.openSchedule({ projectId: props.p
         </aside>
       </div>
     </template>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
-    <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="({ dutyId }) => openDuty(dutyId)" />
+    <DeskDrawer
+      v-if="readingDesk && !loading && board"
+      :key="readingDesk"
+      :desk-key="readingDesk"
+      :boards="rooms"
+      :duties="duties"
+      :activity="activity"
+      :next="next"
+      single
+      @close="closeDesk"
+      @answered="loadDuties"
+      @open="openDuty"
+      @schedule="openSchedule"
+    />
+    <template v-if="!readingDesk || !loading">
+      <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
+      <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
+    </template>
   </div>
 </template>
 

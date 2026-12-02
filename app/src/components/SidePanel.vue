@@ -4,7 +4,7 @@
 //
 // A native modal dialog: focus stays inside while it is open, Escape or a click outside closes it,
 // and whatever opened it gets focus back.
-import { onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 
 const props = defineProps({
   label: { type: String, required: true },
@@ -12,13 +12,13 @@ const props = defineProps({
 const emit = defineEmits(["close"]);
 
 const dialog = ref(null);
-const opener = typeof document !== "undefined" ? document.activeElement : null;
 
 onMounted(() => dialog.value.showModal());
+// Close while still attached so the browser removes the modal and restores its opener's focus.
+onBeforeUnmount(() => dialog.value.close());
 
 function close() {
   emit("close");
-  if (opener && typeof opener.focus === "function") opener.focus({ preventScroll: true });
 }
 function backdrop(event) {
   if (event.target === dialog.value) close();

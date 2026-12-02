@@ -2,12 +2,13 @@
 // One question an agent has put to you, answerable where you are: the question, the options it
 // offered as buttons, and a box for an answer of your own. A suggestion waiting for approval is
 // approved or rejected the same way. The same calls the duty's own page makes.
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, useId } from "vue";
 import { useRouter } from "vue-router";
 import { api, query } from "../lib/altengine.js";
 import { plainClick } from "../lib/clicks.js";
 import { ago } from "../lib/duties.js";
 import { markdown } from "../lib/markdown.js";
+import { announceDutyWrite } from "../lib/useDutyPanel.js";
 
 const props = defineProps({
   duty: { type: Object, required: true },
@@ -32,6 +33,9 @@ const answer = ref("");
 const sending = ref(false);
 const error = ref("");
 const box = ref(null);
+const answerId = useId();
+let mounted = true;
+onUnmounted(() => { mounted = false; });
 
 /** The question as it was asked, with its options: the latest one on the duty's record. */
 onMounted(async () => {
@@ -61,7 +65,9 @@ async function send(text, call = "resolve") {
   try {
     if (call === "reject") await api("/duty/cancel", { duty_id: props.duty.key, reason: text || "Suggestion rejected." });
     else await api("/duty/resolve", { duty_id: props.duty.key, resolution_text: text, ...(props.duty.approval_required ? { approve: true } : {}) });
-    emit("answered", { duty: props.duty, rejected: call === "reject" });
+    const result = { duty: props.duty, rejected: call === "reject" };
+    if (mounted) emit("answered", result);
+    else announceDutyWrite("answered", result);
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -100,9 +106,9 @@ defineExpose({ focus });
         <button v-for="opt in options" :key="opt" type="button" :disabled="sending" @click="send(opt)">{{ opt }}</button>
       </div>
       <div class="row ask__own">
-        <label class="sr-only" :for="`ask-${duty.key}`">{{ duty.approval_required ? "Answer or instructions (optional)" : "Your answer" }}</label>
+        <label class="sr-only" :for="answerId">{{ duty.approval_required ? "Answer or instructions (optional)" : "Your answer" }}</label>
         <textarea
-          :id="`ask-${duty.key}`"
+          :id="answerId"
           ref="box"
           v-model="answer"
           rows="1"

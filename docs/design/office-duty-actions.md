@@ -70,7 +70,9 @@ them can be changed by writing on this duty or on the piece that builds it.
 - `useDutyPanel.js`: the duty and schedule panels kept in the address, `useOpenDuty`, and
   `useDutyWrites`. The desk panel joins the same address handling.
 - `SidePanel.vue`: a native modal `<dialog>`. Two panels open at once stack: the one shown later is
-  on top, Escape closes only that one, and focus goes back to what opened it.
+  on top, Escape closes only that one, and focus goes back to what opened it. The dialog closes
+  before unmounting so the browser can restore focus. Query-only navigation keeps focus in the panel
+  flow.
 - `DutyCard.vue`: the Duties page's card, with every badge, the activity line and `QuotaRetry`. Its
   link opens the duty panel through `useOpenDuty`. It needs no `team` injection: on a desk the role
   is known.
@@ -112,14 +114,17 @@ It computes `deskOf(buildingFloor(...), deskKey)` and draws, top to bottom:
 3. **Working**: a `DutyCard` for each `desk.working`, with `:activity="w.activity"`. That card
    carries Retry now.
 4. **On call**: when `desk.onCall` is set, "“title” is due in 3h" (`until`) as a button that emits
-   `schedule` with `{ projectId, scheduleId }`.
+   `schedule` with `{ projectId, scheduleId }`. An older server that omits the schedule ID shows
+   the due time as text.
 5. **In tray · N**: a `DutyCard` for each of the first 20 in `desk.tray`, then "Show all N". These
-   rows are already in hand, so showing them all asks the server nothing.
+   rows are already in hand, so showing them all asks the server nothing and moves focus to the
+   first newly visible card.
 6. When the desk has none of these: "Nothing at this desk. <Role> is on a break."
 7. When `deskOf` answers null (the role was removed, or the board is hidden as quiet): "This desk
    is not in the office now." It does not throw, and it does not close itself.
 
-It updates live from its props, so a duty that is handed on leaves the panel.
+It updates live from its props, so a duty that is handed on leaves the panel. An answer that lands
+after the panel closes still refreshes the Office through `useDutyWrites`.
 
 **The pages.** `Office.vue` and `OfficeAll.vue` render `<DeskDrawer v-if="readingDesk && <loaded>">`
 **before** `DutyDrawer`/`ScheduleDrawer`, as a sibling, **not** in their `v-if`/`v-else-if` chain.
@@ -212,7 +217,8 @@ Across the floor, Out tray) move onto it unchanged.
     updated_at` for owners, and the member branch as for today's reads. Check that the network
     response has no `auto_indexed`. Only room rows whose boards are missing from the projects list
     need point reads for their tags.
-  - The desk panel reads nothing. It is computed from rows in hand.
+  - The desk panel computes its list from rows in hand. Each `AnswerCard` uses its existing bounded
+    thread read for the question and options.
 - **Failure.** Search errors show in the panel, as on the Duties page. A desk that no longer exists
   says so. Office duty reads time out after 10 seconds. A failed refresh leaves the lists as they
   were and shows the page's error. The single-board Out tray appears after its first successful

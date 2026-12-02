@@ -207,12 +207,12 @@ export function buildingFloor({ boards, duties, activity = {}, next = {} }) {
     const teamed = !!(pointer && pointer.roles && pointer.roles.length);
     const roles = teamed ? pointer.roles : [SOLO];
     const desks = roles.map((role) => ({ key: `${b.project_id}:${role.id}`, role, working: [], asking: [], tray: [], onCall: null }));
-    const deskOf = new Map(desks.map((d) => [d.role.id, d]));
-    const front = (teamed && deskOf.get(pointer.intake)) || desks[0];
+    const desksByRole = new Map(desks.map((d) => [d.role.id, d]));
+    const front = (teamed && desksByRole.get(pointer.intake)) || desks[0];
     const room = { board: b, color: boardColor(b.project_id), teamed, desks, needsYou: [], blocked: 0, failed: 0 };
     for (const duty of byBoard.get(b.project_id) || []) {
       // The board's own housekeeping (rules, setup, drafting the team) is done at the front desk.
-      const desk = teamed && (duty.kind || "work") === "work" ? deskOf.get(dutyRoleId(duty, pointer)) || front : front;
+      const desk = teamed && (duty.kind || "work") === "work" ? desksByRole.get(dutyRoleId(duty, pointer)) || front : front;
       if (duty.status === "active") desk.working.push({ duty, activity: activity[duty.key] || null });
       else if (duty.status === "queued") desk.tray.push(duty);
       else if (duty.status === "needs_decision") {
@@ -239,6 +239,14 @@ export function buildingFloor({ boards, duties, activity = {}, next = {} }) {
 export function waitingBehind(duty, byKey) {
   const blocker = byKey.get(duty.blocked_by);
   return blocker?.title ? `behind “${blocker.title}”` : "behind another duty";
+}
+
+export function deskOf(floor, key) {
+  for (const room of floor.rooms) {
+    const desk = room.desks.find((d) => d.key === key);
+    if (desk) return { room, desk };
+  }
+  return null;
 }
 
 /** Whether a role is at its desk: working a duty, or waiting there for a person's answer. */

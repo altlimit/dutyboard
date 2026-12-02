@@ -14,6 +14,7 @@ import OfficeBuilding from "../components/OfficeBuilding.vue";
 import OfficeRoom from "../components/OfficeRoom.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
 import QuickDuty from "../components/QuickDuty.vue";
+import DeskDrawer from "../components/DeskDrawer.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 
@@ -69,8 +70,8 @@ const quick = ref(null);
 
 // A duty, or a recurring duty from the desk on call for it, read over the office — kept in the
 // address with the board it is `on` (see useDutyPanel).
-const { reading, readingSchedule, openDuty, openSchedule, closeDuty, closeSchedule } = useDutyPanel();
-/** A "?" desk: its duty, open over the office, where it can be answered. */
+const { readingDesk, openDesk, closeDesk, reading, readingSchedule, openDuty, openSchedule, closeDuty, closeSchedule } = useDutyPanel();
+/** The room plate's "?": open its duty over the office, where it can be answered. */
 function openAsking(key) {
   const d = asking.value.find((x) => x.key === key);
   if (d) openDuty({ projectId: d.project_id, dutyId: d.key });
@@ -161,7 +162,7 @@ function rereadDuties() {
   loadStatus();
   loadOffice();
 }
-useDutyWrites({ changed: rereadDuties, deleted: rereadDuties });
+useDutyWrites({ changed: rereadDuties, deleted: rereadDuties, answered: rereadDuties });
 function watchLive() {
   if (socket) socket.close();
   socket = null;
@@ -212,10 +213,22 @@ onUnmounted(() => {
           :activity="activity"
           @ask="(key) => openAsking(key)"
           @add="(id) => quick && quick.open(id)"
+          @desk="({ key }) => openDesk(key)"
+        />
+        <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="rereadDuties" @open="openDuty" />
+        <DeskDrawer
+          v-if="readingDesk"
+          :key="readingDesk"
+          :desk-key="readingDesk"
+          :boards="officeBoards"
+          :duties="officeDuties"
+          :activity="activity"
+          :next="upcoming ? upcoming.next : {}"
+          @close="closeDesk"
+          @answered="rereadDuties"
           @open="openDuty"
           @schedule="openSchedule"
         />
-        <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="loadOffice" @open="openDuty" />
         <div class="office-rooms">
           <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
           <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />

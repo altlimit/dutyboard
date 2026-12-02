@@ -11,17 +11,17 @@
 //   on call   whoever picks up a board's next scheduled duty stays in their seat with a clock and
 //             what is coming ("Weekly report · in 3h");
 //   idle      in the breakroom — chatting, at the arcade, by the coffee, on the couch — their tray
-//             at the desk stacked with whatever waits for them. The groups drift every few minutes. Every duty in it is a link to the duty; the same is said in words for a
-// screen reader, and in the strip under the building on hover or focus.
+//             at the desk stacked with whatever waits for them. The groups drift every few minutes.
+// Each cubicle links to its desk panel. The strip under the building describes it on hover or focus.
 import { computed, nextTick, onUnmounted, reactive, ref, watch } from "vue";
-import { useRouter } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { plainClick } from "../lib/clicks.js";
 import PixelPerson from "./PixelPerson.vue";
 import PixelSprite from "./PixelSprite.vue";
 import Marquee from "./Marquee.vue";
 import { activityLine } from "../lib/runners.js";
 import { until } from "../lib/duties.js";
-import { SEATS, TRAY_SHOWN, WANDER_MS, atDesk, buildingFloor, floorMoves, hangoutGroups, levelLabel } from "../lib/team.js";
+import { SEATS, TRAY_SHOWN, WANDER_MS, atDesk, buildingFloor, deskOf, floorMoves, hangoutGroups, levelLabel } from "../lib/team.js";
 
 const props = defineProps({
   // `[{ project_id, name, roster }]`; `roster` is `{ intake, roles }`, or null for a board with no team.
@@ -37,12 +37,9 @@ const props = defineProps({
   // One board's own office: its name is the heading, not a link.
   single: { type: Boolean, default: false },
 });
-// A "?" in the building is a question waiting on you: selecting it asks the page to open the question
-// where it can be answered, rather than leaving the office.
-// "+ Duty" on a room's plate asks the page to open a new duty on that board.
-// A cubicle's duty opens over the office ("open"), and an on-call desk's recurring duty too
-// ("schedule"), rather than taking you away from it.
-const emit = defineEmits(["ask", "add", "open", "schedule"]);
+// The room's plate opens questions and the filing form. Each cubicle opens its own desk panel.
+const emit = defineEmits(["ask", "add", "desk"]);
+const route = useRoute();
 const router = useRouter();
 
 /** People drawn in the breakroom before the rest are a number. */
@@ -55,8 +52,9 @@ const LINGER_MAX_MS = 40_000;
 const floor = computed(() => buildingFloor({ boards: props.boards, duties: props.duties, activity: props.activity, next: props.next }));
 /** The cubicle being pointed at or focused, whose details the strip under the building shows. */
 const pointed = ref(null);
-const pointedRoom = computed(() => pointed.value && floor.value.rooms.find((r) => r.desks.some((d) => d.key === pointed.value)));
-const pointedDesk = computed(() => pointedRoom.value && pointedRoom.value.desks.find((d) => d.key === pointed.value));
+const pointedAt = computed(() => deskOf(floor.value, pointed.value));
+const pointedRoom = computed(() => pointedAt.value?.room);
+const pointedDesk = computed(() => pointedAt.value?.desk);
 
 /** Roles still at their desk a moment after their duty moved on: desk key → { kind, mark, title, duty }. */
 const linger = reactive({});
@@ -78,32 +76,14 @@ const deskName = (key) => {
   return "";
 };
 
-/**
- * What selecting a cubicle opens — whatever its bubble is about: the question waiting on you, what it
- * is working on, what it just passed on or finished, the recurring duty it is on call for. With no
- * bubble, the next thing in its tray, else the board's own office.
- */
-function deskTarget(room, desk) {
-  const projectId = room.board.project_id;
-  const duty = desk.asking[0] || (desk.working[0] && desk.working[0].duty);
-  if (duty) return { kind: "duty", projectId, id: duty.key };
-  if (linger[desk.key]) return { kind: "duty", projectId, id: linger[desk.key].duty };
-  if (present(desk) && desk.onCall && desk.onCall.schedule_id) return { kind: "schedule", projectId, id: desk.onCall.schedule_id };
-  if (desk.tray[0]) return { kind: "duty", projectId, id: desk.tray[0].key };
-  return props.single ? null : { kind: "office", projectId };
-}
 /** The address a cubicle's link carries, so it still opens in a new tab when asked to. */
-function hrefOf(t) {
-  if (t.kind === "duty") return router.resolve({ name: "duty", params: { projectId: t.projectId, dutyId: t.id } }).href;
-  if (t.kind === "schedule") return router.resolve({ name: "settings", params: { projectId: t.projectId }, query: { tab: "recurring" } }).href;
-  return router.resolve({ name: "office", params: { projectId: t.projectId } }).href;
+function hrefOf(key) {
+  return router.resolve({ path: route.path, query: { ...route.query, desk: key } }).href;
 }
-/** A plain click opens a duty or a recurring duty over the office; anything else is the browser's. */
-function openDesk(event, t) {
-  if (t.kind === "office" || !plainClick(event)) return;
+function openDesk(event, key) {
+  if (!plainClick(event)) return;
   event.preventDefault();
-  if (t.kind === "duty") emit("open", { projectId: t.projectId, dutyId: t.id });
-  else emit("schedule", { projectId: t.projectId, scheduleId: t.id });
+  emit("desk", { key });
 }
 
 /** How a person in the breakroom is named on hover. */
@@ -155,6 +135,7 @@ function deskSays(desk) {
   }
   for (const v of visitors.value[desk.key] || []) parts.push(`${v.name} is here helping`);
   if (desk.tray.length) parts.push(`${desk.tray.length} waiting in the tray`);
+  parts.push("open desk");
   // "Engineer: working on “Export”, QA is here helping, 2 waiting in the tray".
   return `${parts[0]}: ${parts.slice(1).join(", ")}`;
 }
@@ -426,11 +407,9 @@ function animate(el, item, kind) {
 
       <ul class="cubes">
         <li v-for="desk in room.desks" :key="desk.key">
-          <component
-            :is="desk.asking.length ? 'button' : deskTarget(room, desk) ? 'a' : 'div'"
-            :href="desk.asking.length || !deskTarget(room, desk) ? undefined : hrefOf(deskTarget(room, desk))"
-            :type="desk.asking.length ? 'button' : undefined"
-            @click="desk.asking.length ? emit('ask', desk.asking[0].key) : deskTarget(room, desk) && openDesk($event, deskTarget(room, desk))"
+          <a
+            :href="hrefOf(desk.key)"
+            @click="openDesk($event, desk.key)"
             class="cube"
             :class="[{ 'cube--working': seated(desk) }, bubbleOf(desk) ? `cube--${bubbleOf(desk).kind}` : '']"
             :data-desk="desk.key"
@@ -481,7 +460,7 @@ function animate(el, item, kind) {
               <Marquee class="cube__title" :text="bubbleOf(desk).title" :still="bubbleOf(desk).kind !== 'work'" />
               <span v-if="bubbleOf(desk).more" class="cube__also">+{{ bubbleOf(desk).more }}</span>
             </span>
-          </component>
+          </a>
         </li>
       </ul>
     </section>
@@ -676,10 +655,7 @@ a.plate__name:hover { text-decoration: underline; }
   color: var(--text);
   text-decoration: none;
 }
-a.cube:focus-visible, button.cube:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
-/* A cubicle waiting on you is a button: it opens the question below rather than leaving. */
-button.cube { width: 100%; margin: 0; padding: 25px 0 0; font: inherit; cursor: pointer; justify-content: flex-start; }
-button.cube:hover:not(:disabled) { background: color-mix(in srgb, var(--room) 16%, var(--office-floor)); }
+.cube:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 .cube__seat { display: flex; align-items: flex-end; justify-content: center; gap: 1px; height: 34px; position: relative; z-index: 0; }
 .cube__chair { width: 18px; height: 16px; margin-bottom: -2px; background: var(--office-chair); border-radius: 5px 5px 2px 2px; }
 .cube__more { font-family: var(--mono); font-size: 0.68rem; color: var(--text-dim); align-self: center; }

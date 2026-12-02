@@ -3,7 +3,7 @@
 // how a role's record is judged and ranked, and what the office draws from a board's rows.
 import assert from "node:assert/strict";
 import {
-  LEVELS, MIN_JUDGED, atDesk, boardColor, buildingFloor, characterLook, dutyRoleId, duration, floorMoves, levelLabel, officeFeed, percent, roleNameFromId, roleNames, roleRecord,
+  LEVELS, MIN_JUDGED, atDesk, boardColor, buildingFloor, characterLook, deskOf, dutyRoleId, duration, floorMoves, levelLabel, officeFeed, percent, roleNameFromId, roleNames, roleRecord,
   roleRecordRequest, roleTraits, topRoles, waitingBehind,
 } from "../app/src/lib/team.js";
 import { LEVELS as SERVER_LEVELS } from "../functions/src/roster.js";
@@ -103,6 +103,9 @@ const desk = (id) => shopRoom.desks.find((d) => d.role.id === id);
 assert.equal(shopRoom.teamed, true);
 assert.deepEqual(shopRoom.desks.map((d) => d.role.id), software.map((r) => r.id), "a cubicle per role, in the team's order");
 assert.equal(desk("engineer").key, "shop:engineer");
+assert.deepEqual(deskOf(building, "shop:engineer"), { room: shopRoom, desk: desk("engineer") });
+assert.deepEqual(deskOf(building, "blog:"), { room: blogRoom, desk: blogRoom.desks[0] }, "finds a board with no team beyond the first room");
+assert.equal(deskOf(building, "shop:astronaut"), null);
 assert.deepEqual(desk("duty-officer").tray.map((d) => d.key), ["d2", "d1", "d8"], "the tray in the order it will be taken; a duty with no role, or one the team no longer has, goes to the front desk");
 assert.deepEqual(desk("engineer").working.map((w) => [w.duty.key, w.activity.detail]), [["d3", "running tests"]]);
 assert.deepEqual(desk("engineer").tray.map((d) => d.key), ["d4"]);

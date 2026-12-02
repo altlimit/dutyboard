@@ -1,4 +1,4 @@
-// A duty, or a recurring duty, read in a panel that slides in over the page, kept in the address:
+// A desk, duty, or recurring duty read in a panel that slides in over the page, kept in the address:
 // `duty` (and the board it is `on`, on a page that shows several) — so Back closes it, and a reload
 // or a shared link opens it again.
 //
@@ -21,12 +21,20 @@ export function useDutyPanel({ projectId = null, enabled = () => true } = {}) {
   const router = useRouter();
   const boardOf = () => String(route.query.on || unref(projectId) || "");
 
+  const readingDesk = computed(() => typeof route.query.desk === "string" && route.query.desk ? route.query.desk : null);
   const reading = computed(() => (enabled() && route.query.duty && boardOf() ? { projectId: boardOf(), dutyId: String(route.query.duty) } : null));
   const readingSchedule = computed(() =>
     enabled() && route.query.schedule && boardOf() ? { projectId: boardOf(), scheduleId: String(route.query.schedule) } : null,
   );
   const on = (id) => (unref(projectId) && id === unref(projectId) ? undefined : id);
 
+  function openDesk(key) {
+    router.push({ query: { ...route.query, desk: key } });
+  }
+  function closeDesk() {
+    const { desk, duty, schedule, on: _on, ...rest } = route.query;
+    router.replace({ query: rest });
+  }
   function openDuty({ projectId: id, dutyId }) {
     const { schedule, ...rest } = route.query;
     router.push({ query: { ...rest, duty: dutyId, on: on(id) } });
@@ -40,7 +48,7 @@ export function useDutyPanel({ projectId = null, enabled = () => true } = {}) {
     router.replace({ query: rest });
   }
   provide(KEY, openDuty);
-  return { reading, readingSchedule, openDuty, openSchedule, closeDuty: close, closeSchedule: close };
+  return { readingDesk, openDesk, closeDesk, reading, readingSchedule, openDuty, openSchedule, closeDuty: close, closeSchedule: close };
 }
 
 /**
@@ -57,10 +65,11 @@ export function announceDutyWrite(kind, payload) {
 }
 
 /** For a page that draws the duty panel: hear what was written in it while the page is mounted. */
-export function useDutyWrites({ changed, deleted }) {
+export function useDutyWrites({ changed, deleted, answered }) {
   const listener = (kind, payload) => {
     if (kind === "changed" && changed) changed(payload);
     if (kind === "deleted" && deleted) deleted(payload);
+    if (kind === "answered" && answered) answered(payload);
   };
   listeners.add(listener);
   onUnmounted(() => listeners.delete(listener));

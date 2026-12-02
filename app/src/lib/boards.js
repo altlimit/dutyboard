@@ -140,7 +140,17 @@ export function lastDays(days, n, field) {
 export function runsByDuty(runnersByBoard) {
   const out = {};
   for (const links of Object.values(runnersByBoard || {})) {
-    for (const l of links) for (const r of l.runs || []) out[r.duty_id] = { ...r, machine: l.machine_name, online: l.online !== false };
+    for (const l of links) {
+      for (const r of l.runs || []) {
+        out[r.duty_id] = {
+          ...r,
+          machine: l.machine_name,
+          machineId: l.machine_id,
+          machineOwnerUid: l.owner_uid,
+          online: l.online !== false,
+        };
+      }
+    }
   }
   return out;
 }

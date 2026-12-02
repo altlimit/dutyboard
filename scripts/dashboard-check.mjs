@@ -164,11 +164,13 @@ await check("a fortnight across a clock change still starts every day at midnigh
 });
 
 await check("machines are counted once however many boards they work", () => {
-  const link = (id, online, runs = []) => ({ machine_id: id, machine_name: id, online, runs });
+  const link = (id, online, runs = []) => ({ machine_id: id, owner_uid: "machine-owner", machine_name: id, online, runs });
   const runners = { a: [link("m1", true, [{ duty_id: "d1", state: "limited" }]), link("m2", false)], b: [link("m1", true)] };
   assert.equal(machinesOnline(runners), 1);
   assert.equal(runsByDuty(runners).d1.state, "limited");
   assert.equal(runsByDuty(runners).d1.machine, "m1");
+  assert.equal(runsByDuty(runners).d1.machineId, "m1");
+  assert.equal(runsByDuty(runners).d1.machineOwnerUid, "machine-owner");
 });
 
 await check("a usage-limit fallback is live run status beside the machine", async () => {

@@ -8,10 +8,10 @@ import { signedIn } from "./lib/session.js";
 const route = useRoute();
 const main = ref(null);
 
-// Move focus to the new view on every navigation. Without this a screen-reader user
-// stays where the old page's focus was and never hears that anything changed.
+// Move focus to a new page. Query changes can open a dialog over the current page,
+// which needs the focused control to return to when it closes.
 watch(
-  () => route.fullPath,
+  () => route.path,
   () => main.value && main.value.focus(),
 );
 </script>
