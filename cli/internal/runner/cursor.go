@@ -80,14 +80,15 @@ func (c Cursor) Run(ctx context.Context, j Job) Outcome {
 	if err := c.Check(ctx); err != nil {
 		return Outcome{Err: err}
 	}
+	// Before the MCP config: a session that cannot start still leaves no secrets behind.
+	if j.SessionDir != "" {
+		defer os.RemoveAll(j.SessionDir)
+	}
 	restore, err := writeCursorMCP(ctx, j)
 	if err != nil {
 		return Outcome{Err: err}
 	}
 	defer restore()
-	if j.SessionDir != "" {
-		defer os.RemoveAll(j.SessionDir)
-	}
 	return runProcess(ctx, j, cursorBinary(), cursorArgs(j), nil, &cursorStream{dir: j.Dir})
 }
 
@@ -140,11 +141,19 @@ func writeCursorMCP(ctx context.Context, j Job) (func(), error) {
 	if j.SessionDir == "" {
 		return noop, fmt.Errorf("a Cursor session with MCP servers needs a SessionDir for their secrets")
 	}
+	// The repository's own config is read first: one that cannot be merged into stops the session
+	// before any secret is written down.
+	f, err := openSessionFile(j.Dir, ".cursor/mcp.json")
+	if err != nil {
+		return noop, err
+	}
+	config, servers, err := f.mcpServers()
+	if err != nil {
+		return noop, err
+	}
 	if err := os.MkdirAll(j.SessionDir, 0o700); err != nil {
 		return noop, err
 	}
-	f := openSessionFile(j.Dir, ".cursor/mcp.json")
-	config, servers := f.mcpServers()
 	for _, s := range j.MCPServers {
 		if cursorServerSkipped(s) != "" {
 			continue

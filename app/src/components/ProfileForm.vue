@@ -3,7 +3,7 @@ import { computed } from "vue";
 import AgentPriority from "./AgentPriority.vue";
 import McpServers from "./McpServers.vue";
 import { expiryChoices } from "../lib/duties.js";
-import { CODEX_PERMISSION_MODES, DEPLOY_METHODS, GIT_MODES, PERMISSION_MODES, PROJECT_TYPES, noRepo, availableOptions } from "../lib/runners.js";
+import { DEPLOY_METHODS, GIT_MODES, PROJECT_TYPES, noRepo, availableOptions, permissionEffects, permissionModes } from "../lib/runners.js";
 
 // The questions a board is created with, and edited with later: what the project is, how its work
 // lands, and how agents run on it. The model is a draft from lib/runners.js `profileDraft`; the
@@ -17,10 +17,11 @@ const draft = defineModel({ type: Object, required: true });
 const creating = defineModel("creating", { type: Boolean, default: false });
 const props = defineProps({ machines: { type: Array, default: () => [] }, idPrefix: { type: String, default: "pf" }, disabled: { type: Boolean, default: false }, offerNewRepo: { type: Boolean, default: false }, mcp: { type: Boolean, default: true } });
 
-const modes = computed(() => {
-  const choices = draft.value.use_machine_defaults ? availableOptions(props.machines) : (draft.value.options ?? [{ agent: draft.value.agent }]);
-  return choices.length && choices.every((o) => o.agent === "claude-code") ? PERMISSION_MODES : CODEX_PERMISSION_MODES;
-});
+// The agents that may work the board — the machines' defaults, or its own priority list — each take
+// the one permission choice in their own terms, so what it means for each is said where it is chosen.
+const agentChoices = computed(() => (draft.value.use_machine_defaults ? availableOptions(props.machines) : (draft.value.options ?? [{ agent: draft.value.agent }])));
+const modes = computed(() => permissionModes(agentChoices.value));
+const effects = computed(() => permissionEffects(agentChoices.value, draft.value.permission_mode));
 // `files`: no repository — one-off tasks, or an account run through its MCP servers (`service`).
 const files = computed(() => noRepo(draft.value.workspace));
 const service = computed(() => draft.value.workspace === "service");
@@ -281,9 +282,15 @@ const removeTarget = (i) => {
     </div>
     <div class="field">
       <label :for="`${idPrefix}-perm`">Permissions</label>
-      <select :id="`${idPrefix}-perm`" v-model="draft.permission_mode">
+      <select :id="`${idPrefix}-perm`" v-model="draft.permission_mode" :aria-describedby="effects.length ? `${idPrefix}-perm-effects` : undefined">
         <option v-for="p in modes" :key="p.key" :value="p.key">{{ p.label }}</option>
       </select>
+      <div v-if="effects.length" :id="`${idPrefix}-perm-effects`" class="hint">
+        <p style="margin: 0">With each agent this board may use:</p>
+        <ul style="margin: 0.25rem 0 0; padding-left: 1.25rem">
+          <li v-for="e in effects" :key="e.agent"><strong>{{ e.label }}</strong> — {{ e.text }}</li>
+        </ul>
+      </div>
     </div>
     <div class="field">
       <label :for="`${idPrefix}-minutes`">Session limit, in minutes</label>

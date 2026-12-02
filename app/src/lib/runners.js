@@ -99,6 +99,57 @@ export const PERMISSION_MODES = [
   { key: "plan", label: "Plan only" },
   { key: "bypassPermissions", label: "Bypass all permission checks (sandboxed machines only)" },
 ];
+/** Antigravity's sandbox is never used: with it among a board's agents, no choice may promise one. */
+export const UNSANDBOXED_PERMISSION_MODES = [
+  { key: "acceptEdits", label: "Automatic, no sandbox for Antigravity (recommended)" },
+  { key: "bypassPermissions", label: "Approve everything (sandboxed machines only)" },
+];
+
+/** The choices a board's agents can be given: one value, read by each agent in its own terms. */
+export function permissionModes(choices) {
+  const agents = new Set((choices || []).map((o) => o.agent));
+  if (agents.size && [...agents].every((a) => a === "claude-code")) return PERMISSION_MODES;
+  return agents.has("antigravity") ? UNSANDBOXED_PERMISSION_MODES : CODEX_PERMISSION_MODES;
+}
+
+// What a permission choice does with each agent. Only Claude Code takes "default" and "plan"; the
+// others treat every choice but bypassing as their own automatic permissions.
+const PERMISSION_EFFECTS = {
+  "claude-code": {
+    acceptEdits: "edits files and runs the tools the board allows, and nothing else",
+    default: "asks before everything, so nothing runs unattended",
+    plan: "plans only",
+    bypassPermissions: "skips every permission check",
+  },
+  codex: {
+    acceptEdits: "sandboxed to its worktree, with network; its automatic reviewer approves the rest",
+    bypassPermissions: "no sandbox and no approvals",
+  },
+  cursor: {
+    acceptEdits: "runs every command unattended, with its sandbox as you have configured it",
+    bypassPermissions: "runs every command unattended, with its sandbox off",
+  },
+  antigravity: {
+    acceptEdits:
+      "no sandbox: runs any command, reads the web and uses the board's MCP tools unattended; your own Antigravity deny rules still hold, and what they ask about is refused",
+    bypassPermissions: "no sandbox: approves everything, even what your own rules ask about; only your deny rules still hold",
+  },
+};
+
+/**
+ * What `mode` does with each agent among `choices`, one line each, when one of them is Antigravity:
+ * the agent whose permissions differ most from what a choice's label can say for all of them.
+ */
+export function permissionEffects(choices, mode) {
+  const agents = [...new Set((choices || []).map((o) => o.agent))];
+  if (!agents.includes("antigravity")) return [];
+  return agents
+    .filter((a) => PERMISSION_EFFECTS[a])
+    .map((a) => {
+      const effects = PERMISSION_EFFECTS[a];
+      return { agent: a, label: agentLabel(a), text: effects[mode] || effects[mode === "bypassPermissions" ? mode : "acceptEdits"] };
+    });
+}
 
 const RUN_STATES = {
   working: "working",

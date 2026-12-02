@@ -726,7 +726,10 @@ disable new delayed filing), or pending duties could run early.
 The optional `node scripts/delayed-browser.mjs` check exercises creation, validation, elapsed
 labels and editing at desktop and 390px widths against a seeded local emulator and dev server.
 Set `DUTYBOARD_PLAYWRIGHT_MODULE` to an already installed Playwright `index.mjs` when Playwright
-is outside the repository. `scripts/delayed-check.mjs` runs with the regular Node checks.
+is outside the repository. `scripts/delayed-check.mjs` runs with the regular Node checks. The
+optional `node scripts/permissions-browser.mjs` check, run the same way, opens the settings of boards
+worked by Antigravity — named, in a priority list with Codex, and through a machine's defaults — and
+checks that no permission choice promises it a sandbox and each says what it does with every agent.
 
 The duty and schedule APIs accept `agent_options: [{"agent":"codex","model":"your-model-id","effort":"high"}]`.
 Omit the field on updates to keep the saved selection, or send `null` to inherit board defaults.
@@ -802,7 +805,13 @@ Each selected agent receives the same duty, rules, instructions, worktree and MC
   `~/.gemini/config/mcp_config.json` takes the place of a workspace server with the same name, so
   such a board server is left out too, and a session whose `dutyboard` server would be yours does not
   start. For a Gemini API key instead of a Google sign-in, set `"modelProvider": "gemini"` in its
-  settings and `GEMINI_API_KEY` where `dutyboard` runs.
+  settings and `GEMINI_API_KEY` where `dutyboard` runs. With Antigravity among a board's agents, the
+  permission choice in its settings says what it does with each of them.
+
+For Cursor and Antigravity the runner writes nothing outside the worktree and leaves the repository's
+own config as it was. A session does not start, and says why, when that config is a symbolic link
+(or is in a folder that is one), cannot be read, or is not a JSON object, or when git cannot be told
+to look away from it for the session.
 
 ### MCP servers for a board's sessions
 

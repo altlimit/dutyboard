@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { agentOptions, mergeRunner } from "../functions/src/profile.js";
 import { reportReadiness, updateMachine, retryMachine } from "../functions/src/machines.js";
-import { availableOptions, profileDraft, profilePayload } from "../app/src/lib/runners.js";
+import { PERMISSION_MODES, availableOptions, permissionEffects, permissionModes, profileDraft, profilePayload } from "../app/src/lib/runners.js";
 
 const first = { agent: "codex", model: "from-cli", effort: "high" };
 const second = { agent: "claude-code", model: "other-cli", effort: "low" };
@@ -15,6 +15,23 @@ for (const bad of [null, {}, [first, first], [{ agent: "invented" }], [{ ...firs
 // Antigravity's effort is in its model's name; a separate effort would fail the whole session.
 assert.deepEqual(agentOptions([{ agent: "antigravity", model: "gemini-4-neon-high" }]), [{ agent: "antigravity", model: "gemini-4-neon-high", effort: "" }]);
 assert.equal(mergeRunner(null, { agent: "antigravity" }).agent, "antigravity");
+// A permission choice is read by each agent in its own terms. With Antigravity among a board's agents
+// none promises a sandbox, and what the choice does is said for each agent, whatever the mix.
+const agy = { agent: "antigravity", model: "gemini-4-neon-high", effort: "" };
+assert.equal(permissionModes([second]), PERMISSION_MODES);
+assert.match(permissionModes([first]).find((m) => m.key === "acceptEdits").label, /sandbox/);
+for (const choices of [[agy], [first, agy], [second, agy]]) {
+  assert.ok(permissionModes(choices).every((m) => !/with sandbox/i.test(m.label)), JSON.stringify(permissionModes(choices)));
+  for (const mode of ["acceptEdits", "bypassPermissions", "default", ""]) {
+    const effects = permissionEffects(choices, mode);
+    assert.deepEqual(effects.map((e) => e.agent), [...new Set(choices.map((o) => o.agent))]);
+    assert.match(effects.find((e) => e.agent === "antigravity").text, /^no sandbox/);
+    assert.ok(effects.every((e) => e.text), JSON.stringify(effects));
+  }
+}
+assert.match(permissionEffects([agy], "bypassPermissions")[0].text, /approves everything/);
+assert.match(permissionEffects([first, agy], "acceptEdits")[0].text, /sandboxed to its worktree/);
+assert.deepEqual(permissionEffects([first, second], "acceptEdits"), []);
 assert.equal(mergeRunner(null, {}).use_machine_defaults, true);
 assert.equal(mergeRunner(null, { agent: "codex" }).use_machine_defaults, false);
 assert.equal(mergeRunner(null, { options: [first] }).use_machine_defaults, false);

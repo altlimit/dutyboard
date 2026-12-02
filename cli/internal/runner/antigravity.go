@@ -300,8 +300,14 @@ func writeAntigravityMCP(ctx context.Context, j Job) (func(), error) {
 		return noop, nil
 	}
 	theirs := antigravityUserServers()
-	f := openSessionFile(j.Dir, ".agents/mcp_config.json")
-	config, entries := f.mcpServers()
+	f, err := openSessionFile(j.Dir, ".agents/mcp_config.json")
+	if err != nil {
+		return noop, err
+	}
+	config, entries, err := f.mcpServers()
+	if err != nil {
+		return noop, err
+	}
 	for _, s := range servers {
 		if theirs[s.Name] {
 			return noop, fmt.Errorf("Antigravity's own MCP config (%s) has a server named %q, which Antigravity would start in place of this session's — rename or remove it there (agy mcp remove %s)", antigravityUserConfig(), s.Name, s.Name)
