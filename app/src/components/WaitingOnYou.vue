@@ -56,10 +56,11 @@ defineExpose({ open });
     <p v-if="!duties.length" class="muted small" style="margin: 0">Nobody is waiting on you. A question an agent asks shows up here, to answer without leaving the office.</p>
     <div v-else class="waiting__grid" :class="{ 'waiting__grid--single': single }">
       <AnswerCard
-        v-for="d in shown"
+        v-for="(d, index) in shown"
         :key="d.key"
         :ref="(c) => (c ? (cards[d.key] = c) : delete cards[d.key])"
         :duty="d"
+        :lazy-options="index >= SHOWN"
         :board="single ? '' : (boards[d.project_id] && boards[d.project_id].name) || d.project_id"
         :role="roleOf(d)"
         @answered="answered"

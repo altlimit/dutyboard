@@ -2,12 +2,13 @@
 // One question an agent has put to you, answerable where you are: the question, the options it
 // offered as buttons, and a box for an answer of your own. A suggestion waiting for approval is
 // approved or rejected the same way. The same calls the duty's own page makes.
-import { computed, onMounted, onUnmounted, ref, useId } from "vue";
+import { computed, nextTick, onUnmounted, ref, useId, watch } from "vue";
 import { useRouter } from "vue-router";
-import { api, query } from "../lib/altengine.js";
+import { api } from "../lib/altengine.js";
 import { plainClick } from "../lib/clicks.js";
 import { ago } from "../lib/duties.js";
 import { markdown } from "../lib/markdown.js";
+import { useOfficeQuestions } from "../lib/officeQuestions.js";
 import { announceDutyWrite } from "../lib/useDutyPanel.js";
 
 const props = defineProps({
@@ -16,6 +17,7 @@ const props = defineProps({
   board: { type: String, default: "" },
   // The role on the board's team that is waiting, when it has one.
   role: { type: String, default: "" },
+  lazyOptions: { type: Boolean, default: false },
 });
 // `open` asks to read the whole duty where you are; the title is still a real link for a new tab.
 const emit = defineEmits(["answered", "open"]);
@@ -27,54 +29,53 @@ function openHere(event) {
   emit("open", { projectId: props.duty.project_id, dutyId: props.duty.key });
 }
 
-const question = ref(props.duty.last_question || "");
-const options = ref([]);
+const questions = useOfficeQuestions();
+const entry = computed(() => questions.get(props.duty));
+const details = computed(() => entry.value?.details);
+const question = computed(() => details.value?.message || props.duty.last_question || "");
+const options = computed(() => details.value?.options || []);
 const answer = ref("");
-const sending = ref(false);
+const sending = computed(() => questions.pending.has(props.duty.key));
 const error = ref("");
 const box = ref(null);
+const loadButton = ref(null);
+const choices = ref(null);
 const answerId = useId();
 let mounted = true;
 onUnmounted(() => { mounted = false; });
 
-/** The question as it was asked, with its options: the latest one on the duty's record. */
-onMounted(async () => {
-  try {
-    const res = await query("threads", {
-      where: [{ field: "duty_id", op: "=", value: props.duty.key }],
-      order: [{ field: "created_at", dir: "desc" }],
-      limit: 10,
-    });
-    for (const doc of res.documents || []) {
-      const e = doc.data;
-      if (e.kind === "resolution") break;
-      if (e.kind === "question") {
-        question.value = e.message || question.value;
-        options.value = (e.metadata && e.metadata.suggested_options) || [];
-        break;
-      }
-    }
-  } catch {
-    /* the question on the duty itself is enough to answer from */
-  }
+watch(() => [props.duty, props.lazyOptions], () => {
+  if (!props.lazyOptions) questions.load(props.duty);
+}, { immediate: true });
+
+watch(details, async (loaded) => {
+  if (!loaded || document.activeElement !== loadButton.value) return;
+  await nextTick();
+  if (document.activeElement === document.body) (choices.value?.querySelector("button") || box.value)?.focus();
 });
 
 async function send(text, call = "resolve") {
-  sending.value = true;
+  if (sending.value) return;
+  const duty = props.duty;
+  questions.pending.add(duty.key);
   error.value = "";
   try {
-    if (call === "reject") await api("/duty/cancel", { duty_id: props.duty.key, reason: text || "Suggestion rejected." });
-    else await api("/duty/resolve", { duty_id: props.duty.key, resolution_text: text, ...(props.duty.approval_required ? { approve: true } : {}) });
-    const result = { duty: props.duty, rejected: call === "reject" };
+    if (call === "reject") await api("/duty/cancel", { duty_id: duty.key, reason: text || "Suggestion rejected." });
+    else await api("/duty/resolve", { duty_id: duty.key, resolution_text: text, ...(duty.approval_required ? { approve: true } : {}) });
+    const result = { duty, rejected: call === "reject" };
     if (mounted) emit("answered", result);
     else announceDutyWrite("answered", result);
   } catch (err) {
     error.value = err.message;
   } finally {
-    sending.value = false;
+    questions.pending.delete(duty.key);
   }
 }
 const approve = () => send(answer.value.trim() || "Approved. Proceed with the suggested duty.");
+function submit() {
+  if (props.duty.approval_required) approve();
+  else if (answer.value.trim()) send(answer.value.trim());
+}
 
 /** Brought into view and ready to type in, when its cubicle was selected in the office. */
 function focus() {
@@ -97,13 +98,19 @@ defineExpose({ focus });
     </header>
     <div class="md ask__q" v-html="markdown(question)"></div>
 
-    <form class="stack ask__form" @submit.prevent="duty.approval_required ? approve() : send(answer.trim())">
+    <form class="stack ask__form" @submit.prevent="submit">
       <div v-if="duty.approval_required" class="row">
         <button class="primary" type="button" :disabled="sending" @click="approve">{{ answer.trim() ? "Approve with answer" : "Approve duty" }}</button>
         <button type="button" :disabled="sending" @click="send(answer.trim(), 'reject')">Reject suggestion</button>
       </div>
-      <div v-else-if="options.length" class="options">
+      <div v-else-if="options.length" ref="choices" class="options">
         <button v-for="opt in options" :key="opt" type="button" :disabled="sending" @click="send(opt)">{{ opt }}</button>
+      </div>
+      <div v-else-if="lazyOptions && !details">
+        <button ref="loadButton" type="button" class="link small" :aria-disabled="entry?.loading || undefined" @click="questions.load(duty)">
+          {{ entry?.loading ? "Loading answer options…" : "Show answer options" }}
+        </button>
+        <p v-if="entry?.error" class="hint" role="alert">{{ entry.error }}</p>
       </div>
       <div class="row ask__own">
         <label class="sr-only" :for="answerId">{{ duty.approval_required ? "Answer or instructions (optional)" : "Your answer" }}</label>
@@ -114,7 +121,7 @@ defineExpose({ focus });
           rows="1"
           maxlength="4000"
           :placeholder="duty.approval_required ? 'Instructions with your approval (optional)' : options.length ? 'Or answer in your own words' : 'Your answer'"
-          @keydown.enter.exact.prevent="duty.approval_required ? approve() : answer.trim() && send(answer.trim())"
+          @keydown.enter.exact.prevent="submit"
         ></textarea>
         <button v-if="!duty.approval_required" class="primary" type="submit" :disabled="sending || !answer.trim()">{{ sending ? "Sending…" : "Send" }}</button>
       </div>

@@ -90,8 +90,10 @@ them can be changed by writing on this duty or on the piece that builds it.
 
 **Address.** `useDutyPanel` also answers `readingDesk` (the `desk` query string, or null),
 `openDesk(key)` (a `router.push` that keeps the other query keys), and `closeDesk()` (a
-`router.replace` that drops `desk`, `duty`, `schedule` and `on`). `openDuty`, `openSchedule` and
-`closeDuty`/`closeSchedule` keep `desk`, which they already do by spreading the rest of the query.
+`router.replace` that drops `desk`, `duty`, `schedule` and `on`). The duty and schedule panels
+share one history entry above the desk. Closing that panel goes back when the previous entry is
+the desk's address, so the next Back returns to the cubicle. A direct link without that entry
+closes the upper panel in place. Both paths keep `desk`.
 The key is the desk's own `desk.key`, `<project_id>:<role_id>` (a board with no team has
 `<project_id>:`). It names its board, so `/office` needs no `on` for it.
 
@@ -111,6 +113,10 @@ It computes `deskOf(buildingFloor(...), deskKey)` and draws, top to bottom:
 1. The role: its name, `levelLabel(level)`, its `summary`, the board's name with its `boardColor`
    (only on `/office`), and `roleTraits` as small badges.
 2. **Waiting on you**: an `AnswerCard` for each `desk.asking`. It re-emits `answered` and `open`.
+   The card shows the question immediately and reuses options already read by the floor. For an
+   uncached question, “Show answer options” loads them on demand. A pending answer accepts one
+   submission across the floor and drawer. If the focused card leaves, focus moves to the desk's
+   Close button.
 3. **Working**: a `DutyCard` for each `desk.working`, with `:activity="w.activity"`. That card
    carries Retry now.
 4. **On call**: when `desk.onCall` is set, "“title” is due in 3h" (`until`) as a button that emits
@@ -120,8 +126,8 @@ It computes `deskOf(buildingFloor(...), deskKey)` and draws, top to bottom:
    rows are already in hand, so showing them all asks the server nothing and moves focus to the
    first newly visible card.
 6. When the desk has none of these: "Nothing at this desk. <Role> is on a break."
-7. When `deskOf` answers null (the role was removed, or the board is hidden as quiet): "This desk
-   is not in the office now." It does not throw, and it does not close itself.
+7. When `deskOf` answers null (including an Office with no boards): "This desk is not in the office
+   now." The panel stays open until dismissed.
 
 It updates live from its props, so a duty that is handed on leaves the panel. An answer that lands
 after the panel closes still refreshes the Office through `useDutyWrites`.
@@ -133,6 +139,9 @@ with focus on the card that opened it. A reload with both `desk` and `duty` moun
 on top. The panel's `answered` re-reads the duties (`loadDuties` / `loadOfficeDuties`), and its
 `open`/`schedule` go to the page's `openDuty`/`openSchedule`. `OfficeAll`'s `openAsking` and the
 building's `@ask` keep serving the plate's "? N need you".
+The desk and any panel above it wait for a successful initial Office read. If that read fails, the
+page alert stays accessible. A successful empty board list still lets a stale desk link show the
+missing-desk message.
 
 **Retry now on `/office`.** `runsByDuty` in `boards.js` adds `machineId: l.machine_id` and
 `machineOwnerUid: l.owner_uid`. `/projects/runners` already sends both. Then `QuotaRetry` shows
@@ -217,8 +226,9 @@ Across the floor, Out tray) move onto it unchanged.
     updated_at` for owners, and the member branch as for today's reads. Check that the network
     response has no `auto_indexed`. Only room rows whose boards are missing from the projects list
     need point reads for their tags.
-  - The desk panel computes its list from rows in hand. Each `AnswerCard` uses its existing bounded
-    thread read for the question and options.
+  - The desk panel computes its list from rows in hand and makes no thread reads when it opens.
+    The first eight floor questions warm a shared page cache with their existing bounded reads.
+    Other cards fetch their options on demand. Departed or changed questions leave the cache.
 - **Failure.** Search errors show in the panel, as on the Duties page. A desk that no longer exists
   says so. Office duty reads time out after 10 seconds. A failed refresh leaves the lists as they
   were and shows the page's error. The single-board Out tray appears after its first successful
@@ -253,6 +263,9 @@ change, so the rules also want the browser: `npm run demo`, then `npm run dev`. 
 | 3 | — (no pure logic changes). | Search on one board's Office finds a finished duty, and a hit opens over the results. "Index this board's finished duties" works on a board indexed before search existed. **The Duties page's search works exactly as before** (regression). |
 
 `npm run smoke` is not needed: no function, auth, datastore rule or API changes.
+
+Piece 1's browser check also counts requests for repeated Enter and a 12-question desk. It checks
+Back after Escape, a failed working-set read, and a stale desk bookmark in an Office with no boards.
 
 ## Risks
 

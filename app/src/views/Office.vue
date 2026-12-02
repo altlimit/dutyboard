@@ -17,6 +17,7 @@ import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import { api, query, subscribeLive } from "../lib/altengine.js";
+import { provideOfficeQuestions } from "../lib/officeQuestions.js";
 import { ago } from "../lib/duties.js";
 import { officeRoomRow, outcomeNote } from "../lib/officeRooms.js";
 import { activityByDuty } from "../lib/runners.js";
@@ -41,6 +42,7 @@ const refreshingDuties = ref(false);
 const loadingMore = ref(false);
 const runners = ref([]);
 const loading = ref(true);
+const officeLoaded = computed(() => !loading.value && !!board.value && doneLoaded.value);
 const error = ref("");
 const dutyError = ref("");
 const liveState = ref("connecting");
@@ -53,6 +55,7 @@ const activity = computed(() => activityByDuty(runners.value));
 const rooms = computed(() => (board.value ? [{ project_id: props.projectId, name: board.value.name, roster: pointer.value && pointer.value.intake ? { intake: pointer.value.intake, roles: roles.value } : null }] : []));
 const teamed = computed(() => !!(pointer.value && pointer.value.intake && roles.value.length));
 const needsYou = computed(() => duties.value.filter((d) => d.status === "needs_decision").sort((a, b) => (a.updated_at || 0) - (b.updated_at || 0)));
+provideOfficeQuestions(needsYou);
 const recent = computed(() => done.value.slice(0, DONE_PAGE));
 const byKey = computed(() => new Map([...duties.value, ...done.value].map((d) => [d.key, d])));
 const blocked = computed(() => duties.value.filter((d) => d.status === "blocked").map((d) => officeRoomRow(d, { note: waitingBehind(d, byKey.value) })));
@@ -299,7 +302,7 @@ const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
       </div>
     </template>
     <DeskDrawer
-      v-if="readingDesk && !loading && board"
+      v-if="readingDesk && officeLoaded"
       :key="readingDesk"
       :desk-key="readingDesk"
       :boards="rooms"
@@ -312,7 +315,7 @@ const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
       @open="openDuty"
       @schedule="openSchedule"
     />
-    <template v-if="!readingDesk || !loading">
+    <template v-if="!readingDesk || officeLoaded">
       <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
       <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
     </template>

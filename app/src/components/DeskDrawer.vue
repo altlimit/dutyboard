@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, ref } from "vue";
+import { computed, nextTick, onUpdated, ref } from "vue";
 import AnswerCard from "./AnswerCard.vue";
 import DutyCard from "./DutyCard.vue";
 import SidePanel from "./SidePanel.vue";
@@ -20,6 +20,9 @@ const emit = defineEmits(["close", "answered", "open", "schedule"]);
 const TRAY_LIMIT = 20;
 const expanded = ref(false);
 const tray = ref(null);
+const panel = ref(null);
+const questions = ref(null);
+let questionControl = null;
 const clock = useClock();
 const floor = computed(() => buildingFloor({ boards: props.boards, duties: props.duties, activity: props.activity, next: props.next }));
 const found = computed(() => deskOf(floor.value, props.deskKey));
@@ -35,10 +38,22 @@ async function showAll() {
   await nextTick();
   tray.value?.querySelectorAll("a")[TRAY_LIMIT]?.focus();
 }
+
+function rememberQuestionFocus(event) {
+  questionControl = questions.value?.contains(event.target) ? event.target : null;
+}
+
+onUpdated(() => {
+  // A live update or an answer can remove the card, including a button disabled by the write.
+  if (questionControl && !questionControl.isConnected) {
+    questionControl = null;
+    if (document.activeElement === document.body) panel.value.focusClose();
+  }
+});
 </script>
 
 <template>
-  <SidePanel :label="desk?.role.name || 'Desk'" @close="emit('close')">
+  <SidePanel ref="panel" :label="desk?.role.name || 'Desk'" @close="emit('close')" @focusin="rememberQuestionFocus">
     <p v-if="!desk" class="empty">This desk is not in the office now.</p>
     <div v-else class="stack">
       <div>
@@ -50,9 +65,9 @@ async function showAll() {
         <p v-if="desk.role.summary" class="muted small desk-summary">{{ desk.role.summary }}</p>
       </div>
 
-      <section v-if="desk.asking.length" class="desk-section">
+      <section v-if="desk.asking.length" ref="questions" class="desk-section">
         <h2>Waiting on you</h2>
-        <AnswerCard v-for="duty in desk.asking" :key="duty.key" :duty="duty" @answered="emit('answered', $event)" @open="emit('open', $event)" />
+        <AnswerCard v-for="duty in desk.asking" :key="duty.key" :duty="duty" lazy-options @answered="emit('answered', $event)" @open="emit('open', $event)" />
       </section>
 
       <section v-if="desk.working.length" class="desk-section">

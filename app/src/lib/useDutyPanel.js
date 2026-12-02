@@ -35,17 +35,32 @@ export function useDutyPanel({ projectId = null, enabled = () => true } = {}) {
     const { desk, duty, schedule, on: _on, ...rest } = route.query;
     router.replace({ query: rest });
   }
+  function openChild(query) {
+    // The upper panel occupies one history entry above the desk, even when it opens another duty.
+    if (readingDesk.value && (route.query.duty || route.query.schedule)) {
+      router.replace({ query });
+    } else {
+      router.push({ query });
+    }
+  }
   function openDuty({ projectId: id, dutyId }) {
     const { schedule, ...rest } = route.query;
-    router.push({ query: { ...rest, duty: dutyId, on: on(id) } });
+    openChild({ ...rest, duty: dutyId, on: on(id) });
   }
   function openSchedule({ projectId: id, scheduleId }) {
     const { duty, ...rest } = route.query;
-    router.push({ query: { ...rest, schedule: scheduleId, on: on(id) } });
+    openChild({ ...rest, schedule: scheduleId, on: on(id) });
   }
   function close() {
     const { duty, schedule, on: _on, ...rest } = route.query;
-    router.replace({ query: rest });
+    const deskPath = router.resolve({ path: route.path, query: rest }).fullPath;
+    // Step back only when that entry is the desk we would show anyway. A bookmark may have
+    // arrived from an unrelated page, so close its upper panel in place.
+    if (readingDesk.value && router.options.history.state.back === deskPath) {
+      router.back();
+    } else {
+      router.replace({ query: rest });
+    }
   }
   provide(KEY, openDuty);
   return { readingDesk, openDesk, closeDesk, reading, readingSchedule, openDuty, openSchedule, closeDuty: close, closeSchedule: close };

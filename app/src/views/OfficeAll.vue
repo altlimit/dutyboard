@@ -8,6 +8,7 @@ import { api, getDocs, query, subscribeLive } from "../lib/altengine.js";
 import { isQuiet, runsByDuty } from "../lib/boards.js";
 import { officeRoomRow, outcomeNote } from "../lib/officeRooms.js";
 import { boardColor, waitingBehind } from "../lib/team.js";
+import { provideOfficeQuestions } from "../lib/officeQuestions.js";
 import { useBoards } from "../lib/useBoards.js";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
@@ -37,6 +38,7 @@ const officeDone = ref([]);
 const extraBoardNames = ref(new Map());
 const officeLoaded = ref(false);
 const officeError = ref("");
+const deskReady = computed(() => !loading.value && (all.value.length ? officeLoaded.value : !error.value));
 const liveState = ref("");
 
 /**
@@ -52,6 +54,7 @@ const hiddenQuiet = computed(() => (counts.value && !showQuiet.value ? all.value
 const activity = computed(() => runsByDuty(runners.value));
 /** Questions waiting on you, answered under the building; a "?" in it brings one here. */
 const asking = computed(() => officeDuties.value.filter((d) => d.status === "needs_decision").sort((a, b) => (a.updated_at || 0) - (b.updated_at || 0)));
+provideOfficeQuestions(asking);
 const boardsById = computed(() => Object.fromEntries(officeBoards.value.map((b) => [b.project_id, b])));
 const listedBoardNames = computed(() => new Map(all.value.map((board) => [board.project_id, board.name])));
 const roomTag = (id) => ({ name: listedBoardNames.value.get(id) || extraBoardNames.value.get(id) || "Board unavailable", color: boardColor(id) });
@@ -216,27 +219,29 @@ onUnmounted(() => {
           @desk="({ key }) => openDesk(key)"
         />
         <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="rereadDuties" @open="openDuty" />
-        <DeskDrawer
-          v-if="readingDesk"
-          :key="readingDesk"
-          :desk-key="readingDesk"
-          :boards="officeBoards"
-          :duties="officeDuties"
-          :activity="activity"
-          :next="upcoming ? upcoming.next : {}"
-          @close="closeDesk"
-          @answered="rereadDuties"
-          @open="openDuty"
-          @schedule="openSchedule"
-        />
         <div class="office-rooms">
           <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
           <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
           <OfficeRoom title="Out tray" sub="recently updated" :rows="finished" :shown="8" empty="Nothing finished yet." tone="done" />
         </div>
-        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
-        <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
       </template>
+    </template>
+    <DeskDrawer
+      v-if="readingDesk && deskReady"
+      :key="readingDesk"
+      :desk-key="readingDesk"
+      :boards="officeBoards"
+      :duties="officeDuties"
+      :activity="activity"
+      :next="upcoming ? upcoming.next : {}"
+      @close="closeDesk"
+      @answered="rereadDuties"
+      @open="openDuty"
+      @schedule="openSchedule"
+    />
+    <template v-if="deskReady && all.length">
+      <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
+      <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
     </template>
   </div>
 </template>

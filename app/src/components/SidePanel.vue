@@ -12,6 +12,7 @@ const props = defineProps({
 const emit = defineEmits(["close"]);
 
 const dialog = ref(null);
+const closeButton = ref(null);
 
 onMounted(() => dialog.value.showModal());
 // Close while still attached so the browser removes the modal and restores its opener's focus.
@@ -25,7 +26,8 @@ function backdrop(event) {
 }
 /** Back to the top, for a panel whose content changed under it. */
 const toTop = () => dialog.value && (dialog.value.scrollTop = 0);
-defineExpose({ close, toTop });
+const focusClose = () => closeButton.value?.focus({ preventScroll: true });
+defineExpose({ close, toTop, focusClose });
 </script>
 
 <template>
@@ -33,7 +35,7 @@ defineExpose({ close, toTop });
     <div class="side__bar">
       <strong class="side__label">{{ label }}</strong>
       <span class="side__actions"><slot name="bar" /></span>
-      <button type="button" class="side__close" aria-label="Close" @click="close">✕</button>
+      <button ref="closeButton" type="button" class="side__close" aria-label="Close" @click="close">✕</button>
     </div>
     <div class="side__body"><slot /></div>
   </dialog>
