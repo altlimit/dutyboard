@@ -327,12 +327,16 @@ Delete on done
 - A source id that no longer exists, or is not a note → skipped.
 
 Emulator (`npm run smoke`): the owner saves `profile.notes` and reads it back; a member is refused.
-No route is added, so the outsider matrix does not change. End to end: turn the setting on, add a
-note, send one request with `x-ae-trigger: cron` if the emulator lets a test do that, otherwise
-poll as a machine; see the review; approve and complete a suggestion; see the note gone.
+No route is added, so the outsider matrix does not change. End to end, on a board of its own: turn
+the setting on, add a note, and wait for the emulator's own one-minute clock (a test cannot send
+`x-ae-trigger: cron`) to file the review; claim it, suggest from the note, approve and complete the
+suggestion; see the note gone and the thread entry naming it. The machine-poll fallback is covered
+in `notes-check.mjs`.
 
-Browser: the Notes tab at desktop and 390 px, both themes, keyboard through the tab list and both
-controls, a member's disabled view, save feedback, reload keeps the values; the Notes page hint.
+Browser (`scripts/notes-settings-browser.mjs`, optional like the other `*-browser.mjs`): the Notes
+tab at 1280 and 390 px in both themes, keyboard through the tab list, both controls and Save, save
+feedback, reload keeps the values, a refused save shown as an error, a member's disabled view, and
+the Notes page hint linking back to the tab.
 
 ## Risks
 

@@ -884,6 +884,7 @@ async function main() {
     ["/board/members/agents", { project_id: projectId, uid: other0.user.uid, can_run_agents: true }],
     ["/projects/profile", { project_id: projectId, runner: { parallel: 5 } }],
     ["/projects/profile", { project_id: projectId, profile: { secrets: [{ name: "NPM_TOKEN" }] } }],
+    ["/projects/profile", { project_id: projectId, profile: { notes: { auto_suggest_hours: 1, delete_when_done: true } } }],
     ["/board/rules/set", { project_id: projectId, body: "rules by a member" }],
     ["/board/rules/accept", { project_id: projectId }],
   ];
@@ -1669,6 +1670,48 @@ async function main() {
     const expired = await eventually(async () => (await call("/duty/get", { duty_id: once.duty_id }, human, { expectStatus: true })).status === 404, 150_000);
     check("and when its time is up, the function's clock removes it", expired);
   }
+
+  // --- notes the board reviews by itself, and notes that go once their work is done ---------------
+  //
+  // Both are the owner's settings and off until turned on. Nothing here asks for the review: the
+  // function's own clock, which ticks each minute, has to start it.
+  const notesPid = `smoke-notes-${Date.now()}`;
+  await call("/projects/create", { name: "Notes on a clock", project_id: notesPid }, human);
+  const notesAgent = (await call("/tokens/mint", { project_id: notesPid, name: "notes agent", default_agent_id: "reader" }, human)).token;
+  const notesOff = await call("/board/profile", { project_id: notesPid }, notesAgent);
+  check("a new board suggests duties from notes only when someone asks", !(notesOff.profile && notesOff.profile.notes && notesOff.profile.notes.auto_suggest_hours), notesOff.profile);
+  const tooLong = await call("/projects/profile", { project_id: notesPid, profile: { notes: { auto_suggest_hours: 1000 } } }, human, { expectStatus: true });
+  check("an interval longer than a month is refused, not clamped", tooLong.status === 400, tooLong.json);
+  const notesOn = await call("/projects/profile", { project_id: notesPid, profile: { notes: { auto_suggest_hours: 24, delete_when_done: true } } }, human);
+  check("the owner turns on the board's Notes settings", notesOn.profile.notes.auto_suggest_hours === 24 && notesOn.profile.notes.delete_when_done === true, notesOn.profile.notes);
+  const notesRead = await call("/board/profile", { project_id: notesPid }, notesAgent);
+  check("and its agents read them back", notesRead.profile.notes.auto_suggest_hours === 24 && notesRead.profile.notes.delete_when_done === true, notesRead.profile.notes);
+  const clockNote = await call("/note/create", { project_id: notesPid, title: "Print a menu card", brief: "One page, large type." }, human);
+  let clockReview = null;
+  const reviewed = await eventually(async () => {
+    clockReview = (await call("/note/list", { project_id: notesPid }, human)).review;
+    return !!clockReview;
+  }, 150_000);
+  check(
+    "the function's clock starts a review of the board's new notes by itself",
+    reviewed && clockReview.kind === "note_review" && (clockReview.source_note_ids || []).includes(clockNote.duty_id) && /started this review by itself/.test(clockReview.brief),
+    clockReview,
+  );
+  if (reviewed) {
+    await call("/duty/claim", { duty_id: clockReview.id }, notesAgent);
+    const fromClock = await call("/duty/suggest", { title: "Print the menu card", brief: "Large type, one page.", source_note_ids: [clockNote.duty_id] }, notesAgent);
+    check("what it suggests still waits for a person", fromClock.status === "needs_decision", fromClock);
+    await call("/duty/complete", { duty_id: clockReview.id, outcome_summary: `Suggested ${fromClock.duty_id}.` }, notesAgent);
+    check("finishing the review deletes no note", (await call("/duty/get", { duty_id: clockNote.duty_id }, human, { expectStatus: true })).status === 200);
+    await call("/duty/resolve", { duty_id: fromClock.duty_id, approve: true, resolution_text: "Approved." }, human);
+    await call("/duty/claim", { duty_id: fromClock.duty_id }, notesAgent);
+    await call("/duty/complete", { duty_id: fromClock.duty_id, outcome_summary: "Printed." }, notesAgent);
+    const noteGone = await call("/duty/get", { duty_id: clockNote.duty_id }, human, { expectStatus: true });
+    check("once the work from a note is done, the note is deleted", noteGone.status === 404, noteGone);
+    const doneThread = (await call("/duty/thread", { duty_id: fromClock.duty_id }, human)).entries || [];
+    check("and the finished duty says which note went", doneThread.some((e) => e.author_id === "DutyBoard" && /Print a menu card/.test(e.message)), doneThread.map((e) => e.message));
+  }
+  await call("/projects/delete", { project_id: notesPid, confirm: notesPid }, human);
 
   const mRemoved = await call("/projects/delete", { project_id: mBoard, confirm: mBoard }, human);
   check("deleting a board unlinks every machine on it", mRemoved.removed.machine_links === 1, mRemoved.removed);
