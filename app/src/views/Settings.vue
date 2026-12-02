@@ -1114,33 +1114,38 @@ function tabKey(event) {
         </p>
 
         <ul v-if="schedules.length" class="schedules">
-          <li v-for="s in schedules" :key="s.schedule_id" class="stack" style="gap: 0.35rem">
+          <li v-for="s in schedules" :key="s.schedule_id">
             <div class="row" style="justify-content: space-between; align-items: baseline">
-              <strong>{{ s.title }}</strong>
+              <strong class="schedule__title">{{ s.title }}</strong>
               <span v-if="!s.enabled" class="badge">paused</span>
             </div>
-            <span class="muted small">
+            <p class="muted small">
               {{ repeatText(s) }}<template v-if="s.tz && s.tz !== 'UTC'">, {{ s.tz }}</template>
               <template v-if="s.enabled && s.next_due_at"> — next {{ runText(s.next_due_at, s.tz) }}</template>
               <template v-if="s.origin === 'agent'"> · set up by {{ s.created_by_name || "an agent" }}</template>
               <template v-if="s.expire_after_days"> · each removed {{ s.expire_after_days === 1 ? "a day" : `${s.expire_after_days} days` }} after it is done</template>
-            </span>
-            <span v-if="s.runs || s.skipped" class="hint" style="margin: 0">
+            </p>
+            <p v-if="s.runs || s.skipped" class="hint">
               Filed {{ s.runs }}<template v-if="s.runs === 1"> duty</template><template v-else> duties</template>
               <template v-if="s.last_fired_at">, last {{ ago(s.last_fired_at) }}</template>
               <template v-if="s.skipped">; {{ s.skipped }} run<template v-if="s.skipped !== 1">s</template> skipped while the one before was still open</template>.
-            </span>
-            <span v-if="s.check" class="hint" style="margin: 0">
-              Checks first with <code>{{ s.check }}</code><template v-if="s.quiet_runs">; {{ s.quiet_runs }} run<template v-if="s.quiet_runs !== 1">s</template> found nothing to do, last {{ ago(s.last_quiet_at) }}</template>.
-            </span>
-            <p v-if="s.tz && s.tz !== 'UTC' && !s.offset_checked_at" class="hint" style="margin: 0">
+            </p>
+            <!-- A check can be a long heredoc: folded, it keeps the list scannable; opened, it keeps its
+                 line breaks and scrolls inside its own box rather than pushing past the card. -->
+            <details v-if="s.check" class="schedule__check">
+              <summary class="hint">
+                Checks first with a command<template v-if="s.quiet_runs">; {{ s.quiet_runs }} run<template v-if="s.quiet_runs !== 1">s</template> found nothing to do, last {{ ago(s.last_quiet_at) }}</template>
+              </summary>
+              <pre class="rules">{{ s.check }}</pre>
+            </details>
+            <p v-if="s.tz && s.tz !== 'UTC' && !s.offset_checked_at" class="hint">
               No machine or browser has confirmed what {{ s.tz }} is worth yet, so this is running on UTC
               until one does.
             </p>
-            <p v-if="s.disabled_reason" class="hint" style="margin: 0; color: var(--danger)">
+            <p v-if="s.disabled_reason" class="hint" style="color: var(--danger)">
               The board stopped this one: {{ s.disabled_reason }} Fix the repeat and start it again.
             </p>
-            <p v-else-if="s.skips_in_a_row >= 2" class="hint" style="margin: 0">
+            <p v-else-if="s.skips_in_a_row >= 2" class="hint">
               {{ s.skips_in_a_row }} runs in a row skipped — the duty it filed last is still open.
               Finish it, delete it, or pause this schedule.
             </p>
@@ -1152,8 +1157,8 @@ function tabKey(event) {
                 </span>
               </li>
             </ul>
-            <p v-else-if="history[s.schedule_id]" class="hint" style="margin: 0">It has not filed anything yet.</p>
-            <div class="row">
+            <p v-else-if="history[s.schedule_id]" class="hint">It has not filed anything yet.</p>
+            <div v-if="s.runs || isOwner" class="row schedule__actions">
               <button v-if="s.runs" type="button" class="link small" :disabled="busy" @click="showHistory(s)">
                 {{ history[s.schedule_id] ? "Hide what it filed" : "What it filed" }}
               </button>
@@ -1166,12 +1171,12 @@ function tabKey(event) {
               >
                 Older
               </button>
-            </div>
-            <div v-if="isOwner" class="row">
-              <button type="button" class="link small" :disabled="busy" @click="editSchedule(s)">Edit</button>
-              <button type="button" class="link small" :disabled="busy" @click="toggleSchedule(s)">{{ s.enabled ? "Pause" : "Start again" }}</button>
-              <button v-if="s.enabled" type="button" class="link small" :disabled="busy" @click="runScheduleNow(s)">File one now</button>
-              <button type="button" class="link small" :disabled="busy" @click="deleteSchedule(s)">Stop<span class="sr-only"> {{ s.title }}</span></button>
+              <template v-if="isOwner">
+                <button type="button" class="link small" :disabled="busy" @click="editSchedule(s)">Edit</button>
+                <button type="button" class="link small" :disabled="busy" @click="toggleSchedule(s)">{{ s.enabled ? "Pause" : "Start again" }}</button>
+                <button v-if="s.enabled" type="button" class="link small" :disabled="busy" @click="runScheduleNow(s)">File one now</button>
+                <button type="button" class="link small" :disabled="busy" @click="deleteSchedule(s)">Stop<span class="sr-only">&nbsp;{{ s.title }}</span></button>
+              </template>
             </div>
           </li>
         </ul>

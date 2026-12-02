@@ -644,10 +644,17 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
 .draft-files li { display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; }
 .draft-files .mono { overflow-wrap: anywhere; }
 /* Recurring duties: one block each, so a schedule's repeat, its next run and what it has filed
-   read as one thing rather than as a row of columns that wrap badly on a phone. */
-.schedules { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.9rem; }
-.schedules li { padding-bottom: 0.9rem; border-bottom: 1px solid var(--border); }
-.schedules li:last-child { padding-bottom: 0; border-bottom: 0; }
+   read as one thing rather than as a row of columns that wrap badly on a phone. Each fact is its
+   own line, evenly spaced by the item's gap rather than by margins. The minmax(0, 1fr) columns
+   let a long title or check shrink to the card instead of widening it. */
+.schedules { list-style: none; margin: 1.25rem 0 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+.schedules > li { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.4rem; padding-bottom: 1rem; border-bottom: 1px solid var(--border); }
+.schedules > li:last-child { padding-bottom: 0; border-bottom: 0; }
+.schedules > li > * { margin: 0; }
+.schedule__title { overflow-wrap: anywhere; }
+.schedule__check > summary { font-weight: 400; margin: 0; }
+.schedule__check > pre { margin-top: 0.4rem; max-height: 16rem; }
+.schedules > li > .schedule__actions { margin-top: 0.2rem; }
 
 .members { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.45rem; }
 .members li { display: flex; gap: 0.6rem; align-items: baseline; flex-wrap: wrap; }
