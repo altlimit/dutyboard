@@ -1,0 +1,366 @@
+# Checking a deploy before a duty is done, and giving a deploy its secrets
+
+Design for duty `duty_01M8THXQDH5SC2K5CQPSNQA2K9`. **Status: proposed.** The owner asked for
+suggestions, so the choice between the [options](#the-options) is put to them on that duty, and the
+pieces are filed only once they have chosen. When what is built differs from what is written here,
+change this file in the same commit.
+
+It builds on [deploy-watch.md](deploy-watch.md), whose four pieces are queued and not built yet.
+That design leaves one hook for this one: `d.deployOutcome(run, repo, outcome)`.
+
+## Goal
+
+The owner: *"I do want to wake the agent after deploy, so the duty itself is not done after deploy.
+Maybe a checkbox, so that agent gets an opportunity once a deploy is ran, to do a post deployment
+checks."* And: *"the deploy should potentially inject our secrets too, so we don't have to rely on
+files for it."*
+
+1. **One box to tick.** With it ticked, a duty whose work lands and deploys is not done when it
+   lands. It waits for the deploy. Then the same conversation is woken with the deploy's outcome, so
+   it can check the deployed work before it completes.
+2. **A deploy gets its credentials from the board's secrets** ([board-secrets.md](board-secrets.md)),
+   not from a file kept on the machine.
+
+Out of scope:
+
+- **Boards that land by pull request** (`git.mode: pr`). Nothing deploys until a person merges.
+- **Following a duty that is already done across a daemon restart.** That gap belongs to
+  deploy-watch. Only a duty *waiting* for its deploy is picked up again after a restart.
+- **Copying board secrets into GitHub Actions.** See [Secrets](#secrets-for-each-deploy-method).
+- **A check script that saves the session.** Listed as option D, for later.
+
+## What exists, and is reused
+
+| What | Where |
+| --- | --- |
+| Following a landed commit's workflows; outcomes `deployed`, `skipped`, `none`, `failed`, `running`, `missing` (to be built) | `Follow`, `Classify`, `d.deployOutcome` in deploy-watch.md, piece 2; `watchDeploy` in `cli/internal/daemon/ship.go` today |
+| What each `duty_integrate` landed, per repository, kept across restarts (to be built) | `RunRecord.Landed` in deploy-watch.md, piece 2; `cli/internal/state/workspaces.go` |
+| The daemon answering a session's tool call itself, before it reaches the board | `callTool`, `guard`, `localTool` in `cli/internal/daemon/mcp.go` (the `Files` branch of `duty_complete` already does this) |
+| Parking a duty for the machine that has its worktree, keeping its conversation | `checkpointDuty` with `affinity` in `functions/src/duties.js`; `afterPark` in `cli/internal/daemon/run.go` |
+| Waking a parked duty at the front of the queue, for the same machine, resuming its conversation | `resolveDuty`, `claimBlocker` (affinity) in `functions/src/duties.js`; `prepareSessions` in `run.go`; the `.Duty.UnblockedContext` block in `cli/internal/prompt/templates/work.md` |
+| A daemon-only REST route, not offered over MCP | `/duty/quiet` (`quietDuty`), with its outsider case in `scripts/smoke.mjs` |
+| The function's clock sweeping rows by a time field | `sweepExpiredDuties` on the `expires_at` index (`backend/indexes.json`), called from the cron in `functions/src/index.js` |
+| Board secrets given to one command, its output masked | `dutyboard with-secrets` (`cli/internal/withsecrets`, `Daemon.Secrets` in `cli/internal/daemon/withsecrets.go`); the prompt section in `templates/system.md` |
+| A capability said by a readiness item, not a version | `board_secrets` item (`requireBoardSecrets` in `functions/src/machines.js`) |
+
+## What happens today
+
+- A duty is `done` the moment the session calls `duty_complete`. Only then does `execute`
+  (`run.go`) start `watchDeploy`. That writes a note when the run passes, or files a fix duty when
+  it fails. Nobody looks at the deployed thing.
+- `deploy.method: command` is never run by the daemon. The session is told the command
+  (`Deploys by: command — \`npm run deploy\``) and nothing more, so whatever credentials it needs
+  have to be on the machine already: in a `.env` or a key file.
+- `altengine` deploys use the machine's own deploy key (`deployKey()` in `ship.go`). No file is
+  involved.
+- `ci` and `ci-dispatch` deploys run on GitHub, with GitHub Actions secrets.
+
+## The options
+
+| | Option | For | Against |
+| --- | --- | --- | --- |
+| **A** | **Hold the duty until its deploy is checked** (recommended) | Exactly what was asked: the duty is not done until its deploy is checked. The same conversation and role check it, knowing what changed. A failed deploy is fixed in the duty that broke it. | The function, daemon and console all change. One more session for each landing that deploys. |
+| B | A follow-up duty per deploy | Smallest: the daemon only, with one profile flag. | The duty reads Done before anyone has looked at the deploy. The checker starts cold, from the thread. |
+| C | The session waits for the deploy itself (`gh run watch`) | No new state at all. | Holds a lane and the agent for the whole deploy, and counts against the session's time. The board's rules forbid waiting in a session. |
+| D | A check command the daemon runs after each deploy, which wakes an agent only when it fails (as a schedule's `check` does) | No session for a deploy that checks out. | Only catches what a script can. Best added to A later, not instead of it. |
+
+Where the box lives:
+
+- **One box per board** (recommended). It goes in Settings, beside how the board ships, and
+  applies to every repository's deploys.
+- **A per-duty box when filing, defaulting to the board's**, as "Once it is done" already defaults
+  from the board's setting. Add it later if some duties should skip the check.
+
+## Recommended design (option A)
+
+### The opt-in
+
+```
+profile.deploy
+  check_after  boolean, default false   owner only: a proposal keeps the stored value
+  check_note   string, max 1000         owner only, likewise. What to check, e.g. a URL and what it should show
+  secrets      string[], 0..10          names from profile.secrets that the deploy command needs. A proposal may set it
+```
+
+`mergeProfile` (`functions/src/profile.js`) still replaces `deploy` whole, except for these three.
+Each one that is not sent is kept from the stored profile, as `altengine_targets` already is. So an
+older console tab or setup prompt that saves `deploy` erases none of them. A `secrets` entry must
+name a secret in the merged `profile.secrets`. A save that removes a secret from `profile.secrets`
+also drops it from `deploy.secrets` in the same write, so removing a secret never fails because the
+deploy names it. Once deploy-watch piece 1 has landed, `repos[i].deploy` takes `secrets` under the
+same rule. `check_after` stays board-wide.
+
+### A duty's life with the box ticked
+
+```
+active ──duty_complete, held by the daemon──▶ blocked · waiting_on: deploy
+                                                 │
+                                                 ├─ every started workflow reported ──▶ queued (immediate_blocker, same machine)
+                                                 │                                       └─ claimed ──▶ active, same conversation, with the report
+                                                 │                                            └─ duty_complete ──▶ done
+                                                 ├─ no workflow started ("nothing to deploy") ──▶ done, with no session
+                                                 └─ no word by wake_at (90 min) ──▶ queued for any machine: "the runner did not report back"
+```
+
+**While its deploy is pending, the duty is `blocked` with `waiting_on: "deploy"`.** The console
+labels it "Deploying". It holds no agent and no lane, so other duties run meanwhile. It is not done:
+no outcome, no finish count, no webhook ending, and no acceptance duty yet.
+
+`duty_complete` is held, and not passed to the board, when all of these are true:
+
+- the run's kind is `work`, and the board has a repository (not `Files`);
+- `profile.deploy.check_after` is true;
+- the duty has landed a commit (push or squash; `run.Landed`) in a repository whose method is `ci`
+  or `ci-dispatch`, and that commit has not been followed for this duty yet;
+- this machine can follow it (`deploy.Available` in that clone);
+- the board takes `/duty/deploying`. A 404 means the board's function is older: the complete is
+  passed on as today, and the daemon logs this once per board.
+
+Otherwise `duty_complete` is passed on unchanged. With `command` and `altengine`, the session deploys
+itself, so nothing is held. With the box ticked, the prompt tells the session to deploy, check what
+it deployed (`check_note`), and only then complete.
+
+The held call answers the session: *"Not done yet: this board checks each deploy before a duty is
+done. The runner is following deploy-site.yml for 3f2a9c1b7d4e and will wake this conversation with
+its outcome. Stop now."* The summary the session sent is kept on the duty as `pending_outcome`, and
+on the thread.
+
+### What wakes the agent, and what it is told
+
+Deploy-watch's `Follow` reports each workflow as it finishes, but it returns only at `Late`
+(20 minutes) when some named workflow never started. So it gains one more report, `settled`, which
+is never written as a note. `settled` comes once: when `Grace` (3 minutes) has passed and every run
+that started has been reported, or with `none`. The daemon acts when every followed repository has
+settled:
+
+| Followed repositories, together | What happens |
+| --- | --- |
+| No workflow started (`none` everywhere) | `/duty/deployed` with `complete: true`: done, with `pending_outcome` and "Nothing deployed for <commit>: …". No session. |
+| Any workflow `deployed` or `skipped` (superseded) | Woken with the report |
+| Any `failed` | Woken with the report and the failing log's tail (`FailedLog`). **No separate fix duty** while the duty is held: the duty that broke it fixes it, or hands it back as its role says. |
+| `running` at `Within` (60 min), `missing`, or a `Follow` error | Woken with the report, which tells it to look at the run itself with `gh run view <url>` |
+
+A run that shows up after the duty was woken or completed (a late run after `none`) is reported as
+deploy-watch reports it: a note, and a fix duty if it fails.
+
+The report goes in `deploy_report` (at most 4000 characters, clipped per workflow), and on the
+thread. The wake sets the duty `queued`, `immediate_blocker`, with affinity to the machine that
+followed it. That machine claims it and resumes the same conversation (the record kept by
+`afterPark`), as the same role. On this board that role is QA, which landed it. `work.md` gets a
+block shown when resuming with a `deploy_report`:
+
+> Your work landed, and the runner followed its deploy: <report>
+> This board checks each deploy before a duty is done. <check_note>
+> If it deployed, check that what this duty changed works where it was deployed, then
+> `duty_complete`. Your earlier summary was: <pending_outcome>. Add what you checked.
+> If it failed, or does not work when you check it, fix it here, or hand it back as your role says,
+> and integrate again: the runner follows that deploy too. If the problem is not this duty's doing,
+> `duty_enqueue` it and complete. Never wait for or poll a deploy yourself.
+
+A second landing after the wake (a fix) is held and followed again on the next `duty_complete`. A
+`duty_complete` with nothing new landed since the wake goes to the board as normal. Each round is
+one session, counted against the duty's `duty_minutes`. A role that keeps sending work back meets the
+team's bounce limit. So a deploy that never passes ends with a person asked.
+
+### Failure, timeouts, restarts
+
+| Case | What happens |
+| --- | --- |
+| The deploy fails | The duty is woken with the log tail (above) |
+| Still running at 60 minutes | Woken with `running` and the run's URL |
+| The daemon restarts while a duty waits | `RunRecord.Deploy` (`since`, the commits followed, the round) is saved when the complete is held. On start, the daemon reads each such duty once (`Get`). If it is still `blocked` and waiting, it follows again from `Landed`, with what is left of `Within`. `Follow` lists runs by commit, so runs that finished while it was down are reported at once. Otherwise the record's `Deploy` is cleared. |
+| The machine never comes back | The function's clock wakes the duty at `wake_at` (90 minutes after the hold) with *"The machine following this deploy (<name>) did not report back. Check it yourself: `gh run list --commit <sha>`"*. Affinity is cleared, so any machine may take it. |
+| A person moves, answers or cancels the duty while it waits | That write clears the wait. The daemon's later `/duty/deployed` gets a 409 and is dropped. The clock's sweep re-reads each row before it acts. |
+| The daemon calls `/duty/deployed` twice | The second call gets a 409, which the daemon treats as already done |
+
+### Secrets for each deploy method
+
+| Method | Who deploys | How it gets its secrets |
+| --- | --- | --- |
+| `command` | The session, after `duty_integrate` | **New:** `deploy.secrets` names them, and the prompt gives the exact line: `<dutyboard> with-secrets NAME… -- sh -c '<command>'`. On Windows the shell is the one `worktree.Shell` picks, and a `'` in the command is quoted. Each value is in that one command's environment, or a 0600 file for an `as: file` secret. Every board secret is masked in its output. Nothing is kept in a file between runs. |
+| `altengine` | The session, through `altengine_deploy_*`. The daemon holds the key. | Already the machine's deploy key (`dutyboard --deploy-key`, or connected from the Machines page). Nothing to add. |
+| `ci` | GitHub Actions, on push | GitHub Actions secrets, as now. Recommended: leave them there. Copying board secrets in would publish each value to GitHub (`gh secret set` needs repository-admin access on the machine's `gh`), and every machine's copy would then have to be kept in step with GitHub's. If wanted later, make it an explicit per-secret owner action, not something a deploy does by itself. |
+| `ci-dispatch` | GitHub Actions, dispatched by the daemon | As `ci`. A secret is never passed as a workflow input: inputs show in the run's page and logs. |
+
+The post-deploy check itself uses `with-secrets` like any work session, for example for a token to
+read a protected health page. A session can already use any declared secret through
+`with-secrets`, so `deploy.secrets` grants nothing new. It only says which names the command needs.
+
+Rejected: **the daemon running `deploy.command` itself, with the secrets in its environment**. That
+would be more reliable, since a session cannot forget to deploy. But it means a new process runner
+with timeouts, masking, logs and cancellation. It would run a command that holds credentials outside
+the agent's sandbox and permission mode, which board-secrets.md ruled out (its option D). And a
+setup duty can propose `deploy.command`. Revisit it if sessions are seen to forget to deploy.
+
+### Function (`functions/`)
+
+Two REST-only routes, used by the daemon and not offered over MCP, as `/duty/quiet` is. Both go in
+the `identify` allowlist in `index.js` and through `projectOfDuty`. Each body is read with `readJson`,
+`str` and `intIn`.
+
+- `POST /duty/deploying` — `{ duty_id, agent_id, outcome_summary (required, ≤ 4000), waiting_for
+  (≤ 500, e.g. "deploy-site.yml, release.yml for 3f2a9c1b7d4e"), wait_minutes (15..180, default 90) }`.
+  The caller is an agent on a machine (`ctx.caller.machineId`). The duty must be `active`, kind
+  `work`, and held by `agent_id`, which must belong to that machine. Effect, in one transaction:
+  `status: blocked`, `waiting_on: "deploy"`, `wake_at`, `pending_outcome`, affinity to this machine,
+  holder and lane released, and the agent row freed (as `checkpointDuty` frees them). A thread entry
+  says *"Landed; waiting for its deploy (<waiting_for>) before it is done. What it did: <summary>"*.
+  It publishes the usual `duty` event. It answers `{ ok, status, wake_at }`.
+- `POST /duty/deployed` — `{ duty_id, agent_id, report (required, ≤ 4000), complete (boolean) }`.
+  The caller's machine must be the duty's `affinity.machine_id`. The duty must be `blocked` with
+  `waiting_on: "deploy"`, or the answer is 409. `complete: false` sets `queued`, `immediate_blocker`,
+  `deploy_report: report`, a fresh affinity, and `waiting_on`/`wake_at` cleared, and adds a thread
+  note. `complete: true` finishes it through `finishDuty(…, "done")`, with `pending_outcome` and the
+  report as the outcome. So acceptance, schedule outcomes, note removal and webhooks behave as they do
+  for any finish.
+
+New fields on `duties`: `waiting_on`, `wake_at`, `pending_outcome`, `deploy_report`. Every other
+write that changes the status of a waiting duty sets `waiting_on` and `wake_at` to null: resolve,
+update, a checkpoint with `set_status`, cancel and finish. `deploy_report` is cleared by any write
+that takes the duty out of `active` (park, handoff, finish), so only the session it woke is shown it.
+`pending_outcome` is cleared on finish. `briefOf`, `/duty/get` and the poll answer return all four.
+
+The clock: `wakeStalledDeploys(ctx, now, limit = 20)`, called from the cron beside
+`sweepExpiredDuties`. It queries `wake_at > 0 && wake_at <= now`, soonest first, using a new
+`wake_at` index in `backend/indexes.json`. It re-reads each row and skips any that are no longer
+`blocked` and waiting. Each one it wakes gets the "did not report back" report, with affinity
+cleared. If `functions/src/budget.js` has landed (duty `duty_01M8TE6SBJVSS8BNA1N3CABTBK`), it asks
+`canAfford` before each row.
+
+No browser grant changes: the console already reads `duties` rows.
+
+### Daemon (`cli/`)
+
+- `board.Deploy` gains `CheckAfter`, `CheckNote`, `Secrets`. `board.Duty` gains `WaitingOn`,
+  `WakeAt`, `PendingOutcome`, `DeployReport`. The client gains `Deploying` and `Deployed`.
+- `callTool` holds `duty_complete` under the rules above, after `guard` and before the `Files`
+  branch. It calls `/duty/deploying`, saves `RunRecord.Deploy`, and answers the session. On the
+  board's 404 it passes the complete on.
+- `execute` sees `blocked` and calls `afterPark` (unchanged). It then starts the follow for a record
+  with `Deploy` set, through deploy-watch's `watchDeploy`/`Follow`, one per landed repository. Each
+  `d.deployOutcome` keeps deploy-watch's notes. While the duty is held, it also adds the outcome to
+  the run's report and skips the fix duty. When every repository has `settled`, it calls
+  `/duty/deployed`, then clears `RunRecord.Deploy`.
+- On start, `resumeDeployWaits` does the restart handling above.
+- `cli/internal/prompt/templates/work.md`: the wake block. `system.md`: the `Deploys by` line says
+  the duty waits for its deploy when `CheckAfter` is set. For `command` it gives the `with-secrets`
+  line, and for `command` and `altengine` with `CheckAfter` it says to check after deploying.
+- A readiness item `deploy_checks` (`state: ok`, `needed: false`), present on a daemon that holds
+  completes. The console reads its absence to say which machines must be updated. Item keys are
+  free strings, so the function needs no change for it.
+
+### Console (`app/`)
+
+- `ProfileForm.vue`, in "How it ships": a checkbox, *"Check each deploy before a duty is done"*,
+  with the hint *"After a duty's work lands and its deploy finishes, the agent that landed it is woken
+  to check the deployed work. One more session per deploy."* Next to it, an optional "What to check"
+  field (`check_note`). For the `command` method, "Secrets it needs": checkboxes listing the board's
+  declared secrets. `profileDraft` and `profilePayload` in `app/src/lib/runners.js` map the three
+  fields. Build this after deploy-watch piece 4, which reworks the same section.
+- A waiting duty's card, and its drawer (`DutyDrawer.vue`), say "Deploying". The drawer adds *"Landed;
+  waiting for its deploy before it is done. If the machine following it does not report back, it is
+  woken at <wake_at>."*, with `pending_outcome` under it. The labels go in `app/src/lib/duties.js`.
+- With the box ticked, a machine working the board that reports no `deploy_checks` item is named
+  under the checkbox: *"<machine> runs an older dutyboard and completes duties without checking:
+  update it."*
+
+## Security, performance, compatibility
+
+- **Trust.** Two new routes, both agent-only and machine-only: the holder's machine parks, the
+  affinity machine wakes. They are not MCP tools, so a session cannot call them through the daemon's
+  bridge. Each needs an outsider case in `scripts/smoke.mjs`. `check_after` and
+  `check_note` are owner-only. `deploy.secrets` carries names only, and only declared ones.
+- **Bounds.** One hold per landing. A wait is at most 180 minutes (default 90). The sweep takes 20
+  rows per tick on an index. The daemon makes one `Get` per waiting record when it starts. Reports are
+  at most 4000 characters.
+- **Cost.** One more session for each landing that deploys, and only on a board with the box ticked.
+  A landing that deploys nothing completes without one.
+
+| Mix | What happens |
+| --- | --- |
+| New function, old daemon | `check_after` is ignored and duties complete on landing as today. The console names the machines to update. |
+| New daemon, old function | `/duty/deploying` returns 404, so the complete is passed on as today |
+| Function rolled back while a duty waits | The sweep is gone: the duty stays Blocked, with its thread saying why, until a person answers it. Nothing is lost. |
+| Daemon rolled back while a duty waits | The function's clock wakes it at `wake_at`, on any machine |
+
+## The pieces
+
+Filed once the owner has chosen. Each can be shipped and tested on its own:
+
+1. **Function: the opt-in and the deploy wait** — Senior Engineer. `functions/`, `backend/indexes.json`,
+   `scripts/`. The three profile fields; `/duty/deploying`, `/duty/deployed`; the four duty fields and
+   their clearing; `wakeStalledDeploys`. Needs nothing else.
+2. **Prompt: deploy commands with their secrets** — Engineer. `cli/internal/prompt`,
+   `cli/internal/board`. The `with-secrets` deploy line, and "check after deploying" for `command` and
+   `altengine`. Needs only the profile shape, so it can be built against the tests' fake board before
+   piece 1 lands. Independent of deploy-watch.
+3. **Daemon: hold, follow, wake** — Senior Engineer. `cli/`. Needs piece 1 and deploy-watch piece 2.
+   Other repositories are followed once deploy-watch piece 3 has landed.
+4. **Console** — Engineer. `app/`, `scripts/`. Needs piece 1. Build after deploy-watch piece 4.
+
+## Tests
+
+1. A new `scripts/deploy-wait-check.mjs` (run by the board's test command), and cases in
+   `scripts/smoke.mjs`:
+   - park from `active`: agent, holder and lane freed, affinity set, `wake_at` bounds;
+   - refused: not the holder, another machine, not `active`, not `work`, no summary, 4001 characters;
+   - wake: `queued`, `immediate_blocker`, the report on the row and the thread, and the claim's brief
+     carries it;
+   - `complete: true`: done, with the same side effects as `/duty/complete` (acceptance duty, schedule
+     outcome);
+   - a 409 for a second wake, from another machine, or after a person moved the duty;
+   - resolve, update and cancel each clear the wait;
+   - the sweep wakes a duty past `wake_at`, skips one that has moved, and takes at most 20;
+   - the merge rules for the three fields; removing a secret drops it from `deploy.secrets`;
+   - both routes in the outsider matrix.
+2. `cli/internal/prompt/prompt_test.go`: a `command` deploy with no secrets, with two, with a `'` in
+   the command, and on Windows; the check line for `command` and `altengine`.
+3. Go, with the tests' fake board and deploy-watch's scripted `GitHub`:
+   - held when the box is ticked; not held when it is off, with nothing landed, in `pr` mode, for
+     `none`/`command`, without `gh`, or on the board's 404;
+   - `settled` after `Grace` once every started run is reported;
+   - all `none`: completed with no session;
+   - `failed`: woken with the log, and no fix duty filed;
+   - `running` at `Within`: woken;
+   - a restart: the duty is followed again from `RunRecord.Deploy`;
+   - a second landing after the wake is held again; nothing new landed, the complete is passed on;
+   - a late run after a `none` completion: a note, and a fix duty if it fails.
+
+   End to end, `scripts/smoke-runner.mjs` on the emulator, with a new `scripts/fake-gh.mjs` on
+   `PATH` (as `fake-claude.mjs` stands in for the agent). It answers `auth status` and a scripted
+   `actions/runs?head_sha=` list. Check: land, held as Blocked, woken with the report, resumed in the
+   same conversation, completed. And a `none` landing completes with no second session.
+4. A new `scripts/deploy-check-browser.mjs` on the emulator, at desktop and 390 px, light and dark:
+   tick, add a note, pick secrets for `command`, save, reload; a waiting duty's card and drawer; the
+   "update <machine>" line; keyboard focus.
+
+Every piece: the full command from `board_profile`. Pieces 1 and 4: `npm run smoke`. Pieces 2 and 3:
+`npm run smoke:runner`. Piece 3 also needs `npm run smoke:team`, because QA lands and is the role
+that is woken.
+
+## Risks
+
+| Risk | How it is met |
+| --- | --- |
+| A duty stuck in Blocked | The clock wakes it at `wake_at`, and a person can answer it at any time. Tested. |
+| The daemon wakes a duty a person has already moved | `/duty/deployed` returns 409 unless the duty is still waiting, and the sweep re-reads each row. Tested. |
+| Every landing waits up to 20 minutes because one named workflow never starts | `settled` comes at `Grace` once the started runs are reported, not at `Late`. Tested. |
+| The woken session no longer knows what it claimed | `pending_outcome` is in the prompt and on the thread |
+| A deploy that never passes loops | Each round is one session, counted against `duty_minutes`, and the bounce limit applies, so a person is asked |
+| A deploy command prints a secret | `with-secrets` masks every board secret in its output. The daemon's backstops for the session log are board-secrets piece 5, not built yet. |
+| A board's machines are older than its function | The complete goes through as today, and the console names the machines to update |
+
+## Rollout
+
+Pieces 1 and 4 publish a site release. Pieces 2 and 3 publish a CLI release (landing on `main` is
+publication). Nothing changes on a board until its owner ticks the box, its function is upgraded
+from the deploy link, and its machines run `alt update altlimit/dutyboard && dutyboard --service`.
+Piece 2's `with-secrets` line appears as soon as an owner names `deploy.secrets`.
+
+For this board: once deploy-watch and these pieces have landed, set the workflow files to
+`deploy-site.yml, release.yml`, tick the box, and give a `check_note`, for example: *"After a site
+release, `/board/health` on www.dutyboard.com shows the new version; after a CLI release, its
+assets are on the GitHub release."*
+
+Rollback is a revert of the piece. Stored fields are then ignored, and a duty left waiting behaves as
+in the table above.

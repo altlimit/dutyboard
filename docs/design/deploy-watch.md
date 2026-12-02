@@ -32,7 +32,8 @@ Out of scope, and why:
   board: a session may already deploy a folder from any of its duty's worktrees to those instances
   (`inWorktree` in `cli/internal/daemon/ship.go`).
 - **Waking the agent after a deploy** (`duty_01M8THXQDH5SC2K5CQPSNQA2K9`). This design leaves it
-  one place to hook into: see [Outcomes](#outcomes-and-what-the-duty-is-told).
+  one place to hook into: see [Outcomes](#outcomes-and-what-the-duty-is-told). Its design is
+  [post-deploy.md](post-deploy.md), which also adds a `settled` report to `Follow`.
 - **Finding workflows without the profile naming them.** See the rejected alternatives.
 
 ## What exists, and is reused
