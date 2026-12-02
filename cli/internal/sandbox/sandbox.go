@@ -24,17 +24,29 @@ import (
 // Command is the subcommand of dutyboard that runs a command sandboxed.
 const Command = "sandbox-exec"
 
+// MinABI is the oldest Landlock that can keep a session's writes to its folders: ABI 3 (Linux 6.2) is
+// the first to refuse truncating a file by its path, which an older one lets a session do to any file
+// this user can write. On an older one sessions are not sandboxed at all, rather than seemingly.
+const MinABI = 3
+
 // Support is whether this machine can sandbox a session.
 type Support struct {
-	// ABI is the version of Landlock the kernel offers, 0 for none. Later versions restrict more kinds
-	// of write (see handledAccess).
+	// ABI is the version of Landlock the kernel offers, 0 for none.
 	ABI int
 	// Why is why sessions cannot be sandboxed here, when they cannot.
 	Why string
 }
 
 // OK reports whether sessions can be sandboxed on this machine.
-func (s Support) OK() bool { return s.ABI > 0 }
+func (s Support) OK() bool { return s.ABI >= MinABI }
+
+// ForABI is what a kernel offering Landlock ABI abi, 1 or newer, can do.
+func ForABI(abi int) Support {
+	if abi < MinABI {
+		return Support{ABI: abi, Why: fmt.Sprintf("this Linux kernel's Landlock (ABI %d) cannot refuse emptying a file by its path; sessions are sandboxed from ABI %d, Linux 6.2", abi, MinABI)}
+	}
+	return Support{ABI: abi}
+}
 
 // Probe asks the kernel whether it can sandbox, and which version of it. It is cheap and changes only
 // with the kernel, but is asked afresh each time: a machine can be booted into another.

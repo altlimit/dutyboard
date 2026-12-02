@@ -58,9 +58,9 @@ Not protected against, and said so in the README:
 | `<projects root>/_tools` (`$DUTYBOARD_TOOLS`) | where sessions install what is missing (made before the session if missing) |
 | Its run folder `run/sessions/<token>` and its secrets folder `run/secrets/<id>` | the agent's MCP config and settings; `with-secrets` file secrets |
 | A service board's kept folder | what such a board keeps between duties |
-| `/tmp`, `/var/tmp`, `$TMPDIR`, `/dev` | scratch space; `/dev/null`, a terminal, `/dev/shm` (Chromium) |
+| `/tmp`, `/var/tmp`, `$TMPDIR`, `$GOTMPDIR`, `/dev` | scratch space; `/dev/null`, a terminal, `/dev/shm` (Chromium) |
 | `/proc` | a process sets up its own there: Chromium writes its renderers' OOM scores and, for its own sandbox, their `uid_map`, and fails without (checked by hand). Of this user's other processes, a session is still refused the memory (Landlock refuses tracing outside the sandbox), the name and the kernel's settings, but can raise the OOM score |
-| `~/.cache` (`$XDG_CACHE_HOME`), `~/.npm`, `$GOPATH` (`~/go`), `$GOCACHE`, `$GOMODCACHE`, `~/.yarn`, `~/.pnpm-store`, `~/.local/share/pnpm`, `~/.bun`, `~/.deno`, `~/.cargo`, `~/.rustup`, `~/.gradle`, `~/.m2`, `$PLAYWRIGHT_BROWSERS_PATH` | the caches and package stores of the usual toolchains: `go build`, `npm ci`, Playwright |
+| `~/.cache` (`$XDG_CACHE_HOME`), `~/.npm`, `$GOPATH` (`~/go`), `$GOCACHE`, `$GOMODCACHE`, `~/.yarn`, `~/.pnpm-store`, `~/.local/share/pnpm`, `~/.bun`, `~/.deno`, `~/.cargo`, `~/.rustup`, `~/.gradle`, `~/.m2`, `$PLAYWRIGHT_BROWSERS_PATH` | the caches and package stores of the usual toolchains: `go build`, `npm ci`, Playwright. Each is where the session's own environment puts it (`Job.Environ`: what it inherits, then its own, the last value of a variable winning as it does for the agent), so a registered tool's `GOCACHE` or `npm_config_cache` is given, not the daemon's |
 | The agent's own state: Claude Code `~/.claude` and the file `~/.claude.json` (and `$CLAUDE_CONFIG_DIR`), Codex `~/.codex` (`$CODEX_HOME`), Cursor `~/.cursor`, Antigravity `~/.gemini` | the agent writes its conversations, settings and refreshed sign-in there while it works |
 | Whatever the machine's owner adds in `config.json` `sandbox_write` | a toolchain kept somewhere else (`~/.pyenv`, `~/.nvm`) |
 
@@ -71,7 +71,9 @@ from the run and secrets folders named above, every other duty's worktree, the c
 A path is granted only if it exists when the session starts: Landlock attaches a rule to a file or
 folder, not to a name. A cache that is missing cannot be made by the session, because its parent, the
 home folder, is not writable. So the daemon makes `~/.cache` when it is missing, `~/.npm` when `npm` is
-on PATH, and `$GOPATH` when `go` is, before the session starts.
+on the session's PATH, and `$GOPATH`, `$GOCACHE` and `$GOMODCACHE` when `go` is, before the session
+starts, each only when its parent is there. A cache named only in `go env -w`'s file or an `.npmrc` is
+not seen: add it to `sandbox_write`.
 
 `~/.claude.json` is granted as a file: it can be changed in place but nothing can be made beside it.
 Claude Code writes it through a temporary file in `$HOME` and a rename; when that is refused it writes
@@ -103,8 +105,8 @@ dutyboard sandbox-exec --write <path>… -- <agent> <args>…
 ```
 
 `sandbox-exec` (`cli/internal/sandbox`) locks itself to its OS thread, asks the kernel which Landlock
-ABI it has, makes a ruleset that handles every kind of write that ABI knows, adds a rule for each
-path, sets `no_new_privs`, restricts itself and calls `execve` on the agent. The agent keeps the
+ABI it has and refuses one older than 3 (see below), makes a ruleset that handles every kind of write,
+adds a rule for each path, sets `no_new_privs`, restricts itself and calls `execve` on the agent. The agent keeps the
 process's pid, process group and environment, so stopping a session (`killTree`) and finding its
 processes by their mark work as before. If any step fails, `sandbox-exec` prints why and exits 126:
 the agent never runs unsandboxed once the daemon asked for the sandbox.
@@ -120,9 +122,9 @@ Chosen over the alternatives because:
 - A separate binary would have to be installed and kept in step with the daemon; the subcommand ships
   with it.
 
-The rules handle writes only: `WRITE_FILE`, `REMOVE_FILE`, `REMOVE_DIR`, `MAKE_*`, and from ABI 2
-`REFER` (moving or linking a file between folders), from ABI 3 `TRUNCATE`. `READ_*`, `EXECUTE` and
-`IOCTL_DEV` are not handled, so they stay allowed. Network rules (ABI 4) and scoping (ABI 6) are not
+The rules handle writes only: `WRITE_FILE`, `REMOVE_FILE`, `REMOVE_DIR`, `MAKE_*`, `REFER` (moving or
+linking a file between folders) and `TRUNCATE`. `READ_*`, `EXECUTE` and `IOCTL_DEV` are not handled, so
+they stay allowed. Network rules (ABI 4) and scoping (ABI 6) are not
 used.
 
 ## Kernels, and the fallback
@@ -130,9 +132,15 @@ used.
 | Landlock ABI | Linux | What the sandbox does |
 | --- | --- | --- |
 | none | before 5.13, built without it, or not in `lsm=` | sessions run unsandboxed; the Checklist warns |
-| 1 | 5.13 | writes refused; moving a file between folders answers `EXDEV`, which tools take as another disk and copy; `truncate(2)` by path is not refused |
-| 2 | 5.19 | moves between the session's folders allowed; `truncate(2)` by path still not refused |
+| 1 | 5.13 | sessions run unsandboxed; the Checklist warns: it cannot refuse `truncate(2)` by path |
+| 2 | 5.19 | the same |
 | 3 and later | 6.2 | every write above refused |
+
+ABI 1 and 2 cannot refuse truncating a file by its path, so a session could empty any file this user
+can write, the daemon's `credentials.json` among them. A sandbox that says writes stay in the session's
+folders and lets that through would be worse than none, since everything around it (the prompt, the
+Checklist, Codex giving up its own sandbox) would trust it. So `sandbox.MinABI` is 3: `Probe` reports
+an older kernel as unable to sandbox, with why, and `sandbox-exec` refuses to run on one, exiting 126.
 
 When the sandbox is turned on and the kernel cannot do it, sessions **run unsandboxed and the machine's
 Checklist warns** (decided by a person on this duty's thread). The daemon logs it once when it starts.
@@ -140,7 +148,7 @@ The readiness item is new and needs no change on the server, which takes any `ke
 
 ```json
 { "key": "sandbox", "label": "Session write sandbox", "state": "todo", "needed": true,
-  "detail": "sessions run without it: Landlock is built into this Linux kernel but not turned on: …" }
+  "detail": "sessions run without it: this Linux kernel's Landlock (ABI 2) cannot refuse emptying a file by its path; …" }
 ```
 
 `state: "ok"` says it works and which ABI; with the sandbox off the item is not sent at all, so the
@@ -208,13 +216,17 @@ Both build with a no-op: `sandbox.Probe` says why, and with the option on the Ch
 - `cli/internal/sandbox`: a sandboxed command cannot create, change, truncate, move or delete in a
   folder it was not given, nor through a grandchild; it can in one it was given; a file rule allows
   changing that file only; a missing path is skipped; bad arguments exit 126/127. Skipped where the
-  kernel has no Landlock.
+  kernel cannot sandbox. ABI 1, 2 and 3 are told apart (`ForABI`), and with the kernel's answer stood
+  in as 1 or 2, `sandbox-exec` runs nothing and a file it was not given cannot be emptied with
+  `truncate(2)`. The cache list follows the session's environment, not the daemon's.
 - `cli/internal/daemon`: the paths a session is given; a sandboxed session cannot create, modify or
   delete in the daemon's home, another worktree or `$HOME`; it can in its worktree, the clone's `.git`
-  and the temporary folder; it can `git commit`, `go build` and `npm ci` with caches.
+  and the temporary folder; it can `git commit`, `go build` and `npm ci` with caches, and `go build`
+  with a registered tool's own `GOCACHE` outside every other grant. With Landlock ABI 1 or 2, sessions
+  are not sandboxed and the log says why.
 - `cli/internal/runner`: a sandboxed job's agent is started through `sandbox-exec` with the job's paths
-  and its own state.
-- `cli/internal/readiness`: the item, on, off and unsupported.
+  and its own state, found from the job's environment.
+- `cli/internal/readiness`: the item, on, off and unsupported, and Landlock ABI 1, 2 and 3.
 - `npm run smoke:runner` turns the sandbox on for its daemon. Where the kernel can sandbox, it checks
   that the fake agent could not write in a folder outside its own, that it was told where it can
   write, that the log and the Checklist say so, and that everything else works as before. Where the

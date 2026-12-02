@@ -15,7 +15,7 @@ func TestASessionInheritsOnlyWhatItIsGiven(t *testing.T) {
 	t.Setenv("RUNNER_TEST_PARENT_ONLY", "the daemon's")
 	inherit := []string{"PATH=/usr/bin", "LANG=C"}
 	j := Job{Inherit: inherit, Env: []string{"DUTYBOARD_RUN_TOKEN=tok"}}
-	got := sessionEnv(j)
+	got := j.Environ()
 	if !slices.Equal(got, []string{"PATH=/usr/bin", "LANG=C", "DUTYBOARD_RUN_TOKEN=tok"}) {
 		t.Fatalf("the session's environment is %v", got)
 	}
@@ -24,7 +24,7 @@ func TestASessionInheritsOnlyWhatItIsGiven(t *testing.T) {
 	}
 
 	j.Inherit = nil
-	if got := sessionEnv(j); !slices.Contains(got, "RUNNER_TEST_PARENT_ONLY=the daemon's") || got[len(got)-1] != "DUTYBOARD_RUN_TOKEN=tok" || len(got) != len(os.Environ())+1 {
+	if got := j.Environ(); !slices.Contains(got, "RUNNER_TEST_PARENT_ONLY=the daemon's") || got[len(got)-1] != "DUTYBOARD_RUN_TOKEN=tok" || len(got) != len(os.Environ())+1 {
 		t.Fatalf("a job that names nothing to inherit does not inherit this process's environment: %d entries", len(got))
 	}
 }

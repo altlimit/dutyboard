@@ -151,7 +151,7 @@ func (a Antigravity) Run(ctx context.Context, j Job) Outcome {
 	}
 	defer restore()
 	// Where Antigravity keeps its settings, conversations and sign-in.
-	j.Sandbox = j.Sandbox.with(homePaths(".gemini")...)
+	j.Sandbox = j.Sandbox.with(j.homePaths(".gemini")...)
 	return runProcess(ctx, j, antigravityBinary(), antigravityArgs(j), antigravityInput(j), &antigravityStream{dir: j.Dir, step: -1})
 }
 
@@ -221,7 +221,7 @@ func antigravityInput(j Job) io.Reader {
 // out a board's that it cannot, and says why on the Machines page; this keeps any that slips through
 // out of the worktree.
 func antigravityServers(j Job) []MCPServer {
-	env := sessionEnv(j)
+	env := j.Environ()
 	out := make([]MCPServer, 0, len(j.MCPServers))
 	for _, s := range j.MCPServers {
 		if antigravitySecretSkipped(s, env) == "" {

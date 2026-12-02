@@ -543,7 +543,7 @@ A duty under way when you change `--root` keeps its worktree where it was made; 
 new root.
 
 On Linux a machine can also **sandbox its sessions' writes**. It is off unless you turn it on with
-`dutyboard --sandbox on`. Each session then starts so that the kernel (Landlock, Linux 5.13 or newer)
+`dutyboard --sandbox on`. Each session then starts so that the kernel (Landlock ABI 3, Linux 6.2 or newer)
 refuses its writes outside its own folders. It can still write its worktree, its clone's git folder,
 `<root>/_tools`, the temporary folders, the usual caches (`~/.cache`, `~/.npm`, Go's, Cargo's) and its
 agent's own settings. Its reads are not restricted. A session that deletes the wrong folder gets

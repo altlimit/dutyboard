@@ -147,10 +147,10 @@ func (s *Sandbox) command(bin string, args []string) (string, []string, error) {
 	return argv[0], argv[1:], nil
 }
 
-// homePaths are paths in the home folder.
-func homePaths(rel ...string) []string {
-	home, err := os.UserHomeDir()
-	if err != nil {
+// homePaths are paths in the home folder the job's agent has: $HOME in the environment it starts with.
+func (j Job) homePaths(rel ...string) []string {
+	home := sandbox.Getenv(j.Environ(), "HOME")
+	if home == "" {
 		return nil
 	}
 	out := make([]string, len(rel))
@@ -217,7 +217,7 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = j.Dir
-	cmd.Env = sessionEnv(j)
+	cmd.Env = j.Environ()
 	cmd.Stdin = stdin
 	// Something the agent left behind holding its stderr must not keep Wait from returning.
 	cmd.WaitDelay = outputGrace
@@ -281,8 +281,9 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 	return out
 }
 
-// sessionEnv is the environment a job's agent starts with: what it inherits, then its own.
-func sessionEnv(j Job) []string {
+// Environ is the environment a job's agent starts with: what it inherits, then its own. Of a variable
+// set twice, the agent sees the later value.
+func (j Job) Environ() []string {
 	inherit := j.Inherit
 	if inherit == nil {
 		inherit = os.Environ()

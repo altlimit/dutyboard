@@ -60,7 +60,8 @@ func (d *Daemon) sayChanged(topic, line string) {
 }
 
 // sessionSandbox is the sandbox a session of j is started in: it may write its own folders (its
-// worktree, run folder and j.Writable), the places every session may (everydayWrites), and what this
+// worktree, run folder and j.Writable), the places every session may (everydayWrites) where the
+// session's own environment puts them — a registered tool's GOCACHE, not the daemon's — and what this
 // machine's owner added. The agent adds its own state (runner).
 func (d *Daemon) sessionSandbox(j runner.Job) *runner.Sandbox {
 	// Sessions install what this machine lacks in the tools folder, which they could not make.
@@ -68,9 +69,9 @@ func (d *Daemon) sessionSandbox(j runner.Job) *runner.Sandbox {
 		d.log.Printf("making the tools folder sandboxed sessions install in: %v", err)
 	}
 	write := append([]string{j.Dir, j.SessionDir}, j.Writable...)
-	write = append(write, everydayWrites()...)
+	write = append(write, everydayWrites(j.Environ())...)
 	if cfg, err := state.LoadConfig(); err == nil {
-		write = append(write, ownerWrites(cfg.SandboxWrite)...)
+		write = append(write, ownerWrites(cfg.SandboxWrite, sandbox.Getenv(j.Environ(), "HOME"))...)
 	}
 	for _, w := range write {
 		if filepath.IsAbs(w) && within(filepath.Clean(state.Home()), filepath.Clean(w)) {
@@ -80,10 +81,9 @@ func (d *Daemon) sessionSandbox(j runner.Job) *runner.Sandbox {
 	return &runner.Sandbox{Exe: d.exe, Write: write}
 }
 
-// ownerWrites are the paths a machine's owner added to what sessions may write, with "~/" as the home
-// folder.
-func ownerWrites(paths []string) []string {
-	home, _ := os.UserHomeDir()
+// ownerWrites are the paths a machine's owner added to what sessions may write, with "~/" as home, the
+// session's home folder.
+func ownerWrites(paths []string, home string) []string {
 	out := make([]string, 0, len(paths))
 	for _, p := range paths {
 		if rest, ok := strings.CutPrefix(p, "~/"); ok && home != "" {

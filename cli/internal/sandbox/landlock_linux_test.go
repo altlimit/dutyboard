@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,14 +11,27 @@ import (
 	"testing"
 )
 
-// requireLandlock skips a test on a kernel that cannot sandbox, which says why.
-func requireLandlock(t *testing.T) Support {
-	t.Helper()
-	s := Probe()
-	if !s.OK() {
-		t.Skip("no Landlock on this kernel: " + s.Why)
+// The test binary is also sandbox-exec: with SANDBOX_TEST_EXEC set it is the wrapper, run as a process
+// of its own, and becomes the command it is given. SANDBOX_TEST_ABI has it see a kernel offering that
+// Landlock ABI, which an older kernel would answer.
+func TestMain(m *testing.M) {
+	if os.Getenv("SANDBOX_TEST_EXEC") != "" && len(os.Args) > 1 && os.Args[1] == Command {
+		if abi, err := strconv.Atoi(os.Getenv("SANDBOX_TEST_ABI")); err == nil {
+			kernelABI = func() (int, error) { return abi, nil }
+		}
+		_ = os.Unsetenv("SANDBOX_TEST_EXEC")
+		_ = os.Unsetenv("SANDBOX_TEST_ABI")
+		os.Exit(Main(os.Args[2:]))
 	}
-	return s
+	os.Exit(m.Run())
+}
+
+// requireLandlock skips a test on a kernel that cannot sandbox, which says why.
+func requireLandlock(t *testing.T) {
+	t.Helper()
+	if s := Probe(); !s.OK() {
+		t.Skip("this kernel cannot sandbox: " + s.Why)
+	}
 }
 
 // sandboxed runs script with sh through sandbox-exec, allowed to write write; $1, $2… are args. It
@@ -61,10 +75,57 @@ func TestProbeSaysWhichLandlock(t *testing.T) {
 	t.Logf("this kernel: %+v", s)
 }
 
+// A kernel whose Landlock is older than ABI 3 cannot refuse truncating any file by its path. On one,
+// sandbox-exec runs nothing, rather than a command restricted less than it says; and the probe says
+// sessions cannot be sandboxed there, so the daemon runs them without, and the Checklist warns.
+func TestAKernelOlderThanABI3SandboxesNothing(t *testing.T) {
+	defer func(was func() (int, error)) { kernelABI = was }(kernelABI)
+	for _, abi := range []int{1, 2} {
+		kernelABI = func() (int, error) { return abi, nil }
+		if s := Probe(); s.OK() || s.ABI != abi || !strings.Contains(s.Why, "cannot refuse emptying a file by its path") {
+			t.Errorf("ABI %d probes as %+v", abi, s)
+		}
+	}
+
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("truncates by path with python3")
+	}
+	dirs := mkdirs(t, t.TempDir(), "mine", "theirs")
+	keep := filepath.Join(dirs[1], "keep")
+	writeFile(t, keep, "keep\n")
+	truncate := []string{python, "-c", "import os, sys; os.truncate(sys.argv[1], 0)", keep}
+	cases := []struct {
+		abi  int
+		code int
+		says string
+	}{{1, exitCannotRun, "Landlock (ABI 1) cannot refuse"}, {2, exitCannotRun, "Landlock (ABI 2) cannot refuse"}}
+	if Probe().OK() {
+		cases = append(cases, struct {
+			abi  int
+			code int
+			says string
+		}{3, 1, "Permission denied"})
+	}
+	for _, c := range cases {
+		argv := Wrap(os.Args[0], []string{dirs[0]}, truncate)
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Env = append(os.Environ(), "SANDBOX_TEST_EXEC=1", fmt.Sprintf("SANDBOX_TEST_ABI=%d", c.abi))
+		out, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != c.code || !strings.Contains(string(out), c.says) {
+			t.Errorf("ABI %d: %v: %s", c.abi, err, out)
+		}
+		if b, _ := os.ReadFile(keep); string(b) != "keep\n" {
+			t.Fatalf("ABI %d: the file it was not given now holds %q", c.abi, b)
+		}
+	}
+}
+
 // Every kind of write to a folder the command was not given is refused, from the command and from what
 // it starts, and what was there is left as it was.
 func TestASandboxedCommandCannotWriteWhereItWasNotAllowed(t *testing.T) {
-	s := requireLandlock(t)
+	requireLandlock(t)
 	dirs := mkdirs(t, t.TempDir(), "mine", "theirs")
 	mine, theirs := dirs[0], dirs[1]
 	cases := []struct{ name, script string }{
@@ -88,8 +149,8 @@ func TestASandboxedCommandCannotWriteWhereItWasNotAllowed(t *testing.T) {
 	if _, err := exec.LookPath("setsid"); err == nil {
 		cases = append(cases, struct{ name, script string }{"from a process in a session of its own", `setsid -w sh -c 'echo x > "$1/new"' sh "$2"`})
 	}
-	// truncate(2) by path, without opening the file: refused from Landlock ABI 3.
-	if _, err := exec.LookPath("python3"); err == nil && s.ABI >= 3 {
+	// truncate(2) by path, without opening the file, which only Landlock ABI 3 and newer refuse.
+	if _, err := exec.LookPath("python3"); err == nil {
 		cases = append(cases, struct{ name, script string }{"truncate a file by its path", `python3 -c 'import os, sys; os.truncate(sys.argv[1], 0)' "$2/keep"`})
 	}
 	for _, c := range cases {

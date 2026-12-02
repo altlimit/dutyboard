@@ -49,20 +49,24 @@ func TestASandboxedAgentIsStartedThroughSandboxExec(t *testing.T) {
 	}
 }
 
-func TestEachAgentWritesItsOwnState(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("CLAUDE_CONFIG_DIR", "/elsewhere/claude")
-	t.Setenv("CODEX_HOME", "")
-	if got := claudeState(); !slices.Equal(got, []string{filepath.Join(home, ".claude"), filepath.Join(home, ".claude.json"), "/elsewhere/claude"}) {
+// Each agent writes its own state where the environment it starts with puts it — the job's, a
+// registered tool's settings among them — not where the daemon's own would.
+func TestEachAgentWritesItsOwnStateWhereItsEnvironmentSays(t *testing.T) {
+	t.Setenv("HOME", "/the/daemons/home")
+	t.Setenv("CODEX_HOME", "/the/daemons/codex")
+	j := Job{Inherit: []string{"HOME=/inherited", "CODEX_HOME="}, Env: []string{"HOME=/session", "CLAUDE_CONFIG_DIR=/elsewhere/claude"}}
+	if got := claudeState(j); !slices.Equal(got, []string{"/session/.claude", "/session/.claude.json", "/elsewhere/claude"}) {
 		t.Errorf("Claude Code: %v", got)
 	}
-	if got := codexState(); !slices.Equal(got, []string{filepath.Join(home, ".codex")}) {
+	if got := codexState(j); !slices.Equal(got, []string{"/session/.codex"}) {
 		t.Errorf("Codex: %v", got)
 	}
-	t.Setenv("CODEX_HOME", "/elsewhere/codex")
-	if got := codexState(); !slices.Equal(got, []string{"/elsewhere/codex"}) {
+	j.Env = append(j.Env, "CODEX_HOME=/elsewhere/codex")
+	if got := codexState(j); !slices.Equal(got, []string{"/elsewhere/codex"}) {
 		t.Errorf("Codex with CODEX_HOME: %v", got)
+	}
+	if got := j.homePaths(".gemini"); !slices.Equal(got, []string{"/session/.gemini"}) {
+		t.Errorf("Antigravity: %v", got)
 	}
 	var none *Sandbox
 	if none.with("/anything") != nil {

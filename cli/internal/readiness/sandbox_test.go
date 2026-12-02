@@ -1,6 +1,7 @@
 package readiness
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -33,16 +34,33 @@ func TestTheSandboxIsInTheChecklistOfAMachineThatAsks(t *testing.T) {
 		t.Errorf("on a kernel that can: %+v", it)
 	}
 
+	// Landlock ABI 1 and 2 cannot refuse emptying a file by its path: the Checklist warns, as for none.
+	for abi := 1; abi <= 3; abi++ {
+		probeSandbox = func() sandbox.Support { return sandbox.ForABI(abi) }
+		it, ok := sandboxItem()
+		switch {
+		case !ok || !it.Needed:
+			t.Errorf("ABI %d: %+v", abi, it)
+		case abi < sandbox.MinABI && (it.State != Todo || !strings.Contains(it.Detail, fmt.Sprintf("sessions run without it: this Linux kernel's Landlock (ABI %d) cannot refuse", abi))):
+			t.Errorf("ABI %d is not warned of: %+v", abi, it)
+		case abi >= sandbox.MinABI && (it.State != OK || !strings.Contains(it.Detail, "Landlock ABI 3")):
+			t.Errorf("ABI %d: %+v", abi, it)
+		}
+	}
+
 	probeSandbox = func() sandbox.Support { return sandbox.Support{Why: "Landlock is not turned on"} }
 	it, ok = sandboxItem()
 	if !ok || it.State != Todo || !it.Needed || !strings.Contains(it.Detail, "sessions run without it: Landlock is not turned on") {
 		t.Errorf("on a kernel that cannot: %+v", it)
 	}
-	// What the board keeps of an item's detail, with the longest reason a kernel gives.
-	probeSandbox = func() sandbox.Support {
-		return sandbox.Support{Why: "this Linux kernel was built without Landlock, which sandboxes sessions (Linux 5.13 or newer, with CONFIG_SECURITY_LANDLOCK)"}
-	}
-	if it, _ := sandboxItem(); len([]rune(it.Detail)) > 400 {
-		t.Errorf("the warning is %d characters, more than the board keeps", len([]rune(it.Detail)))
+	// What the board keeps of an item's detail, with the longest reasons a kernel gives.
+	for _, s := range []sandbox.Support{
+		{Why: "this Linux kernel was built without Landlock, which sandboxes sessions (Linux 6.2 or newer, with CONFIG_SECURITY_LANDLOCK)"},
+		sandbox.ForABI(2),
+	} {
+		probeSandbox = func() sandbox.Support { return s }
+		if it, _ := sandboxItem(); len([]rune(it.Detail)) > 400 {
+			t.Errorf("the warning is %d characters, more than the board keeps", len([]rune(it.Detail)))
+		}
 	}
 }

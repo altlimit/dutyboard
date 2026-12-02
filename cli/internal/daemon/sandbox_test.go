@@ -150,7 +150,7 @@ func requireLandlock(t *testing.T) {
 func TestASandboxedSessionWritesOnlyInItsOwnFolders(t *testing.T) {
 	requireLandlock(t)
 	m := newSandboxMachine(t)
-	everydayWrites = func() []string { return []string{m.temp, "/dev"} }
+	everydayWrites = func([]string) []string { return []string{m.temp, "/dev"} }
 	t.Cleanup(func() { everydayWrites = sandbox.Everyday })
 
 	script := `try() { if (eval "$2") 2>/dev/null; then echo "wrote: $1"; else echo "refused: $1"; fi; }
@@ -260,13 +260,56 @@ func TestASandboxedSessionBuildsWithItsCaches(t *testing.T) {
 	})
 }
 
+// A tool registered with settings of its own is given them in the session's environment, after what
+// the daemon passes on: the session may write the cache they name, not the daemon's. Here Go's build
+// cache is somewhere no other rule allows — the temporary folders, which would allow it, are left to
+// the test's own — and empty, so the build has to write it.
+func TestASandboxedSessionWritesTheCacheItsRegisteredToolNames(t *testing.T) {
+	requireLandlock(t)
+	m := newSandboxMachine(t)
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("needs go")
+	}
+	base := filepath.Dir(m.home)
+	registered, daemons := filepath.Join(base, "registered-go-build"), filepath.Join(base, "daemons-go-build")
+	for _, dir := range []string{registered, daemons} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GOCACHE", daemons)
+	t.Setenv("TMPDIR", m.temp)
+	t.Setenv("GOTMPDIR", "")
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOTOOLCHAIN", "local")
+	everydayWrites = func(env []string) []string {
+		return slices.DeleteFunc(sandbox.Everyday(env), func(p string) bool { return p == "/tmp" || p == "/var/tmp" })
+	}
+	t.Cleanup(func() { everydayWrites = sandbox.Everyday })
+	m.d.tools = &tools.Registry{Tools: []tools.Tool{{Name: "go", Version: "test", Path: filepath.Dir(goTool), Env: map[string]string{"GOCACHE": registered}}}}
+	writeTestFile(t, filepath.Join(m.mine, "go.mod"), "module example.com/hello\n\ngo 1.21\n")
+	writeTestFile(t, filepath.Join(m.mine, "main.go"), "package main\n\nfunc main() { println(\"hello\") }\n")
+
+	printed, out := m.session(t, `go env GOCACHE && go build -o hello . 2>&1 && ./hello 2>&1 && echo built`)
+	if out.Err != nil || !strings.Contains(printed, registered+"\nhello\nbuilt") {
+		t.Fatalf("%v\n%s", out.Err, printed)
+	}
+	if entries, _ := os.ReadDir(registered); len(entries) == 0 {
+		t.Error("the build wrote nothing in the registered cache")
+	}
+	if entries, _ := os.ReadDir(daemons); len(entries) != 0 {
+		t.Errorf("the build wrote in the daemon's own cache: %d entries", len(entries))
+	}
+}
+
 // The paths a session may write: its own folders and the everyday ones, and not the daemon's home, the
 // home folder or another worktree. Checked without a kernel that sandboxes.
 func TestASessionIsGivenItsOwnFoldersToWrite(t *testing.T) {
 	d, _ := grantingDaemon(t)
 	d.tools = &tools.Registry{}
 	scratch := t.TempDir()
-	everydayWrites = func() []string { return []string{scratch, "/dev"} }
+	everydayWrites = func([]string) []string { return []string{scratch, "/dev"} }
 	t.Cleanup(func() { everydayWrites = sandbox.Everyday })
 	userHome := t.TempDir()
 	t.Setenv("HOME", userHome)
@@ -324,9 +367,29 @@ func TestSessionsAreSandboxedWhenTheMachineAsksAndItsKernelCan(t *testing.T) {
 			t.Error("sessions are sandboxed on a kernel that cannot")
 		}
 	}
+	// Landlock ABI 1 and 2 cannot refuse emptying a file by its path: sessions run without the sandbox
+	// there too, rather than in one that lets them do that to any file.
+	for _, abi := range []int{2, 1} {
+		probeSandbox = func() sandbox.Support { return sandbox.ForABI(abi) }
+		if d.sandboxing() {
+			t.Errorf("sessions are sandboxed with Landlock ABI %d", abi)
+		}
+	}
+	probeSandbox = func() sandbox.Support { return sandbox.ForABI(3) }
+	if !d.sandboxing() {
+		t.Error("sessions are not sandboxed with Landlock ABI 3")
+	}
 	said := logs.String()
-	if strings.Count(said, "sessions are sandboxed") != 1 || strings.Count(said, "sessions run without it: no Landlock here") != 1 {
-		t.Errorf("the log says:\n%s", said)
+	for line, times := range map[string]int{
+		"sessions are sandboxed: they write only in their own folders (Landlock ABI 6)": 1,
+		"sessions run without it: no Landlock here":                                     1,
+		"sessions run without it: this Linux kernel's Landlock (ABI 2) cannot refuse":   1,
+		"sessions run without it: this Linux kernel's Landlock (ABI 1) cannot refuse":   1,
+		"sessions are sandboxed: they write only in their own folders (Landlock ABI 3)": 1,
+	} {
+		if strings.Count(said, line) != times {
+			t.Errorf("the log says %q %d times:\n%s", line, strings.Count(said, line), said)
+		}
 	}
 }
 
@@ -336,7 +399,7 @@ func TestASandboxThatCannotKeepSessionsOutOfTheHomeSaysSo(t *testing.T) {
 	d, logs := grantingDaemon(t)
 	d.tools = &tools.Registry{}
 	parent := filepath.Dir(filepath.Clean(state.Home()))
-	everydayWrites = func() []string { return []string{parent} }
+	everydayWrites = func([]string) []string { return []string{parent} }
 	t.Cleanup(func() { everydayWrites = sandbox.Everyday })
 	run := d.tokens["tok-work"]
 	for range 2 {

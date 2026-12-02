@@ -1,20 +1,29 @@
 package sandbox
 
 import (
-	"os"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 )
 
-// The test binary is also sandbox-exec: with SANDBOX_TEST_EXEC set it is the wrapper, run as a process
-// of its own, and becomes the command it is given.
-func TestMain(m *testing.M) {
-	if os.Getenv("SANDBOX_TEST_EXEC") != "" && len(os.Args) > 1 && os.Args[1] == Command {
-		_ = os.Unsetenv("SANDBOX_TEST_EXEC")
-		os.Exit(Main(os.Args[2:]))
+// Landlock older than ABI 3 cannot refuse truncating a file by its path, so it sandboxes nothing:
+// sessions there run without it, as on a kernel with none, and are told why.
+func TestOnlyLandlockABI3OrNewerSandboxes(t *testing.T) {
+	for _, abi := range []int{1, 2} {
+		s := ForABI(abi)
+		if s.OK() || !strings.Contains(s.Why, fmt.Sprintf("Landlock (ABI %d) cannot refuse emptying a file", abi)) {
+			t.Errorf("ABI %d: %+v", abi, s)
+		}
 	}
-	os.Exit(m.Run())
+	for _, abi := range []int{3, 6} {
+		if s := ForABI(abi); !s.OK() || s.Why != "" {
+			t.Errorf("ABI %d: %+v", abi, s)
+		}
+	}
+	if (Support{}).OK() {
+		t.Error("no Landlock sandboxes")
+	}
 }
 
 func TestWrapNamesEachPathOnceAndLeavesOutRelativeOnes(t *testing.T) {

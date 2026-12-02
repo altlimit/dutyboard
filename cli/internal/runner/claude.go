@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/altlimit/dutyboard/cli/internal/sandbox"
 )
 
 // Claude is Claude Code, run headless: `claude -p` with its stream-json output.
@@ -93,16 +95,16 @@ func (c Claude) Run(ctx context.Context, j Job) Outcome {
 		return Outcome{Err: err}
 	}
 	j.Env = claudeEnv(j.Env)
-	j.Sandbox = j.Sandbox.with(claudeState()...)
+	j.Sandbox = j.Sandbox.with(claudeState(j)...)
 	return runProcess(ctx, j, claudeBinary(), args, nil, &claudeStream{dir: j.Dir, last: time.Now()})
 }
 
 // claudeState is what Claude Code writes as it works: its conversations, settings and refreshed
 // sign-in in ~/.claude, and ~/.claude.json. That one is a file in the home folder, which a sandboxed
 // session may change but not replace: Claude Code then writes it in place.
-func claudeState() []string {
-	paths := homePaths(".claude", ".claude.json")
-	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+func claudeState(j Job) []string {
+	paths := j.homePaths(".claude", ".claude.json")
+	if dir := sandbox.Getenv(j.Environ(), "CLAUDE_CONFIG_DIR"); dir != "" {
 		paths = append(paths, dir)
 	}
 	return paths

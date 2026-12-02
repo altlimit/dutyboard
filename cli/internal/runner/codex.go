@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/altlimit/dutyboard/cli/internal/sandbox"
 )
 
 // Codex is OpenAI's Codex CLI, run headless: `codex exec --json`.
@@ -100,16 +102,16 @@ func (c Codex) Run(ctx context.Context, j Job) Outcome {
 	}
 	args, env := codexArgs(j)
 	j.Env = append(append([]string{}, j.Env...), env...)
-	j.Sandbox = j.Sandbox.with(codexState()...)
+	j.Sandbox = j.Sandbox.with(codexState(j)...)
 	return runProcess(ctx, j, bin, args, stdin, &codexStream{dir: j.Dir})
 }
 
 // codexState is where Codex keeps its conversations, logs and sign-in, which it writes as it works.
-func codexState() []string {
-	if dir := os.Getenv("CODEX_HOME"); dir != "" {
+func codexState(j Job) []string {
+	if dir := sandbox.Getenv(j.Environ(), "CODEX_HOME"); dir != "" {
 		return []string{dir}
 	}
-	return homePaths(".codex")
+	return j.homePaths(".codex")
 }
 
 const codexSessionPrefix = "codex:"
