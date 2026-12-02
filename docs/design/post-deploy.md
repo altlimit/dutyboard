@@ -1,9 +1,10 @@
 # Checking a deploy before a duty is done, and giving a deploy its secrets
 
-Design for duty `duty_01M8THXQDH5SC2K5CQPSNQA2K9`. **Status: proposed.** The owner asked for
-suggestions, so the choice between the [options](#the-options) is put to them on that duty, and the
-pieces are filed only once they have chosen. When what is built differs from what is written here,
-change this file in the same commit.
+Design for duty `duty_01M8THXQDH5SC2K5CQPSNQA2K9`. **Status: chosen.** The owner picked option A
+on that duty: hold the duty until its deploy is checked, with one checkbox per board; the deploy
+command gets board secrets through `with-secrets`; CI keeps its GitHub secrets. Four duties build it
+(see [The pieces](#the-pieces)). When what is built differs from what is written here, change this
+file in the same commit.
 
 It builds on [deploy-watch.md](deploy-watch.md), whose four pieces are queued and not built yet.
 That design leaves one hook for this one: `d.deployOutcome(run, repo, outcome)`.
@@ -224,8 +225,10 @@ The clock: `wakeStalledDeploys(ctx, now, limit = 20)`, called from the cron besi
 `sweepExpiredDuties`. It queries `wake_at > 0 && wake_at <= now`, soonest first, using a new
 `wake_at` index in `backend/indexes.json`. It re-reads each row and skips any that are no longer
 `blocked` and waiting. Each one it wakes gets the "did not report back" report, with affinity
-cleared. If `functions/src/budget.js` has landed (duty `duty_01M8TE6SBJVSS8BNA1N3CABTBK`), it asks
-`canAfford` before each row.
+cleared. The clock's run is metered (`functions/src/budget.js`): the sweep takes at most
+`affordable(ctx, WAKE_CALLS, limit)` rows, where `WAKE_CALLS` is a true upper bound on one wake's
+calls, as `sweepExpiredDuties` does with `REMOVAL_CALLS`. `scripts/budget-check.mjs` gets a busy
+minute with stalled waits in it.
 
 No browser grant changes: the console already reads `duties` rows.
 
@@ -285,18 +288,24 @@ No browser grant changes: the console already reads `duties` rows.
 
 ## The pieces
 
-Filed once the owner has chosen. Each can be shipped and tested on its own:
+Each can be shipped and tested on its own. Filed in this order (`external_ref` in brackets):
 
-1. **Function: the opt-in and the deploy wait** — Senior Engineer. `functions/`, `backend/indexes.json`,
-   `scripts/`. The three profile fields; `/duty/deploying`, `/duty/deployed`; the four duty fields and
-   their clearing; `wakeStalledDeploys`. Needs nothing else.
-2. **Prompt: deploy commands with their secrets** — Engineer. `cli/internal/prompt`,
-   `cli/internal/board`. The `with-secrets` deploy line, and "check after deploying" for `command` and
-   `altengine`. Needs only the profile shape, so it can be built against the tests' fake board before
-   piece 1 lands. Independent of deploy-watch.
-3. **Daemon: hold, follow, wake** — Senior Engineer. `cli/`. Needs piece 1 and deploy-watch piece 2.
-   Other repositories are followed once deploy-watch piece 3 has landed.
-4. **Console** — Engineer. `app/`, `scripts/`. Needs piece 1. Build after deploy-watch piece 4.
+1. **Function: the opt-in and the deploy wait** — `duty_01M8VP0RZDAJGH0AAKGYHV550W`
+   (`post-deploy-1-function`), Senior Engineer. `functions/`, `backend/indexes.json`, `scripts/`. The
+   three profile fields; `/duty/deploying`, `/duty/deployed`; the four duty fields and their
+   clearing; `wakeStalledDeploys`. Needs nothing else.
+2. **Prompt: deploy commands with their secrets** — `duty_01M8VP13ZBZR3YJZKPZRYKBJXC`
+   (`post-deploy-2-prompt`), Engineer. `cli/internal/prompt`, `cli/internal/board`. The
+   `with-secrets` deploy line, and "check after deploying" for `command` and `altengine`. Needs only
+   the profile shape, so it can be built against the tests' fake board before piece 1 lands.
+   Independent of deploy-watch.
+3. **Daemon: hold, follow, wake** — `duty_01M8VP1G844GJVQ3DQ1PJ4ZK30` (`post-deploy-3-daemon`),
+   Senior Engineer. `cli/`, `scripts/`. Needs piece 1 and deploy-watch piece 2
+   (`duty_01M8TWTG1ANMQRP20XPNVBAVYW`). Other repositories are followed once deploy-watch piece 3
+   (`duty_01M8TWVAQNX4CRN5JV7GNQRYWX`) has landed.
+4. **Console** — `duty_01M8VP1S868GAVVD24K10MHAN7` (`post-deploy-4-console`), Engineer. `app/`,
+   `scripts/`. Needs piece 1 and deploy-watch piece 4 (`duty_01M8TWW6XEACQ2XP0QAMBG748B`), which
+   reworks the same section of the settings form.
 
 ## Tests
 
