@@ -320,7 +320,7 @@ onUnmounted(() => {
         <h1>Your machines</h1>
         <p class="muted" style="margin: 0">
           Computers running <code class="mono">dutyboard</code> for you. Each one claims duties from the boards
-          linked to it and works them with the board's preferred available agents — Claude Code, Codex or Cursor — in a git worktree of its own.
+          linked to it and works them with the board's preferred available agents — Claude Code, Codex, Cursor or Antigravity — in a git worktree of its own.
         </p>
       </div>
       <button type="button" class="primary" @click="pairing = true">Pair a machine</button>

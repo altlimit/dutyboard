@@ -58,6 +58,11 @@ export const AGENTS = [
   { key: "claude-code", label: "Claude Code", install: "Claude Code installed and signed in" },
   { key: "codex", label: "Codex", install: "Codex installed (npm i -g @openai/codex) and signed in with codex login" },
   { key: "cursor", label: "Cursor", install: "Cursor's agent CLI installed (curl https://cursor.com/install -fsS | bash) and signed in with cursor-agent login" },
+  {
+    key: "antigravity",
+    label: "Antigravity",
+    install: "Google's Antigravity CLI installed (curl -fsSL https://antigravity.google/cli/install.sh | bash) and signed in by running agy",
+  },
 ];
 /** Codex has a sandbox rather than Claude Code's modes: the board keeps one value, read per agent. */
 export const CODEX_PERMISSION_MODES = [

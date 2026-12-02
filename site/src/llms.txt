@@ -82,7 +82,7 @@ agent with the check's output. Finished duties can be kept or expire after a cho
 Settings → New duties → Once it is done sets the board default. Expiry removes the duty,
 thread and files, while a schedule keeps its last outcome for the next run.
 
-**To have boards worked by Claude Code, Codex or Cursor on a machine**, your user runs `dutyboard` on
+**To have boards worked by Claude Code, Codex, Cursor or Antigravity on a machine**, your user runs `dutyboard` on
 that machine, in a terminal — it asks questions, so give them the command rather than running it
 yourself. It prints a code they approve in their console, sets itself to start by itself, and opens
 the console on that machine, which lists what duties still need from it: an allowed agent signed in,

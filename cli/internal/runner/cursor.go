@@ -143,18 +143,8 @@ func writeCursorMCP(ctx context.Context, j Job) (func(), error) {
 	if err := os.MkdirAll(j.SessionDir, 0o700); err != nil {
 		return noop, err
 	}
-	path := filepath.Join(j.Dir, ".cursor", "mcp.json")
-	original, readErr := os.ReadFile(path)
-	existed := readErr == nil
-
-	config := map[string]any{}
-	if existed {
-		_ = json.Unmarshal(original, &config)
-	}
-	servers, _ := config["mcpServers"].(map[string]any)
-	if servers == nil {
-		servers = map[string]any{}
-	}
+	f := openSessionFile(j.Dir, ".cursor/mcp.json")
+	config, servers := f.mcpServers()
 	for _, s := range j.MCPServers {
 		if cursorServerSkipped(s) != "" {
 			continue
@@ -190,59 +180,7 @@ func writeCursorMCP(ctx context.Context, j Job) (func(), error) {
 	if err != nil {
 		return noop, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return noop, err
-	}
-
-	tracked := exec.CommandContext(ctx, "git", "-C", j.Dir, "ls-files", "--error-unmatch", ".cursor/mcp.json").Run() == nil
-	if tracked {
-		_ = exec.CommandContext(ctx, "git", "-C", j.Dir, "update-index", "--skip-worktree", ".cursor/mcp.json").Run()
-	} else {
-		excludeFromGit(ctx, j.Dir, "/.cursor/mcp.json")
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return noop, err
-	}
-	return func() {
-		if existed {
-			_ = os.WriteFile(path, original, 0o644)
-		} else {
-			_ = os.Remove(path)
-			_ = os.Remove(filepath.Dir(path)) // only if the session left it empty
-		}
-		if tracked {
-			_ = exec.Command("git", "-C", j.Dir, "update-index", "--no-skip-worktree", ".cursor/mcp.json").Run()
-		}
-	}, nil
-}
-
-// excludeFromGit adds a pattern to the repository's info/exclude, which every worktree shares, once.
-func excludeFromGit(ctx context.Context, dir, pattern string) {
-	out, err := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--git-common-dir").Output()
-	if err != nil {
-		return
-	}
-	common := strings.TrimSpace(string(out))
-	if !filepath.IsAbs(common) {
-		common = filepath.Join(dir, common)
-	}
-	file := filepath.Join(common, "info", "exclude")
-	have, _ := os.ReadFile(file)
-	for _, line := range strings.Split(string(have), "\n") {
-		if strings.TrimSpace(line) == pattern {
-			return
-		}
-	}
-	_ = os.MkdirAll(filepath.Dir(file), 0o755)
-	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	if len(have) > 0 && !bytes.HasSuffix(have, []byte("\n")) {
-		fmt.Fprintln(f)
-	}
-	fmt.Fprintf(f, "# written by dutyboard for Cursor sessions\n%s\n", pattern)
+	return f.write(ctx, data, "Cursor")
 }
 
 // cursorLimit is how a plan limit reads in Cursor's errors.

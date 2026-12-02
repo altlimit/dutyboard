@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// A stand-in for `claude -p` — and, started as `… exec`, for `codex exec --json` — for
+// A stand-in for `claude -p` — and, started as `… exec`, for `codex exec --json`; with Cursor's
+// arguments, for `cursor-agent -p`; with FAKE_AGENT=antigravity, for Antigravity's `agy` — for
 // scripts/smoke-runner.mjs.
 //
 // It is started by the dutyboard daemon exactly as Claude Code would be — same arguments, same MCP
@@ -27,8 +28,17 @@ const opt = (name) => {
   const i = args.indexOf(name);
   return i === -1 ? null : args[i + 1];
 };
+// Antigravity: `--input-format stream-json --output-format stream-json …`, the prompt on stdin with the
+// instructions at its top, MCP servers read from the workspace's .agents/mcp_config.json. `agy models`
+// is both its catalog and its sign-in check.
+const antigravity = process.env.FAKE_AGENT === "antigravity";
+if (antigravity && args[0] === "models") {
+  console.error("Fetching available models...");
+  console.log("backup-model\tBackup model");
+  process.exit(0);
+}
 // Catalog requests initialize the CLI without submitting a task.
-if (args[0] === "app-server" || args.includes("--input-format")) {
+if (!antigravity && (args[0] === "app-server" || args.includes("--input-format"))) {
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
     const m = JSON.parse(line);
@@ -90,13 +100,17 @@ if (codex) {
   }
 }
 const codexResume = codex && args[1] === "resume";
-const cursorPrompt = cursor ? args[args.length - 1] : "";
-const cursorSplit = cursorPrompt.lastIndexOf("\n\n---\n\n");
-const prompt = codex ? args[args.length - 1] : cursor ? (cursorSplit >= 0 ? cursorPrompt.slice(cursorSplit + 7) : cursorPrompt) : opt("-p") || "";
-const session = codex ? (codexResume ? args[args.length - 2] : randomUUID()) : cursor ? opt("--resume") || randomUUID() : opt("--resume") || opt("--session-id");
-const resumed = codex ? codexResume : !!opt("--resume");
+// Antigravity's one stdin message; stdin then closes, which ends its session when the turn does.
+const stdinMessage = antigravity ? JSON.parse((await createInterface({ input: process.stdin })[Symbol.asyncIterator]().next()).value) : null;
+// Cursor and Antigravity put the instructions at the top of the prompt.
+const topPrompt = cursor ? args[args.length - 1] : antigravity ? stdinMessage.message.content : "";
+const cursorSplit = topPrompt.lastIndexOf("\n\n---\n\n");
+const prompt = codex ? args[args.length - 1] : cursor || antigravity ? (cursorSplit >= 0 ? topPrompt.slice(cursorSplit + 7) : topPrompt) : opt("-p") || "";
+const session = codex ? (codexResume ? args[args.length - 2] : randomUUID()) : cursor ? opt("--resume") || randomUUID() : antigravity ? opt("--conversation") || randomUUID() : opt("--resume") || opt("--session-id");
+const resumed = codex ? codexResume : antigravity ? !!opt("--conversation") : !!opt("--resume");
 const record = (entry) =>
-  appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ ...entry, agent: codex ? "codex" : cursor ? "cursor" : "claude", at: Date.now() }) + "\n");
+  appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ ...entry, agent: codex ? "codex" : cursor ? "cursor" : antigravity ? "antigravity" : "claude", at: Date.now() }) + "\n");
+let antigravityStep = 0;
 const say = (event) => {
   if (codex) {
     // The same moments, as Codex reports them.
@@ -106,6 +120,16 @@ const say = (event) => {
   }
   if (cursor && event.type === "assistant") {
     event = { type: "tool_call", subtype: "started", call_id: "c1", tool_call: { shellToolCall: { args: { command: event.message.content[0].input.command } } }, session_id: session };
+  }
+  if (antigravity) {
+    // The same moments, as agy 1.5.22 reports them.
+    const id = { conversation_id: session };
+    if (event.type === "system") event = { event: "init", ...id, init: { cwd: process.cwd(), tools: ["run_command", "call_mcp_tool"], permission_mode: "request-review" } };
+    else if (event.type === "assistant") {
+      const use = event.message.content[0];
+      const [name, parameters] = use.name === "Bash" ? ["run_command", { CommandLine: use.input.command }] : [use.name, use.input || {}];
+      event = { event: "step_update", step_update: { ...id, step_index: ++antigravityStep, state: "ACTIVE", step_type: "tool", tool_name: name, tool_info: { name, parameters } } };
+    } else if (event.type === "result") event = { event: "result", result: { ...id, status: event.is_error ? "ERROR" : "SUCCESS", response: event.is_error ? "" : event.result, ...(event.is_error ? { error: event.result } : {}) } };
   }
   process.stdout.write(JSON.stringify(event) + "\n");
 };
@@ -139,7 +163,10 @@ function cursorServers() {
   }
   return servers;
 }
-const mcpServers = codex ? codexServers() : cursor ? cursorServers() : JSON.parse(readFileSync(opt("--mcp-config"), "utf8")).mcpServers;
+// Antigravity starts a server with its own environment, which is where the daemon left the run token;
+// the spawn below adds each server's env to this process's, as it does.
+const antigravityConfig = antigravity ? readFileSync(".agents/mcp_config.json", "utf8") : "";
+const mcpServers = codex ? codexServers() : cursor ? cursorServers() : antigravity ? JSON.parse(antigravityConfig).mcpServers : JSON.parse(readFileSync(opt("--mcp-config"), "utf8")).mcpServers;
 const server = mcpServers.dutyboard;
 const mcp = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ["pipe", "pipe", "inherit"] });
 let buffer = "";
@@ -180,7 +207,7 @@ const listedTools = (await rpc("tools/list", {})).result.tools;
 const tools = listedTools.map((t) => t.name);
 const dutyId = (prompt.match(/`(duty_[0-9A-Z]+)`/) || [])[1];
 const title = (prompt.match(/^# (?!The project|Working|Tools|From)(.+)$/m) || [])[1] || "";
-const instructions = (codex ? config.developer_instructions : cursor ? cursorPrompt.slice(0, Math.max(cursorSplit, 0)) : opt("--append-system-prompt")) || "";
+const instructions = (codex ? config.developer_instructions : cursor || antigravity ? topPrompt.slice(0, Math.max(cursorSplit, 0)) : opt("--append-system-prompt")) || "";
 record({
   event: "start", dutyId, title, resumed, session, tools,
   mcpAssigned: initialized.result?.instructions?.includes(dutyId) && initialized.result.instructions.includes("do not poll"),
@@ -198,6 +225,10 @@ record({
   // What the session is told of the daemon: never its home, only where its bridge is.
   homeVar: process.env.DUTYBOARD_HOME ?? null, bridge: process.env.DUTYBOARD_BRIDGE ?? null,
   sandbox: codex ? { mode: config.sandbox_mode, writable: config["sandbox_workspace_write.writable_roots"] } : null,
+  // What an Antigravity session was allowed, and whether its worktree's MCP config ever held the run token.
+  antigravity: antigravity
+    ? { settings: opt("--settings") && JSON.parse(opt("--settings")), bypass: args.includes("--dangerously-skip-permissions"), configHasRunToken: antigravityConfig.includes(process.env.DUTYBOARD_RUN_TOKEN || "\0") }
+    : null,
 });
 
 if (title.includes("[linked]")) {

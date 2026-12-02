@@ -140,3 +140,46 @@ exit 1
 		}
 	}
 }
+
+// Antigravity's CLI has no login command: an unattended run that is not signed in prints Google's
+// link, as agy 1.5.22 does, and waits for the code the page shows.
+func TestAntigravitySignInWithPastedCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script")
+	}
+	fake := filepath.Join(t.TempDir(), "agy")
+	script := `#!/bin/sh
+[ "$*" = '--settings {"disableSlashCommands":false} -p /model' ] || { echo "unexpected: $*" >&2; exit 2; }
+echo "Authentication required. Please visit the URL to log in:" >&2
+echo "  https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=1-x.apps.googleusercontent.com&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=AB12" >&2
+echo "" >&2
+echo "Waiting for authentication (timeout 60s)..." >&2
+echo "Or, paste the authorization code here and press Enter:" >&2
+read code
+[ "$code" = "4/0AbCd" ] && echo "Model: Gemini 4 Neon (High)" && exit 0
+echo "error: authentication failed or timed out" >&2
+exit 1
+`
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DUTYBOARD_ANTIGRAVITY", fake)
+	var mu sync.Mutex
+	var shown []Prompt
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := SignIn(ctx, "antigravity",
+		func(p Prompt) { mu.Lock(); shown = append(shown, p); mu.Unlock() },
+		func(context.Context) (string, error) { return "4/0AbCd\n", nil })
+	if err != nil {
+		t.Fatalf("signing in: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(shown) == 0 || !strings.HasPrefix(shown[len(shown)-1].URL, "https://accounts.google.com/o/oauth2/auth?") || !shown[len(shown)-1].NeedsInput || shown[len(shown)-1].Code != "" {
+		t.Errorf("the person was shown %+v", shown)
+	}
+	if Label("antigravity") != "Antigravity" {
+		t.Errorf("label: %q", Label("antigravity"))
+	}
+}

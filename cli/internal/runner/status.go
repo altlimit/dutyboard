@@ -67,9 +67,10 @@ func (c *statusCache) forget() {
 }
 
 var (
-	claudeStatus statusCache
-	codexStatus  statusCache
-	cursorStatus statusCache
+	claudeStatus      statusCache
+	codexStatus       statusCache
+	cursorStatus      statusCache
+	antigravityStatus statusCache
 )
 
 // ForgetChecks drops remembered answers about the agents on this machine, so the next check asks again.
@@ -77,6 +78,7 @@ func ForgetChecks() {
 	claudeStatus.forget()
 	codexStatus.forget()
 	cursorStatus.forget()
+	antigravityStatus.forget()
 }
 
 // All is the status of every agent this build can run, in a stable order.

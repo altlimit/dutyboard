@@ -9,9 +9,12 @@ const second = { agent: "claude-code", model: "other-cli", effort: "low" };
 assert.deepEqual(mergeRunner(null, { options: [second, first] }).options, [second, first]);
 assert.equal(mergeRunner({ agent: "codex", model: "legacy" }, {}).options, undefined);
 assert.deepEqual(mergeRunner(null, { options: [] }).options, []);
-for (const bad of [null, {}, [first, first], [{ agent: "invented" }], [{ ...first, effort: "invented" }], [{ agent: "cursor", model: "auto", effort: "high" }], Array.from({ length: 31 }, (_, i) => ({ ...first, model: `m${i}` }))]) {
+for (const bad of [null, {}, [first, first], [{ agent: "invented" }], [{ ...first, effort: "invented" }], [{ agent: "cursor", model: "auto", effort: "high" }], [{ agent: "antigravity", model: "gemini-4-neon-high", effort: "high" }], Array.from({ length: 31 }, (_, i) => ({ ...first, model: `m${i}` }))]) {
   assert.throws(() => agentOptions(bad));
 }
+// Antigravity's effort is in its model's name; a separate effort would fail the whole session.
+assert.deepEqual(agentOptions([{ agent: "antigravity", model: "gemini-4-neon-high" }]), [{ agent: "antigravity", model: "gemini-4-neon-high", effort: "" }]);
+assert.equal(mergeRunner(null, { agent: "antigravity" }).agent, "antigravity");
 assert.equal(mergeRunner(null, {}).use_machine_defaults, true);
 assert.equal(mergeRunner(null, { agent: "codex" }).use_machine_defaults, false);
 assert.equal(mergeRunner(null, { options: [first] }).use_machine_defaults, false);

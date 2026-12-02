@@ -391,7 +391,7 @@ type Request struct {
 	RepoURL   string   `json:"repo_url"`
 	Repo      *NewRepo `json:"repo"`
 	Status    string   `json:"status"`
-	// Tool is what an install_tool or sign_in request is about: claude-code, codex, cursor or gh.
+	// Tool is what an install_tool or sign_in request is about: claude-code, codex, cursor, antigravity or gh.
 	Tool string `json:"tool"`
 	// Input is what a person pasted back for a sign-in waiting on it.
 	Input string `json:"input"`

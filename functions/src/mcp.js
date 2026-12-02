@@ -103,7 +103,7 @@ const dutyOptionsSchema = {
   type: ["array", "null"], minItems: 1, maxItems: 30,
   description: "Optional ordered agent/model/effort override for this duty or each new recurring occurrence. Null inherits board defaults. Use only combinations enabled on the machine; do not invent model names.",
   items: { type: "object", properties: {
-    agent: s("Agent CLI.", { enum: ["claude-code", "codex", "cursor"] }),
+    agent: s("Agent CLI.", { enum: ["claude-code", "codex", "cursor", "antigravity"] }),
     model: s("Model id enabled on the machine; empty uses the CLI default."),
     effort: s("Effort enabled for this model; empty uses the CLI default."),
   }, required: ["agent"] },

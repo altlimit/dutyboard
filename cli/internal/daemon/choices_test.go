@@ -103,7 +103,7 @@ func TestLegacyChoiceAndDisabledAgent(t *testing.T) {
 }
 
 func TestHandoffNeverResumesAnotherCombination(t *testing.T) {
-	for _, session := range []string{"codex:thread", "cursor:chat", "claude-uuid"} {
+	for _, session := range []string{"codex:thread", "cursor:chat", "antigravity:conversation", "claude-uuid"} {
 		rec := state.RunRecord{Session: session, ExecutionAgent: "codex", ExecutionModel: "first", ExecutionEffort: "high", Attempts: 2, Check: "check result"}
 		resume, changed := prepareChoice(&rec, board.AgentOption{Agent: "claude-code", Model: "next", Effort: "low"}, true)
 		if resume || !changed || rec.Session == session {
@@ -333,5 +333,18 @@ func TestClaimSkipsUnavailableAndLimitedDutyOverrides(t *testing.T) {
 	}
 	if d.limitWakeAt.IsZero() {
 		t.Fatal("did not schedule a quota wake")
+	}
+}
+
+// A session from before the record named its agent is read by its prefix: Antigravity's own resumes
+// with Antigravity, and is never handed to another agent.
+func TestAntigravitySessionResumesOnlyWithAntigravity(t *testing.T) {
+	rec := state.RunRecord{Session: "antigravity:conversation"}
+	if resume, changed := prepareChoice(&rec, board.AgentOption{Agent: "antigravity"}, true); !resume || changed || rec.Session != "antigravity:conversation" {
+		t.Fatalf("Antigravity did not resume its own conversation: %#v", rec)
+	}
+	rec = state.RunRecord{Session: "antigravity:conversation"}
+	if resume, changed := prepareChoice(&rec, board.AgentOption{Agent: "cursor"}, true); resume || !changed || rec.Session == "antigravity:conversation" {
+		t.Fatalf("another agent was given Antigravity's conversation: %#v", rec)
 	}
 }

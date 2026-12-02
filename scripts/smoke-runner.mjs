@@ -172,8 +172,9 @@ async function main() {
   // Codex is "not installed" until the test puts the same fake at this path.
   const fakeCodex = join(work, "fake-codex");
   const fakeCursor = join(work, "fake-cursor");
+  const fakeAntigravity = join(work, "fake-agy");
   const daemon = spawn(bin, ["--no-service"], {
-    env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: fakeCursor, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1" },
+    env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: fakeCursor, DUTYBOARD_ANTIGRAVITY: fakeAntigravity, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let daemonOut = "";
@@ -546,13 +547,55 @@ async function main() {
       first: cursorStart?.session,
       resumed: cursorResumed?.session,
     });
+
+    // --- and by Antigravity ------------------------------------------------------------
+    await call("/projects/profile", { project_id: boardId, runner: { agent: "antigravity" } }, human);
+    const noAntigravity = await until("antigravity missing", async () => {
+      const r = await call("/board/runners", { project_id: boardId }, human);
+      return /Antigravity's CLI is not installed/.test(r.runners[0]?.problem || "") && r.runners[0];
+    }, 30_000);
+    check("a board worked by Antigravity says so on a machine without it", !!noAntigravity, noAntigravity);
+    writeFileSync(fakeAntigravity, `#!/bin/sh\nFAKE_AGENT=antigravity exec node ${JSON.stringify(join(root, "scripts", "fake-claude.mjs"))} "$@"\n`);
+    chmodSync(fakeAntigravity, 0o755);
+    const agPark = await call("/duty/enqueue", { project_id: boardId, title: "[park] Antigravity picks a colour", brief: "Ask, then do it." }, human);
+    const agParked = await until("antigravity parked", async () => (await get(agPark.duty_id)).status === "needs_decision", 60_000);
+    const agStart = events(log).find((e) => e.event === "start" && e.dutyId === agPark.duty_id);
+    check("once it is installed, Antigravity works the board's duties", !!agParked && agStart?.agent === "antigravity", agStart?.agent);
+    check(
+      "connected to DutyBoard from the worktree's .agents/mcp_config.json, its run token from the session's environment and never written there",
+      !!agStart?.mcp?.dutyboard && !agStart.mcp.dutyboard.env?.DUTYBOARD_RUN_TOKEN && agStart.antigravity?.configHasRunToken === false && agStart.mcpAssigned,
+      { mcp: agStart?.mcp, antigravity: agStart?.antigravity },
+    );
+    const agAllowed = agStart?.antigravity?.settings?.permissions?.allow || [];
+    check(
+      "allowed to run commands and DutyBoard's tools unattended, without bypassing the user's own rules",
+      agStart?.antigravity?.settings?.toolPermission === "request-review" && agAllowed.includes("command(*)") && agAllowed.includes("mcp(dutyboard/*)") && !agStart.antigravity.bypass,
+      agStart?.antigravity,
+    );
+    const agNoted = await until("antigravity mcp notice", async () => {
+      const r = await call("/board/runners", { project_id: boardId }, human);
+      return /"helper" needs a secret, which Antigravity/.test(r.runners[0]?.notice || "") && r.runners[0];
+    }, 20_000);
+    check(
+      "a server needing a secret is left out of Antigravity sessions, and the Machines page says why",
+      !agStart?.mcp?.helper && !agAllowed.some((r) => r.startsWith("mcp(helper")) && !!agNoted && !agNoted.problem,
+      { mcp: Object.keys(agStart?.mcp || {}), notice: agNoted?.notice },
+    );
+    check("and given the instructions at the top of its prompt", /# Where you are working/.test(agStart?.instructions || "") && !/\*\*helper\*\*/.test(agStart?.instructions || ""));
+    await call("/duty/resolve", { duty_id: agPark.duty_id, resolution_text: "Green." }, human);
+    const agDone = await until("antigravity resumed", async () => (await get(agPark.duty_id)).status === "done", 60_000);
+    const agResumed = events(log).find((e) => e.event === "start" && e.dutyId === agPark.duty_id && e.resumed);
+    check("answered, Antigravity resumes its own conversation, and its work lands without the MCP file in it", !!agDone && agResumed?.session === agStart?.session && !sh("git", ["--git-dir", remote, "ls-tree", "-r", "--name-only", "main"]).includes(".agents/mcp_config.json"), {
+      first: agStart?.session,
+      resumed: agResumed?.session,
+    });
     await call("/projects/profile", { project_id: boardId, runner: { agent: "claude-code" } }, human);
 
     const machines = await call("/machines/list", {}, human);
     check("the console sees the machine online", machines.machines[0]?.online === true, machines.machines[0]);
     // What duties need from the machine, from the daemon itself: the stand-in agents all answer that
     // they are signed in, and the board it works names the agent it needs.
-    // The board was on Cursor until a moment ago, and the checklist from then is still there: wait for
+    // The board was on Antigravity until a moment ago, and the checklist from then is still there: wait for
     // the one the daemon sends for the agent the board uses now.
     let latest = null;
     const reported = await until("readiness reported", async () => {

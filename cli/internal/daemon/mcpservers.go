@@ -47,6 +47,12 @@ func (d *Daemon) boardMCPServers(v board.BoardView) (servers []runner.MCPServer,
 		if s.URL == "" {
 			out.Env = s.Env
 		}
+		if agentName(v) == "antigravity" {
+			if why := runner.AntigravitySkipped(out); why != "" {
+				missing = append(missing, fmt.Sprintf("MCP server %q %s — left out of Antigravity sessions", s.Name, why))
+				continue
+			}
+		}
 		servers = append(servers, out)
 	}
 	return servers, missing

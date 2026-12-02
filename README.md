@@ -363,7 +363,7 @@ provisioning, the console and the marketing site.
 | `npm run demo` | Fills a board with a plausible afternoon's work, and prints the sign-in. |
 | `npm run smoke` | The whole state machine end to end, plus a cross-tenant matrix over every endpoint. |
 | `node cli/desktop/build.mjs` | The desktop app, `cli/desktop/dist/DutyBoard-Desktop.exe`: cross-compiled for Windows from any machine. Needs Go 1.26. Its installer is built at a release, from [`installer.nsi`](cli/desktop/build/windows/installer.nsi). |
-| `npm run smoke:runner` | A real `dutyboard` daemon working a board on the emulator, with a stand-in agent (as Claude Code, Codex and Cursor). |
+| `npm run smoke:runner` | A real `dutyboard` daemon working a board on the emulator, with a stand-in agent (as Claude Code, Codex, Cursor and Antigravity). |
 | `node scripts/webpush-check.mjs` | Web Push encryption and signing, checked against an independent receiver. Runs in CI. |
 
 Provisioning the emulator is HTTP to its admin API, which is why it lives in
@@ -493,21 +493,22 @@ machine, which the machine itself reports: every agent and whether it is signed 
 author, a deploy key, and the secrets its boards' MCP servers need. What a board on it is waiting on
 comes first. Missing or signed-out alternatives remain visible as optional setup when another
 allowed agent can work the board. If no agent is ready, the checklist asks you to install or sign
-in to one, not all three. An explicit board override still needs at least one of its enabled
+in to one, not all four. An explicit board override still needs at least one of its enabled
 choices. The board overview shows **Runner needs attention** only when none of its online
 runners can work it; a working alternative keeps the board ready. It is checked at start,
 every half hour, and when you press **Check again**.
 
 From that checklist the machine's owner can have it:
 
-- **Install** an agent or the GitHub CLI, as the machine's user, with no admin: Claude Code and Cursor
-  with their own installers (into `~/.local/bin`), the GitHub CLI from its release archive checked
+- **Install** an agent or the GitHub CLI, as the machine's user, with no admin: Claude Code, Cursor
+  and Antigravity with their own installers (into `~/.local/bin`; Antigravity's, on Windows, into
+  `%LOCALAPPDATA%\agy\bin`), the GitHub CLI from its release archive checked
   against the release's checksums, and Codex from npm into the tools folder (so Codex needs Node).
   The folder is added to the PATH of the running `dutyboard` and every session it starts, and kept for
   the next start — a service's PATH is the one it was installed with.
 - **Sign in** to one. The machine runs the tool's own sign-in and the console shows what it printed:
-  a link to open and, for the GitHub CLI and Codex, a code to enter there. Claude's sign-in page gives
-  you a code to paste back, and the console passes it to the command waiting for it on the machine;
+  a link to open and, for the GitHub CLI and Codex, a code to enter there. Claude's and Antigravity's
+  sign-in pages give you a code to paste back (Antigravity's within a minute of the link appearing), and the console passes it to the command waiting for it on the machine;
   it is cleared from the board as soon as the machine has it. You sign in on the tool's own site, and
   the tool keeps its credentials on the machine — none of them passes through DutyBoard. The GitHub
   CLI is also set up as git's credential helper (`gh auth setup-git`), so https clones of private
@@ -576,7 +577,7 @@ The loop is the program's, not the agent's. For each duty it:
 1. **claims** it — within seconds of it being filed, from the board's live channel;
 2. **prepares a git worktree** for it at `<root>/_worktrees/<board>/<duty>` on branch
    `duty/<id>`, so your own checkout is never touched and several duties can run at once;
-3. **starts the board's agent** (Claude Code, Codex or Cursor) there with that one duty, the board's rules
+3. **starts the board's agent** (Claude Code, Codex, Cursor or Antigravity) there with that one duty, the board's rules
    and the project's profile, and a local MCP server that only lets the session change its own duty;
 4. **checks the board** when the session ends: done means the work was integrated — rebased,
    tested and pushed (as it is, or squashed), or opened as a pull request — and the worktree is
@@ -671,7 +672,7 @@ A board's **git mode** says what `duty_integrate` does with a finished duty's co
 
 A repository with no remote leaves the work on the duty's branch.
 
-### Claude Code, Codex or Cursor
+### Claude Code, Codex, Cursor or Antigravity
 
 Under **Machines → Available agents and models**, add the agent/model/effort combinations a machine
 may use, move them up or down into priority order, and save its availability. Disable or enable a
@@ -734,9 +735,9 @@ new duty; editing the schedule changes future occurrences, while existing duties
 individually. Duty overrides require dutyboard 2.30.0 or later; older machines cannot claim them.
 
 Model discovery does not run an inference task: Codex uses its app-server `model/list` protocol,
-Claude Code uses its initialization response, and Cursor uses `--list-models`. Efforts are the
-levels the CLI advertises; Cursor's model selection carries effort, so its separate effort stays
-at default. A failed refresh is shown without deleting saved availability. The catalog describes
+Claude Code uses its initialization response, Cursor uses `--list-models`, and Antigravity uses
+`agy models`. Efforts are the levels the CLI advertises; Cursor's and Antigravity's model selection
+carries effort (`gemini-4-neon-high`), so their separate effort stays at default. A failed refresh is shown without deleting saved availability. The catalog describes
 choices the CLI knows, not a guarantee of remaining usage or account entitlement.
 
 When a session hits its usage limit, its agent/model cools down across this machine's boards
@@ -786,6 +787,22 @@ Each selected agent receives the same duty, rules, instructions, worktree and MC
   the top of the prompt. A URL server that needs a secret is left out of Cursor sessions, since its
   header would have to be written into the worktree. Cursor also loads the servers in your own
   `~/.cursor/mcp.json`; it has no switch to use only the board's.
+- **Antigravity** (Google's `agy`) runs as `agy --input-format stream-json --output-format
+  stream-json`, the duty and the instructions above it sent on its stdin. Headless, it refuses
+  whatever would ask for approval, so a session is given rules (`--settings`, for that run only)
+  allowing every command, web reads and the board's MCP tools — all of a server's, or the ones it
+  lists — on top of your own `~/.gemini/antigravity-cli/settings.json`, whose deny rules still hold. A
+  board set to bypass permissions approves everything instead (`--dangerously-skip-permissions`).
+  Its terminal sandbox is not used: it cuts commands off the network. The runner writes the board's
+  servers into the worktree's `.agents/mcp_config.json` for the session, hidden from git and put back
+  afterwards. That file can hold no secret outside the worktree, and Antigravity gives a server its
+  own environment, which every command in the session gets too — so DutyBoard's own server takes its
+  run token from the session's environment, and any other server that needs a secret is left out of
+  Antigravity sessions and named on the Machines page. A server in your own
+  `~/.gemini/config/mcp_config.json` takes the place of a workspace server with the same name, so
+  such a board server is left out too, and a session whose `dutyboard` server would be yours does not
+  start. For a Gemini API key instead of a Google sign-in, set `"modelProvider": "gemini"` in its
+  settings and `GEMINI_API_KEY` where `dutyboard` runs.
 
 ### MCP servers for a board's sessions
 

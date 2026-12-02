@@ -73,6 +73,7 @@ assert.equal(levelOf({ agent: "claude-code", model: "claude-haiku-5-5", effort: 
 assert.equal(levelOf({ agent: "codex", model: "gpt-x", effort: "low" }), "light");
 assert.equal(levelOf({ agent: "codex", model: "", effort: "" }), "standard");
 assert.equal(levelOf({ agent: "cursor", model: "big-model-xhigh", effort: "" }), "senior");
+assert.equal(levelOf({ agent: "antigravity", model: "gemini-3.8-flash-low", effort: "" }), "light");
 assert.equal(levelOf({ agent: "codex", model: "gpt-x", effort: "low", level: "principal" }), "principal", "the owner's choice wins");
 const haiku = { agent: "claude-code", model: "claude-haiku-5-5", effort: "" };
 const opus = { agent: "claude-code", model: "claude-opus-5-5", effort: "high" };

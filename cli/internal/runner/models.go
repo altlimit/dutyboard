@@ -46,6 +46,8 @@ func Models(ctx context.Context, agent string) ([]Model, error) {
 			return nil, fmt.Errorf("Cursor returned no recognizable models; update the CLI and check again")
 		}
 		return models, nil
+	case "antigravity":
+		return antigravityModels(ctx)
 	}
 	return nil, fmt.Errorf("unknown agent %q", agent)
 }

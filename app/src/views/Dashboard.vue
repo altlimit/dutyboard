@@ -99,7 +99,7 @@ const runNote = (d) => noteFor(runs.value[d.key]);
         <h1>Dashboard</h1>
         <p v-if="!loading && all.length < 2" class="muted" style="margin: 0">
           A board is one stream of work. A machine running <code class="mono">dutyboard</code> works it with
-          Claude Code, Codex or Cursor, or an agent connects to it with a token — either way it only ever sees the duties on it.
+          Claude Code, Codex, Cursor or Antigravity, or an agent connects to it with a token — either way it only ever sees the duties on it.
         </p>
       </div>
       <router-link class="btn page-action" :to="{ name: 'boards' }">All boards</router-link>

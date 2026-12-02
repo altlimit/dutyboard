@@ -36,9 +36,10 @@ type Agent interface {
 const DefaultAgent = "claude-code"
 
 var agents = map[string]Agent{
-	DefaultAgent: Claude{},
-	"codex":      Codex{},
-	"cursor":     Cursor{},
+	DefaultAgent:  Claude{},
+	"codex":       Codex{},
+	"cursor":      Cursor{},
+	"antigravity": Antigravity{},
 }
 
 // For answers the agent a board names, "" being the default.

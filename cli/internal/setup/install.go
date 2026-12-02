@@ -27,7 +27,8 @@ const InstallTimeout = 10 * time.Minute
 // folder its command is in, which the daemon puts on its PATH and every session's. toolsDir is the
 // machine's tools folder, for the tools installed from a download.
 //
-// Claude Code and Cursor are installed with their own installers, which put them in ~/.local/bin.
+// Claude Code, Cursor and Antigravity are installed with their own installers, which put them in
+// ~/.local/bin (Antigravity's, on Windows, in its own folder under %LOCALAPPDATA%).
 // The GitHub CLI is its release archive for this machine, checked against the release's checksums.
 // Codex is its npm package, installed into the tools folder, so it needs Node.
 func Install(ctx context.Context, tool, toolsDir string, log io.Writer) (string, error) {
@@ -45,6 +46,11 @@ func Install(ctx context.Context, tool, toolsDir string, log io.Writer) (string,
 			return "", fmt.Errorf("Cursor's agent CLI: %w — install it yourself", ErrUnsupported)
 		}
 		return filepath.Join(home, ".local", "bin"), run(ctx, log, "bash", "-c", "curl https://cursor.com/install -fsS | bash")
+	case "antigravity":
+		if runtime.GOOS == "windows" {
+			return filepath.Join(os.Getenv("LOCALAPPDATA"), "agy", "bin"), run(ctx, log, "powershell", "-NoProfile", "-Command", "irm https://antigravity.google/cli/install.ps1 | iex")
+		}
+		return filepath.Join(home, ".local", "bin"), run(ctx, log, "bash", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash")
 	case "codex":
 		npm, err := exec.LookPath("npm")
 		if err != nil {

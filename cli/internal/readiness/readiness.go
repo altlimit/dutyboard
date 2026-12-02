@@ -133,7 +133,7 @@ func Check(ctx context.Context, linked []board.BoardView, enabled []board.AgentO
 
 	if !anyReady {
 		items = append(items, Item{Key: "agents", Label: "An available agent", State: Todo, Needed: true,
-			Detail: "No agent is ready on this machine. Install or sign in to at least one of Claude Code, Codex or Cursor; you do not need all three."})
+			Detail: "No agent is ready on this machine. Install or sign in to at least one of Claude Code, Codex, Cursor or Antigravity; you do not need them all."})
 	}
 
 	for _, b := range linked {

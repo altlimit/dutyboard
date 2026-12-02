@@ -179,7 +179,7 @@ export function roleContext(roster, duty) {
 
 const EFFORT_RANK = { none: 0, minimal: 0, low: 0, medium: 1, high: 2, xhigh: 3, max: 3 };
 
-/** The effort a combination runs at: its own, or the one its model's name carries (Cursor's do). */
+/** The effort a combination runs at: its own, or the one its model's name carries (Cursor's and Antigravity's do). */
 function effortRank(option) {
   if (option.effort) return EFFORT_RANK[option.effort] ?? 2;
   const named = /(xhigh|max|high|medium|low|minimal)/.exec((option.model || "").toLowerCase());

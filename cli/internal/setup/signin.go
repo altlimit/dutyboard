@@ -4,8 +4,8 @@
 // A sign-in runs the tool's own login command, unattended, and passes what it prints for a person —
 // a link, a one-time code — to the console, which shows it to the machine's owner. Each of these
 // tools has a sign-in made for a machine without a browser: GitHub's and Codex's device codes,
-// Cursor's link, and Claude's link plus a code pasted back, which the console returns to the
-// command's stdin. No credential passes through DutyBoard: the person signs in on the tool's own
+// Cursor's link, and Claude's and Antigravity's link plus a code pasted back, which the console returns
+// to the command's stdin. No credential passes through DutyBoard: the person signs in on the tool's own
 // site, and the tool keeps what it gets on this machine.
 package setup
 
@@ -69,6 +69,15 @@ func signIns() map[string]signIn {
 			label: "Cursor", bin: cursorBin,
 			args:    []string{"login"},
 			message: "Open the link and sign in.",
+		},
+		// Antigravity has no login command: a headless run that is not signed in asks for Google's code,
+		// and `/model` is one that then answers without a prompt reaching a model — with slash commands
+		// on, whatever the user's own settings say. It waits about a minute for the code.
+		"antigravity": {
+			label: "Antigravity", bin: envOr("DUTYBOARD_ANTIGRAVITY", "agy"),
+			args:        []string{"--settings", `{"disableSlashCommands":false}`, "-p", "/model"},
+			message:     "Open the link and sign in with Google. The page then shows a code: paste it here within a minute.",
+			inputMarker: "paste the authorization code",
 		},
 		"gh": {
 			label: "GitHub CLI", bin: func() string { return "gh" },

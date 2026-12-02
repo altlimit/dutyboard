@@ -44,7 +44,7 @@ export const PROJECT_TYPES = ["game", "website", "webapp", "mobile", "desktop", 
 export const DEPLOY_METHODS = ["ci", "ci-dispatch", "altengine", "command", "none"];
 export const GIT_MODES = ["push", "squash", "pr"];
 export const ALTENGINE_KINDS = ["static", "functions"];
-export const RUNNER_AGENTS = ["claude-code", "codex", "cursor"];
+export const RUNNER_AGENTS = ["claude-code", "codex", "cursor", "antigravity"];
 export const PERMISSION_MODES = ["default", "acceptEdits", "plan", "bypassPermissions"];
 export const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** How capable a role's model should be; a machine's combinations are each at one (roster.js). */
@@ -441,7 +441,10 @@ export function agentOptions(value, field = "agent_options", { toggles = false }
         model: str(o.model, `${f}.model`, { max: 160 }),
         effort: o.effort ? oneOf(o.effort, `${f}.effort`, EFFORTS) : "",
       };
+      // Cursor's and Antigravity's models carry their effort in their names; Antigravity refuses a whole
+      // session given an effort its model does not take.
       if (option.agent === "cursor" && option.effort) throw badRequest("Cursor chooses effort through its model; leave effort at default");
+      if (option.agent === "antigravity" && option.effort) throw badRequest("Antigravity chooses effort through its model; leave effort at default");
       if (toggles && Object.hasOwn(o, "disabled")) {
         if (typeof o.disabled !== "boolean") throw badRequest(`'${f}.disabled' must be a boolean`);
         if (o.disabled) option.disabled = true;

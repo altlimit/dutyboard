@@ -180,6 +180,9 @@ func prepareChoice(rec *state.RunRecord, choice board.AgentOption, resume bool) 
 		if strings.HasPrefix(rec.Session, "cursor:") {
 			previous = "cursor"
 		}
+		if strings.HasPrefix(rec.Session, "antigravity:") {
+			previous = "antigravity"
+		}
 	}
 	changed := previous != "" && (previous != choice.Agent || (rec.ExecutionAgent != "" && (rec.ExecutionModel != choice.Model || rec.ExecutionEffort != choice.Effort)))
 	if changed {
