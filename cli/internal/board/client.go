@@ -246,10 +246,13 @@ type Repo struct {
 
 // Deploy is how a board's project ships.
 type Deploy struct {
-	Method   string `json:"method"`
-	Workflow string `json:"workflow"`
-	Branch   string `json:"branch"`
-	Command  string `json:"command"`
+	Method     string   `json:"method"`
+	Workflow   string   `json:"workflow"`
+	Branch     string   `json:"branch"`
+	Command    string   `json:"command"`
+	CheckAfter bool     `json:"check_after"`
+	CheckNote  string   `json:"check_note"`
+	Secrets    []string `json:"secrets"`
 	// AltengineInstances are names a board allowed before targets had a kind: either kind of deploy.
 	AltengineInstances []string          `json:"altengine_instances"`
 	AltengineTargets   []AltengineTarget `json:"altengine_targets"`

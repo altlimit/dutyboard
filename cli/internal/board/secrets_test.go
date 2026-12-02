@@ -71,3 +71,23 @@ func TestCheckValueRefusesWhatCannotBeKeptWithoutRepeatingIt(t *testing.T) {
 		}
 	}
 }
+
+func TestDeploySecretsFromProfile(t *testing.T) {
+	var v BoardView
+	if err := json.Unmarshal([]byte(`{"profile":{"deploy":{"method":"command","command":"npm run deploy","check_after":true,"check_note":"Check the version","secrets":["REMOVED","CERT","API_KEY","CERT","PATH","SOCKET"]},"secrets":[{"name":"API_KEY"},{"name":"CERT","as":"file"},{"name":"PATH"},{"name":"SOCKET","as":"socket"}]}}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(v.DeploySecrets(), ","); got != "CERT,API_KEY" {
+		t.Fatalf("deploy secrets = %q", got)
+	}
+	if !v.Profile.Deploy.CheckAfter || v.Profile.Deploy.CheckNote != "Check the version" {
+		t.Fatal("lost deploy check fields")
+	}
+	if (BoardView{}).DeploySecrets() != nil {
+		t.Fatal("missing profile has deploy secrets")
+	}
+	v.Profile.Secrets = nil
+	if len(v.DeploySecrets()) != 0 {
+		t.Fatal("removed declarations still given")
+	}
+}

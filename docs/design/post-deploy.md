@@ -178,10 +178,12 @@ team's bounce limit. So a deploy that never passes ends with a person asked.
 
 | Method | Who deploys | How it gets its secrets |
 | --- | --- | --- |
-| `command` | The session, after `duty_integrate` | **New:** `deploy.secrets` names them, and the prompt gives the exact line: `<dutyboard> with-secrets NAME… -- sh -c '<command>'`. On Windows the shell is the one `worktree.Shell` picks, and a `'` in the command is quoted. Each value is in that one command's environment, or a 0600 file for an `as: file` secret. Every board secret is masked in its output. Nothing is kept in a file between runs. |
+| `command` | The session, after `duty_integrate` | **New:** `deploy.secrets` names them, and the prompt gives the exact line: `<dutyboard> with-secrets NAME… -- sh -c '<command>'`. On Windows the shell is the one `worktree.Shell` picks: Git Bash uses POSIX quoting; the PowerShell fallback uses `-EncodedCommand` with UTF-16LE base64 to preserve quotes across the native `with-secrets` process. Executable paths use the selected shell's quoting. Each value is in that one command's environment, or a 0600 file for an `as: file` secret. Every board secret is masked in its output. Nothing is kept in a file between runs. |
 | `altengine` | The session, through `altengine_deploy_*`. The daemon holds the key. | Already the machine's deploy key (`dutyboard --deploy-key`, or connected from the Machines page). Nothing to add. |
 | `ci` | GitHub Actions, on push | GitHub Actions secrets, as now. Recommended: leave them there. Copying board secrets in would publish each value to GitHub (`gh secret set` needs repository-admin access on the machine's `gh`), and every machine's copy would then have to be kept in step with GitHub's. If wanted later, make it an explicit per-secret owner action, not something a deploy does by itself. |
 | `ci-dispatch` | GitHub Actions, dispatched by the daemon | As `ci`. A secret is never passed as a workflow input: inputs show in the run's page and logs. |
+
+PowerShell's encoded command is an implementation adjustment in piece 2: [Windows PowerShell's native argument passing](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_parsing?view=powershell-5.1#passing-arguments-that-contain-quote-characters) can remove embedded double quotes. Encoding carries the configured script unchanged; it contains no secret values. The prompt still shows the original command in its `Deploys by` line.
 
 The post-deploy check itself uses `with-secrets` like any work session, for example for a token to
 read a protected health page. A session can already use any declared secret through

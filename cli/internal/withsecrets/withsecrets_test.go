@@ -39,7 +39,11 @@ func TestMain(m *testing.M) {
 		// The wrapper itself, as a process of its own with real signals. The command it starts must not
 		// be the wrapper again.
 		_ = os.Unsetenv("WITHSECRETS_AS_WRAPPER")
-		os.Exit(Main(os.Args[1:]))
+		args := os.Args[1:]
+		if len(args) > 0 && args[0] == "with-secrets" {
+			args = args[1:]
+		}
+		os.Exit(Main(args))
 	}
 	switch os.Getenv("WITHSECRETS_HELPER") {
 	case "report":

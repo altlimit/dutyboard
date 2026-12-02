@@ -151,6 +151,15 @@ func listOrNone(names []string) string {
 	return strings.Join(names, ", ")
 }
 
+func setPromptSecrets(in *prompt.Input, exe string) {
+	if usesSecrets(in.Duty.Kind) {
+		in.Secrets = promptSecrets(in.Board)
+	}
+	if usesSecrets(in.Duty.Kind) || len(in.Board.DeploySecrets()) > 0 {
+		in.WithSecrets = prompt.WithSecretsCommand(exe)
+	}
+}
+
 // promptSecrets are a board's secrets as its sessions are told of them: each name, how it is given, its
 // note, and whether this machine has a value — never the value.
 func promptSecrets(v board.BoardView) []prompt.Secret {

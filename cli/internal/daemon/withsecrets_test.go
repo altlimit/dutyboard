@@ -254,3 +254,24 @@ func TestFileSecretsGoWhenTheRunEndsAndWhenADaemonStarts(t *testing.T) {
 		t.Fatalf("what an earlier daemon left is still there: %v", err)
 	}
 }
+
+func TestDeployPromptAlwaysHasItsWrapper(t *testing.T) {
+	for _, kind := range []string{"work", "setup", "rules"} {
+		for _, declared := range []bool{false, true} {
+			in := prompt.Input{Duty: board.Duty{Kind: kind}, Board: board.BoardView{Profile: &board.Profile{Deploy: board.Deploy{Method: "command", Command: "npm run deploy", Secrets: []string{"API_KEY"}}}}}
+			if declared {
+				in.Board.Profile.Secrets = []board.BoardSecret{{Name: "API_KEY"}}
+			}
+			setPromptSecrets(&in, "/opt/dutyboard")
+			if got, want := in.WithSecrets != "", usesSecrets(kind) || declared; got != want {
+				t.Fatalf("kind=%s declared=%v: wrapper present=%v", kind, declared, got)
+			}
+			if len(in.Secrets) > 0 != (usesSecrets(kind) && declared) {
+				t.Fatalf("kind=%s declared=%v: secret section = %+v", kind, declared, in.Secrets)
+			}
+			if _, err := prompt.System(in); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

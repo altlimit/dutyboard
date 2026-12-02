@@ -80,6 +80,26 @@ func (v BoardView) DeclaredSecrets() []BoardSecret {
 	return out
 }
 
+// DeploySecrets keeps the deploy's names in order, once each, and only while the board still
+// declares them. Old profiles may retain names that have since been removed.
+func (v BoardView) DeploySecrets() []string {
+	declared := map[string]bool{}
+	for _, s := range v.DeclaredSecrets() {
+		declared[s.Name] = true
+	}
+	var out []string
+	if v.Profile == nil {
+		return out
+	}
+	for _, name := range v.Profile.Deploy.Secrets {
+		if declared[name] {
+			out = append(out, name)
+			delete(declared, name)
+		}
+	}
+	return out
+}
+
 // Kind says how a session is given the secret, in words for a person.
 func (s BoardSecret) Kind() string {
 	if s.As == SecretFile {

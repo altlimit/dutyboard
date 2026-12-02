@@ -552,3 +552,95 @@ func TestCodexIsToldOfItsOwnSandboxOnlyWhenItRunsIt(t *testing.T) {
 		t.Errorf("told of Codex's sandbox: %t on its own, %t inside the machine's", strings.Contains(own, "Codex approval requests"), strings.Contains(machines, "Codex approval requests"))
 	}
 }
+
+func TestCommandDeployPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name, command, want string
+		secrets             []string
+	}{
+		{"no secrets", "npm run deploy", "npm run deploy", nil},
+		{"two secrets", "npm run deploy", "'dutyboard' with-secrets CERT API_KEY -- sh -c 'npm run deploy'", []string{"CERT", "API_KEY"}},
+		{"quote", "echo 'shipping' && npm run deploy", "'dutyboard' with-secrets API_KEY -- sh -c 'echo '\\''shipping'\\'' && npm run deploy'", []string{"API_KEY"}},
+		{"stale and repeated names", "npm run deploy", "'dutyboard' with-secrets CERT API_KEY -- sh -c 'npm run deploy'", []string{"REMOVED", "CERT", "CERT", "API_KEY", "PATH", "BAD;NAME", "SOCKET"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := Input{Board: board.BoardView{Profile: &board.Profile{
+				Deploy:  board.Deploy{Method: "command", Command: tc.command, Secrets: tc.secrets},
+				Secrets: []board.BoardSecret{{Name: "API_KEY"}, {Name: "CERT", As: "file"}, {Name: "PATH"}, {Name: "BAD;NAME"}, {Name: "SOCKET", As: "socket"}},
+			}}, WithSecrets: "'dutyboard' with-secrets"}
+			// Fix the host for this table; Windows shell selection is exercised below.
+			line, err := deployCommand(in, "linux", "")
+			if err != nil || line != tc.want {
+				t.Fatalf("line = %q, %v; want %q", line, err, tc.want)
+			}
+			sys, err := System(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(sys, "After `duty_integrate`, deploy from the worktree with:") {
+				t.Fatal("missing deploy instruction")
+			}
+			actual, err := in.DeployCommand()
+			if err != nil || !strings.Contains(sys, "\n"+actual+"\n") {
+				t.Fatalf("rendered command missing: %q, %v", actual, err)
+			}
+		})
+	}
+}
+
+func TestWindowsDeployQuoting(t *testing.T) {
+	for _, tc := range []struct{ name, bash, command, prefix, want string }{
+		{"Git Bash", `C:\Program Files\Git\bin\bash.exe`, `echo 'ship' "$API_KEY"`, `'C:/O'\''Brien/dutyboard.exe' with-secrets`, `'C:/Program Files/Git/bin/bash.exe' -c 'echo '\''ship'\'' "$API_KEY"'`},
+		{"PowerShell", "", `echo 'ship' "$API_KEY"`, `& 'C:/O''Brien/dutyboard.exe' with-secrets`, `powershell -NoProfile -NonInteractive -EncodedCommand 'ZQBjAGgAbwAgACcAcwBoAGkAcAAnACAAIgAkAEEAUABJAF8ASwBFAFkAIgA='`},
+		{"PowerShell Unicode", "", `Write-Output "été 🧪"; Write-Output $env:API_KEY`, `& 'C:/O''Brien/dutyboard.exe' with-secrets`, `powershell -NoProfile -NonInteractive -EncodedCommand 'VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAiAOkAdADpACAAPtjq3SIAOwAgAFcAcgBpAHQAZQAtAE8AdQB0AHAAdQB0ACAAJABlAG4AdgA6AEEAUABJAF8ASwBFAFkA'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := withSecretsCommand(`C:\O'Brien\dutyboard.exe`, "windows", tc.bash)
+			if prefix != tc.prefix {
+				t.Fatalf("prefix = %q, want %q", prefix, tc.prefix)
+			}
+			in := Input{Board: board.BoardView{Profile: &board.Profile{Deploy: board.Deploy{Method: "command", Command: tc.command, Secrets: []string{"API_KEY"}}, Secrets: []board.BoardSecret{{Name: "API_KEY"}}}}, WithSecrets: prefix}
+			got, err := deployCommand(in, "windows", tc.bash)
+			if err != nil || got != prefix+" API_KEY -- "+tc.want {
+				t.Fatalf("line = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestDeployChecksOnlyWhenRequested(t *testing.T) {
+	for _, method := range []string{"command", "altengine", "ci", "ci-dispatch", "none"} {
+		for _, enabled := range []bool{false, true} {
+			for _, note := range []string{"", "Open https://example.test/health and check the version."} {
+				in := Input{Board: board.BoardView{Profile: &board.Profile{Deploy: board.Deploy{Method: method, Command: "npm run deploy", CheckAfter: enabled, CheckNote: note}}}}
+				out, err := System(in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := enabled && (method == "command" || method == "altengine")
+				if strings.Contains(out, "After deploying, check that this duty's changes work where they were deployed, and only then call `duty_complete`.") != want {
+					t.Fatalf("%s check_after=%v: wrong check instruction", method, enabled)
+				}
+				if strings.Contains(out, "What to check:") != (want && note != "") {
+					t.Fatalf("%s check_after=%v: wrong check note", method, enabled)
+				}
+				if want && note != "" && !strings.Contains(out, note) {
+					t.Fatal("lost check note")
+				}
+				if (method == "ci" || method == "ci-dispatch") && !strings.Contains(out, "the daemon watches CI after your work lands; do not trigger or wait for it yourself.") {
+					t.Fatal("changed CI instruction")
+				}
+			}
+		}
+	}
+}
+
+func TestDeploySecretsNeedWrapper(t *testing.T) {
+	in := Input{Board: board.BoardView{Profile: &board.Profile{Deploy: board.Deploy{Method: "command", Command: "npm run deploy", Secrets: []string{"API_KEY"}}, Secrets: []board.BoardSecret{{Name: "API_KEY"}}}}}
+	if _, err := System(in); err == nil {
+		t.Fatal("rendered deploy secrets without with-secrets")
+	}
+	if got, err := (Input{}).DeployCommand(); err != nil || got != "" {
+		t.Fatalf("missing profile: %q, %v", got, err)
+	}
+}
