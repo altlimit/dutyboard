@@ -191,11 +191,19 @@ func TestADutyUnderWayKeepsItsWorktreeWhenTheProjectsRootMoves(t *testing.T) {
 	}
 	d.workspaces["b"] = newClone
 	spec := d.specFor(ctx, "b", "duty_R", board.BoardView{})
-	if got, created, err := d.wt.Ensure(ctx, spec); err != nil || created || got != path || spec.Repo != oldClone {
+	if got, created, err := d.wt.Ensure(ctx, spec); err != nil || created || got != path || !sameFolder(spec.Repo, oldClone) {
 		t.Fatalf("after the root moved the duty got %s on %s (created %v, %v), not %s on %s", got, spec.Repo, created, err, path, oldClone)
 	}
 	fresh := d.specFor(ctx, "b", "duty_S", board.BoardView{})
 	if got, _, err := d.wt.Ensure(ctx, fresh); err != nil || got != filepath.Join(WorktreesRoot(cfg), "b", "duty_S") || fresh.Repo != newClone {
 		t.Fatalf("a new duty got %s on %s: %v", got, fresh.Repo, err)
 	}
+}
+
+// sameFolder is whether a and b are one folder however each is spelled: git answers a clone's path its
+// own way, on a Windows runner long where the temp folder is C:\Users\RUNNER~1\….
+func sameFolder(a, b string) bool {
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(fa, fb)
 }

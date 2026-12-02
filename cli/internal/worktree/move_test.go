@@ -68,8 +68,9 @@ func TestWorktreesMoveOutOfTheEarlierFolder(t *testing.T) {
 		must(t, ctx, a2, "log", "-1", "--format=%s") != "work" || must(t, ctx, a2, "symbolic-ref", "--short", "HEAD") != "duty/duty_A" {
 		t.Fatal("the worktree did not keep its work, its commits or its branch")
 	}
-	if list := must(t, ctx, linked, "worktree", "list", "--porcelain"); !strings.Contains(list, "worktree "+a2+"\n") || strings.Contains(list, a) {
-		t.Fatalf("git does not know where the worktree went:\n%s", list)
+	// git names them its own way — on Windows with forward slashes and long names — so as folders.
+	if listed, want := worktreesOf(t, ctx, linked), []string{linked, a2, filepath.Join(home, "game", "duty_B")}; !sameFolders(listed, want) {
+		t.Fatalf("git does not know where the worktree went: it lists %q, not %q", listed, want)
 	}
 	if read(t, filepath.Join(root, "errands", "duty_F", "in", "scan.txt")) != "a person's file\n" {
 		t.Fatal("the folder of a duty with no repository lost its files")
@@ -77,7 +78,7 @@ func TestWorktreesMoveOutOfTheEarlierFolder(t *testing.T) {
 	if read(t, filepath.Join(root, "game", ".cache", "node_modules", "dep.js")) != "cached\n" {
 		t.Fatal("the board's cache did not move with its worktrees")
 	}
-	if repo := m.RepoOfSpec(ctx, spec("duty_A")); repo != linked {
+	if repo := m.RepoOfSpec(ctx, spec("duty_A")); !samePath(repo, linked) {
 		t.Fatalf("the moved worktree belongs to %q", repo)
 	}
 
@@ -232,7 +233,7 @@ func TestADutyKeepsItsWorktreesWhenTheRootMoves(t *testing.T) {
 	if got := m.PathOf(cli); got != filepath.Join(oldRoot, "game", "duty_K@cli") {
 		t.Fatalf("its other repository's worktree is looked for at %s", got)
 	}
-	if m.RepoOf(ctx, "game", "duty_K") != linked || read(t, filepath.Join(path, "half-done.txt")) != "not committed\n" ||
+	if !samePath(m.RepoOf(ctx, "game", "duty_K"), linked) || read(t, filepath.Join(path, "half-done.txt")) != "not committed\n" ||
 		must(t, ctx, path, "log", "-1", "--format=%s") != "the builder's commit" {
 		t.Fatal("the duty's worktree lost its clone, its commit or its uncommitted work")
 	}
@@ -293,4 +294,30 @@ func TestAcrossDisksWorktreesStayAndAreSaidToOnce(t *testing.T) {
 	if exists(filepath.Join(home, "game", ".cache")) {
 		t.Fatal("the cache nothing takes again is still in the daemon's home")
 	}
+}
+
+// worktreesOf is the folders git lists as repo's worktrees, the repository's own first.
+func worktreesOf(t *testing.T, ctx context.Context, repo string) []string {
+	t.Helper()
+	var dirs []string
+	for _, line := range strings.Split(must(t, ctx, repo, "worktree", "list", "--porcelain"), "\n") {
+		if dir, ok := strings.CutPrefix(line, "worktree "); ok {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
+
+// sameFolders is whether got and want name the same folders, in any order and however each is
+// spelled. A folder that no longer exists is the same as none.
+func sameFolders(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for _, w := range want {
+		if !slices.ContainsFunc(got, func(g string) bool { return samePath(g, w) }) {
+			return false
+		}
+	}
+	return true
 }
