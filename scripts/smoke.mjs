@@ -1938,6 +1938,11 @@ async function main() {
       body: JSON.stringify({ where: [{ field: "project_id", op: "=", value: linksPid }, { field: "source_note_id", op: ">=", value: range[0] }, { field: "source_note_id", op: "<=", value: range[1] }], order: [{ field: "source_note_id", dir: "asc" }], limit: 100 }),
     })).json();
     await devWrite("duties", [{ ...named, data: { ...named.data, suggestion_scan: { named: { range, cursor: stopped.cursor }, after: "", ids: [] } } }]);
+    // A note whose only link names a suggestion that is gone: a removal cut short after the suggestion's
+    // row went, before its links (removeDuty). The link alone does not make it linked.
+    const dangling = { key: `${linksPid}-dangling`, data: { ...older, title: "Dangling", created_at: older.created_at + 203 } };
+    await devWrite("duties", [dangling]);
+    await devWrite("note_sources", [{ key: `${dangling.key}:${linksPid}-gone`, data: { project_id: linksPid, owner_uid: older.owner_uid, note_id: dangling.key, duty_id: `${linksPid}-gone`, created_at: older.created_at + 400 } }]);
     const pages = [];
     let cursor;
     do {
@@ -1947,7 +1952,7 @@ async function main() {
     } while (cursor);
     const listed = Object.fromEntries(pages.flat().map((n) => [n.id, n.has_suggestions]));
     const olderLinked = olderNotes.filter((n) => listed[n.key]).map((n) => n.key);
-    check("notes from before the record are read from their links, both kinds", pages.flat().length === 127 &&JSON.stringify(olderLinked) === JSON.stringify([olderNotes[0].key, olderNotes[1].key, olderNotes[2].key]), olderLinked);
+    check("notes from before the record are read from their links, both kinds", pages.flat().length === 128 && JSON.stringify(olderLinked) === JSON.stringify([olderNotes[0].key, olderNotes[1].key, olderNotes[2].key]), olderLinked);
     const stamped = await Promise.all([olderNotes[0], olderNotes[1], olderNotes[119]].map((n) => recordOf(n.key)));
     check("and recorded by that first look", JSON.stringify(stamped) === JSON.stringify([[olderSuggestion], [olderSuggestion], []]), stamped);
     const sorted = async (key) => [...((await recordOf(key)) || [])].sort();
@@ -1956,6 +1961,7 @@ async function main() {
     check("and one partway through goes on from where it stopped", JSON.stringify(await sorted(partway.key)) === JSON.stringify(ids(1, 2, 3)) && !(await dsGet("duties", partway.key, human)).suggestion_scan, await sorted(partway.key));
     const namedExpected = [firstNamed[100].key, firstNamed[149].key, namedSecond.key].sort();
     check("and one partway through its first-named suggestions goes on from the datastore's cursor, then its other sources", stopped.documents?.length === 100 && JSON.stringify(await sorted(named.key)) === JSON.stringify(namedExpected) && !(await dsGet("duties", named.key, human)).suggestion_scan, await sorted(named.key));
+    check("and one linked only to a suggestion that is gone is not linked, and is recorded so", listed[dangling.key] === false && JSON.stringify(await recordOf(dangling.key)) === "[]", { listed: listed[dangling.key], record: await recordOf(dangling.key) });
   }
   await call("/projects/delete", { project_id: linksPid, confirm: linksPid }, human);
 

@@ -858,8 +858,8 @@ function recordBudget(ctx, calls, ms) {
 }
 
 const byKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-/** A note never cleared has only ever been in its first round, so every suggestion linked to it is current. */
-const neverCleared = (note) => !note.suggestion_round && !note.suggestions_cleared_at;
+/** Whether duty `d`, as it is now, is a current suggestion of `note`: work on the note's board, filed in its round. */
+const isSuggestionOf = (note, d) => (d.kind || "work") === "work" && d.project_id === note.project_id && isCurrentSuggestion(note, d);
 
 /**
  * Whether each of these notes has a current suggestion, by key: from its record, or for a note from
@@ -891,8 +891,8 @@ async function noteSuggestionFlags(ctx, projectKey, notes, budget) {
  * Notes not started are read in key order from two streams over their range: the suggestions that name
  * a note first (`duties.source_note_id`), and every other source (`note_sources`, by note, then duty).
  * That costs a call per hundred links or so rather than two or more per note. Each link is judged as its
- * page is read. A note is done once both streams are past it; a cleared note's other sources need their
- * duties read, each once a request however many notes it links (`linkedDuties`).
+ * page is read. A note is done once both streams are past it; its other sources need their duties read
+ * (`judgeLinks`), each once a request however many notes it links (`linkedDuties`).
  *
  * A note has no bound on its links: suggestions that are finished stay until they are removed. So when
  * the calls or the time run out partway through a note, how far it got is kept on it (`suggestion_scan`):
@@ -928,7 +928,7 @@ async function recordLegacyNotes(ctx, projectKey, notes, budget) {
 
 /** A note's first-named suggestions as they are read: the current ones are added to `ids`. */
 const firstNamed = (note, ids) => (rows) => {
-  ids.push(...rows.filter((d) => (d.kind || "work") === "work" && isCurrentSuggestion(note, d)).map((d) => d.key));
+  ids.push(...rows.filter((d) => isSuggestionOf(note, d)).map((d) => d.key));
   return true;
 };
 
@@ -999,12 +999,12 @@ async function resumeNote(ctx, projectKey, note, read, duties) {
 
 /**
  * Which of a note's other sources (`links`, `note_sources` rows in duty order) are current suggestions of
- * it: every one, for a note never cleared; for one that was, those whose duty says so, read through
- * `duties` as far as the calls last. Answers the current ids, the last link judged (`after`, null for
- * none), and whether every link was (`all`).
+ * it, judged by their duties, read through `duties` as far as the calls last. Even for a note never
+ * cleared, a link is not enough: it outlives its duty, since a removal deletes the duty's row before its
+ * links (`removeDuty`, `removeLinks`), and one cut short leaves them behind. Answers the current ids, the
+ * last link judged (`after`, null for none), and whether every link was (`all`).
  */
 async function judgeLinks(note, links, duties) {
-  if (neverCleared(note)) return { ids: links.map((l) => l.duty_id), after: links.at(-1)?.duty_id ?? null, all: true };
   // A link made before the note's last clear is not current whatever its duty says: only later ones are read.
   const later = (link) => !note.suggestions_cleared_at || link.created_at >= note.suggestions_cleared_at;
   await duties.load(links.filter(later).map((l) => l.duty_id));
@@ -1014,7 +1014,7 @@ async function judgeLinks(note, links, duties) {
     if (later(link)) {
       if (!duties.has(link.duty_id)) return { ids, after, all: false };
       const d = duties.get(link.duty_id);
-      if (d && d.project_id === note.project_id && isCurrentSuggestion(note, d)) ids.push(d.key);
+      if (d && isSuggestionOf(note, d)) ids.push(d.key);
     }
     after = link.duty_id;
   }

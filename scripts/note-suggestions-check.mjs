@@ -773,6 +773,81 @@ const look = async (b, id) => {
   assert.deepEqual(b.record("n").sort(), b.current.filter((key) => key !== removed));
   console.log("First-named history with its own changes: a removal starts it again, and a move during a look's recording leaves the next to go on from the place before.");
 }
+// --- links that outlive their suggestion -------------------------------------------------------------
+// Removing a suggestion deletes its row before its links (`removeDuty`, then `removeLinks`), so a note from
+// before the record can be looked at in between, or after a removal cut short, with a link to a suggestion
+// that is gone. It is judged by the suggestion, never by the link alone: the note is recorded without it,
+// and the next review is given it.
+for (const cleared of [false, true]) {
+  const id = `outlived-${cleared ? "cleared" : "never-cleared"}`;
+  const b = await board(id);
+  const round = cleared ? { suggestion_round: "r", suggestions_cleared_at: 5 } : {};
+  await b.legacyNote("a", 1, round);
+  await b.legacyNote("b", 2, round);
+  await b.legacySuggestion("s", ["a", "b"], 10, cleared ? { source_note_rounds: { a: "r", b: "r" } } : {});
+  const query = b.t.store.query;
+  let between = false;
+  b.t.store.query = async (collection, request) => {
+    if (!between && collection === "note_sources" && request.where.some((w) => w.field === "duty_id" && w.value === "s") && !b.row("s")) {
+      between = true;
+      await listNotes(b.c(owner()), { project_id: id });
+    }
+    return query(collection, request);
+  };
+  await deleteDuty(b.c(owner()), { duty_id: "s" });
+  b.t.store.query = query;
+  assert.ok(between, "looked at after the suggestion's row went, before its links");
+  assert.equal(b.t.table("note_sources").size, 0);
+  assert.deepEqual([b.record("a"), b.record("b")], [[], []], `${id}: neither note records the suggestion that is gone`);
+  const detail = await getDuty(b.c(owner()), { duty_id: "b" });
+  assert.deepEqual([detail.duty.has_suggestions, detail.suggestions.length], [false, 0]);
+  const review = await processNote(b.c(owner()), { project_id: id });
+  assert.deepEqual(b.row(review.duty_id).source_note_ids, ["a", "b"], "and the next review is given both");
+}
+// A removal cut short before its links went leaves them behind for good.
+{
+  const b = await board("outlived-cut-short");
+  await b.legacyNote("a", 1);
+  await b.legacyNote("b", 2);
+  await b.legacySuggestion("s", ["a", "b"], 10);
+  const remove = b.t.store.delete;
+  b.t.store.delete = async (collection, keys) => {
+    if (collection === "note_sources") throw new Error("the run is out of calls");
+    return remove(collection, keys);
+  };
+  await assert.rejects(deleteDuty(b.c(owner()), { duty_id: "s" }));
+  b.t.store.delete = remove;
+  assert.ok(!b.row("s") && b.t.table("note_sources").has("b:s"), "the suggestion is gone and its link left behind");
+  assert.deepEqual(await b.flags(), { a: false, b: false });
+  assert.deepEqual([b.record("a"), b.record("b")], [[], []]);
+  assert.deepEqual(await b.flags(), { a: false, b: false }, "and stays so on the next look, from the record");
+  const review = await processNote(b.c(owner()), { project_id: "outlived-cut-short" });
+  assert.deepEqual(b.row(review.duty_id).source_note_ids, ["a", "b"]);
+}
+// Many links left behind, read five a page: their suggestions are read a batch at a time within each
+// look's budget, and each look goes on from where the last stopped.
+{
+  const id = "outlived-many";
+  const b = await board(id);
+  await b.legacyNote("a", 1);
+  await b.legacyNote("b", 2);
+  const real = [];
+  for (let s = 0; s < 2000; s++) {
+    const key = `o${pad(s)}`;
+    if (s % 500 === 250) {
+      await b.legacySuggestion(key, ["a", "b"], 10);
+      real.push(key);
+    } else {
+      await b.t.store.putOne("note_sources", `b:${key}`, { project_id: id, owner_uid: "owner", note_id: "b", duty_id: key, created_at: 10 });
+    }
+  }
+  const restore = shortPages(b, 5);
+  const looks = await listUntilRecorded(b, id);
+  restore();
+  assert.ok(looks.length > 1, `more than one look: ${looks}`);
+  assert.deepEqual([...b.record("b")].sort(), real, "only the suggestions that are there");
+  console.log(`Links outliving their suggestion: looked at between a removal's row and its links, or after a removal cut short, a note records only suggestions that are there; 1,996 left behind are judged over ${looks.length} looks (${looks.join(", ")} calls).`);
+}
 // The function's clock reads the record too, and works through notes from before it a run at a time.
 {
   const clock = await board("clock");
