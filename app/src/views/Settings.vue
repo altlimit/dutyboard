@@ -350,10 +350,11 @@ const isSavedSecret = (server, name) => savedSecrets.value.some((s) => s.server 
 
 // Board secrets: saved on their own tab, a name at a time, so this is always what the board has.
 const boardSecrets = ref([]);
-/** When this page last saved a new board secret name: a machine that reported before then has not seen it. */
-const boardSecretsSavedAt = ref(0);
+/** machine_id → its `reported_at` when this page last saved a new name: until it reports again, it has not seen it. */
+const reportsAtSave = ref({});
 /** Whether any of this board's own secrets stands at `state` on machine `m`. */
-const boardSecretIs = (m, state) => boardSecrets.value.some((s) => boardSecretState(m, props.projectId, s.name, { savedAt: boardSecretsSavedAt.value }) === state);
+const boardSecretIs = (m, state) =>
+  boardSecrets.value.some((s) => boardSecretState(m, props.projectId, s.name, { reportedBefore: reportsAtSave.value[m.machine_id] }) === state);
 /** The Secrets tab's dot: one of your machines on this board lacks a value it could be given. */
 const secretsLacking = computed(() =>
   boardMachines.value.some((m) => boardSecretIs(m, "missing") || savedSecrets.value.some((s) => secretState(m, props.projectId, s.server, s.name) === "missing")),
@@ -361,7 +362,7 @@ const secretsLacking = computed(() =>
 function boardSecretsSaved(secrets, { added }) {
   boardSecrets.value = secrets;
   if (added) {
-    boardSecretsSavedAt.value = Date.now();
+    reportsAtSave.value = Object.fromEntries(boardMachines.value.map((m) => [m.machine_id, (m.readiness && m.readiness.reported_at) || 0]));
     notice.value = "Saved. Your machines on this board are asked to read it now; give it a value once each has.";
   } else notice.value = "Removed. Machines that work this board forget its value when they next read it.";
   // A machine reads the board every half hour; asked now, it sees a new name, or forgets a removed one, at once.
@@ -964,7 +965,7 @@ function tabKey(event) {
         :machines="boardMachines"
         :sent="sentSecrets"
         :sent-mcp="sentMcpSecrets"
-        :saved-at="boardSecretsSavedAt"
+        :reports-at-save="reportsAtSave"
         @saved="boardSecretsSaved"
         @requested="secretRequested"
         @check="askToCheck"

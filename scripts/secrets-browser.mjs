@@ -424,6 +424,14 @@ try {
     await npmField.fill("short");
     await npmRow.getByText("At least 8 characters.").waitFor();
     assert.equal(await npmRow.getByRole("button", { name: "Send to 2 machines" }).isDisabled(), true);
+    // A paste past the limit is kept whole and refused, never cut short to a credential that is not the one given.
+    await npmField.fill("");
+    await npmField.focus();
+    await page.keyboard.insertText("n".repeat(9000));
+    assert.equal((await npmField.inputValue()).length, 9000, "the whole paste is kept");
+    await npmRow.getByText("At most 8192 characters; this is 9000.").waitFor();
+    assert.equal(await npmField.getAttribute("aria-invalid"), "true");
+    assert.equal(await npmRow.getByRole("button", { name: "Send to 2 machines" }).isDisabled(), true);
     await npmField.fill("npm-secret-123");
     await shot("board-secrets-set");
     await noSideScroll("board secrets, setting one");
@@ -448,6 +456,12 @@ try {
     await gcpRow.getByRole("button", { name: "Set GCP_KEY" }).click();
     const gcpField = gcpRow.getByLabel("Value for GCP_KEY");
     assert.equal(await gcpField.evaluate(el => el.tagName), "TEXTAREA");
+    await gcpField.focus();
+    await page.keyboard.insertText("c".repeat(20000));
+    assert.equal((await gcpField.inputValue()).length, 20000, "the whole paste is kept");
+    await gcpRow.getByText("At most 16384 characters; this is 20000.").waitFor();
+    assert.equal(await gcpRow.getByRole("button", { name: "Send to 2 machines" }).isDisabled(), true);
+    await gcpField.fill("");
     const picker = gcpRow.locator("input[type=file]");
     await picker.setInputFiles({ name: "key.bin", mimeType: "application/octet-stream", buffer: Buffer.from([0xff, 0xfe, 0x00, 0x81, 0x41, 0x42, 0x43, 0x44, 0x45]) });
     await gcpRow.getByText("key.bin is not text. Only text files can be kept.").waitFor();
@@ -479,6 +493,35 @@ try {
     assert.deepEqual(await opened(sent[before3].body.sealed), [{ board, name: "NPM_TOKEN", value: "npm-secret-456" }]);
     await page.getByText(/Done on laptop/).waitFor({ timeout: 15000 });
 
+    // Set opened before the machines have seen a new name: each is ticked as it comes to see it.
+    state.seeBoard = false;
+    await nameField.fill("FRESH_KEY");
+    await bpanel.getByLabel("Given to a command as").selectOption("env");
+    await bpanel.getByLabel("What it is for").fill("");
+    await addButton.click();
+    const freshRow = bpanel.locator(".bsecret").filter({ has: page.getByText("FRESH_KEY", { exact: true }) });
+    await freshRow.getByText("waiting for laptop to see it").waitFor();
+    await freshRow.getByRole("button", { name: "Set FRESH_KEY" }).click();
+    const freshBox = name => freshRow.getByRole("checkbox", { name: new RegExp(`^${name}`) });
+    assert.equal(await freshBox("laptop").isDisabled(), true);
+    assert.ok(await freshRow.getByText("laptop — has not seen FRESH_KEY yet").isVisible());
+    assert.equal(await freshRow.getByRole("button", { name: "Send to 0 machines" }).isDisabled(), true);
+    await freshRow.getByLabel("Value for FRESH_KEY").fill("fresh-secret-1");
+    state.seeBoard = true;
+    for (const name of ["laptop", "desk"]) await freshRow.getByRole("button", { name: `Ask it to look now (${name})` }).click();
+    await freshRow.getByText("laptop: missing").waitFor({ timeout: 15000 });
+    await freshRow.getByText("desk: missing").waitFor({ timeout: 15000 });
+    assert.equal(await freshBox("laptop").isChecked(), true, "ticked once it can take it");
+    assert.equal(await freshBox("desk").isChecked(), true);
+    assert.equal(await freshRow.getByRole("button", { name: "Send to 2 machines" }).isEnabled(), true);
+    // One the person unticks stays unticked.
+    await freshBox("desk").uncheck();
+    await freshRow.getByRole("button", { name: "Send to laptop" }).waitFor();
+    await freshRow.getByRole("button", { name: "Cancel setting FRESH_KEY" }).click();
+    page.once("dialog", dialog => dialog.accept());
+    await freshRow.getByRole("button", { name: "Remove FRESH_KEY" }).click();
+    await freshRow.waitFor({ state: "detached" });
+
     // Remove: confirmed, saved whole, and machines are asked to look so they forget it now.
     const dialogs = [];
     page.once("dialog", dialog => {
@@ -486,6 +529,7 @@ try {
       dialog.accept();
     });
     await gcpRow.getByRole("button", { name: "Remove GCP_KEY" }).click();
+    await gcpRow.waitFor({ state: "detached" });
     await page.getByText("Removed. Machines that work this board forget its value when they next read it.").waitFor();
     assert.match(dialogs[0], /Every machine that works this board forgets its value/);
     assert.equal(await bpanel.locator(".bsecret").filter({ has: page.getByText("GCP_KEY", { exact: true }) }).count(), 0);

@@ -29,10 +29,12 @@ const props = defineProps({
   machines: { type: Array, required: true }, // the person's own machines that work this board
   sent: { type: Object, default: () => ({}) }, // request_id → a request sent from this page, still followed
   sentMcp: { type: Object, default: () => ({}) }, // machine_id → an `mcp_secrets` one, as SecretMachines takes it
-  savedAt: { type: Number, default: 0 }, // when this page last saved a new name
+  reportsAtSave: { type: Object, default: () => ({}) }, // machine_id → its reported_at when this page last saved a new name
 });
 const emit = defineEmits(["saved", "requested", "check", "tab"]);
 
+/** What the page knew of `m`'s reports when it last saved a name, for telling "not seen yet" from "too old". */
+const seen = (m) => ({ reportedBefore: props.reportsAtSave[m.machine_id] });
 const storing = (m) =>
   Object.values(props.sent).some((r) => r.machine_id === m.machine_id && r.kind === "board_secrets") || !!storingRequest(m, "board_secrets");
 
@@ -40,8 +42,8 @@ const storing = (m) =>
 const machineRows = (s) =>
   props.machines.map((m) => ({
     m,
-    state: boardSecretState(m, props.board, s.name, { savedAt: props.savedAt }),
-    blocker: boardSendBlocker(m, { savedAt: props.savedAt }),
+    state: boardSecretState(m, props.board, s.name, seen(m)),
+    blocker: boardSendBlocker(m, seen(m)),
     storing: storing(m),
   }));
 const rows = computed(() => props.secrets.map((s) => ({ ...s, machines: machineRows(s) })));
@@ -58,7 +60,7 @@ function dotLabel(r) {
 const action = (row) => (row.machines.some((r) => r.state === "set") && !row.machines.some((r) => r.state === "missing") ? "Replace" : "Set");
 
 /** One plain line per machine that cannot take a value now, said once rather than on every row. */
-const blocked = computed(() => (props.secrets.length ? props.machines.map((m) => ({ m, blocker: boardSendBlocker(m, { savedAt: props.savedAt }) })).filter((x) => x.blocker) : []));
+const blocked = computed(() => (props.secrets.length ? props.machines.map((m) => ({ m, blocker: boardSendBlocker(m, seen(m)) })).filter((x) => x.blocker) : []));
 
 const open = ref(""); // the secret whose value is being set
 const toggle = (name) => (open.value = open.value === name ? "" : name);

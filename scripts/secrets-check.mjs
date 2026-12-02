@@ -216,8 +216,20 @@ assert.equal(boardSecretState(desk, "shop", "API_KEY"), "unseen", "matched on th
 assert.equal(boardSecretState(desk, "shop", "NEW_ONE"), "unseen", "a name just saved");
 const old = { ...desk, readiness: { reported_at: 1000, items: [{ key: "agents" }] } };
 assert.equal(boardSecretState(old, "shop", "NPM_TOKEN"), "old", "no item: too old to keep them");
-assert.equal(boardSecretState(old, "shop", "NPM_TOKEN", { savedAt: 2000 }), "unseen", "unless the name was saved after its report");
-assert.equal(boardSecretState(old, "shop", "NPM_TOKEN", { savedAt: 1000 }), "old");
+// "Not seen yet" is judged by the machine's own reports, never this browser's clock: `reportedBefore` is
+// its reported_at when the name was saved, and it stays unseen until it reports again.
+assert.equal(boardSecretState(old, "shop", "NPM_TOKEN", { reportedBefore: 1000 }), "unseen", "no report since the name was saved");
+assert.equal(boardSecretState({ ...old, readiness: { ...old.readiness, reported_at: 1001 } }, "shop", "NPM_TOKEN", { reportedBefore: 1000 }), "old", "it reported since, still without the item");
+assert.equal(boardSecretState(old, "shop", "NPM_TOKEN", { reportedBefore: undefined }), "old", "nothing saved from this page");
+// A browser clock hours ahead of the board's or behind it changes nothing: no wall-clock time is compared.
+const realNow = Date.now;
+for (const skew of [3 * 3600_000, -3 * 3600_000]) {
+  Date.now = () => realNow() + skew;
+  assert.equal(boardSecretState(old, "shop", "NPM_TOKEN", { reportedBefore: 1000 }), "unseen", `skew ${skew}`);
+  assert.equal(boardSecretState({ ...old, readiness: { ...old.readiness, reported_at: 5000 } }, "shop", "NPM_TOKEN", { reportedBefore: 1000 }), "old", `skew ${skew}`);
+}
+Date.now = realNow;
+assert.equal(boardSecretState({ ...old, readiness: { ...old.readiness, reported_at: 0 } }, "shop", "NPM_TOKEN", { reportedBefore: 0 }), "unseen", "a machine whose report has no time yet");
 assert.equal(boardSecretState({ readiness: null }, "shop", "NPM_TOKEN"), "unknown");
 
 // Whether a value can be sent there, and why not: offline first, then too old, then no key.
@@ -226,8 +238,9 @@ assert.match(boardSendBlocker({ ...desk, online: false }).reason, /desk is offli
 assert.match(boardSendBlocker({ ...old, online: false }).reason, /offline/);
 assert.deepEqual(boardSendBlocker(old), { reason: "Update dutyboard on desk before it can keep board secrets: run", fix: UPDATE_COMMAND });
 assert.equal(UPDATE_COMMAND, "alt update altlimit/dutyboard && dutyboard --service", "the command the function's refusal gives");
-assert.equal(boardSendBlocker({ ...old, seal_key: "" }, { savedAt: 2000 }).fix, "dutyboard --secrets", "a name just saved is not a reason to update; a missing key still is");
-assert.equal(boardSendBlocker(old, { savedAt: 2000 }), null);
+assert.equal(boardSendBlocker({ ...old, seal_key: "" }, { reportedBefore: 1000 }).fix, "dutyboard --secrets", "a name just saved is not a reason to update; a missing key still is");
+assert.equal(boardSendBlocker(old, { reportedBefore: 1000 }), null);
+assert.equal(boardSendBlocker({ ...old, readiness: { ...old.readiness, reported_at: 1001 } }, { reportedBefore: 1000 }).fix, UPDATE_COMMAND, "reported since: too old after all");
 assert.match(boardSendBlocker({ ...desk, seal_key: "" }).reason, /no key to encrypt to/);
 assert.equal(boardSendBlocker({ ...desk, readiness: null }), null, "never reported: nothing says it is too old");
 Object.defineProperty(globalThis, "crypto", { value: {}, configurable: true });

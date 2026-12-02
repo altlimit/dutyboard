@@ -301,8 +301,9 @@ person's machines on this board lacks a value:
   secrets are and where they are set.
 - A short account of what is and is not protected, and the `with-secrets` line.
 - A machine that cannot keep board secrets yet says "update dutyboard on <machine>" with the command.
-  The console reads that from a report with no `board_secrets` item, unless the page saved a name
-  after that report: a machine asked to look at a board's first secret reports no item until it has.
+  The console reads that from a report with no `board_secrets` item, unless the machine has not
+  reported since the page saved a name (its `reported_at` then, so no browser clock is compared): a
+  machine asked to look at a board's first secret reports no item until it has.
 - A member sees the names, and sets values on machines of their own.
 
 ## Compatibility and rollback

@@ -30,15 +30,17 @@ function why(r) {
   return "";
 }
 const takers = computed(() => props.machines.filter((r) => !why(r)));
-const chosen = ref(new Set(takers.value.map((r) => r.m.machine_id)));
-const targets = computed(() => takers.value.filter((r) => chosen.value.has(r.m.machine_id)));
+// What the person unticked, not what is ticked: a machine that becomes able while this is open (it has
+// just seen the name, or finished storing) is then ticked like every other, unless they said otherwise.
+const unticked = ref(new Set());
+const targets = computed(() => takers.value.filter((r) => !unticked.value.has(r.m.machine_id)));
 const problem = computed(() => boardSecretValueError(props.secret.as, value.value));
 
 function choose(id, on) {
-  const next = new Set(chosen.value);
-  if (on) next.add(id);
-  else next.delete(id);
-  chosen.value = next;
+  const next = new Set(unticked.value);
+  if (on) next.delete(id);
+  else next.add(id);
+  unticked.value = next;
 }
 
 onMounted(() => nextTick(() => document.getElementById(fieldId.value)?.focus()));
@@ -78,7 +80,7 @@ async function send() {
       <label v-for="r in machines" :key="r.m.machine_id" class="choice">
         <input
           type="checkbox"
-          :checked="chosen.has(r.m.machine_id) && !why(r)"
+          :checked="!unticked.has(r.m.machine_id) && !why(r)"
           :disabled="!!why(r) || sending"
           @change="choose(r.m.machine_id, $event.target.checked)"
         />

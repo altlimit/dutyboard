@@ -148,18 +148,26 @@ export function boardSecretEntries(m) {
 }
 
 /**
+ * Whether a report with no `board_secrets` item is all the machine has said since this page saved a
+ * name. `reportedBefore` is the machine's own `reported_at` when the name was saved, undefined when this
+ * page saved none. Its report against its report: both are the board's clock, never this browser's.
+ */
+const unreportedSince = (m, reportedBefore) => reportedBefore !== undefined && (m.readiness.reported_at || 0) <= reportedBefore;
+
+/**
  * Where one board secret stands on one machine:
  * - `set` / `missing`, as its last report says;
  * - `unseen`, its report does not list it: a name just saved, which the machine has not read yet and
  *   would refuse a value for;
  * - `old`, its report has no `board_secrets` item at all, though the board names one: a dutyboard too
- *   old to keep them — unless the name was saved (`savedAt`) after that report, which is `unseen`;
+ *   old to keep them — unless it has not reported since this page saved a name (`reportedBefore`, its
+ *   `reported_at` then), which is `unseen`: a board's first secret has no item until it is read;
  * - `unknown`, the machine has never reported.
  */
-export function boardSecretState(m, board, name, { savedAt = 0 } = {}) {
+export function boardSecretState(m, board, name, { reportedBefore } = {}) {
   if (!m || !m.readiness) return "unknown";
   const entries = boardSecretEntries(m);
-  if (!entries) return (m.readiness.reported_at || 0) < savedAt ? "unseen" : "old";
+  if (!entries) return unreportedSince(m, reportedBefore) ? "unseen" : "old";
   const entry = entries.find((e) => e.board === board && e.name === name);
   if (!entry) return "unseen";
   return entry.set ? "set" : "missing";
@@ -167,12 +175,12 @@ export function boardSecretState(m, board, name, { savedAt = 0 } = {}) {
 
 /**
  * Why board secrets cannot be sent to this machine, as `{ reason, fix }`, or null when they can.
- * `savedAt`: when this page last saved a name, as for `boardSecretState`.
+ * `reportedBefore`: as for `boardSecretState`.
  */
-export function boardSendBlocker(m, { savedAt = 0 } = {}) {
+export function boardSendBlocker(m, { reportedBefore } = {}) {
   if (!canSeal()) return { reason: "This browser cannot encrypt. Use a current one, or set them on the machine with", fix: "dutyboard --secrets" };
   if (!m.online) return { reason: `${m.name} is offline. Values can be sent once it is back.`, fix: "" };
-  if (m.readiness && !boardSecretEntries(m) && (m.readiness.reported_at || 0) >= savedAt) {
+  if (m.readiness && !boardSecretEntries(m) && !unreportedSince(m, reportedBefore)) {
     return { reason: `Update dutyboard on ${m.name} before it can keep board secrets: run`, fix: UPDATE_COMMAND };
   }
   if (!m.seal_key) return { reason: `${m.name} has no key to encrypt to yet: update dutyboard there, or set them on it with`, fix: "dutyboard --secrets" };

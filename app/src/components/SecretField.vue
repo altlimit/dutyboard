@@ -17,6 +17,8 @@ const scheme = defineModel("scheme", { type: String, default: DEFAULT_SCHEME });
 const auth = computed(() => isAuthHeader(props.secret));
 const file = computed(() => props.secret.as === "file");
 /** A board secret's limits, said as soon as something is typed that a machine would refuse. */
+// No `maxlength` on a board secret's field: it would cut a pasted value short without a word (and it
+// counts UTF-16 units, not characters), so the machine would store a credential that is not the one given.
 const problem = computed(() => (props.secret.as && value.value ? boardSecretValueError(props.secret.as, value.value) : ""));
 
 function typed(event) {
@@ -93,7 +95,6 @@ function pick(event) {
         rows="4"
         autocomplete="off"
         spellcheck="false"
-        maxlength="16384"
         class="mono secretfield__file"
         placeholder="Paste the file's contents, or choose the file"
         :aria-invalid="problem ? 'true' : undefined"
@@ -114,7 +115,7 @@ function pick(event) {
         type="password"
         autocomplete="off"
         spellcheck="false"
-        maxlength="8192"
+        :maxlength="secret.as ? undefined : 8192"
         class="mono"
         :aria-invalid="problem ? 'true' : undefined"
         :aria-describedby="secret.as ? `${id}-hint` : undefined"
