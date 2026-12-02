@@ -696,8 +696,10 @@ Every save of the profile stamps it with `profile.updated_at`. Send that value b
 top-level `updated_at` (0 for a board whose profile has none) and `/projects/profile` refuses the
 write with a 409 if the profile has changed since you read it, storing nothing. Send it whenever
 you replace a list such as `secrets` or `mcp_servers`: a list read before someone else's change
-would otherwise undo it, and a dropped board secret is a value every machine deletes. Without
-`updated_at` a write is applied unconditionally, as before.
+would otherwise undo it, and a dropped board secret is a value every machine deletes. The check and
+the write are one step: of two writes sent at once with the same `updated_at`, one is stored and the
+other gets the 409. Without `updated_at` a write is merged onto the profile as it is when it is
+stored, so it keeps another write's changes, as before.
 
 When adding or editing a duty, or under **Settings → Recurring duties**, choose **Override for this
 duty** to select and order enabled model/effort combinations from the linked machines. This takes

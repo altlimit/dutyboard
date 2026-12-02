@@ -17,6 +17,7 @@
 import { badRequest, conflict, str, oneOf, intIn } from "./http.js";
 import { resolveProject, requireHuman } from "./identity.js";
 import { putOp } from "./store.js";
+import { writeBoard } from "./board-write.js";
 import { heldDutyOfKind, LEVELS } from "./profile.js";
 import { seedDuty, retroDuty, UNFINISHED } from "./duties.js";
 import { PRESETS, presetFor, DRAFTING_STANDARD } from "./charters.js";
@@ -360,7 +361,6 @@ export async function submitRoster(ctx, body) {
 async function writeRoster(ctx, project, row, { roles, settings, draft, source }) {
   const now = Date.now();
   const version = ((row && row.version) || 0) + 1;
-  const board = await ctx.store.get("projects", project.key);
   const next = {
     project_id: project.key,
     owner_uid: project.owner_uid,
@@ -375,10 +375,7 @@ async function writeRoster(ctx, project, row, { roles, settings, draft, source }
     updated_by: ctx.caller.uid,
     updated_at: now,
   };
-  await ctx.store.transaction([
-    putOp("rosters", project.key, next),
-    putOp("projects", project.key, { ...withoutMeta(board), roster: rosterPointer(next), updated_at: now }),
-  ]);
+  await writeBoard(ctx, project.key, () => ({ set: { roster: rosterPointer(next), updated_at: now }, ops: [putOp("rosters", project.key, next)] }));
   await ctx.publish(project.key, null, { t: "board", what: "roster" });
   return { ok: true, project_id: project.key, version, in_force: roles.length > 0, roles: roles.map(roleCard) };
 }

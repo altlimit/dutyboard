@@ -23,6 +23,7 @@
 import { badRequest, conflict, forbidden, notFound, str, oneOf, intIn } from "./http.js";
 import { mintMachineKey, mintDeviceCode, userCode, machineId, requestId, sha256Hex, slugify } from "./ids.js";
 import { putOp, deleteOp } from "./store.js";
+import { writeBoard } from "./board-write.js";
 import { requireHuman, requireMachine, resolveProject, memberKey, linkKey } from "./identity.js";
 import { liveConfigured, mintMachineLive, machinesPresent, publishMachine } from "./live.js";
 import { olderRelease } from "./version.js";
@@ -693,15 +694,6 @@ export async function linkMachine(ctx, body) {
   };
   const ops = [putOp("machine_links", key, link)];
 
-  // A board made before runners existed has no runner settings, and so no limit on how many duties
-  // run at once — which a daemon would read as "as many as this machine allows". The first machine
-  // to link it gives it the defaults, one duty at a time, and the owner raises it from there.
-  let runnerSet = false;
-  if (!project.runner) {
-    ops.push(putOp("projects", project.key, { ...stripMeta(project), runner: mergeRunner(null, {}), updated_at: now }));
-    runnerSet = true;
-  }
-
   // A board with no repository — one-off tasks, or an account run through its MCP servers — has no
   // project to set a machine up for, or to write rules about: each duty installs what it needs, and
   // registers it for the next.
@@ -732,7 +724,17 @@ export async function linkMachine(ctx, body) {
       : rulesDuty(project, now);
   if (rules) ops.push(rules.op);
 
-  await ctx.store.transaction(ops);
+  // A board made before runners existed has no runner settings, and so no limit on how many duties
+  // run at once — which a daemon would read as "as many as this machine allows". The first machine
+  // to link it gives it the defaults, one duty at a time, and the owner raises it from there.
+  let runnerSet = false;
+  if (project.runner) await ctx.store.transaction(ops);
+  else {
+    await writeBoard(ctx, project.key, (row) => {
+      runnerSet = !row.runner;
+      return { set: runnerSet ? { runner: mergeRunner(null, {}), updated_at: now } : {}, ops };
+    });
+  }
   if (setup) await ctx.publish(project.key, setup.id, { t: "duty", id: setup.id, status: "queued" });
   for (const e of paused.events) await ctx.publish(project.key, e.id, e.payload);
   if (rules) await ctx.publish(project.key, rules.id, { t: "duty", id: rules.id, status: "queued" });
@@ -1354,14 +1356,16 @@ export async function reportRequest(ctx, body) {
     if (row.kind !== "create_repo") throw badRequest("only a create_repo request reports a repository");
     if (!underWay(row)) throw conflict(`request '${id}' is ${row.status === "running" ? "too old" : row.status} — it can no longer give the board a repository`);
     next.repo_url = repoUrl(body.repo_url, "repo_url");
-    const project = next.repo_url && (await ctx.store.get("projects", row.project_id));
-    if (project && !(project.profile && project.profile.repo_url)) {
-      const profile = { ...(project.profile || {}), repo_url: next.repo_url };
-      // The first branch the machine pushes, in a repository that had none.
-      if (!profile.default_branch) profile.default_branch = "main";
-      await ctx.store.putOne("projects", project.key, { ...stripMeta(project), profile: stampProfile(profile, project.profile, now), updated_at: now });
-      adopted = true;
-    }
+    const written =
+      next.repo_url &&
+      (await writeBoard(ctx, row.project_id, (project) => {
+        if (project.profile && project.profile.repo_url) return null;
+        const profile = { ...(project.profile || {}), repo_url: next.repo_url };
+        // The first branch the machine pushes, in a repository that had none.
+        if (!profile.default_branch) profile.default_branch = "main";
+        return { set: { profile: stampProfile(profile, project.profile, now), updated_at: now } };
+      }));
+    adopted = !!written;
   }
   await ctx.store.putOne("machine_requests", id, next);
   if (adopted) await ctx.publish(row.project_id, null, { t: "board", what: "profile" });

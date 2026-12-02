@@ -516,5 +516,20 @@
       ],
       "for": "the function: deleting a board's role events with it"
     }
+  ],
+  "board_writes": [
+    {
+      "fields": [
+        "replaces"
+      ],
+      "unique": true,
+      "for": "THE BOARD ROW'S COMPARE-AND-SET (functions/src/board-write.js). Each write of a board's row also inserts a lock row naming the revision it replaces, '<board>:<rev>', in the same transaction: of two writes that read the same revision, the second is refused here and built again from the first's row."
+    },
+    {
+      "fields": [
+        "project_id"
+      ],
+      "for": "the function: deleting a board's locks with it"
+    }
   ]
 }

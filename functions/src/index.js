@@ -89,6 +89,7 @@ import { createSchedule, deleteSchedule, listSchedules, scheduleHistory, syncSch
 import { setBoardAccess, removeBoardAccess, listBoardAccess, linkedBoards } from "./board-access.js";
 import { VERSION } from "./version.js";
 import { releaseStatus } from "./release.js";
+import { BOARD_LOCKS } from "./board-write.js";
 
 
 
@@ -419,6 +420,8 @@ export default {
         ])
           .then((r) => r.every(Boolean))
           .catch(() => false),
+        // And the one that stops two writes of a board's row from undoing each other (board-write.js).
+        board_writes: await health.ensureUniqueIndex(BOARD_LOCKS, ["replaces"]).catch(() => false),
       });
     }
 

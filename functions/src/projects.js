@@ -5,6 +5,7 @@
 
 import { badRequest, conflict, forbidden, notFound, str, intIn } from "./http.js";
 import { putOp } from "./store.js";
+import { BOARD_LOCKS, writeBoard } from "./board-write.js";
 import { slugify } from "./ids.js";
 import { isMember, requireHuman, resolveProject } from "./identity.js";
 import { liveConfigured, mintLive, mintBoardsLive } from "./live.js";
@@ -272,11 +273,7 @@ export async function renameProject(ctx, body) {
   requireHuman(ctx.caller);
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store, { ownerOnly: true });
   const name = str(body.name, "name", { required: true, max: 120 });
-  await ctx.store.putOne("projects", project.key, {
-    ...withoutMeta(project),
-    name,
-    updated_at: Date.now(),
-  });
+  await writeBoard(ctx, project.key, () => ({ set: { name, updated_at: Date.now() } }));
   return { ok: true, project_id: project.key, name };
 }
 
@@ -309,6 +306,8 @@ export async function deleteProject(ctx, body) {
     role_events: await sweep(ctx, "role_events", project.key),
     duty_usage: await sweep(ctx, "duty_usage", project.key),
     memory_history: await sweep(ctx, "memory_history", project.key),
+    // The locks its row's writes took (board-write.js).
+    board_writes: await sweep(ctx, BOARD_LOCKS, project.key),
     // The team and what it wrote down, each one row keyed by the board.
     roster: await ctx.store.delete("rosters", [project.key]).catch(() => 0),
     memory: await ctx.store.delete("memories", [project.key]).catch(() => 0),
@@ -341,9 +340,4 @@ async function sweep(ctx, collection, projectId) {
     total += keys.length;
     if (keys.length < SWEEP_PAGE) return total;
   }
-}
-
-function withoutMeta(doc) {
-  const { key, _created, _updated, ...data } = doc;
-  return data;
 }

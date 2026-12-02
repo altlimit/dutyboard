@@ -229,6 +229,7 @@ async function main() {
   // If this is false the claim race below still passes on a quiet machine and fails in
   // production, which is the worst way to find out.
   check("the single-holder constraint is in place", health.single_holder === true, health);
+  check("and the one that keeps two writes of a board's row from undoing each other", health.board_writes === true, health);
   // The provisioner records where the console is; a machine being paired reads it here.
   check("it says where the console is", /^https?:\/\//.test(health.console_url || ""), health);
 
@@ -1054,6 +1055,47 @@ async function main() {
   const staleServers = await call("/projects/profile", { project_id: mBoard, profile: { mcp_servers: [] }, updated_at: firstRead.profile.updated_at }, human, { expectStatus: true });
   check("the MCP servers are refused the same way", staleServers.status === 409, staleServers);
   await call("/projects/profile", { project_id: mBoard, profile: { secrets: afterStale.secrets.filter((s) => s.name !== "SENTRY_TOKEN") }, updated_at: afterStale.updated_at }, human);
+  const twoNames = (await call("/board/profile", { project_id: mBoard }, human)).profile.secrets;
+  // Sent at the same moment, from one read: one adds SENTRY_TOKEN, the other empties the list. However
+  // they interleave in the function, one is stored and the other refused — never both, which would drop
+  // whatever the first stored. Ten pairs, because one pair proves little about a race.
+  const pairs = [];
+  for (let i = 0; i < 10; i++) {
+    const seen = (await call("/board/profile", { project_id: mBoard }, human)).profile;
+    const [add, empty] = await Promise.all([
+      call("/projects/profile", { project_id: mBoard, profile: { secrets: [...seen.secrets, { name: "SENTRY_TOKEN" }] }, updated_at: seen.updated_at }, human, { expectStatus: true }),
+      call("/projects/profile", { project_id: mBoard, profile: { secrets: [] }, updated_at: seen.updated_at }, human, { expectStatus: true }),
+    ]);
+    const after = (await call("/board/profile", { project_id: mBoard }, human)).profile;
+    const stored = [add, empty].filter((r) => r.status === 200);
+    pairs.push({ statuses: [add.status, empty.status], kept: stored.length === 1 && declaredAs(after.secrets) === declaredAs(stored[0].json.profile.secrets) });
+    // Back to the two names for the next pair.
+    await call("/projects/profile", { project_id: mBoard, profile: { secrets: seen.secrets }, updated_at: after.updated_at }, human);
+  }
+  check(
+    "of two writes sent at once from one read, exactly one is stored and the other refused with a 409 (10 pairs)",
+    pairs.every((p) => p.kept && [...p.statuses].sort().join() === "200,409"),
+    pairs,
+  );
+  // Partial writes with no stamp, and a rename, at once: each keeps the others' changes.
+  const atOnce = await Promise.all([
+    call("/projects/profile", { project_id: mBoard, profile: { secrets: [...twoNames, { name: "PARTIAL_KEY" }] } }, human, { expectStatus: true }),
+    call("/projects/profile", { project_id: mBoard, profile: { notes: { auto_suggest_hours: 0, delete_when_done: true } } }, human, { expectStatus: true }),
+    call("/projects/profile", { project_id: mBoard, runner: { parallel: 2 } }, human, { expectStatus: true }),
+    call("/projects/rename", { project_id: mBoard, name: "Machines, renamed" }, human, { expectStatus: true }),
+  ]);
+  const merged = await call("/board/profile", { project_id: mBoard }, human);
+  check(
+    "partial writes and a rename sent at once are all stored, none putting back what another changed",
+    atOnce.every((r) => r.status === 200) &&
+      merged.profile.secrets.some((s) => s.name === "PARTIAL_KEY") &&
+      merged.profile.notes.delete_when_done === true &&
+      merged.runner.parallel === 2 &&
+      merged.name === "Machines, renamed",
+    { statuses: atOnce.map((r) => r.status), merged },
+  );
+  await call("/projects/rename", { project_id: mBoard, name: "Machines" }, human);
+  await call("/projects/profile", { project_id: mBoard, profile: { secrets: twoNames, notes: { delete_when_done: false } }, runner: { parallel: 1 } }, human);
   const badEmail = await call("/projects/profile", { project_id: mBoard, profile: { git: { author_email: "not an email" } } }, human, { expectStatus: true });
   check("and a commit author email has to be one", badEmail.status === 400, badEmail.json);
   check("a profile path that leaves the project is refused", escape.status === 400, escape.json);

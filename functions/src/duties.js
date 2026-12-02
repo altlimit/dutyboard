@@ -47,13 +47,18 @@ import { badRequest, conflict, forbidden, notFound, str, oneOf, intIn, clip } fr
 import { dutyId, threadId, ulid } from "./ids.js";
 import { rosterInForce, hasRoster, roleFor, roleContext, dutyOptions, intakeOf, settingsFrom, ROSTER_MIN_RELEASE, RISKS, RETRO_EVERY, SENT_BACKS_KEPT } from "./roster.js";
 import { memoryOf } from "./memory.js";
-import { putOp } from "./store.js";
+import { isUniqueViolation, putOp, stripMeta } from "./store.js";
+import { writeBoard } from "./board-write.js";
 import { resolveProject, projectOfDuty, requireHuman, requireAgent, authorOf, checkAgentId } from "./identity.js";
 import { sweepAttachments, MAX_ATTACHMENTS } from "./attachments.js";
 import { indexFinished, unindexDuties } from "./searching.js";
 import { machinesPresent } from "./live.js";
 import { noteScheduleOutcome, noteQuietRun, rememberRoute } from "./schedules.js";
 import { runnerPrefixes } from "./tokens.js";
+
+// Drop the fields `flat()` added so a re-put writes the document and not our envelope. Defined beside
+// `flat` in store.js; still exported here for the modules that have always imported it from here.
+export { stripMeta };
 
 export const STATUSES = ["note", "queued", "active", "needs_decision", "blocked", "done", "failed"];
 export const STANDARD_PRIORITIES = ["immediate_blocker", "next", "backlog"];
@@ -1000,8 +1005,8 @@ export async function runDueNoteReviews(ctx, { now = Date.now(), project = null,
  * duties still includes them.
  *
  * Never two reviews: one still running is a reason to wait; a person or another tick filing in the
- * same moment shares this review's `api_ref` under a unique index; and the board row, which has no
- * compare-and-set, is read again just before it is written.
+ * same moment shares this review's `api_ref` under a unique index; and the board row is written
+ * through `writeBoard`, which decides from the row as it is when the write commits.
  */
 async function autoReviewNotes(ctx, project, now) {
   const hours = notesSettingsOf(project).auto_suggest_hours || 0;
@@ -1054,42 +1059,42 @@ async function autoReviewNotes(ctx, project, now) {
   // Left for when the board has room: the mark stays, so these notes are still new then.
   if (open >= MAX_OPEN_DUTIES) return moveNotesClock(ctx, project, { due });
 
-  const current = await ctx.store.get("projects", project.key);
-  // Another tick, a person's review, or the owner changing the setting got there since this one read the row.
-  if (!current || (current.notes_auto_due_at ?? null) !== (project.notes_auto_due_at ?? null) ||
-      (current.notes_review_duty_id || null) !== (project.notes_review_duty_id || null)) return false;
-  const apiRef = `notes-review:${project.key}:${reviewRound(current)}`;
-  const { id, op } = seedDuty(current, {
-    ...noteReviewText(eligible.length, { automatic: true }),
-    kind: "note_review",
-    now,
-    fields: {
-      source_note_id: eligible[0].key,
-      source_note_ids: eligible.map((n) => n.key),
-      review_scope: "board",
-      approval_required: false,
-      api_ref: apiRef,
-      role: null,
-      agent_options: null,
-      expire_after_days: 0,
-      expires_at: null,
-    },
-  });
   await ctx.store.ensureUniqueIndex("duties", ["api_ref"]);
+  let id = null;
   try {
-    await ctx.store.transaction([
-      op,
-      putOp("projects", project.key, {
-        ...stripMeta(current),
-        notes_review_duty_id: id,
-        notes_reviewed_through: Math.max(current.notes_reviewed_through || 0, through),
-        notes_auto_due_at: due,
-      }),
-    ]);
+    const filed = await writeBoard(ctx, project.key, (current) => {
+      id = null;
+      // Another tick, or the owner changing the setting, got there since this one read the row: theirs stands.
+      if ((current.notes_auto_due_at ?? null) !== (project.notes_auto_due_at ?? null)) return null;
+      // A person's review got there first and is the review: the clock moves on, as when both file at once.
+      if ((current.notes_review_duty_id || null) !== (project.notes_review_duty_id || null)) return { set: { notes_auto_due_at: due } };
+      const review = seedDuty({ ...current, key: project.key }, {
+        ...noteReviewText(eligible.length, { automatic: true }),
+        kind: "note_review",
+        now,
+        fields: {
+          source_note_id: eligible[0].key,
+          source_note_ids: eligible.map((n) => n.key),
+          review_scope: "board",
+          approval_required: false,
+          api_ref: `notes-review:${project.key}:${reviewRound(current)}`,
+          role: null,
+          agent_options: null,
+          expire_after_days: 0,
+          expires_at: null,
+        },
+      });
+      id = review.id;
+      return {
+        set: { notes_review_duty_id: id, notes_reviewed_through: Math.max(current.notes_reviewed_through || 0, through), notes_auto_due_at: due },
+        ops: [review.op],
+      };
+    });
+    if (!filed || !id) return false;
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
     // A person pressed Suggest duties in the same moment, and theirs is the review.
-    return moveNotesClock(ctx, current, { due });
+    return moveNotesClock(ctx, project, { due });
   }
   await ctx.publish(project.key, id, { t: "duty", id, status: "queued" });
   await ctx.publish(project.key, null, { t: "notes" });
@@ -1098,18 +1103,17 @@ async function autoReviewNotes(ctx, project, now) {
 
 /**
  * Move the clock on: the next due time, and the mark when this tick looked at notes. Written onto the
- * board row as it is now, not as the tick first read it, because the row also holds the profile and
- * the team, and an owner's save in between must not be undone. When someone else has moved the due
- * time since, theirs stands; the mark only ever moves forward. Answers false: nothing was filed.
+ * board row as it is when the write commits (`writeBoard`), not as the tick first read it, because the
+ * row also holds the profile and the team, and an owner's save in between must not be undone. When
+ * someone else has moved the due time since, theirs stands; the mark only ever moves forward. Answers
+ * false: nothing was filed.
  */
 async function moveNotesClock(ctx, seen, { due, through = 0 }) {
-  const row = await ctx.store.get("projects", seen.key);
-  if (!row || (row.notes_auto_due_at ?? null) !== (seen.notes_auto_due_at ?? null)) return false;
-  await ctx.store.putOne("projects", seen.key, {
-    ...stripMeta(row),
-    notes_auto_due_at: due,
-    ...(through > (row.notes_reviewed_through || 0) ? { notes_reviewed_through: through } : {}),
-  });
+  await writeBoard(ctx, seen.key, (row) =>
+    (row.notes_auto_due_at ?? null) !== (seen.notes_auto_due_at ?? null)
+      ? null
+      : { set: { notes_auto_due_at: due, ...(through > (row.notes_reviewed_through || 0) ? { notes_reviewed_through: through } : {}) } },
+  );
   return false;
 }
 
@@ -1127,10 +1131,11 @@ export async function clearNoteSuggestions(ctx, body) {
   }
   // note_id clears only this note's eligibility link. Keep the board review pointer
   // so retries of a new review still deduplicate against the same predecessor.
-  const ops = note
-    ? [putOp("duties", note.key, { ...stripMeta(note), review_duty_id: null, suggestion_round: dutyId(), suggestions_cleared_at: Date.now(), updated_at: Date.now() })]
-    : [putOp("projects", project.key, { ...stripMeta(project), notes_review_duty_id: null, notes_review_round: dutyId() })];
-  await ctx.store.transaction(ops);
+  if (note) {
+    await ctx.store.putOne("duties", note.key, { ...stripMeta(note), review_duty_id: null, suggestion_round: dutyId(), suggestions_cleared_at: Date.now(), updated_at: Date.now() });
+  } else {
+    await writeBoard(ctx, project.key, () => ({ set: { notes_review_duty_id: null, notes_review_round: dutyId() } }));
+  }
   await ctx.publish(project.key, null, { t: "notes" });
   if (note) await ctx.publish(note.project_id, note.key, { t: "duty", id: note.key, status: "note" });
   return { ok: true, project_id: project.key, ...(note ? { note_id: note.key } : {}) };
@@ -1294,13 +1299,6 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   };
   const id = dutyId();
   const ops = [putOp("duties", id, duty)];
-  if (internal.reviewNotes) {
-    ops.push(putOp("projects", project.key, {
-      ...stripMeta(project),
-      notes_review_duty_id: id,
-      notes_reviewed_through: Math.max(project.notes_reviewed_through || 0, internal.reviewedThrough || 0),
-    }));
-  }
   for (const source of sources.slice(1)) ops.push(putOp("note_sources", `${source.key}:${id}`, {
     project_id: project.key, owner_uid: project.owner_uid, note_id: source.key, duty_id: id, created_at: now,
   }));
@@ -1328,7 +1326,14 @@ export async function enqueueDuty(ctx, body, internal = {}) {
 
   if (apiRef) await ctx.store.ensureUniqueIndex("duties", ["api_ref"]);
   try {
-    await ctx.store.transaction(ops);
+    if (!internal.reviewNotes) await ctx.store.transaction(ops);
+    else {
+      // The board's pointer to its review moves with the review.
+      await writeBoard(ctx, project.key, (row) => ({
+        set: { notes_review_duty_id: id, notes_reviewed_through: Math.max(row.notes_reviewed_through || 0, internal.reviewedThrough || 0) },
+        ops,
+      }));
+    }
   } catch (err) {
     // Two retries of one external_ref, at once: the other one's duty is the answer to both.
     const existing = apiRef && isUniqueViolation(err) ? await dutyByRef(ctx, apiRef) : null;
@@ -2718,13 +2723,6 @@ async function unblockParent(ctx, duty, now, ops) {
   return parent.key;
 }
 
-/** The datastore's answer when a unique index refuses a write. Matched on both the code and
- *  the message because this arrives across an RPC boundary and only one of them may survive. */
-function isUniqueViolation(err) {
-  const code = err && (err.code || (err.cause && err.cause.code));
-  return code === "ALREADY_EXISTS" || /unique constraint/i.test(String((err && err.message) || ""));
-}
-
 function agentIdFrom(ctx, body, { required }) {
   const id = str(body.agent_id ?? ctx.defaultAgentId, "agent_id", { max: 64, fallback: "" });
   if (!id && required) throw badRequest("'agent_id' is required");
@@ -2756,12 +2754,6 @@ function suggestedOptions(v) {
   if (v == null) return [];
   if (!Array.isArray(v)) throw badRequest("'suggested_options' must be an array of strings");
   return v.slice(0, 8).map((o, i) => str(o, `suggested_options[${i}]`, { required: true, max: 200 }));
-}
-
-/** Drop the fields `flat()` added so a re-put writes the document and not our envelope. */
-export function stripMeta(doc) {
-  const { key, _created, _updated, ...data } = doc;
-  return data;
 }
 
 /**

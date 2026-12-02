@@ -18,10 +18,11 @@
 // `../../.ssh/id_ed25519` is a request to copy a private key into a folder an agent works in, and
 // the place to refuse it is before it is stored where every linked machine will read it.
 
-import { badRequest, conflict, forbidden, str, oneOf, intIn } from "./http.js";
+import { badRequest, conflict, forbidden, notFound, str, oneOf, intIn } from "./http.js";
 import { resolveProject, projectOfDuty, requireHuman, checkAgentId } from "./identity.js";
 import { expireDays, loadDuty, stripMeta } from "./duties.js";
 import { putOp } from "./store.js";
+import { writeBoard } from "./board-write.js";
 
 /**
  * Where a board's duties are worked. `repo`: in a worktree of the board's repository, landed with git.
@@ -518,33 +519,35 @@ export async function getProfile(ctx, body) {
  * it: a list read before someone else's change would otherwise undo it, and a board secret dropped that
  * way is a value every machine deletes. Left out, the write is unconditional, as it always was.
  *
- * The board row has no compare-and-set, so the check is against the row as this request read it, a few
- * milliseconds before the write: it catches a page or script working from an older read, not two
- * writes racing within that window.
+ * The check and the write are one step (board-write.js): two writes sent with the same `updated_at` at
+ * the same moment cannot both be stored — one is, and the other is refused with the 409. A write without
+ * it is merged onto the profile as it is when it commits, so it keeps whatever another write stored.
  */
 export async function updateProfile(ctx, body) {
   requireHuman(ctx.caller);
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store, { ownerOnly: true });
   if (body.profile == null && body.runner == null) throw badRequest("send 'profile', 'runner', or both");
   const seen = intIn(body.updated_at, "updated_at", 0, Number.MAX_SAFE_INTEGER, null);
-  if (seen !== null && seen !== profileStamp(project.profile)) {
-    throw conflict("the board's settings were changed since you read them — read them again, and make your change to what is there now");
-  }
-  const now = Date.now();
-  const next = {
-    ...stripMeta(project),
-    profile: body.profile != null ? stampProfile(mergeProfile(project.profile, body.profile), project.profile, now) : project.profile || null,
-    runner: body.runner != null ? mergeRunner(project.runner, body.runner) : project.runner || null,
-    updated_at: now,
-  };
-  // The function's clock reads only boards with a due time (duties.js, `runDueNoteReviews`). A new
-  // interval is due now, so turning it on reviews what is waiting within a minute; off clears it. A
-  // save that leaves the interval as it was leaves the clock alone.
-  const hours = autoSuggestHours(next.profile);
-  if (hours !== autoSuggestHours(project.profile)) next.notes_auto_due_at = hours ? now : null;
-  await ctx.store.putOne("projects", project.key, next);
+  const written = await writeBoard(ctx, project.key, (row) => {
+    if (seen !== null && seen !== profileStamp(row.profile)) {
+      throw conflict("the board's settings were changed since you read them — read them again, and make your change to what is there now");
+    }
+    const now = Date.now();
+    const set = {
+      profile: body.profile != null ? stampProfile(mergeProfile(row.profile, body.profile), row.profile, now) : row.profile || null,
+      runner: body.runner != null ? mergeRunner(row.runner, body.runner) : row.runner || null,
+      updated_at: now,
+    };
+    // The function's clock reads only boards with a due time (duties.js, `runDueNoteReviews`). A new
+    // interval is due now, so turning it on reviews what is waiting within a minute; off clears it. A
+    // save that leaves the interval as it was leaves the clock alone.
+    const hours = autoSuggestHours(set.profile);
+    if (hours !== autoSuggestHours(row.profile)) set.notes_auto_due_at = hours ? now : null;
+    return { set };
+  });
+  if (!written) throw notFound(`board '${project.key}' not found`);
   await ctx.publish(project.key, null, { t: "board", what: "profile" });
-  return profileView({ ...next, key: project.key });
+  return profileView(written);
 }
 
 /**
@@ -559,29 +562,28 @@ export async function proposeProfile(ctx, body) {
   const input = {};
   // Never `secrets` or `mcp_servers`: which credentials a session is given is the owner's to say.
   for (const k of ["toolchain", "deploy", "worktree", "test_command"]) if (has(body, k)) input[k] = body[k];
-  const board = await ctx.store.get("projects", project.key);
-  if (has(body, "repos")) {
-    // For the board's other repositories, a setup records only what it found — a test command, how a
-    // worktree is prepared — for repositories the owner already named. It adds and removes none.
-    const known = new Map(((board.profile && board.profile.repos) || []).map((r) => [r.name, r]));
-    const found = list(body.repos, "repos", { max: MAX_REPOS, item: (v, f) => obj(v, f) });
-    input.repos = [...known.values()].map((r) => {
-      const update = found.find((u) => u.name === r.name) || {};
-      return { ...r, ...(has(update, "test_command") ? { test_command: update.test_command } : {}), ...(has(update, "worktree") ? { worktree: update.worktree } : {}) };
-    });
-    for (const u of found) if (!known.has(u.name)) throw badRequest(`this board has no repository named '${u.name}'`);
-  }
-  if (!Object.keys(input).length) throw badRequest("send at least one of 'toolchain', 'deploy', 'worktree', 'test_command', 'repos'");
+  const found = has(body, "repos") ? list(body.repos, "repos", { max: MAX_REPOS, item: (v, f) => obj(v, f) }) : null;
+  if (!Object.keys(input).length && !found) throw badRequest("send at least one of 'toolchain', 'deploy', 'worktree', 'test_command', 'repos'");
 
-  const now = Date.now();
-  const next = {
-    ...stripMeta(board),
-    profile: stampProfile({ ...mergeProfile(board.profile, input), proposed_by: { duty_id: duty.key, agent_id: duty.assigned_agent_id, at: now } }, board.profile, now),
-    updated_at: now,
-  };
-  await ctx.store.putOne("projects", project.key, next);
+  const written = await writeBoard(ctx, project.key, (board) => {
+    const proposed = { ...input };
+    if (found) {
+      // For the board's other repositories, a setup records only what it found — a test command, how a
+      // worktree is prepared — for repositories the owner already named. It adds and removes none.
+      const known = new Map(((board.profile && board.profile.repos) || []).map((r) => [r.name, r]));
+      proposed.repos = [...known.values()].map((r) => {
+        const update = found.find((u) => u.name === r.name) || {};
+        return { ...r, ...(has(update, "test_command") ? { test_command: update.test_command } : {}), ...(has(update, "worktree") ? { worktree: update.worktree } : {}) };
+      });
+      for (const u of found) if (!known.has(u.name)) throw badRequest(`this board has no repository named '${u.name}'`);
+    }
+    const now = Date.now();
+    const proposedBy = { duty_id: duty.key, agent_id: duty.assigned_agent_id, at: now };
+    return { set: { profile: stampProfile({ ...mergeProfile(board.profile, proposed), proposed_by: proposedBy }, board.profile, now), updated_at: now } };
+  });
+  if (!written) throw notFound(`board '${project.key}' not found`);
   await ctx.publish(project.key, null, { t: "board", what: "profile" });
-  return profileView({ ...next, key: project.key });
+  return profileView(written);
 }
 
 // --- rules -------------------------------------------------------------------------------
@@ -648,20 +650,17 @@ export async function submitRules(ctx, body) {
 async function writeRules(ctx, project, row, { body, draft, source }) {
   const now = Date.now();
   const version = ((row && row.version) || 0) + 1;
-  const board = await ctx.store.get("projects", project.key);
-  await ctx.store.transaction([
-    putOp("rules", project.key, {
-      project_id: project.key,
-      owner_uid: project.owner_uid,
-      version,
-      body,
-      draft,
-      source,
-      updated_by: ctx.caller.uid,
-      updated_at: now,
-    }),
-    putOp("projects", project.key, { ...stripMeta(board), rules_version: version, updated_at: now }),
-  ]);
+  const rules = putOp("rules", project.key, {
+    project_id: project.key,
+    owner_uid: project.owner_uid,
+    version,
+    body,
+    draft,
+    source,
+    updated_by: ctx.caller.uid,
+    updated_at: now,
+  });
+  await writeBoard(ctx, project.key, () => ({ set: { rules_version: version, updated_at: now }, ops: [rules] }));
   await ctx.publish(project.key, null, { t: "board", what: "rules" });
   return { ok: true, project_id: project.key, version };
 }

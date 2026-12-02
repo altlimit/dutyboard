@@ -130,6 +130,19 @@ export function flat(doc) {
   return { ...(doc.data || {}), key: String(doc.key), _created: doc.created, _updated: doc.updated };
 }
 
+/** A row as `flat` gave it, back to the data that is stored. */
+export function stripMeta(doc) {
+  const { key, _created, _updated, ...data } = doc;
+  return data;
+}
+
+/** The datastore's answer when a unique index refuses a write. Matched on both the code and
+ *  the message because this arrives across an RPC boundary and only one of them may survive. */
+export function isUniqueViolation(err) {
+  const code = err && (err.code || (err.cause && err.cause.code));
+  return code === "ALREADY_EXISTS" || /unique constraint/i.test(String((err && err.message) || ""));
+}
+
 function pick(documents, key) {
   for (const d of documents || []) {
     if (d && d.key != null && String(d.key) === String(key)) return flat(d);
