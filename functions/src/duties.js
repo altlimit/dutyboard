@@ -477,7 +477,7 @@ export async function getDuty(ctx, body) {
       handoffs: duty.handoffs || 0,
       bounces: duty.bounces || 0,
       role_trail: duty.role_trail || [],
-      ...(duty.kind === "note" ? { has_suggestions: await hasNoteSuggestions(ctx, duty) } : {}),
+      ...(duty.kind === "note" ? { has_suggestions: await noteHasSuggestions(ctx, duty) } : {}),
       ...(duty.kind === "note" && project?.notes_review_duty_id ? { review_duty_id: project.notes_review_duty_id } : {}),
       outcome_summary: duty.outcome_summary || null,
       last_question: duty.last_question || null,
@@ -820,6 +820,104 @@ async function hasNoteSuggestions(ctx, note) {
   return false;
 }
 
+/*
+ * A note records its current suggestions on its own row, as `suggestion_ids`, so knowing whether
+ * it has one costs nothing: `hasNoteSuggestions` is two queries a note, and a board's notes are
+ * read a hundred at a time against the function's 500 datastore calls a request.
+ *
+ * Kept by every change to a link: a suggestion filed from a review adds itself to its source notes
+ * (`enqueueDuty`), Clear link empties it (`clearNoteSuggestions`), and a suggestion removed takes
+ * itself out (`removeDuty`), each in the transaction that makes the change. Ids rather than a count,
+ * so a retried or doubled removal cannot take away a second suggestion's place. Only a note that
+ * already has the field is kept: one from before it is worked out from its links instead, until a
+ * read stamps it (`noteSuggestionFlags`).
+ *
+ * The datastore has no compare-and-set, so these are whole-row writes made onto a row read just
+ * before them, like every other write to a note: two that land in the same moment keep the later.
+ */
+const hasSuggestionRecord = (note) => Array.isArray(note.suggestion_ids);
+
+/** Whether a note has a current suggestion: from its record, or its links for a note from before it. */
+async function noteHasSuggestions(ctx, note) {
+  return hasSuggestionRecord(note) ? note.suggestion_ids.length > 0 : hasNoteSuggestions(ctx, note);
+}
+
+/** Every current suggestion of a note, read from its links; `complete` is false when there were more than were read. */
+async function currentSuggestionIDs(ctx, note) {
+  const ids = [];
+  let cursor;
+  let pages = 0;
+  do {
+    const page = await noteSuggestions(ctx, note, cursor, note.suggestions_cleared_at || 0);
+    for (const d of page.rows) if (isCurrentSuggestion(note, d)) ids.push(d.key);
+    cursor = page.cursor;
+  } while (cursor && ++pages < MAX_LINK_PAGES);
+  return { ids, complete: !cursor };
+}
+
+/**
+ * Whether each of these notes has a current suggestion, by key. A note from before the record is
+ * worked out from its links once, here, and stamped with what was found, so the next read of it is
+ * free. Not one a running review was given: its suggestions are still being filed, and a stamp
+ * written between two of them would miss the second.
+ */
+async function noteSuggestionFlags(ctx, project, notes) {
+  const flags = new Map();
+  const unrecorded = [];
+  for (const note of notes) {
+    if (hasSuggestionRecord(note)) flags.set(note.key, note.suggestion_ids.length > 0);
+    else unrecorded.push(note);
+  }
+  if (!unrecorded.length) return flags;
+  const reviewing = await notesInRunningReviews(ctx, project, unrecorded);
+  const stamps = new Map();
+  await Promise.all(unrecorded.map(async (note) => {
+    const { ids, complete } = await currentSuggestionIDs(ctx, note);
+    flags.set(note.key, ids.length > 0 || (!complete && await hasNoteSuggestions(ctx, note)));
+    if (complete && !reviewing.has(note.key)) stamps.set(note.key, ids);
+  }));
+  await stampSuggestionRecords(ctx, stamps);
+  return flags;
+}
+
+async function stampSuggestionRecords(ctx, stamps) {
+  if (!stamps.size) return;
+  try {
+    // Written onto the rows as they are now: a person may have moved or edited a note since it was
+    // listed, and one that was cleared in between already has its record.
+    const fresh = await ctx.store.getMany("duties", [...stamps.keys()]);
+    const docs = [...fresh.values()]
+      .filter((note) => note.kind === "note" && !hasSuggestionRecord(note))
+      .map((note) => ({ key: note.key, data: { ...stripMeta(note), suggestion_ids: stamps.get(note.key) } }));
+    if (docs.length) await ctx.store.put("duties", docs);
+  } catch (err) {
+    // The answer already worked out stands; these notes are read from their links again next time.
+    console.log("notes: could not record suggestions:", err && err.message);
+  }
+}
+
+/**
+ * The writes that add a suggestion just filed to the record of each source note that keeps one.
+ * Read again just before the suggestion's transaction, so a note moved or edited while the
+ * suggestion was being checked keeps that change, and a note deleted meanwhile is not written back.
+ */
+async function linkSuggestionOps(ctx, sources, id) {
+  const fresh = await ctx.store.getMany("duties", sources.map((n) => n.key));
+  return [...fresh.values()]
+    .filter((note) => note.kind === "note" && hasSuggestionRecord(note) && !note.suggestion_ids.includes(id))
+    .map((note) => putOp("duties", note.key, { ...stripMeta(note), suggestion_ids: [...note.suggestion_ids, id] }));
+}
+
+/** The writes that take a suggestion being removed out of the record of every note that lists it. */
+async function unlinkSuggestionOps(ctx, duty) {
+  const ids = sourceNoteIDs(duty);
+  if ((duty.kind || "work") !== "work" || !ids.length) return [];
+  const notes = await ctx.store.getMany("duties", ids.slice(0, 50));
+  return [...notes.values()]
+    .filter((note) => note.kind === "note" && hasSuggestionRecord(note) && note.suggestion_ids.includes(duty.key))
+    .map((note) => putOp("duties", note.key, { ...stripMeta(note), suggestion_ids: note.suggestion_ids.filter((id) => id !== duty.key) }));
+}
+
 export const sourceNoteIDs = duty => duty.source_note_ids || (duty.source_note_id ? [duty.source_note_id] : []);
 
 /** Notes live outside the runnable queue, but share files, threads and board access. */
@@ -831,7 +929,8 @@ export async function listNotes(ctx, body) {
     cursor: str(body.cursor, "cursor", { max: 4000, fallback: "" }) || undefined,
   });
   const review = project.notes_review_duty_id ? await ctx.store.get("duties", project.notes_review_duty_id) : null;
-  return { notes: await Promise.all(page.rows.map(async d => ({ ...briefOf(d, { full: true }), has_suggestions: await hasNoteSuggestions(ctx, d), attachment_count: d.attachment_count || 0, created_at: d.created_at }))),
+  const linked = await noteSuggestionFlags(ctx, project, page.rows);
+  return { notes: page.rows.map(d => ({ ...briefOf(d, { full: true }), has_suggestions: linked.get(d.key), attachment_count: d.attachment_count || 0, created_at: d.created_at })),
     cursor: page.rows.length === 100 ? page.cursor : null,
     review: review && UNFINISHED.includes(review.status) ? briefOf(review, { full: true }) : null };
 }
@@ -1055,7 +1154,7 @@ async function autoReviewNotes(ctx, project, now) {
   const legacy = await ctx.store.getMany("duties", legacyIDs);
   if ([...legacy.values()].some((r) => UNFINISHED.includes(r.status))) return moveNotesClock(ctx, project, { due });
 
-  const linked = await Promise.all(notes.map((n) => hasNoteSuggestions(ctx, n)));
+  const linked = await Promise.all(notes.map((n) => noteHasSuggestions(ctx, n)));
   const eligible = notes.filter((_, i) => !linked[i]);
   const through = notes.at(-1).created_at;
   if (!eligible.length) return moveNotesClock(ctx, project, { due, through });
@@ -1158,7 +1257,7 @@ export async function clearNoteSuggestions(ctx, body) {
   // note_id clears only this note's eligibility link. Keep the board review pointer
   // so retries of a new review still deduplicate against the same predecessor.
   if (note) {
-    await ctx.store.putOne("duties", note.key, { ...stripMeta(note), review_duty_id: null, suggestion_round: dutyId(), suggestions_cleared_at: Date.now(), updated_at: Date.now() });
+    await ctx.store.putOne("duties", note.key, { ...stripMeta(note), review_duty_id: null, suggestion_round: dutyId(), suggestions_cleared_at: Date.now(), suggestion_ids: [], updated_at: Date.now() });
   } else {
     await writeBoard(ctx, project.key, () => ({ set: { notes_review_duty_id: null, notes_review_round: dutyId() } }));
   }
@@ -1270,6 +1369,8 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     source_note_ids: review ? sources.map(n => n.key) : internal.reviewNotes || null,
     ...(internal.reviewNotes ? { review_scope: "board" } : {}),
     ...(review ? { source_note_rounds: Object.fromEntries(sources.map(n => [n.key, n.suggestion_round || "initial"])) } : {}),
+    // A note starts with nothing suggested from it (see `hasSuggestionRecord`).
+    ...(internal.note ? { suggestion_ids: [] } : {}),
     approval_required: !!review,
     agent_options: dutyAgentOptions(body.agent_options),
     // A note an agent left from the duty it was working, and as which role (see addAgentNote).
@@ -1328,6 +1429,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   for (const source of sources.slice(1)) ops.push(putOp("note_sources", `${source.key}:${id}`, {
     project_id: project.key, owner_uid: project.owner_uid, note_id: source.key, duty_id: id, created_at: now,
   }));
+  if (review) ops.push(...await linkSuggestionOps(ctx, sources, id));
   if (review) ops.push(putOp("threads", threadId(), {
     duty_id: id, project_id: project.key, owner_uid: project.owner_uid,
     ...authorOf(ctx.caller, agentId), kind: "question", message: duty.last_question, created_at: now,
@@ -2793,7 +2895,11 @@ async function removeDuty(ctx, duty, projectKey) {
   await unindexDuties(ctx, [duty.key]);
   // The time its sessions took, kept in a row of its own (see reportUsage).
   await ctx.store.delete("duty_usage", [duty.key]);
-  await ctx.store.delete("duties", [duty.key]);
+  // A suggestion leaves its notes' records as it goes, together: never a note still linked to a duty
+  // that is gone, nor a duty still there that its note has forgotten.
+  const unlinked = await unlinkSuggestionOps(ctx, duty);
+  if (unlinked.length) await ctx.store.transaction([deleteOp("duties", duty.key), ...unlinked]);
+  else await ctx.store.delete("duties", [duty.key]);
   await removeLinks(ctx, duty.key);
   // Deleting a setup a board was waiting on lets the board go again.
   const released = [];

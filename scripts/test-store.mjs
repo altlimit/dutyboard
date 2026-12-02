@@ -5,12 +5,15 @@ const matches = (row, where = []) => where.every(({ field, op, value }) => op ==
 // Single-field unique indexes, as the datastore keeps them: `api_ref` always, the rest once asked for.
 // Nulls do not collide.
 const unique = new Set(["duties.api_ref"]);
+// Called directly by the batch writes below, so one put or transaction is one call to `countCalls`.
+const putOne = async (c, k, data) => { table(c).set(k, { ...structuredClone(data), key: k }); return k; };
 const store = {
   delete: async (c, keys) => { let n = 0; for (const k of keys) n += table(c).delete(k) ? 1 : 0; return n; },
   get: async (c, k) => table(c).get(k) || null,
   getOrFail: async (c, k) => { const row = table(c).get(k); if (!row) throw new Error("not found"); return row; },
   getMany: async (c, keys) => new Map(keys.filter(k => table(c).has(k)).map(k => [k, table(c).get(k)])),
-  putOne: async (c, k, data) => { table(c).set(k, { ...structuredClone(data), key: k }); return k; },
+  put: async (c, docs) => { const keys = []; for (const { key, data } of docs) keys.push(await putOne(c, key, data)); return keys; },
+  putOne,
   query: async (c, { where, limit = 100, order = [], cursor } = {}) => {
     const rows = [...table(c).values()].filter(r => matches(r, where)).sort((a, b) => {
       for (const { field, dir } of order) if (a[field] !== b[field]) return (a[field] < b[field] ? -1 : 1) * (dir === "desc" ? -1 : 1);
@@ -44,4 +47,21 @@ const store = {
 };
 
 return { store, table };
+}
+
+/**
+ * Count the datastore calls made through `store`, as a deployed function's `subRequests` limit
+ * counts them. An empty `getMany` is not counted: the real store answers it without a call
+ * (functions/src/store.js). `stop()` puts the uncounted methods back.
+ */
+export function countCalls(store) {
+  const counter = { calls: 0, stop: () => Object.assign(store, original) };
+  const original = { ...store };
+  for (const [name, fn] of Object.entries(original)) {
+    store[name] = async (...args) => {
+      if (!(name === "getMany" && !args[1].length)) counter.calls++;
+      return fn(...args);
+    };
+  }
+  return counter;
 }

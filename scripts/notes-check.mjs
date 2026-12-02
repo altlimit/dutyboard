@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { createNote, processNote, clearNoteSuggestions, suggestDuty, enqueueDuty, claimDuty, checkpointDuty, completeDuty, resolveDuty, updateDuty, cancelDuty, getDuty, pollDuties } from "../functions/src/duties.js";
-import { testStore } from "./test-store.mjs";
+import { testStore, countCalls } from "./test-store.mjs";
 const { store, table } = testStore();
 const human = { kind: "human", uid: "owner", name: "Owner" };
 const member = { kind: "human", uid: "member", name: "Member" };
@@ -299,6 +299,7 @@ const autoNotes = [];
 for (const title of ['Linked already', 'Export', 'Import']) { await tick(); autoNotes.push((await createNote(ac(human), { project_id: 'auto', title, brief: title })).duty_id); }
 // The first has a current suggestion from some earlier review.
 await auto.store.putOne('duties', 'earlier-suggestion', { project_id: 'auto', owner_uid: 'owner', kind: 'work', status: 'needs_decision', approval_required: true, title: 'Earlier', brief: 'Earlier', source_note_id: autoNotes[0], source_note_ids: [autoNotes[0]], source_note_rounds: { [autoNotes[0]]: 'initial' }, created_at: Date.now() });
+await auto.store.putOne('duties', autoNotes[0], { ...auto.table('duties').get(autoNotes[0]), suggestion_ids: ['earlier-suggestion'] });
 now = autoRow().notes_auto_due_at;
 events.length = 0;
 assert.deepEqual(await runDueNoteReviews(clockCtx(auto.store), { now }), { filed: 1, checked: 1 });
@@ -386,16 +387,11 @@ const bc = caller => ({ ...ctx(caller), store: backlog.store });
 const backlogWorker = { kind: 'agent', projectId: 'backlog', defaultAgentId: 'reviewer' };
 await backlog.store.putOne('projects', 'backlog', { owner_uid: 'owner', name: 'Backlog', profile: { notes: { auto_suggest_hours: 168 } }, notes_auto_due_at: 1000 });
 for (let i = 0; i < 60; i++) await backlog.store.putOne('duties', `bn-${String(i).padStart(2, '0')}`, { project_id: 'backlog', owner_uid: 'owner', kind: 'note', status: 'note', title: `Note ${i}`, brief: 'Context', created_at: 100 + i });
-let calls = 0;
-const counted = {};
-for (const [name, fn] of Object.entries(backlog.store)) {
-  counted[name] = fn;
-  // A real store answers an empty getMany without a call (functions/src/store.js).
-  backlog.store[name] = async (...args) => { if (!(name === 'getMany' && !args[1].length)) calls++; return fn(...args); };
-}
+const counter = countCalls(backlog.store);
 assert.deepEqual(await runDueNoteReviews(clockCtx(backlog.store), { now: 5000 }), { filed: 1, checked: 1 });
+const calls = counter.calls;
 assert.ok(calls < 150, `a review of 50 notes made ${calls} datastore calls`);
-Object.assign(backlog.store, counted);
+counter.stop();
 const [bigReview] = reviewsOn(backlog, 'backlog');
 assert.equal(bigReview.source_note_ids.length, 50);
 assert.equal(bigReview.source_note_ids.at(-1), 'bn-49');
