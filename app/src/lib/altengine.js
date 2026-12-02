@@ -289,8 +289,8 @@ export const getDocs = (collection, keys, { signal } = {}) =>
 export const ORIGIN_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
 /** Call a DutyBoard endpoint as the signed-in person. Every write goes through here. */
-export const api = (path, body = {}) =>
-  authed("POST", `${config.api}${path}`, { body, headers: { "x-dutyboard-origin": ORIGIN_ID } });
+export const api = (path, body = {}, { signal } = {}) =>
+  authed("POST", `${config.api}${path}`, { body, signal, headers: { "x-dutyboard-origin": ORIGIN_ID } });
 
 /**
  * Make sure the token in hand can read the boards this person is on — once per page load,

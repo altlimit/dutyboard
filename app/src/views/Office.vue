@@ -6,7 +6,7 @@
 // It shows nothing the Duties page does not. It is the same rows, drawn so that someone can watch
 // work move — who has it, who it went to, where it is stuck — without reading a column of cards.
 // Every duty named here is a link to the duty itself.
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import BoardNav from "../components/BoardNav.vue";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
 import OfficeRoom from "../components/OfficeRoom.vue";
@@ -15,7 +15,11 @@ import QuickDuty from "../components/QuickDuty.vue";
 import DeskDrawer from "../components/DeskDrawer.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
+import SidePanel from "../components/SidePanel.vue";
+import FinishedSearchBox from "../components/FinishedSearchBox.vue";
+import FinishedHits from "../components/FinishedHits.vue";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
+import { useFinishedSearch } from "../lib/useFinishedSearch.js";
 import { api, query, subscribeLive } from "../lib/altengine.js";
 import { provideOfficeQuestions } from "../lib/officeQuestions.js";
 import { ago } from "../lib/duties.js";
@@ -24,6 +28,7 @@ import { activityByDuty } from "../lib/runners.js";
 import { officeFeed, roleNames, waitingBehind } from "../lib/team.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
+const projectId = computed(() => props.projectId);
 
 /** Read the same working set as the Duties page, up to the office's drawing limit. */
 const WORKING_SET = 200;
@@ -47,6 +52,23 @@ const error = ref("");
 const dutyError = ref("");
 const liveState = ref("connecting");
 const truncated = ref(false);
+const searchable = ref(false);
+const finishedOpen = ref(false);
+const searchBox = ref(null);
+const { query: searchQuery, searching, hits, reindexing, reindexed, error: searchError, run, clear, reindex, drop, patch } =
+  useFinishedSearch(projectId);
+
+function openFinished() {
+  finishedOpen.value = true;
+  run();
+}
+
+async function closeFinished() {
+  clear({ cancel: true });
+  finishedOpen.value = false;
+  await nextTick();
+  searchBox.value?.focus();
+}
 
 const pointer = computed(() => (board.value && board.value.roster) || null);
 const names = computed(() => roleNames(roles.value));
@@ -179,6 +201,7 @@ async function open() {
     if (props.projectId !== projectId) return;
     board.value = res.project || null;
     runners.value = res.runners || [];
+    searchable.value = res.search === true;
     await Promise.all([loadTeam(), loadDuties(), loadNext()]);
     if (props.projectId === projectId) connect(res.live || null);
   } catch (err) {
@@ -215,8 +238,18 @@ function onEvent(frame) {
   }, 400);
 }
 
-/** A duty deleted or changed in the panel. Its live event is this tab's echo and never arrives, so read again here. */
-useDutyWrites({ changed: loadDuties, deleted: loadDuties, answered: loadDuties });
+/** The live event for a local write is ignored, so update the results and read the rooms again. */
+useDutyWrites({
+  changed(duty) {
+    patch(duty);
+    loadDuties();
+  },
+  deleted(dutyId) {
+    drop(dutyId);
+    loadDuties();
+  },
+  answered: loadDuties,
+});
 
 watch(
   () => props.projectId,
@@ -231,6 +264,8 @@ watch(
     doneLoaded.value = false;
     loadingMore.value = false;
     dutyError.value = "";
+    searchable.value = false;
+    finishedOpen.value = false;
     await open();
   },
   { immediate: true },
@@ -251,7 +286,7 @@ const quick = ref(null);
 // The duty read over the office — or the recurring duty the on-call desk is waiting for — kept in the
 // address so Back closes it and a reload opens it again (see useDutyPanel).
 const { readingDesk, openDesk, closeDesk, reading, readingSchedule, openDuty, openSchedule, closeDuty, closeSchedule } =
-  useDutyPanel({ projectId: computed(() => props.projectId) });
+  useDutyPanel({ projectId });
 const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
 </script>
 
@@ -268,7 +303,8 @@ const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
           <span v-if="teamed">{{ roles.length }} roles</span>
         </p>
       </div>
-      <div class="row">
+      <div class="row" :class="{ 'board-actions': searchable }">
+        <FinishedSearchBox v-if="searchable" ref="searchBox" v-model="searchQuery" :searching="searching" @search="openFinished" />
         <QuickDuty v-if="board" ref="quick" :boards="[{ project_id: projectId, name: board.name }]" @added="loadDuties" />
         <router-link class="btn" :to="{ name: 'board', params: { projectId } }">All duties</router-link>
       </div>
@@ -315,6 +351,21 @@ const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
       @open="openDuty"
       @schedule="openSchedule"
     />
+    <SidePanel v-if="finishedOpen" label="Finished work" @close="closeFinished">
+      <p v-if="searchError" class="notice notice--error" role="alert">{{ searchError }}</p>
+      <p v-if="searching" class="muted" role="status">Searching…</p>
+      <FinishedHits
+        v-if="hits"
+        :project-id="projectId"
+        :query="searchQuery"
+        :hits="hits"
+        :reindexing="reindexing"
+        :reindexed="reindexed"
+        in-panel
+        @clear="closeFinished"
+        @reindex="reindex"
+      />
+    </SidePanel>
     <template v-if="!readingDesk || officeLoaded">
       <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
       <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />

@@ -203,8 +203,9 @@ Across the floor, Out tray) move onto it unchanged.
 
 - New `app/src/lib/useFinishedSearch.js`. `useFinishedSearch(projectId)` (a ref) answers
   `{ query, searching, hits, reindexing, reindexed, error, run, clear, reindex, drop(dutyId),
-  patch(duty) }`. It is `Board.vue`'s lines 97–159, moved with no change in behaviour: `limit: 25`,
-  and the `/board/reindex` loop then a search again.
+  patch(duty) }`. It moves the Duties page's `limit: 25` and the `/board/reindex` cursor loop,
+  followed by another search. Each request has a deadline. Changing boards or leaving the
+  page cancels pending requests and stops any remaining reindex pages.
 - New `FinishedSearchBox.vue` (the `role="search"` form) and `FinishedHits.vue` (the results
   section: heading, the empty state with "Index this board's finished duties", and the `DutyLink`
   cards). Both are moved from `Board.vue`'s template.
@@ -212,8 +213,9 @@ Across the floor, Out tray) move onto it unchanged.
   sees on the Duties page changes.**
 - `Office.vue` reads `searchable` from `/board/open`'s `search`. When it is set, the search box sits
   in the header row beside "Add a duty". Results open in a `SidePanel` labelled "Finished work".
-  `FinishedHits`'s "clear" closes the panel. A hit opens the duty panel over it. The page's
-  `useDutyWrites` handlers also `drop`/`patch` hits. The search is not kept in the address.
+  The panel shows pending searches and errors. Closing it clears the search, cancels pending
+  requests and returns focus to the search field. A hit opens the duty panel over it. The page's
+  `useDutyWrites` handlers also `drop`/`patch` hits. The search stays out of the address.
 
 ## Security, performance, failure, compatibility
 

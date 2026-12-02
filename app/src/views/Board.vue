@@ -1,6 +1,8 @@
 <script setup>
 import DutyLink from "../components/DutyLink.vue";
 import DutyForm from "../components/DutyForm.vue";
+import FinishedSearchBox from "../components/FinishedSearchBox.vue";
+import FinishedHits from "../components/FinishedHits.vue";
 import BoardNav from "../components/BoardNav.vue";
 import { computed, nextTick, onUnmounted, provide, ref, watch } from "vue";
 import SidePanel from "../components/SidePanel.vue";
@@ -11,7 +13,7 @@ import { aggregate, api, query, subscribeLive } from "../lib/altengine.js";
 import { STATUS_COLUMNS, ago, columnOrder, sortColumn } from "../lib/duties.js";
 import BoardColumn from "../components/BoardColumn.vue";
 import { activityByDuty, runnerSummary } from "../lib/runners.js";
-import { plain } from "../lib/markdown.js";
+import { useFinishedSearch } from "../lib/useFinishedSearch.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
 
@@ -94,70 +96,10 @@ const runners = ref([]);
 const runnerStatus = computed(() => runnerSummary(runners.value));
 const activity = computed(() => activityByDuty(runners.value));
 
-/**
- * Searching finished work.
- *
- * Only offered when the deployment has it — `/board/open` says so, rather than the page
- * finding out by making a call that fails. The results are their own view rather than a
- * sixth column: what you are looking for is not on this board's columns at all, it is
- * something that was finished and forgotten, and putting it in a column would imply it is
- * live work.
- */
+const projectId = computed(() => props.projectId);
 const searchable = ref(false);
-const searchQuery = ref("");
-const searching = ref(false);
-const hits = ref(null);
-const reindexing = ref(false);
-const reindexed = ref(0);
-
-/**
- * Index work that finished before search was turned on.
- *
- * Offered exactly where someone hits the problem — an empty result on a board that plainly
- * has finished duties — because that is the only moment the explanation makes sense. Every
- * board that existed before this feature has an empty index once, and a search that answers
- * "nothing" for the whole history you turned it on to reach is worse than no search.
- */
-async function reindex() {
-  reindexing.value = true;
-  error.value = "";
-  reindexed.value = 0;
-  try {
-    let cursor;
-    do {
-      const res = await api("/board/reindex", { project_id: props.projectId, cursor });
-      reindexed.value += res.indexed;
-      cursor = res.more ? res.cursor : null;
-    } while (cursor);
-    await runSearch();
-  } catch (err) {
-    error.value = err.message;
-  } finally {
-    reindexing.value = false;
-  }
-}
-
-async function runSearch() {
-  const q = searchQuery.value.trim();
-  if (!q) return clearSearch();
-  searching.value = true;
-  error.value = "";
-  try {
-    const res = await api("/duty/search", { project_id: props.projectId, query: q, limit: 25 });
-    hits.value = res.hits || [];
-  } catch (err) {
-    error.value = err.message;
-    hits.value = null;
-  } finally {
-    searching.value = false;
-  }
-}
-
-function clearSearch() {
-  searchQuery.value = "";
-  hits.value = null;
-}
-const error = ref("");
+const { query: searchQuery, searching, hits, reindexing, reindexed, error, run: runSearch, clear: clearSearch, reindex, drop, patch } =
+  useFinishedSearch(projectId);
 const liveState = ref("connecting");
 const showForm = ref(false);
 const addForm = ref(null);
@@ -168,7 +110,7 @@ async function openAdd() {
   addForm.value?.focus();
 }
 // A duty read over the board, in a panel, kept in the address (see useDutyPanel). Cards open it there.
-const { reading, closeDuty } = useDutyPanel({ projectId: computed(() => props.projectId) });
+const { reading, closeDuty } = useDutyPanel({ projectId });
 // Files that did not make it onto a duty that did. Kept apart from `error` because it needs
 // a link to the duty — the duty exists, and that page is where to try again.
 const attachFailed = ref(null); // { dutyId, title, lines: string[] }
@@ -469,7 +411,7 @@ function connect(mint) {
  * are not re-read: they are the search index's answer, so the duty is dropped from them here.
  */
 function onDeleted(dutyId) {
-  if (hits.value) hits.value = hits.value.filter((h) => h.duty_id !== dutyId);
+  drop(dutyId);
   if (attachFailed.value && attachFailed.value.dutyId === dutyId) attachFailed.value = null;
   const from = columnHolding(dutyId);
   refresh(new Set([from, "blocked", "queued"].filter(Boolean)), { agents: from === "active" });
@@ -481,7 +423,7 @@ function onDeleted(dutyId) {
  * a delete, because cancelling a setup moves what waited on it. A search hit is patched in place.
  */
 function onChanged(duty) {
-  if (hits.value) hits.value = hits.value.map((h) => (h.duty_id === duty.key ? { ...h, title: duty.title, status: duty.status } : h));
+  patch(duty);
   const from = columnHolding(duty.key);
   const keys = new Set([from, duty.status, "blocked", "queued"].filter((k) => k && columns.value[k]));
   refresh(keys, { agents: from === "active" || duty.status === "active" });
@@ -556,17 +498,7 @@ onUnmounted(() => {
         </p>
       </div>
       <div class="row board-actions">
-        <form v-if="searchable" class="board-search" role="search" @submit.prevent="runSearch">
-          <label class="sr-only" for="b-search">Search finished duties</label>
-          <input
-            id="b-search"
-            v-model="searchQuery"
-            type="search"
-            placeholder="Search finished work…"
-            :disabled="searching"
-          />
-          <button type="submit" :disabled="searching || !searchQuery.trim()">{{ searching ? "…" : "Search" }}</button>
-        </form>
+        <FinishedSearchBox v-if="searchable" v-model="searchQuery" :searching="searching" @search="runSearch" />
         <button type="button" @click="loadAll">Refresh</button>
         <button class="primary" type="button" @click="openAdd">Add duty</button>
       </div>
@@ -613,46 +545,16 @@ onUnmounted(() => {
       </p>
     </section>
 
-    <section v-if="hits" class="panel stack" aria-labelledby="hits-h">
-      <div class="panel__head">
-        <h2 id="hits-h">
-          {{ hits.length }} finished {{ hits.length === 1 ? "duty" : "duties" }} matching
-          <span class="mono">{{ searchQuery }}</span>
-        </h2>
-        <button type="button" @click="clearSearch">Back to the board</button>
-      </div>
-      <div v-if="!hits.length" class="stack">
-        <p class="muted small" style="margin: 0">
-          Nothing. Only finished duties are searchable, and one that has just finished takes a
-          moment to appear.
-        </p>
-        <p v-if="reindexed" class="muted small" style="margin: 0">
-          Indexed {{ reindexed }} finished {{ reindexed === 1 ? "duty" : "duties" }}. If this is
-          still empty, nothing on this board matches.
-        </p>
-        <p v-else class="small" style="margin: 0">
-          Work finished before search was turned on is not in the index yet.
-          <button type="button" class="link" :disabled="reindexing" @click="reindex">
-            {{ reindexing ? "Indexing…" : "Index this board's finished duties" }}
-          </button>
-        </p>
-      </div>
-      <ul v-else class="hits">
-        <li v-for="h in hits" :key="h.duty_id">
-          <DutyLink class="boardcard" :project-id="projectId" :duty-id="h.duty_id">
-            <strong>{{ h.title }}</strong>
-            <span class="chips">
-              <span class="badge" :class="h.status === 'failed' ? 'badge--immediate_blocker' : ''">{{ h.status }}</span>
-              <span v-if="h.agent_id" class="nowrap">{{ h.agent_id }}</span>
-              <span v-if="h.finished_at" class="nowrap">{{ ago(h.finished_at) }}</span>
-            </span>
-            <span v-if="h.outcome_summary" class="duty__ask" style="border-left-color: var(--ok)">
-              {{ plain(h.outcome_summary) }}
-            </span>
-          </DutyLink>
-        </li>
-      </ul>
-    </section>
+    <FinishedHits
+      v-if="hits"
+      :project-id="projectId"
+      :query="searchQuery"
+      :hits="hits"
+      :reindexing="reindexing"
+      :reindexed="reindexed"
+      @clear="clearSearch"
+      @reindex="reindex"
+    />
 
     <!-- Wide: every column at once, sharing the window. -->
     <div v-if="wide && !hits" class="board" :style="{ '--cols': shownColumns.length }">

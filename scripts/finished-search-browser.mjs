@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+// Emulator browser E2E. Run npm run setup, npm run demo and npm run dev first.
+// Use real search, reindex and duty writes. Intercept requests to exercise failure and cancellation.
+import assert from "node:assert/strict";
+
+const { chromium } = await import(process.env.DUTYBOARD_PLAYWRIGHT_MODULE || "playwright");
+const base = process.env.ALTENGINE_URL || "http://127.0.0.1:9191";
+assert.match(base, /^http:\/\/(localhost|127\.0\.0\.1):/, "browser test is emulator-only");
+const site = `http://localhost:${process.env.DUTYBOARD_PORT || 5173}`;
+const email = process.env.DUTYBOARD_DEMO_EMAIL || "demo@dutyboard.test";
+const password = process.env.DUTYBOARD_DEMO_PASSWORD || "dutyboard-demo-account";
+const auth = await fetch(`${base}/v1/auth/dutyboard-auth/signin`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ identifier: email, password }),
+  signal: AbortSignal.timeout(10_000),
+}).then((r) => r.json());
+assert.ok(auth.id_token, "seed the demo account first");
+
+function request(path, body) {
+  return fetch(`${base}/fn/dutyboard/board${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${auth.id_token}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+}
+async function api(path, body) {
+  const res = await request(path, body);
+  assert.ok(res.ok, `${path}: ${res.status} ${res.ok ? "" : await res.text()}`);
+  return res.json();
+}
+
+async function tabTo(page, locator) {
+  await locator.waitFor();
+  for (let n = 0; n < 30; n++) {
+    if (await locator.evaluate((el) => el === document.activeElement)) return;
+    await page.keyboard.press("Tab");
+  }
+  assert.fail(`Could not reach ${locator} with Tab`);
+}
+async function enter(page, locator) {
+  await tabTo(page, locator);
+  await page.keyboard.press("Enter");
+}
+async function assertFocused(locator) {
+  assert.ok(await locator.evaluate((el) => el === document.activeElement), `Focus should return to ${locator}`);
+}
+
+const browser = await chromium.launch();
+try {
+  for (const [width, theme] of [[1280, "light"], [390, "dark"]]) {
+    const board = `finished-search-${Date.now()}-${width}`;
+    const boardPath = `/b/${board}`;
+    const officePath = `${boardPath}/office`;
+    await api("/projects/create", { project_id: board, name: "Finished search browser check" });
+    const { search } = await api("/board/open", { project_id: board });
+    const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: theme, reducedMotion: "reduce" });
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("dialog", (dialog) => dialog.accept());
+      const go = (path) => page.goto(`${site}/#${path}`);
+      const searchBox = page.getByRole("searchbox", { name: "Search finished duties" });
+      const results = page.getByRole("dialog", { name: "Finished work" });
+      const duty = page.getByRole("dialog", { name: "Duty", exact: true });
+      const indexName = "Index this board's finished duties";
+      const run = async (query) => {
+        await tabTo(page, searchBox);
+        await page.keyboard.type(query);
+        await page.keyboard.press("Enter");
+      };
+      const finish = async (title) => {
+        const { duty_id } = await api("/duty/enqueue", { project_id: board, title, brief: "Finished search fixture" });
+        await api("/duty/update", { duty_id, status: "done" });
+      };
+
+      await go(officePath);
+      await page.getByLabel("Email", { exact: true }).fill(email);
+      await page.getByLabel("Password", { exact: true }).fill(password);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+      await page.getByRole("button", { name: "Add a duty", exact: true }).waitFor();
+
+      if (!search) {
+        assert.equal(await searchBox.count(), 0, "Office hides search without a search binding");
+        await go(boardPath);
+        await page.getByRole("heading", { name: "Finished search browser check", exact: true }).waitFor();
+        assert.equal(await searchBox.count(), 0, "Duties hides search without a search binding");
+        const unavailable = await request("/duty/search", { project_id: board, query: "historical" });
+        assert.equal(unavailable.status, 400);
+        assert.match(await unavailable.text(), /search is not configured/);
+        console.log(`✓ search-unconfigured path at ${width}px in ${theme} mode`);
+        continue;
+      }
+
+      await page.route("**/duty/search", (route) => route.fulfill({
+        status: 503, json: { error: { message: "Search temporarily unavailable" } },
+      }), { times: 1 });
+      await run("unavailable");
+      await results.getByRole("alert").filter({ hasText: "Search temporarily unavailable" }).waitFor();
+      await page.keyboard.press("Escape");
+      await results.waitFor({ state: "detached" });
+      await assertFocused(searchBox);
+
+      const release = Promise.withResolvers();
+      await page.route("**/duty/search", async (route) => {
+        await release.promise;
+        await route.fallback();
+      }, { times: 1 });
+      try {
+        const failed = page.waitForEvent("requestfailed", { predicate: (req) => req.url().endsWith("/duty/search") });
+        await run("interrupted");
+        await results.getByRole("status").filter({ hasText: "Searching…" }).waitFor();
+        await page.keyboard.press("Escape");
+        await results.waitFor({ state: "detached" });
+        assert.match((await failed).failure().errorText, /ERR_ABORTED/);
+        await assertFocused(searchBox);
+      } finally {
+        release.resolve();
+      }
+
+      assert.equal(await page.locator("html").evaluate((el) => getComputedStyle(el).colorScheme), theme);
+
+      for (const view of ["office", "duties"]) {
+        const office = view === "office";
+        const path = office ? officePath : boardPath;
+        const title = "Historical fixture";
+        await finish(title);
+        if (office && width === 1280) {
+          // Make the fixture older than the first reindex page.
+          for (let first = 0; first < 100; first += 10) {
+            await Promise.all(Array.from({ length: 10 }, (_, offset) => finish(`Archived duty ${first + offset}`)));
+          }
+        }
+        await go(path);
+        await page.getByRole("button", { name: office ? "Add a duty" : "Add duty", exact: true }).waitFor();
+        const scope = office ? results : page;
+        await run("historical");
+        await scope.getByRole("heading", { name: "0 finished duties matching historical" }).waitFor();
+        await scope.getByText(/Only finished duties are searchable/).waitFor();
+        const reindexed = page.waitForResponse((res) => res.url().endsWith("/board/reindex"));
+        await enter(page, scope.getByRole("button", { name: indexName, exact: true }));
+        assert.equal((await reindexed).status(), 200);
+        const resultHeading = scope.getByRole("heading", { name: "1 finished duty matching historical" });
+        await resultHeading.waitFor();
+        assert.equal(new URL(page.url()).hash, `#${path}`, "search stays out of the address");
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+        if (office) assert.equal(await results.evaluate((el) => el.scrollWidth), await results.evaluate((el) => el.clientWidth));
+        else assert.equal(await page.locator(".column").count(), 0, "results replace the Duties columns");
+
+        const link = scope.locator(".hits").getByRole("link", { name: new RegExp(title) });
+        await enter(page, link);
+        await duty.getByRole("heading", { name: title, exact: true }).waitFor();
+        assert.equal(await page.locator("dialog[open]").count(), office ? 2 : 1);
+        await page.keyboard.press("Escape");
+        await duty.waitFor({ state: "detached" });
+        await assertFocused(link);
+
+        await enter(page, link);
+        await duty.getByRole("button", { name: "Edit", exact: true }).click();
+        const revised = "Revised finished title";
+        await duty.getByLabel("Title", { exact: true }).fill(revised);
+        await duty.getByLabel("Status", { exact: true }).selectOption("failed");
+        await duty.getByRole("button", { name: "Save", exact: true }).click();
+        await duty.getByRole("heading", { name: revised, exact: true }).waitFor();
+        await page.keyboard.press("Escape");
+        await duty.waitFor({ state: "detached" });
+        assert.equal(await link.count(), 0);
+        const revisedLink = scope.locator(".hits").getByRole("link", { name: /Revised finished title/ });
+        await revisedLink.getByText("failed", { exact: true }).waitFor();
+
+        await enter(page, revisedLink);
+        await duty.getByRole("button", { name: "Edit", exact: true }).click();
+        await duty.getByRole("button", { name: "Delete", exact: true }).click();
+        await duty.waitFor({ state: "detached" });
+        await scope.getByRole("heading", { name: "0 finished duties matching historical" }).waitFor();
+        assert.equal(await revisedLink.count(), 0);
+        if (office) await assertFocused(results.getByRole("button", { name: "Close", exact: true }));
+
+        await enter(page, scope.getByRole("button", { name: office ? "Back to the office" : "Back to the board", exact: true }));
+        if (office) {
+          await results.waitFor({ state: "detached" });
+          await assertFocused(searchBox);
+        } else {
+          await page.locator(".column").first().waitFor();
+        }
+        assert.equal(await searchBox.inputValue(), "");
+        assert.equal(new URL(page.url()).hash, `#${path}`);
+      }
+
+      if (width === 390) {
+        await go(officePath);
+        const query = "a".repeat(500);
+        await run(query);
+        await results.getByRole("heading", { name: `0 finished duties matching ${query}` }).waitFor();
+        assert.equal(await results.evaluate((el) => el.scrollWidth), await results.evaluate((el) => el.clientWidth));
+        await page.keyboard.press("Escape");
+        await results.waitFor({ state: "detached" });
+      }
+
+      await go("/office");
+      await page.getByRole("heading", { name: "Office", exact: true }).waitFor();
+      assert.equal(await searchBox.count(), 0, "the all-boards Office has no finished search");
+
+      // Check the advertised capability guard even on an emulator that has real search.
+      await page.route("**/board/open", async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({ response, json: { ...await response.json(), search: false } });
+      }, { times: 1 });
+      await go(officePath);
+      await page.getByRole("button", { name: "Add a duty", exact: true }).waitFor();
+      assert.equal(await searchBox.count(), 0, "Office honors /board/open search: false");
+
+      assert.deepEqual(errors, []);
+      console.log(`✓ finished search at ${width}px in ${theme} mode (real emulator search and reindex)`);
+    } finally {
+      await context.close();
+    }
+  }
+} finally {
+  await browser.close();
+}
