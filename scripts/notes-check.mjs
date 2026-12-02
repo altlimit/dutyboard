@@ -624,7 +624,7 @@ const { createProject } = await import('../functions/src/projects.js');
 const { sweepNoteCleanups } = await import('../functions/src/duties.js');
 const saidOn = (t, duty) => [...t.table('threads').values()].filter(e => e.duty_id === duty && e.author_id === 'DutyBoard');
 /** Run `fn` with every datastore call on `store` counted; answers the count. */
-async function countCalls(store, fn) {
+async function callsDuring(store, fn) {
   let calls = 0;
   const original = { ...store };
   for (const [name, method] of Object.entries(original)) {
@@ -708,14 +708,14 @@ async function countCalls(store, fn) {
   const { ids: [s] } = await b.review(['From fifty notes', ids]);
   await b.approve(s);
   await claimDuty(b.c(b.agent), { duty_id: s });
-  const finishCalls = await countCalls(b.t.store, () => completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' }));
+  const finishCalls = await callsDuring(b.t.store, () => completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' }));
   assert.equal(b.t.table('duties').get(s).status, 'done');
   assert.ok(finishCalls < 250, `finishing a duty from 50 notes made ${finishCalls} datastore calls`);
   assert.deepEqual(ids.filter(id => !b.exists(id)), ids.slice(0, 10), 'ten notes go with the finish');
   assert.deepEqual(saidOn(b.t, s).map(e => e.metadata.removed_note_ids), [ids.slice(0, 10)]);
   assert.equal(b.t.table('note_cleanups').size, 40, 'the rest wait for the clock');
   const clockCalls = [];
-  for (let run = 0; run < 4; run++) clockCalls.push(await countCalls(b.t.store, () => sweepNoteCleanups(clockCtx(b.t.store), Date.now())));
+  for (let run = 0; run < 4; run++) clockCalls.push(await callsDuring(b.t.store, () => sweepNoteCleanups(clockCtx(b.t.store), Date.now())));
   assert.ok(clockCalls.every(n => n < 250), `the clock's runs made ${clockCalls.join(', ')} datastore calls`);
   assert.deepEqual(ids.filter(b.exists), [], 'the clock removed the rest');
   assert.equal(b.t.table('note_cleanups').size, 0);
@@ -729,10 +729,11 @@ async function countCalls(store, fn) {
   const ids = [await b.note('First'), await b.note('Second'), await b.note('Third')];
   const { ids: [s] } = await b.review(['From three', ids]);
   await b.approve(s);
-  const remove = b.t.store.delete;
-  b.t.store.delete = async (collection, keys) => { if (collection === 'duties' && keys.includes(ids[1])) throw new Error('cut off'); return remove(collection, keys); };
+  // A note is deleted in a transaction with its lock (note-write.js): that is the write that fails.
+  const commit = b.t.store.transaction;
+  b.t.store.transaction = async (ops) => { if (ops.some((op) => op.op === 'delete' && op.collection === 'duties' && op.key === ids[1])) throw new Error('cut off'); return commit(ops); };
   assert.equal((await b.complete(s)).status, 'done');
-  b.t.store.delete = remove;
+  b.t.store.transaction = commit;
   assert.deepEqual(saidOn(b.t, s).map(e => e.metadata.removed_note_ids), [ids], 'the entry was written before the removals began');
   assert.deepEqual(ids.map(b.exists), [false, true, false], 'one removal failing does not stop the others');
   const retry = b.t.table('note_cleanups').get(ids[1]);
@@ -777,10 +778,11 @@ const namedGone = (b) => [...b.t.table('threads').values()].filter((e) => e.auth
 // Finding 1: work reopened after a removal failed half way keeps the note.
 {
   const { b, ids, s } = await twoNoteWork();
-  const remove = b.t.store.delete;
-  b.t.store.delete = async (collection, keys) => { if (collection === 'duties' && keys.includes(ids[1])) throw new Error('note delete failed'); return remove(collection, keys); };
+  // A note is deleted in a transaction with its lock (note-write.js): that is the write that fails.
+  const commit = b.t.store.transaction;
+  b.t.store.transaction = async (ops) => { if (ops.some((op) => op.op === 'delete' && op.collection === 'duties' && op.key === ids[1])) throw new Error('note delete failed'); return commit(ops); };
   await completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' });
-  b.t.store.delete = remove;
+  b.t.store.transaction = commit;
   assert.ok(b.exists(ids[1]));
   assert.equal(linksOf(b, ids[1]).length, 1, 'the half-removed note still has its link to the work');
   const waiting = b.t.table('note_cleanups').get(ids[1]);
@@ -803,7 +805,8 @@ const namedGone = (b) => [...b.t.table('threads').values()].filter((e) => e.auth
   for (const [name, method] of Object.entries(original)) {
     b.t.store[name] = async (...args) => {
       if (exhausted) throw new Error('the run is out of calls');
-      if (name === 'delete' && args[0] === 'duties' && args[1].includes(ids[1])) { exhausted = true; throw new Error('note delete failed'); }
+      // A note is deleted in a transaction with its lock (note-write.js).
+      if (name === 'transaction' && args[0].some((op) => op.op === 'delete' && op.collection === 'duties' && op.key === ids[1])) { exhausted = true; throw new Error('note delete failed'); }
       return method(...args);
     };
   }

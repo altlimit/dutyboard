@@ -478,7 +478,7 @@ export async function getDuty(ctx, body) {
       handoffs: duty.handoffs || 0,
       bounces: duty.bounces || 0,
       role_trail: duty.role_trail || [],
-      ...(duty.kind === "note" ? { has_suggestions: (await noteSuggestionFlags(ctx, duty.project_id, [duty], recordBudget(RECORD_CALLS, RECORD_MS))).flags.get(duty.key) } : {}),
+      ...(duty.kind === "note" ? { has_suggestions: (await noteSuggestionFlags(ctx, duty.project_id, [duty], recordBudget(ctx, RECORD_CALLS, RECORD_MS))).flags.get(duty.key) } : {}),
       ...(duty.kind === "note" && project?.notes_review_duty_id ? { review_duty_id: project.notes_review_duty_id } : {}),
       outcome_summary: duty.outcome_summary || null,
       last_question: duty.last_question || null,
@@ -845,13 +845,15 @@ const LINKED_READ = 50;
 const RECORD_RESERVE = 8;
 
 /**
- * What one request may spend recording notes: `read()` is asked before each call that reads links, and
- * answers false once only the calls kept back for writing down what was read are left, or the time is up;
- * `write()` before each call that writes it down, which needs only a call.
+ * What one request may spend recording notes: `calls`, or fewer when the run cannot afford them all
+ * (budget.js), and `ms`. `read()` is asked before each call that reads links, and answers false once only
+ * the calls kept back for writing down what was read are left, or the time is up; `write()` before each
+ * call that writes it down, which needs only a call.
  */
-function recordBudget(calls, ms) {
+function recordBudget(ctx, calls, ms) {
   const until = Date.now() + ms;
-  const take = (keep) => (calls > keep ? (calls--, true) : false);
+  let left = affordable(ctx, 1, calls);
+  const take = (keep) => (left > keep ? (left--, true) : false);
   return { read: () => Date.now() < until && take(RECORD_RESERVE), write: () => take(0) };
 }
 
@@ -1140,7 +1142,7 @@ async function notesPage(ctx, projectKey, cursor, budget) {
 /** Notes live outside the runnable queue, but share files, threads and board access. */
 export async function listNotes(ctx, body) {
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store);
-  const page = await notesPage(ctx, project.key, str(body.cursor, "cursor", { max: 4000, fallback: "" }), recordBudget(RECORD_CALLS, RECORD_MS));
+  const page = await notesPage(ctx, project.key, str(body.cursor, "cursor", { max: 4000, fallback: "" }), recordBudget(ctx, RECORD_CALLS, RECORD_MS));
   const review = project.notes_review_duty_id ? await ctx.store.get("duties", project.notes_review_duty_id) : null;
   return { notes: page.rows.map(d => ({ ...briefOf(d, { full: true }), has_suggestions: page.flags.get(d.key), attachment_count: d.attachment_count || 0, created_at: d.created_at })),
     cursor: page.cursor,
@@ -1233,7 +1235,7 @@ export async function processNote(ctx, body) {
   let unknown = 0;
   let cursor;
   // One budget across every page: they are one request's calls.
-  const budget = recordBudget(RECORD_CALLS, RECORD_MS);
+  const budget = recordBudget(ctx, RECORD_CALLS, RECORD_MS);
   do {
     const page = await notesPage(ctx, project.key, cursor, budget);
     notes.push(...page.rows);
@@ -1284,7 +1286,8 @@ const AUTO_REVIEW_BOARDS = 2;
  *  on every run, and two such boards would take every turn from the rest. */
 const AUTO_REVIEW_RETRY_MS = HOUR_MS;
 /** The most one board's turn can cost, in calls to the platform: what `autoReviewNotes` reads and writes
- *  for `AUTO_REVIEW_NOTES` notes (measured: 107), its two events, and a lost race on the board's row. */
+ *  for `AUTO_REVIEW_NOTES` notes (measured: 7, and at most `CLOCK_RECORD_CALLS` more recording notes from
+ *  before their record: 107), its two events, and a lost race on the board's row. */
 const AUTO_REVIEW_CALLS = 150;
 
 /** Whether a board's automatic note review is due: what a machine's poll checks before asking anything. */
@@ -1374,7 +1377,7 @@ async function autoReviewNotes(ctx, project, now) {
   const legacy = await ctx.store.getMany("duties", legacyIDs);
   if ([...legacy.values()].some((r) => UNFINISHED.includes(r.status))) return moveNotesClock(ctx, project, { due });
 
-  const linked = await noteSuggestionFlags(ctx, project.key, notes, recordBudget(CLOCK_RECORD_CALLS, CLOCK_RECORD_MS));
+  const linked = await noteSuggestionFlags(ctx, project.key, notes, recordBudget(ctx, CLOCK_RECORD_CALLS, CLOCK_RECORD_MS));
   // Notes from before their suggestions were recorded, not yet looked at: the next run goes on from them.
   if (linked.unknown.length) return moveNotesClock(ctx, project, { due: now + HOUR_MS });
   const eligible = notes.filter((n) => !linked.flags.get(n.key));
@@ -2426,12 +2429,14 @@ const THREAD_PAGES_PER_REMOVAL = 5;
 const LINK_PAGES_PER_REMOVAL = 2;
 /**
  * The most one `removeDuty` costs, in calls to the platform: its thread pages at 2 each; its files at 3
- * (at most `MAX_ATTACHMENTS`, so one page); its search entry, usage and row at 1 each; its link pages at 2
- * each, on both sides; what it held up and its holder at 2 each; and its event: two channels, and a
- * webhook with the reads behind it (4). A setup duty a board is waiting on, removed by a person, also
- * publishes each duty it lets go: no finished duty or note holds anything up.
+ * (at most `MAX_ATTACHMENTS`, so one page); its search entry and usage at 1 each; its row at 3, removed
+ * through its notes' guard (note-write.js: the guard's index, a read and the write; one that loses a race
+ * and goes again is what `RUN_RESERVE` is for); its link pages at 2 each, on both sides; what it held up
+ * and its holder at 2 each; and its event: two channels, and a webhook with the reads behind it (4). A
+ * setup duty a board is waiting on, removed by a person, also publishes each duty it lets go: no finished
+ * duty or note holds anything up.
  */
-export const REMOVAL_CALLS = 2 * THREAD_PAGES_PER_REMOVAL + 3 + 3 + 2 * 2 * LINK_PAGES_PER_REMOVAL + 4 + 6;
+export const REMOVAL_CALLS = 2 * THREAD_PAGES_PER_REMOVAL + 3 + 2 + 3 + 2 * 2 * LINK_PAGES_PER_REMOVAL + 4 + 6;
 
 /** How far through a note's linked duties a judgement reads. A note with more is kept. */
 const MAX_LINK_PAGES = 8;

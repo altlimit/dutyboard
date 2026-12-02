@@ -10,6 +10,7 @@ import {
 } from "../functions/src/duties.js";
 import { attachToDuty, deleteAttachment, listAttachments } from "../functions/src/attachments.js";
 import { NOTE_LOCKS, changeNote } from "../functions/src/note-write.js";
+import { RUN_CALLS, RUN_RESERVE } from "../functions/src/budget.js";
 import { testStore, countCalls } from "./test-store.mjs";
 
 const owner = () => ({ kind: "human", uid: "owner", name: "Owner" });
@@ -728,6 +729,20 @@ const look = async (b, id) => {
   assert.deepEqual(b.record("n").sort(), b.current);
   assert.equal(b.record("a").length, 38);
   console.log(`First-named history with the board changing: each of 3,000 suggestions read once over ${looks.length + 1} looks, two of another note's removed between them.`);
+}
+// A run that has spent most of its calls already (budget.js) records only what it can still afford,
+// leaving the run's reserve, and keeps how far it got.
+{
+  const b = await namedHistory("named-history-metered", 3000);
+  const spent = 440;
+  const counter = countCalls(b.t.store);
+  const left = () => RUN_CALLS - spent - counter.calls;
+  const looked = await listNotes({ ...b.c(owner()), budget: { used: () => spent + counter.calls, left } }, { project_id: "named-history-metered" });
+  counter.stop();
+  assert.ok(left() >= RUN_RESERVE, `the run's reserve is kept: ${left()} calls left`);
+  assert.deepEqual(looked.notes.map((n) => n.has_suggestions), [true, true], "notes not yet known are not offered");
+  assert.ok(b.row("n").suggestion_scan?.named, "and what it got through is kept");
+  console.log(`Metered: a run with ${RUN_CALLS - spent} calls left recorded within ${counter.calls}, keeping ${left()}.`);
 }
 // One of its own suggestions removed starts it again from the first. A person moving it while a look
 // records how far it got refuses that recording, and the next look goes on from the place recorded before.
