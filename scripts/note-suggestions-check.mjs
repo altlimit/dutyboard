@@ -16,6 +16,8 @@ const owner = () => ({ kind: "human", uid: "owner", name: "Owner" });
 // A request of its own: a caller remembers its memberships for as long as it lives (identity.js).
 const member = () => ({ kind: "human", uid: "member", name: "Member" });
 const SUB_REQUESTS = 500;
+/** A run of the function is stopped after this long (`deadlineSeconds`, scripts/build-deploy.mjs). */
+const DEADLINE_MS = 30_000;
 
 async function board(id) {
   const t = testStore();
@@ -443,25 +445,41 @@ console.log("Recording at the same moment as Clear link, a removal, a suggestion
   assert.equal(b.row(pressed.result.duty_id).source_note_ids.length, 320);
   console.log(`Untouched old board: Suggest duties on 320 notes from before the record in ${pressed.calls} calls.`);
 }
+/** The place a test store's cursor holds: the last row it answered, `[...values, key]` (test-store.mjs). */
+const cursorPlace = (cursor) => JSON.parse(/^test:\d+:(.*)$/s.exec(cursor)[1]);
+const placeAfter = (a, b) => {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return false;
+};
+
 /** What a board's notes from before the record have got to: how many are recorded, and how far through its
- *  links each one partway has got. */
+ *  links each one partway has got — through its first-named suggestions, to a cursor, then its other
+ *  sources, to a duty. */
 function recording(b) {
   const notes = [...b.t.table("duties").values()].filter((d) => d.kind === "note");
   return {
     recorded: notes.filter((d) => Array.isArray(d.suggestion_ids)).length,
-    after: Object.fromEntries(notes.filter((d) => d.suggestion_scan).map((d) => [d.key, d.suggestion_scan.after])),
+    at: Object.fromEntries(notes.filter((d) => d.suggestion_scan).map(({ key, suggestion_scan: scan }) => [key, scan.named ? { named: scan.named.cursor } : { after: scan.after }])),
   };
 }
-const further = (before, now) => now.recorded > before.recorded || Object.entries(now.after).some(([key, at]) => !(key in before.after) || at > before.after[key]);
+const further = (before, now) => now.recorded > before.recorded || Object.entries(now.at).some(([key, at]) => {
+  const was = before.at[key];
+  if (!was) return true;
+  if ("named" in was) return "after" in at || placeAfter(cursorPlace(at.named), cursorPlace(was.named));
+  return "after" in at && at.after > was.after;
+});
 
-/** Press Suggest duties until a review is filed, each press inside the limit, and every press that is
- *  refused having recorded more, or got further through a note, than the one before. Answers the presses. */
+/** Press Suggest duties until a review is filed, each press inside the limit and the function's time, and
+ *  every press that is refused having recorded more, or got further through a note, than the one before.
+ *  Answers the presses. */
 async function pressUntilFiled(b, id, presses = 12) {
   const attempts = [];
   for (let i = 0; i < presses; i++) {
     const before = recording(b);
+    const started = Date.now();
     const pressed = await withinLimit(b.t.store, () => processNote(b.c(owner()), { project_id: id }));
-    attempts.push({ calls: pressed.calls, recorded: recording(b).recorded, status: pressed.error?.status });
+    attempts.push({ calls: pressed.calls, ms: Date.now() - started, recorded: recording(b).recorded, status: pressed.error?.status });
+    assert.ok(attempts.at(-1).ms < DEADLINE_MS, `a press outlasted the function: ${JSON.stringify(attempts)}`);
     if (!pressed.error) return { attempts, review: pressed.result };
     assert.equal(pressed.error.status, 503, `${pressed.error.message}: ${JSON.stringify(attempts)}`);
     assert.ok(further(before, recording(b)), `a refused press got no further: ${JSON.stringify(attempts)}`);
@@ -474,7 +492,7 @@ async function listUntilRecorded(b, id, looks = 20) {
   const counts = [];
   for (let i = 0; i < looks; i++) {
     const before = recording(b);
-    if (!Object.keys(before.after).length && before.recorded === [...b.t.table("duties").values()].filter((d) => d.kind === "note").length) return counts;
+    if (!Object.keys(before.at).length && before.recorded === [...b.t.table("duties").values()].filter((d) => d.kind === "note").length) return counts;
     let cursor;
     let calls = 0;
     do {
@@ -489,11 +507,44 @@ async function listUntilRecorded(b, id, looks = 20) {
   assert.fail(`not all recorded after ${looks} looks`);
 }
 
-/** A datastore that answers at most `rows` links a page, however many are asked for. */
-function shortPages(b, rows) {
+/** A datastore that answers at most `rows` links a page, however many are asked for: a note's other
+ *  sources, and with `named` its first-named suggestions too. */
+function shortPages(b, rows, { named = false } = {}) {
   const query = b.t.store.query;
-  b.t.store.query = (collection, request) => query(collection, collection === "note_sources" ? { ...request, limit: Math.min(request.limit, rows) } : request);
+  const links = (collection, request) => collection === "note_sources" || (named && collection === "duties" && request.where.some((w) => w.field === "source_note_id"));
+  b.t.store.query = (collection, request) => query(collection, links(collection, request) ? { ...request, limit: Math.min(request.limit, rows) } : request);
   return () => { b.t.store.query = query; };
+}
+
+/** A datastore taking `ms` a call, on a clock of its own: `Date.now` moves on by `ms` with each call.
+ *  Answers a function that puts both back. */
+function slowCalls(store, ms) {
+  const now = Date.now;
+  const calls = { ...store };
+  let elapsed = 0;
+  Date.now = () => now() + elapsed;
+  for (const [name, call] of Object.entries(calls)) {
+    store[name] = (...args) => {
+      elapsed += ms;
+      return call(...args);
+    };
+  }
+  return () => {
+    Date.now = now;
+    Object.assign(store, calls);
+  };
+}
+
+/** The keys of the first-named suggestions of `note` that the datastore answers, each time it does. */
+function namedReads(b, note) {
+  const query = b.t.store.query;
+  const keys = [];
+  b.t.store.query = async (collection, request) => {
+    const page = await query(collection, request);
+    if (collection === "duties") keys.push(...page.rows.filter((d) => d.kind === "work" && d.source_note_id === note).map((d) => d.key));
+    return page;
+  };
+  return { keys, stop: () => { b.t.store.query = query; } };
 }
 
 // More links than one request may read: each press stays inside the limit, records what it got to, and
@@ -590,6 +641,122 @@ function shortPages(b, rows) {
   assert.equal(b.record("big").length, 1599);
   assert.ok(!b.record("big").includes("b0000"));
   console.log(`One big note: 1600 links at five a page recorded over ${looks.length} looks at the Notes page (${looks.join(", ")} calls each), going on from where each stopped.`);
+}
+// QA's first-named history: a cleared note named first by more finished suggestions than one request can
+// read, none of them current — half from before its clear, half from after it in the round before — and a
+// note with no links. Each press, or each run of the clock, records how far it got through them, and the
+// next goes on from there, until the note is known and a review is given both.
+const pad = (n) => String(n).padStart(5, "0");
+async function namedHistory(id, total, project = {}) {
+  const b = await board(id);
+  await b.t.store.putOne("projects", id, { owner_uid: "owner", name: id, ...project });
+  await b.legacyNote("n", 1, { suggestion_round: "new", suggestions_cleared_at: 100000 });
+  await b.legacyNote("z", 2);
+  for (let s = 0; s < total; s++) await b.legacySuggestion(`s${pad(s)}`, ["n"], s % 2 ? 200000 : 10, { source_note_rounds: { n: "old" } });
+  return b;
+}
+for (const ms of [0, 110]) {
+  const id = `named-history-${ms}`;
+  const b = await namedHistory(id, 30000);
+  const restore = slowCalls(b.t.store, ms);
+  const { attempts, review } = await pressUntilFiled(b, id).finally(restore);
+  assert.ok(attempts.length > 1, JSON.stringify(attempts));
+  assert.deepEqual(b.row(review.duty_id).source_note_ids, ["n", "z"]);
+  assert.deepEqual([b.record("n"), b.record("z")], [[], []]);
+  console.log(`First-named history${ms ? `, at ${ms} ms a call` : ""}: 30,000 old suggestions of one note worked through in ${attempts.length} presses (${attempts.map((a) => `${a.calls} calls, ${(a.ms / 1000).toFixed(1)} s`).join("; ")}), then the review is given both notes.`);
+}
+for (const ms of [0, 110]) {
+  const id = `named-history-clock-${ms}`;
+  const b = await namedHistory(id, 9500, { profile: { notes: { auto_suggest_hours: 24 } }, notes_auto_due_at: 1 });
+  const restore = slowCalls(b.t.store, ms);
+  const ticks = [];
+  try {
+    for (let day = 1; day <= 8 && !ticks.some((t) => t.filed); day++) {
+      const before = recording(b);
+      const started = Date.now();
+      const tick = await withinLimit(b.t.store, () => runDueNoteReviews({ store: b.t.store, cfg: {}, env: {}, publish: async () => {} }, { now: day * 86_400_000 }));
+      ticks.push({ calls: tick.calls, ms: Date.now() - started, filed: tick.result?.filed });
+      assert.ok(!tick.error && ticks.at(-1).ms < DEADLINE_MS, JSON.stringify(ticks));
+      if (!tick.result.filed) assert.ok(further(before, recording(b)), `a run of the clock got no further: ${JSON.stringify(ticks)}`);
+    }
+  } finally {
+    restore();
+  }
+  const filed = [...b.t.table("duties").values()].find((d) => d.kind === "note_review");
+  assert.ok(filed && ticks.length > 1, JSON.stringify(ticks));
+  assert.deepEqual(filed.source_note_ids, ["n", "z"]);
+  console.log(`First-named history on the clock${ms ? `, at ${ms} ms a call` : ""}: 9,500 old suggestions over ${ticks.length} runs (${ticks.map((t) => `${t.calls} calls, ${(t.ms / 1000).toFixed(1)} s`).join("; ")}), then a review of both notes.`);
+}
+/** A board whose note `n` is named first by `total` suggestions, read five a page: current are those from
+ *  after its clear in its round, one in fifty of them. Note `a` before it has forty, all current. */
+async function namedChanges(id, total) {
+  const b = await board(id);
+  await b.legacyNote("a", 1);
+  await b.legacyNote("n", 2, { suggestion_round: "new", suggestions_cleared_at: 5000 });
+  await b.legacyNote("z", 3);
+  for (let s = 0; s < 40; s++) await b.legacySuggestion(`a${pad(s)}`, ["a"], 100 + s);
+  b.current = [];
+  for (let s = 0; s < total; s++) {
+    const key = `n${pad(s)}`;
+    const round = s % 50 === 7 ? "new" : "old";
+    await b.legacySuggestion(key, ["n"], s < total / 3 ? 10 : 6000, { source_note_rounds: { n: round } });
+    if (s >= total / 3 && round === "new") b.current.push(key);
+  }
+  b.restore = shortPages(b, 5, { named: true });
+  return b;
+}
+const look = async (b, id) => {
+  const looked = await withinLimit(b.t.store, () => listNotes(b.c(owner()), { project_id: id }));
+  assert.ok(!looked.error, looked.error);
+  return looked;
+};
+// Another note's suggestions removed from the range a note's place was read in do not move that place: a
+// cursor holds the last row read, not a count of rows. So each of the note's suggestions is read once,
+// and it is recorded with exactly its current ones.
+{
+  const b = await namedChanges("named-others", 3000);
+  const reads = namedReads(b, "n");
+  await look(b, "named-others");
+  assert.ok(b.row("n").suggestion_scan?.named, "partway through its first-named suggestions");
+  await deleteDuty(b.c(owner()), { duty_id: "a00000" });
+  await deleteDuty(b.c(owner()), { duty_id: "a00039" });
+  const looks = await listUntilRecorded(b, "named-others");
+  reads.stop();
+  b.restore();
+  assert.equal(reads.keys.length, 3000, "no suggestion read twice, none passed over");
+  assert.equal(new Set(reads.keys).size, 3000);
+  assert.deepEqual(b.record("n").sort(), b.current);
+  assert.equal(b.record("a").length, 38);
+  console.log(`First-named history with the board changing: each of 3,000 suggestions read once over ${looks.length + 1} looks, two of another note's removed between them.`);
+}
+// One of its own suggestions removed starts it again from the first. A person moving it while a look
+// records how far it got refuses that recording, and the next look goes on from the place recorded before.
+{
+  const b = await namedChanges("named-own", 3000);
+  await look(b, "named-own");
+  assert.ok(b.row("n").suggestion_scan?.named);
+  const removed = b.current[0];
+  await deleteDuty(b.c(owner()), { duty_id: removed });
+  assert.equal(b.row("n").suggestion_scan, null, "a removal starts it again");
+  await look(b, "named-own");
+  const kept = b.row("n").suggestion_scan;
+  assert.ok(kept?.named);
+  const commit = b.t.store.transaction;
+  b.t.store.transaction = async (ops) => {
+    if (ops.some((op) => op.collection === "duties" && op.key === "n" && op.data && "suggestion_scan" in op.data)) {
+      b.t.store.transaction = commit;
+      await moveNote(b.c(owner()), { note_id: "n", x: 7, y: 8 });
+    }
+    return commit(ops);
+  };
+  await look(b, "named-own");
+  b.t.store.transaction = commit;
+  assert.deepEqual(b.row("n").note_position, { x: 7, y: 8 }, "the move stands");
+  assert.deepEqual(b.row("n").suggestion_scan, kept, "and the look's recording was refused");
+  await listUntilRecorded(b, "named-own");
+  b.restore();
+  assert.deepEqual(b.record("n").sort(), b.current.filter((key) => key !== removed));
+  console.log("First-named history with its own changes: a removal starts it again, and a move during a look's recording leaves the next to go on from the place before.");
 }
 // The function's clock reads the record too, and works through notes from before it a run at a time.
 {

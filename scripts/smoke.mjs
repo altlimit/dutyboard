@@ -1923,6 +1923,21 @@ async function main() {
     const linkedPair = ["s1", "s2", "s3"].map((s, i) => ({ key: `${linksPid}-${s}`, data: { project_id: linksPid, owner_uid: older.owner_uid, kind: "work", status: "done", title: s, brief: s, source_note_id: olderNotes[2].key, source_note_ids: [olderNotes[2].key, cleared.key, partway.key], source_note_rounds: { ...roundOf(i === 2 ? "initial" : "r2"), [olderNotes[2].key]: "initial" }, created_at: older.created_at + 400 + i } }));
     await devWrite("duties", [cleared, partway, ...linkedPair]);
     await devWrite("note_sources", linkedPair.flatMap((d) => [cleared.key, partway.key].map((note) => ({ key: `${note}:${d.key}`, data: { project_id: linksPid, owner_uid: older.owner_uid, note_id: note, duty_id: d.key, created_at: d.data.created_at } }))));
+    // A cleared note partway through its first-named suggestions, stopped by an earlier request at the
+    // datastore's cursor after the first hundred, which held current ones it is told it judged and found
+    // none of: it goes on from the cursor, not from the first, then reads its other sources.
+    const named = { key: `${linksPid}-named`, data: { ...older, title: "Named", created_at: older.created_at + 202, suggestion_round: "r3", suggestions_cleared_at: older.created_at + 300 } };
+    const firstNamed = Array.from({ length: 150 }, (_, i) => ({ key: `${linksPid}-h${String(i).padStart(3, "0")}`, data: { project_id: linksPid, owner_uid: older.owner_uid, kind: "work", status: "done", title: `h${i}`, brief: "h", source_note_id: named.key, source_note_ids: [named.key], source_note_rounds: { [named.key]: i % 50 === 0 || i % 50 === 49 ? "r3" : "old" }, created_at: older.created_at + 400 } }));
+    const namedSecond = { key: `${linksPid}-h-second`, data: { project_id: linksPid, owner_uid: older.owner_uid, kind: "work", status: "done", title: "h second", brief: "h", source_note_id: olderNotes[2].key, source_note_ids: [olderNotes[2].key, named.key], source_note_rounds: { [olderNotes[2].key]: "initial", [named.key]: "r3" }, created_at: older.created_at + 400 } };
+    await devWrite("duties", [...firstNamed, namedSecond]);
+    await devWrite("note_sources", [{ key: `${named.key}:${namedSecond.key}`, data: { project_id: linksPid, owner_uid: older.owner_uid, note_id: named.key, duty_id: namedSecond.key, created_at: namedSecond.data.created_at } }]);
+    const range = [named.key, named.key];
+    const stopped = await (await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/duties/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer dev" },
+      body: JSON.stringify({ where: [{ field: "project_id", op: "=", value: linksPid }, { field: "source_note_id", op: ">=", value: range[0] }, { field: "source_note_id", op: "<=", value: range[1] }], order: [{ field: "source_note_id", dir: "asc" }], limit: 100 }),
+    })).json();
+    await devWrite("duties", [{ ...named, data: { ...named.data, suggestion_scan: { named: { range, cursor: stopped.cursor }, after: "", ids: [] } } }]);
     const pages = [];
     let cursor;
     do {
@@ -1932,13 +1947,15 @@ async function main() {
     } while (cursor);
     const listed = Object.fromEntries(pages.flat().map((n) => [n.id, n.has_suggestions]));
     const olderLinked = olderNotes.filter((n) => listed[n.key]).map((n) => n.key);
-    check("notes from before the record are read from their links, both kinds", pages.flat().length === 126 && JSON.stringify(olderLinked) === JSON.stringify([olderNotes[0].key, olderNotes[1].key, olderNotes[2].key]), olderLinked);
+    check("notes from before the record are read from their links, both kinds", pages.flat().length === 127 &&JSON.stringify(olderLinked) === JSON.stringify([olderNotes[0].key, olderNotes[1].key, olderNotes[2].key]), olderLinked);
     const stamped = await Promise.all([olderNotes[0], olderNotes[1], olderNotes[119]].map((n) => recordOf(n.key)));
     check("and recorded by that first look", JSON.stringify(stamped) === JSON.stringify([[olderSuggestion], [olderSuggestion], []]), stamped);
     const sorted = async (key) => [...((await recordOf(key)) || [])].sort();
     const ids = (...n) => n.map((i) => `${linksPid}-s${i}`);
     check("a cleared note keeps only the suggestions in its round", JSON.stringify(await sorted(cleared.key)) === JSON.stringify(ids(1, 2)), await sorted(cleared.key));
     check("and one partway through goes on from where it stopped", JSON.stringify(await sorted(partway.key)) === JSON.stringify(ids(1, 2, 3)) && !(await dsGet("duties", partway.key, human)).suggestion_scan, await sorted(partway.key));
+    const namedExpected = [firstNamed[100].key, firstNamed[149].key, namedSecond.key].sort();
+    check("and one partway through its first-named suggestions goes on from the datastore's cursor, then its other sources", stopped.documents?.length === 100 && JSON.stringify(await sorted(named.key)) === JSON.stringify(namedExpected) && !(await dsGet("duties", named.key, human)).suggestion_scan, await sorted(named.key));
   }
   await call("/projects/delete", { project_id: linksPid, confirm: linksPid }, human);
 

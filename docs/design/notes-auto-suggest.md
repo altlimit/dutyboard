@@ -149,10 +149,10 @@ board, in this order, with `interval = auto_suggest_hours` hours:
 4. Any of them carries a legacy `review_duty_id` that is unfinished (one `getMany`): advance the
    stamp. Stop.
 5. Drop the ones that are linked: the note's own record, `suggestion_ids`, or its links for a note
-   from before that record (`recordLegacyNotes`, which records it). If the run had no calls left to
-   look at such a note, advance the stamp an hour and stop: the notes it did look at are recorded,
-   and the next run goes on from there. `through` is the `created_at` of the last note read in step
-   3, linked or not.
+   from before that record (`recordLegacyNotes`, which records it). If the run had no calls or time
+   left to finish such a note, advance the stamp an hour and stop: the notes it did look at are
+   recorded, a note partway keeps its place in its links (`suggestion_scan`), and the next run goes
+   on from there. `through` is the `created_at` of the last note read in step 3, linked or not.
 6. None left: write `notes_reviewed_through: through` and advance the stamp. Stop.
 7. The board has `MAX_OPEN_DUTIES` unfinished duties: advance the stamp only. Stop.
 8. Re-read the project row. If `notes_auto_due_at` or `notes_review_duty_id` changed since step 1,
@@ -194,10 +194,10 @@ clock write, so a turn that got as far as moving it itself stands), and the erro
 it would be the longest overdue on every tick, and two such boards would take every turn from the rest.
 
 Bounds: 2 boards per tick; per board at most 1 + 1 + 1 + 1 + 1 + 1 datastore calls, plus at most
-`CLOCK_RECORD_CALLS` (100) to record notes from before `suggestion_ids`, counted as 150 with its
-events and a lost race (`AUTO_REVIEW_CALLS`). The tick takes only as many boards as the run can still
-afford (see "The run's calls" below); boards still due go on the next tick, a minute later, first in
-line.
+`CLOCK_RECORD_CALLS` (100) and `CLOCK_RECORD_MS` (5 s) of reading to record notes from before
+`suggestion_ids`, counted as 150 with its events and a lost race (`AUTO_REVIEW_CALLS`), inside the
+function's 30 seconds a run. The tick takes only as many boards as the run can still afford (see "The
+run's calls" below); boards still due go on the next tick, a minute later, first in line.
 
 ### Never two reviews
 

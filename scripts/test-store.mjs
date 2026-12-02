@@ -6,6 +6,27 @@ class Table extends Map {
   clear() { this.writes++; super.clear(); }
 }
 
+/** Two values of a field in ascending order, a missing one first. */
+const compareValues = (a, b) => (a === b ? 0 : a == null ? (b == null ? 0 : -1) : b == null ? 1 : a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * Rows in a query's order as the datastore sorts them: by each ordered field, then by key, in the
+ * direction of the last ordered field. Compares sort positions, `[...values, key]`, which is also what a
+ * cursor holds, so a cursor goes on after the last row it answered however the collection changes since.
+ */
+function positions(order) {
+  const dirs = [...order.map(({ dir }) => (dir === "desc" ? -1 : 1)), order.at(-1)?.dir === "desc" ? -1 : 1];
+  const of = (row) => [...order.map(({ field }) => row[field]), row.key];
+  const compare = (a, b) => {
+    for (let i = 0; i < dirs.length; i++) {
+      const c = compareValues(a[i] ?? null, b[i] ?? null);
+      if (c) return c * dirs[i];
+    }
+    return 0;
+  };
+  return { of, compare };
+}
+
 export function testStore() {
 const collections = new Map();
 const table = (name) => { if (!collections.has(name)) collections.set(name, new Table()); return collections.get(name); };
@@ -23,18 +44,27 @@ const store = {
   getOrFail: async (c, k) => { const row = table(c).get(k); if (!row) throw new Error("not found"); return row; },
   getMany: async (c, keys) => new Map(keys.filter(k => table(c).has(k)).map(k => [k, table(c).get(k)])),
   putOne: async (c, k, data) => { table(c).set(k, { ...structuredClone(data), key: k }); return k; },
+  // A cursor is `test:<query>:<sort position of the last row answered>`, like the datastore's, so one
+  // kept from an earlier request still goes on from the right row.
   query: async (c, { where, limit = 100, order = [], cursor } = {}) => {
-    const [, start = "0", id = String(++pages)] = cursor ? cursor.split(":") : [];
+    const [, id = String(++pages), last] = (cursor && /^test:(\d+):(.*)$/s.exec(cursor)) || [];
+    const { of, compare } = positions(order);
     const kept = paged.get(id);
-    const rows = kept && kept.writes === table(c).writes ? kept.rows : [...table(c).values()].filter(r => matches(r, where)).sort((a, b) => {
-      for (const { field, dir } of order) if (a[field] !== b[field]) return (a[field] < b[field] ? -1 : 1) * (dir === "desc" ? -1 : 1);
-      return 0;
-    });
-    const offset = Number(start);
+    const rows = kept && kept.writes === table(c).writes ? kept.rows : [...table(c).values()].filter(r => matches(r, where)).sort((a, b) => compare(of(a), of(b)));
+    let offset = 0;
+    if (last) {
+      const after = JSON.parse(last);
+      for (let high = rows.length; offset < high;) {
+        const mid = (offset + high) >> 1;
+        if (compare(of(rows[mid]), after) <= 0) offset = mid + 1;
+        else high = mid;
+      }
+    }
+    const answered = rows.slice(offset, offset + limit);
     const more = rows.length > offset + limit;
     if (more) paged.set(id, { writes: table(c).writes, rows });
     else paged.delete(id);
-    return { rows: rows.slice(offset, offset + limit), cursor: more ? `test:${offset + limit}:${id}` : null };
+    return { rows: answered, cursor: more ? `test:${id}:${JSON.stringify(of(answered.at(-1)))}` : null };
   },
   countAtMost: async (c, where, cap) => [...table(c).values()].filter(r => matches(r, where)).slice(0, cap).length,
   ensureUniqueIndex: async (c, fields) => { if (fields.length === 1) unique.add(`${c}.${fields[0]}`); return true; },
