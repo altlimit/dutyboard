@@ -20,9 +20,8 @@
 //
 // Two invariants hold everything together:
 //
-//   1. An agent holds at most one `active` duty. The claim is guarded by the agent row
-//      and confirmed by a read-back, so two agents racing for the same duty end with one
-//      of them getting a 409 rather than both believing they own it.
+//   1. An agent holds at most one `active` duty. Unique indexes protect the assignment,
+//      and duty-write.js guards the revisions of the duty and agent in the same transaction.
 //   2. A duty that stops being the agent's problem — parked for a decision, blocked
 //      behind a child, finished — frees the agent in the SAME transaction. Otherwise an
 //      agent that asked a question would sit idle waiting for an answer, which is the
@@ -51,6 +50,8 @@ import { deleteOp, isUniqueViolation, putOp, stripMeta } from "./store.js";
 import { writeBoard } from "./board-write.js";
 import { affordable, canAfford } from "./budget.js";
 import { changeNote, recordNotes, writeNotes } from "./note-write.js";
+import { deleteDutyRow, putAgent, putDuty, writeDutyOps } from "./duty-write.js";
+import { rowRev } from "./row-write.js";
 import { resolveProject, projectOfDuty, requireHuman, requireAgent, authorOf, checkAgentId } from "./identity.js";
 import { sweepAttachments, MAX_ATTACHMENTS } from "./attachments.js";
 import { indexFinished, unindexDuties } from "./searching.js";
@@ -203,9 +204,9 @@ const FREES_AGENT = new Set(["needs_decision", "blocked", "done", "failed", "que
  * (`/duty/deployed`) or the function's clock wakes it at `wake_at`. Every other change of its status
  * ends the wait, so a report that comes after a person has moved it is refused.
  */
-const NOT_WAITING = Object.freeze({ waiting_on: null, waiting_for: null, wake_at: null });
+const NOT_WAITING = Object.freeze({ waiting_on: null, waiting_for: null, wake_at: null, waiting_rev: null });
 /** And a duty its session stops working: the report a wake left (`deploy_report`) was for that session. */
-const PARKED = Object.freeze({ ...NOT_WAITING, deploy_report: null });
+export const PARKED = Object.freeze({ ...NOT_WAITING, deploy_report: null });
 const waitingForDeploy = (duty) => duty.status === "blocked" && duty.waiting_on === "deploy";
 
 /** Kept for the calling machine, which has the duty's worktree and its conversation (see claimBlocker). */
@@ -216,6 +217,7 @@ const machineAffinity = (ctx, now) => ({
 });
 
 const BRIEF_IN_POLL = 220; // characters — poll answers straight into an agent's context
+const AGENT_TOUCH_MS = 60_000;
 
 const agentKey = (projectId, agentId) => `${projectId}:${agentId}`;
 const laneKey = (projectKey, n) => `${projectKey}#${n}`;
@@ -240,23 +242,28 @@ export async function pollDuties(ctx, body) {
 
   let active = null;
   if (agentId) {
-    const agent = await ctx.store.get("agents", agentKey(project.key, agentId));
-    if (agent && agent.active_duty_id) {
+    const key = agentKey(project.key, agentId);
+    const now = Date.now();
+    const existing = await ctx.store.get("agents", key);
+    const agent = existing || newAgent(project, agentId, now);
+    if (agent.active_duty_id) {
       const duty = await ctx.store.get("duties", agent.active_duty_id);
       // The agent row can lag: a human may have re-prioritised or cancelled the duty out
       // from under it. The duty row is the truth, so heal the agent row rather than
       // reporting an active duty that is not active.
       if (duty && duty.status === "active" && duty.assigned_agent_id === agentId) {
         active = briefOf(duty, { full: true });
-      } else {
-        await ctx.store.putOne("agents", agentKey(project.key, agentId), {
-          ...stripMeta(agent),
-          active_duty_id: null,
-          last_seen_at: Date.now(),
-        });
       }
     }
-    await touchAgent(ctx, project, agentId);
+    const activeId = active?.id ?? null;
+    if (!existing || agent.active_duty_id !== activeId || now - (agent.last_seen_at || 0) >= AGENT_TOUCH_MS) {
+      try {
+        await writeDutyOps(ctx, putAgent(key, agent, { active_duty_id: activeId, last_seen_at: now }));
+      } catch (err) {
+        // A transition that won this race already updated the holder and its heartbeat.
+        if (err.status !== 409) throw err;
+      }
+    }
   }
 
   const rows = await runnableDuties(ctx, project.key, agentId, limit, project);
@@ -332,8 +339,7 @@ export async function blockBehindSetup(ctx, project, setup, machineName, now = D
   for (const duty of active) {
     const holder = machineOf(duty.assigned_agent_id);
     ops.push(
-      putOp("duties", duty.key, {
-        ...stripMeta(duty),
+      ...putDuty(duty, {
         ...PARKED,
         status: "blocked",
         blocked_by: setup.id,
@@ -357,7 +363,7 @@ export async function blockBehindSetup(ctx, project, setup, machineName, now = D
     if (duty.assigned_agent_id) {
       const aKey = agentKey(project.key, duty.assigned_agent_id);
       const agent = await ctx.store.get("agents", aKey);
-      if (agent && agent.active_duty_id === duty.key) ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
+      if (agent && agent.active_duty_id === duty.key) ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
     }
     events.push({
       id: duty.key,
@@ -368,7 +374,7 @@ export async function blockBehindSetup(ctx, project, setup, machineName, now = D
 }
 
 /** Everything blocked behind `duty`, put back at the front of the queue, as ops. Answers their ids. */
-async function unblockWaiting(ctx, duty, now, ops) {
+async function unblockWaiting(ctx, duty, now, ops, except = null) {
   const { rows } = await ctx.store.query("duties", {
     where: [
       { field: "project_id", op: "=", value: duty.project_id },
@@ -377,10 +383,10 @@ async function unblockWaiting(ctx, duty, now, ops) {
     ],
     limit: MAX_ACTIVE_READ,
   });
-  for (const waiting of rows) {
+  const waitingDuties = rows.filter((row) => row.key !== except);
+  for (const waiting of waitingDuties) {
     ops.push(
-      putOp("duties", waiting.key, {
-        ...stripMeta(waiting),
+      ...putDuty(waiting, {
         ...NOT_WAITING,
         status: "queued",
         priority: "immediate_blocker",
@@ -392,7 +398,7 @@ async function unblockWaiting(ctx, duty, now, ops) {
       }),
     );
   }
-  return rows.map((r) => r.key);
+  return waitingDuties.map((r) => r.key);
 }
 
 /**
@@ -653,16 +659,17 @@ export async function claimDuty(ctx, body) {
 
   const aKey = agentKey(project.key, agentId);
   const agent = (await ctx.store.get("agents", aKey)) || newAgent(project, agentId, now);
-  if (agent.active_duty_id && agent.active_duty_id !== duty.key) {
+  let activeId = agent.active_duty_id;
+  if (activeId && activeId !== duty.key) {
     // The agent row can name a duty that is no longer this agent's — deleted, or moved by a person
     // — when nothing polled in between to heal it. The duty row is the truth, as in poll.
-    const held = await ctx.store.get("duties", agent.active_duty_id);
-    if (!held || held.status !== "active" || held.assigned_agent_id !== agentId) agent.active_duty_id = null;
+    const held = await ctx.store.get("duties", activeId);
+    if (!held || held.status !== "active" || held.assigned_agent_id !== agentId) activeId = null;
   }
-  if (agent.active_duty_id && agent.active_duty_id !== duty.key) {
+  if (activeId && activeId !== duty.key) {
     // The single-active invariant, reported so the agent knows what to finish first.
-    throw conflict(`agent '${agentId}' already holds duty '${agent.active_duty_id}'`, {
-      active_duty_id: agent.active_duty_id,
+    throw conflict(`agent '${agentId}' already holds duty '${activeId}'`, {
+      active_duty_id: activeId,
     });
   }
 
@@ -703,9 +710,9 @@ export async function claimDuty(ctx, body) {
     ...(role ? { role: role.id, role_trail: [...new Set([...(duty.role_trail || []), role.id])].slice(-MAX_ROLE_TRAIL) } : {}),
   };
   try {
-    await ctx.store.transaction([
-      putOp("duties", duty.key, claimed),
-      putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: duty.key, last_seen_at: now }),
+    await writeDutyOps(ctx, [
+      ...putDuty(duty, claimed),
+      ...putAgent(aKey, agent, { active_duty_id: duty.key, last_seen_at: now }),
     ]);
   } catch (err) {
     if (isUniqueViolation(err)) {
@@ -1143,7 +1150,7 @@ function linkSuggestion(rows, { review, agentId, sources, rounds, id, ops }) {
  * taken out of the record of each that lists it, and any progress on working out one from before the
  * record started again. Nothing when it has already gone.
  */
-function unlinkSuggestion(rows, key, noteKeys) {
+function unlinkSuggestion(rows, key, noteKeys, ops) {
   if (!rows.has(key)) return null;
   const set = {};
   for (const id of noteKeys) {
@@ -1152,7 +1159,7 @@ function unlinkSuggestion(rows, key, noteKeys) {
     if (!hasSuggestionRecord(note)) set[id] = { suggestion_scan: null };
     else if (note.suggestion_ids.includes(key)) set[id] = { suggestion_ids: note.suggestion_ids.filter((s) => s !== key) };
   }
-  return { set, ops: [deleteOp("duties", key)] };
+  return { set, ops };
 }
 
 /** One page of a board's notes, oldest first, with whether each has a current suggestion. */
@@ -1697,8 +1704,8 @@ export async function enqueueDuty(ctx, body, internal = {}) {
       const held = await ctx.store.get("duties", agent.active_duty_id);
       if (held && held.status === "active") {
         duty.parent_id = duty.parent_id || held.key;
-        ops.push(putOp("duties", held.key, { ...stripMeta(held), ...PARKED, status: "blocked", blocked_by: id, holder: null, lane: null, updated_at: now }));
-        ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
+        ops.push(...putDuty(held, { ...PARKED, status: "blocked", blocked_by: id, holder: null, lane: null, updated_at: now }));
+        ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
         blocked = held.key;
       }
     }
@@ -1707,17 +1714,17 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   if (apiRef) await ctx.store.ensureUniqueIndex("duties", ["api_ref"]);
   try {
     if (review) await writeNotes(ctx, [review.key, ...sources.map((n) => n.key)], (rows) => linkSuggestion(rows, { review, agentId, sources, rounds: duty.source_note_rounds, id, ops }));
-    else if (!internal.reviewNotes) await ctx.store.transaction(ops);
+    else if (!internal.reviewNotes) await writeDutyOps(ctx, ops);
     else {
       // The board's pointer to its review moves with the review.
-      await writeBoard(ctx, project.key, (row) => ({
+      await writeDutyOps(ctx, ops, () => writeBoard(ctx, project.key, (row) => ({
         set: { notes_review_duty_id: id, notes_reviewed_through: Math.max(row.notes_reviewed_through || 0, internal.reviewedThrough || 0) },
         ops,
-      }));
+      })));
     }
   } catch (err) {
     // Two retries of one external_ref, at once: the other one's duty is the answer to both.
-    const existing = apiRef && isUniqueViolation(err) ? await dutyByRef(ctx, apiRef) : null;
+    const existing = apiRef && (isUniqueViolation(err) || err.status === 409) ? await dutyByRef(ctx, apiRef) : null;
     if (existing) return filedAlready(existing);
     throw err;
   }
@@ -1899,6 +1906,7 @@ export async function checkpointDuty(ctx, body) {
   const setStatus = body.set_status
     ? oneOf(body.set_status, "set_status", ["needs_decision", "blocked", "active"])
     : null;
+  const humanNote = ctx.caller.kind === "human" && kind === "note";
   // A session stopping as its duty is cancelled can still get a last call in. That must not bring
   // the duty back: only a person takes a duty out of a terminal state.
   if (setStatus && ctx.caller.kind !== "human" && (duty.status === "done" || duty.status === "failed")) {
@@ -1917,7 +1925,7 @@ export async function checkpointDuty(ctx, body) {
     kind,
     message,
     metadata: options.length ? { suggested_options: options } : null,
-    created_at: now,
+    created_at: humanNote ? Math.max(now, (duty.notes_seen_at || 0) + 1) : now,
   };
   // One duty's thread is the other unbounded write path: an agent that checkpoints in a
   // loop grows a single document set forever, and unlike duties nothing else ever prunes it.
@@ -1953,18 +1961,21 @@ export async function checkpointDuty(ctx, body) {
       next.last_question = options.length ? `${message} Options: ${options.join(" / ")}` : message;
       next.last_resolution = null;
     }
-    ops.push(putOp("duties", duty.key, next));
-    if (FREES_AGENT.has(setStatus) && agentId) {
-      const aKey = agentKey(project.key, agentId);
+    ops.push(...putDuty(duty, next));
+    if (FREES_AGENT.has(setStatus) && duty.assigned_agent_id) {
+      const aKey = agentKey(project.key, duty.assigned_agent_id);
       const agent = await ctx.store.get("agents", aKey);
       if (agent && agent.active_duty_id === duty.key) {
-        ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
-        freed = agentId;
+        ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
+        freed = duty.assigned_agent_id;
       }
     }
+  } else if (humanNote && duty.kind !== "note" && UNFINISHED.includes(duty.status)) {
+    // A finish can rely on its unread-note check only if a human note also takes the revision.
+    ops.push(...putDuty(duty, {}));
   }
 
-  await ctx.store.transaction(ops);
+  await writeDutyOps(ctx, ops);
   await ctx.publish(project.key, duty.key, {
     t: "thread",
     id: duty.key,
@@ -2064,7 +2075,7 @@ export async function handoffDuty(ctx, body) {
     updated_at: now,
   };
   const ops = [
-    putOp("duties", duty.key, next),
+    ...putDuty(duty, next),
     putOp("threads", threadId(), {
       duty_id: duty.key,
       project_id: project.key,
@@ -2106,9 +2117,9 @@ export async function handoffDuty(ctx, body) {
   }
   const aKey = agentKey(project.key, agentId);
   const agent = await ctx.store.get("agents", aKey);
-  if (agent && agent.active_duty_id === duty.key) ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
+  if (agent && agent.active_duty_id === duty.key) ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
 
-  await ctx.store.transaction(ops);
+  await writeDutyOps(ctx, ops);
   await ctx.publish(project.key, duty.key, {
     t: "duty",
     id: duty.key,
@@ -2204,8 +2215,8 @@ async function withinBudget(ctx, duty, board, project, now) {
   if (used < allowed) return;
   const hours = (ms) => `${Math.round(ms / 360000) / 10}h`;
   const question = `Agents have spent ${hours(used)} of session time on this duty, over this board's limit of ${hours(allowed)} for one duty. Answer to let it go on for as long again — or cancel it, or say what should change.`;
-  await ctx.store.transaction([
-    putOp("duties", duty.key, { ...stripMeta(duty), ...PARKED, status: "needs_decision", last_question: question, last_resolution: null, budget_asked_ms: minutes * 60000, holder: null, lane: null, updated_at: now }),
+  await writeDutyOps(ctx, [
+    ...putDuty(duty, { ...PARKED, status: "needs_decision", last_question: question, last_resolution: null, budget_asked_ms: minutes * 60000, holder: null, lane: null, updated_at: now }),
     putOp("threads", threadId(), { duty_id: duty.key, project_id: project.key, owner_uid: project.owner_uid, author_type: "agent", author_id: "DutyBoard", kind: "question", message: question, metadata: null, created_at: now }),
   ]);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "needs_decision" });
@@ -2275,7 +2286,7 @@ async function acceptanceOps(ctx, project, finishing, roster, now) {
   });
   const ops = [seeded.op];
   // Marked on the split duty, so a piece reopened and finished again does not file a second check.
-  if (parent.key !== finishing.key) ops.push(putOp("duties", parent.key, { ...stripMeta(parent), acceptance_duty_id: seeded.id }));
+  if (parent.key !== finishing.key) ops.push(...putDuty(parent, { acceptance_duty_id: seeded.id }));
   return { ops, id: seeded.id, onSelf: parent.key === finishing.key };
 }
 
@@ -2360,20 +2371,19 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
   if (terminal === "done" && ctx.caller.kind === "agent" && duty.status === "active") refuseUnreviewed(roster, role);
   if (ctx.caller.kind === "agent" && duty.status === "active") await unreadNotes(ctx, duty, terminal);
 
+  const finished = {
+    ...PARKED,
+    pending_outcome: null,
+    status: terminal,
+    outcome_summary: summary,
+    holder: null,
+    lane: null,
+    affinity: null,
+    expires_at: expiresAt(duty, terminal, now),
+    finished_at: now,
+    updated_at: now,
+  };
   const ops = [
-    putOp("duties", duty.key, {
-      ...stripMeta(duty),
-      ...PARKED,
-      pending_outcome: null,
-      status: terminal,
-      outcome_summary: summary,
-      holder: null,
-      lane: null,
-      affinity: null,
-      expires_at: expiresAt(duty, terminal, now),
-      finished_at: now,
-      updated_at: now,
-    }),
     putOp("threads", threadId(), {
       duty_id: duty.key,
       project_id: project.key,
@@ -2405,7 +2415,8 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
     ? await acceptanceOps(ctx, project, { ...duty, outcome_status: terminal, outcome_text: summary }, roster, now)
     : { ops: [], id: null };
   ops.push(...whole.ops);
-  if (whole.onSelf) ops[0].data.acceptance_duty_id = whole.id;
+  if (whole.onSelf) finished.acceptance_duty_id = whole.id;
+  ops.push(...putDuty(duty, finished));
 
   const holder = agentId || duty.assigned_agent_id;
   let freed = null;
@@ -2413,7 +2424,7 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
     const aKey = agentKey(project.key, holder);
     const agent = await ctx.store.get("agents", aKey);
     if (agent && agent.active_duty_id === duty.key) {
-      ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
+      ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
       freed = holder;
     }
   }
@@ -2424,9 +2435,9 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
   const parent = await unblockParent(ctx, duty, now, ops);
   // And everything blocked behind it that is not its parent — the duties a setup paused — whether it
   // finished or failed: a failed setup must not hold the board for ever.
-  const waiting = (await unblockWaiting(ctx, duty, now, ops)).filter((id) => id !== parent);
+  const waiting = await unblockWaiting(ctx, duty, now, ops, parent);
 
-  await ctx.store.transaction(ops);
+  await writeDutyOps(ctx, ops);
   await ctx.publish(project.key, duty.key, {
     t: "duty",
     id: duty.key,
@@ -2458,13 +2469,13 @@ const LINK_PAGES_PER_REMOVAL = 2;
 /**
  * The most one `removeDuty` costs, in calls to the platform: its thread pages at 2 each; its files at 3
  * (at most `MAX_ATTACHMENTS`, so one page); its search entry and usage at 1 each; its row at 3, removed
- * through its notes' guard (note-write.js: the guard's index, a read and the write; one that loses a race
+ * through the duty and note guards (two indexes, a read and the write; one that loses a race
  * and goes again is what `RUN_RESERVE` is for); its link pages at 2 each, on both sides; what it held up
  * and its holder at 2 each; and its event: two channels, and a webhook with the reads behind it (4). A
  * setup duty a board is waiting on, removed by a person, also publishes each duty it lets go: no finished
  * duty or note holds anything up.
  */
-export const REMOVAL_CALLS = 2 * THREAD_PAGES_PER_REMOVAL + 3 + 2 + 3 + 2 * 2 * LINK_PAGES_PER_REMOVAL + 4 + 6;
+export const REMOVAL_CALLS = 2 * THREAD_PAGES_PER_REMOVAL + 3 + 2 + 4 + 2 * 2 * LINK_PAGES_PER_REMOVAL + 4 + 6;
 
 /** How far through a note's linked duties a judgement reads. A note with more is kept. */
 const MAX_LINK_PAGES = 8;
@@ -2826,11 +2837,11 @@ export async function deployingDuty(ctx, body) {
   const now = Date.now();
   const wakeAt = now + minutes * 60_000;
   const ops = [
-    putOp("duties", duty.key, {
-      ...stripMeta(duty),
+    ...putDuty(duty, {
       ...PARKED,
       status: "blocked",
       waiting_on: "deploy",
+      waiting_rev: rowRev(duty) + 1,
       waiting_for: waitingFor || null,
       wake_at: wakeAt,
       pending_outcome: summary,
@@ -2853,9 +2864,9 @@ export async function deployingDuty(ctx, body) {
   ];
   const aKey = agentKey(project.key, agentId);
   const agent = await ctx.store.get("agents", aKey);
-  if (agent && agent.active_duty_id === duty.key) ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
+  if (agent && agent.active_duty_id === duty.key) ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
 
-  await ctx.store.transaction(ops);
+  await writeDutyOps(ctx, ops);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "blocked", ag: agentEvent(agentId, null, now) });
   return { ok: true, duty_id: duty.key, status: "blocked", wake_at: wakeAt };
 }
@@ -2873,7 +2884,7 @@ export async function deployingDuty(ctx, body) {
  */
 export async function deployedDuty(ctx, body) {
   const agentId = agentIdFrom(ctx, body, { required: true });
-  const duty = await loadDuty(ctx, body.duty_id);
+  let duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   if (!ctx.caller.machineId) throw forbidden("only the machine following a duty's deploy reports it");
   const report = str(body.report, "report", { required: true, max: MAX_DEPLOY_REPORT });
@@ -2881,7 +2892,24 @@ export async function deployedDuty(ctx, body) {
   if (!waitingForDeploy(duty) || !duty.affinity || duty.affinity.machine_id !== ctx.caller.machineId) {
     throw conflict(`duty '${duty.key}' is not waiting for a deploy this machine follows`, { status: duty.status, waiting_on: duty.waiting_on || null });
   }
-  if (body.complete === true && !(await notesSince(ctx, duty)).length) {
+  const waitRev = duty.waiting_rev;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await recordDeployReport(ctx, project, duty, agentId, report, body.complete === true);
+    } catch (err) {
+      if (!err.details?.concurrent_write || waitRev == null) throw err;
+      // An edit or note can win without consuming this wait. Read it again, but never
+      // pass on a report to a later wait, even if it happens to be on the same machine.
+      const latest = await ctx.store.get("duties", duty.key);
+      if (!latest || !waitingForDeploy(latest) || latest.waiting_rev !== waitRev || latest.affinity?.machine_id !== ctx.caller.machineId) throw err;
+      if (attempt >= 3) throw unavailable("this deploy is still waiting, but its duty is being changed — try reporting again");
+      duty = latest;
+    }
+  }
+}
+
+async function recordDeployReport(ctx, project, duty, agentId, report, complete) {
+  if (complete && !(await notesSince(ctx, duty)).length) {
     // As the agent that held it, which is one of this machine's: the finish is that session's, held until now.
     // Keep both parts when their combined size exceeds an outcome's limit. The original summary is
     // also on the parking checkpoint; clipping only the concatenation could lose the whole report.
@@ -2894,7 +2922,7 @@ export async function deployedDuty(ctx, body) {
   }
   const now = Date.now();
   return wakeDuty(ctx, project, duty, {
-    message: body.complete === true ? `Nothing deployed, but a person wrote on it while it waited, so it is woken for them. ${report}` : `Its deploy has settled; woken to check it. ${report}`,
+    message: complete ? `Nothing deployed, but a person wrote on it while it waited, so it is woken for them. ${report}` : `Its deploy has settled; woken to check it. ${report}`,
     report,
     author: authorOf(ctx.caller, agentId),
     affinity: machineAffinity(ctx, now),
@@ -2919,8 +2947,8 @@ async function wakeDuty(ctx, project, duty, { message, report, author, affinity,
     lane: null,
     updated_at: now,
   };
-  await ctx.store.transaction([
-    putOp("duties", duty.key, woken),
+  await writeDutyOps(ctx, [
+    ...putDuty(duty, woken),
     putOp("threads", threadId(), {
       duty_id: duty.key,
       project_id: project.key,
@@ -2940,12 +2968,11 @@ async function wakeDuty(ctx, project, duty, { message, report, author, affinity,
 /** Deploy waits the clock wakes per run; the rest on the next, a minute later. */
 const WAKE_PER_TICK = 20;
 /**
- * The most waking one duty costs, in calls to the platform: its row read again (1), its row and thread
- * entry written (1), and its event: two channels, and a webhook with the reads behind it — the deployment's
- * settings (2), the token's hook and the task (4). A row found to have moved costs its read and the write
- * that clears what it left (2).
+ * The most waking one duty costs: its row read again (1), the lock index if cold (1), the
+ * guarded transaction (1), and its event (two channels and at most four calls for a webhook).
+ * A refused write reads its current revision (1) and does not publish.
  */
-export const WAKE_CALLS = 1 + 1 + 2 + 4;
+export const WAKE_CALLS = 1 + 1 + 1 + 2 + 4;
 
 /**
  * Wake the duties whose machine has not reported their deploy by `wake_at`, soonest first, as many as the
@@ -2971,7 +2998,7 @@ export async function wakeStalledDeploys(ctx, now = Date.now(), limit = WAKE_PER
     try {
       if (await wakeStalled(ctx, key, now)) woken++;
     } catch (err) {
-      console.log(`waking ${key}:`, err && err.message);
+      if (err.status !== 409) console.log(`waking ${key}:`, err && err.message);
     }
   }
   return woken;
@@ -2984,7 +3011,7 @@ async function wakeStalled(ctx, key, now) {
     // A wait that a write left behind — a function from before waits, rolled back to while one waited —
     // would hold its place at the front of this read on every run, and with enough of them nothing would
     // be woken again. It is not waiting, so there is nothing to wake: what it left is cleared.
-    await ctx.store.putOne("duties", key, { ...stripMeta(duty), ...NOT_WAITING });
+    await writeDutyOps(ctx, putDuty(duty, NOT_WAITING));
     return false;
   }
   const machine = (duty.affinity && (duty.affinity.machine_name || duty.affinity.machine_id)) || "the runner";
@@ -3054,15 +3081,15 @@ async function notesSince(ctx, duty) {
 }
 
 /**
- * Records that the session has been shown these notes. The duty is read again first, so a person
- * cancelling it in the same moment is not undone by this write.
+ * Records that the session has been shown these notes, for the same active claim. A concurrent
+ * cancel or other write can take the revision first, leaving this request to be retried.
  */
 async function markNotesSeen(ctx, duty, notes) {
   const seen = notes[notes.length - 1].created_at;
   const current = await ctx.store.get("duties", duty.key);
-  if (!current || current.status !== "active" || current.assigned_agent_id !== duty.assigned_agent_id) return;
+  if (!current || current.status !== "active" || current.assigned_agent_id !== duty.assigned_agent_id || current.claimed_at !== duty.claimed_at) return;
   if ((current.notes_seen_at || 0) >= seen) return;
-  await ctx.store.transaction([putOp("duties", duty.key, { ...stripMeta(current), notes_seen_at: seen })]);
+  await writeDutyOps(ctx, putDuty(current, { notes_seen_at: seen }));
 }
 
 /**
@@ -3157,8 +3184,7 @@ export async function reopenDuty(ctx, body) {
       metadata: { reopened_from: terminal },
       created_at: now,
     }),
-    putOp("duties", duty.key, {
-      ...stripMeta(duty),
+    ...putDuty(duty, {
       status: "queued",
       priority,
       prio_rank: RANK[priority],
@@ -3197,7 +3223,7 @@ export async function reopenDuty(ctx, body) {
     }
   }
 
-  await ctx.store.transaction(ops);
+  await writeDutyOps(ctx, ops);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "queued" });
 
   // Out of the finished index, best-effort like everything else search does. It is not
@@ -3238,8 +3264,7 @@ export async function resolveDuty(ctx, body) {
       metadata: null,
       created_at: now,
     }),
-    putOp("duties", duty.key, {
-      ...stripMeta(duty),
+    ...putDuty(duty, {
       ...PARKED,
       status: "queued",
       priority: duty.approval_required ? duty.priority : "immediate_blocker",
@@ -3256,8 +3281,18 @@ export async function resolveDuty(ctx, body) {
     }),
   ];
 
-  await ctx.store.transaction(ops);
-  await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "queued" });
+  const holder = duty.assigned_agent_id;
+  let freed = false;
+  if (holder && duty.status === "active") {
+    const key = agentKey(project.key, holder);
+    const agent = await ctx.store.get("agents", key);
+    if (agent?.active_duty_id === duty.key) {
+      ops.push(...putAgent(key, agent, { active_duty_id: null, last_seen_at: now }));
+      freed = true;
+    }
+  }
+  await writeDutyOps(ctx, ops);
+  await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "queued", ...(freed ? { ag: agentEvent(holder, null, now) } : {}) });
   return { ok: true, status: "queued", duty_id: duty.key };
 }
 
@@ -3305,7 +3340,7 @@ export async function updateDuty(ctx, body) {
     next.expires_at = expiresAt(next, next.status, now);
   }
 
-  const ops = [putOp("duties", duty.key, next)];
+  const ops = [];
   // Marked done by hand is still work done. Moved to failed by hand is a person calling it off,
   // which is what a cancellation is, and is not counted.
   if (next.status === "done" && duty.status !== "done") ops.push(finishOp(project, duty, "done", now));
@@ -3315,13 +3350,13 @@ export async function updateDuty(ctx, body) {
     const aKey = agentKey(project.key, duty.assigned_agent_id);
     const agent = await ctx.store.get("agents", aKey);
     if (agent && agent.active_duty_id === duty.key) {
-      ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
+      ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
     }
   }
 
   // A note through its guard (note-write.js): what this edit changed, onto the note as it is now.
   if (duty.kind === "note") await changeNote(ctx, duty.key, () => editsOf(duty, next));
-  else await ctx.store.transaction(ops);
+  else await writeDutyOps(ctx, [...putDuty(duty, next), ...ops]);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: next.status });
 
   // The status dropdown can also move a duty out of `done`, without a note and without
@@ -3368,26 +3403,28 @@ async function removeDuty(ctx, duty, projectKey) {
   await unindexDuties(ctx, [duty.key]);
   // The time its sessions took, kept in a row of its own (see reportUsage).
   await ctx.store.delete("duty_usage", [duty.key]);
-  // A note through its guard, so a write that read it first cannot put it back; and a suggestion leaves
-  // its notes' records as it goes, together, so no note stays linked to a duty that is gone.
-  const sourceNotes = (duty.kind || "work") === "work" ? sourceNoteIDs(duty).slice(0, 50) : [];
-  if (duty.kind === "note") await writeNotes(ctx, [duty.key], (rows) => (rows.has(duty.key) ? { remove: [duty.key] } : null));
-  else if (sourceNotes.length) await writeNotes(ctx, [duty.key, ...sourceNotes], (rows) => unlinkSuggestion(rows, duty.key, sourceNotes));
-  else await ctx.store.delete("duties", [duty.key]);
-  await removeLinks(ctx, duty.key);
-  // Deleting a setup a board was waiting on lets the board go again.
-  const released = [];
-  const waiting = await unblockWaiting(ctx, duty, Date.now(), released);
-  if (released.length) await ctx.store.transaction(released);
-  for (const id of waiting) await ctx.publish(project.key, id, { t: "duty", id, status: "queued" });
-  // A duty deleted while held frees whoever held it, or that agent can never claim again.
+  // The revision stays locked after deletion, so a report or another writer cannot put it back.
+  const now = Date.now();
+  const ops = duty.kind === "note" ? [] : deleteDutyRow(duty);
+  const waiting = await unblockWaiting(ctx, duty, now, ops);
   if (duty.status === "active" && duty.assigned_agent_id) {
     const aKey = agentKey(project.key, duty.assigned_agent_id);
     const agent = await ctx.store.get("agents", aKey);
     if (agent && agent.active_duty_id === duty.key) {
-      await ctx.store.putOne("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: Date.now() });
+      ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
     }
   }
+  // Suggestions also leave their notes' records in the same transaction.
+  const sourceNotes = (duty.kind || "work") === "work" ? sourceNoteIDs(duty).slice(0, 50) : [];
+  if (duty.kind === "note") {
+    await writeDutyOps(ctx, ops, () => writeNotes(ctx, [duty.key], (rows) => (rows.has(duty.key) ? { remove: [duty.key], ops } : null)));
+  } else if (sourceNotes.length) {
+    await writeDutyOps(ctx, ops, () => writeNotes(ctx, [duty.key, ...sourceNotes], (rows) => unlinkSuggestion(rows, duty.key, sourceNotes, ops)));
+  } else {
+    await writeDutyOps(ctx, ops);
+  }
+  await removeLinks(ctx, duty.key);
+  for (const id of waiting) await ctx.publish(project.key, id, { t: "duty", id, status: "queued" });
   // The row is gone by now; the webhook (webhooks.js) is handed the one this started with.
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "deleted" }, duty);
   return true;
@@ -3594,8 +3631,7 @@ async function unblockParent(ctx, duty, now, ops) {
   const parent = await ctx.store.get("duties", duty.parent_id);
   if (!parent || parent.status !== "blocked" || parent.blocked_by !== duty.key) return null;
   ops.push(
-    putOp("duties", parent.key, {
-      ...stripMeta(parent),
+    ...putDuty(parent, {
       ...NOT_WAITING,
       status: "queued",
       priority: "immediate_blocker",
@@ -3613,16 +3649,6 @@ function agentIdFrom(ctx, body, { required }) {
   const id = str(body.agent_id ?? ctx.defaultAgentId, "agent_id", { max: 64, fallback: "" });
   if (!id && required) throw badRequest("'agent_id' is required");
   return checkAgentId(ctx.caller, id);
-}
-
-async function touchAgent(ctx, project, agentId) {
-  const key = agentKey(project.key, agentId);
-  const existing = await ctx.store.get("agents", key);
-  const now = Date.now();
-  await ctx.store.putOne("agents", key, {
-    ...(existing ? stripMeta(existing) : newAgent(project, agentId, now)),
-    last_seen_at: now,
-  });
 }
 
 // `owner_uid` is here for the console's sake, not this code's: the browser reads agent

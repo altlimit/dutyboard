@@ -4,9 +4,10 @@
 // to be able to type it. That makes creation a uniqueness check rather than an auto-id.
 
 import { badRequest, conflict, forbidden, notFound, str, intIn } from "./http.js";
-import { putOp } from "./store.js";
+import { deleteOp, putOp } from "./store.js";
 import { BOARD_LOCKS, writeBoard } from "./board-write.js";
 import { NOTE_LOCKS } from "./note-write.js";
+import { deleteAgentRow, deleteDutyRow, writeDutyOps } from "./duty-write.js";
 import { slugify } from "./ids.js";
 import { isMember, requireHuman, resolveProject } from "./identity.js";
 import { liveConfigured, mintLive, mintBoardsLive } from "./live.js";
@@ -332,21 +333,30 @@ export async function deleteProject(ctx, body) {
 /** Delete every row in `collection` belonging to a project, a bounded page at a time.
  *  Every one of these can grow without limit, so none of them is read in one go. */
 async function sweep(ctx, collection, projectId) {
+  const guarded = collection === "duties" || collection === "agents";
+  const limit = guarded ? 50 : SWEEP_PAGE;
   let total = 0;
   for (;;) {
     const { rows } = await ctx.store.query(collection, {
       where: [{ field: "project_id", op: "=", value: projectId }],
-      limit: SWEEP_PAGE,
-      keys_only: true,
+      limit,
+      keys_only: !guarded,
     });
     if (!rows.length) return total;
     const keys = rows.map((r) => r.key);
     // A finished duty is also a search document. Unindexing it HERE, from the same page of
     // keys the delete uses, is the only place that list exists — a search index has no
     // delete-by-query, and once these rows are gone nothing could enumerate them again.
+    if (guarded) {
+      await writeDutyOps(ctx, rows.flatMap((row) => {
+        if (collection === "agents") return deleteAgentRow(row);
+        return row.kind === "note" ? [deleteOp("duties", row.key)] : deleteDutyRow(row);
+      }));
+    } else {
+      await ctx.store.delete(collection, keys);
+    }
     if (collection === "duties") await unindexDuties(ctx, keys);
-    await ctx.store.delete(collection, keys);
     total += keys.length;
-    if (keys.length < SWEEP_PAGE) return total;
+    if (keys.length < limit) return total;
   }
 }

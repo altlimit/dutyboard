@@ -11,6 +11,7 @@ import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveD
 import { updateProfile } from "../functions/src/profile.js";
 import { RUN_CALLS, meterRun } from "../functions/src/budget.js";
 import { sha256Hex } from "../functions/src/ids.js";
+import { DUTY_LOCKS } from "../functions/src/duty-write.js";
 import { testStore } from "./test-store.mjs";
 
 const owner = { kind: "human", uid: "owner", name: "Owner" };
@@ -133,6 +134,33 @@ const stalledWait = (t, id, wakeAt) =>
     affinity: { machine_id: "gone", machine_name: "Gone", at: 1 }, assigned_agent_id: "gone/1", filed_by_token: "hooked", created_at: 1,
   });
 
+// WAKE_CALLS is the most one wake costs: a stalled deploy filed by a token with a webhook, woken by the clock
+// with a cold lock index and a fresh read of deployment settings. Measured against an idle run.
+const wakeBound = await (async () => {
+  const t = testStore();
+  const p = platform(t);
+  await t.store.putOne("projects", "cleanup", { owner_uid: "owner", name: "Cleanup" });
+  await t.store.putOne("tokens", "hooked", { project_id: "cleanup", owner_uid: "owner", name: "Hooked" });
+  await t.store.putOne("webhooks", "hooked", { url: "https://hooks.example/dutyboard" });
+  await run(p, "cron"); // Warm the existing schedule index without waking any duties.
+  const idle = (await run(p, "cron")).calls;
+  await stalledWait(t, "stalled", 1);
+  // A minute on, so the webhook settings read once per isolate are read again in this run.
+  const realNow = Date.now;
+  const later = realNow() + 61_000;
+  Date.now = () => later;
+  try {
+    const { body, calls } = await run(p, "cron");
+    assert.equal(body.woken, 1);
+    assert.equal(t.table("duties").get("stalled").status, "queued");
+    assert.equal(p.count.by.tasks, 1, "its webhook was queued");
+    assert.equal(calls - idle, WAKE_CALLS, "a cold lock index is included in the upper bound");
+    return calls - idle;
+  } finally {
+    Date.now = realNow;
+  }
+})();
+
 /**
  * Every kind of work the clock does, each at its most: 25 recurring duties due across three boards, two
  * boards due a 50-note automatic review, ten notes waiting for the clock, 25 duties whose deploy was never
@@ -159,6 +187,7 @@ async function busyMinute(threads) {
   await t.store.putOne("tokens", "hooked", { project_id: "cleanup", owner_uid: "owner", name: "Hooked" });
   await t.store.putOne("webhooks", "hooked", { url: "https://hooks.example/dutyboard" });
   for (let n = 0; n < 25; n++) await stalledWait(t, `stalled-${n}`, now - 1000 + n);
+  for (let n = 0; n < 201; n++) await t.store.putOne(DUTY_LOCKS, `old-${n}`, { at: OLD });
   for (let n = 0; n < 5; n++) {
     await t.store.putOne("finishes", `old-finish-${n}`, { project_id: "cleanup", owner_uid: "owner", finished_at: OLD, hour: 1 });
     await t.store.putOne("role_events", `old-role-${n}`, { project_id: "cleanup", owner_uid: "owner", at: OLD });
@@ -182,6 +211,7 @@ async function clockThrough(threads, most) {
     expiring: [...t.table("threads").values()].filter((e) => e.duty_id.startsWith("expired-")).length,
     notes: [...t.table("duties").values()].filter((d) => d.project_id === "cleanup" && d.kind === "note").length,
     waits: [...t.table("duties").values()].filter((d) => d.waiting_on === "deploy").length,
+    locks: [...t.table(DUTY_LOCKS).keys()].filter((key) => key.startsWith("old-")).length,
   });
   const runs = [];
   let before = left();
@@ -197,10 +227,14 @@ async function clockThrough(threads, most) {
     if (n === 1) {
       assert.equal(body.filed, 25, "the recurring duties come first, all of them");
       assert.ok(!t.table("finishes").size && !t.table("role_events").size, "and the history sweeps are reached");
+      assert.equal(after.locks, 1, "one page of old duty locks is swept in the busy minute");
       assert.ok(body.woken > 0 && body.woken <= 20, `a run wakes some stalled deploys, at most twenty: ${body.woken}`);
     }
     // What a run could not wake waits for the next, and the next wakes the rest.
-    if (n === 2) assert.equal(after.waits, 0, "every stalled deploy is woken by the second run");
+    if (n === 2) {
+      assert.equal(after.waits, 0, "every stalled deploy is woken by the second run");
+      assert.equal(after.locks, 0, "the next run sweeps the rest of the old locks");
+    }
     const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
     assert.ok(sum(after) < sum(before), `run ${n} got further: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
     before = after;
@@ -306,32 +340,6 @@ const bound = await (async () => {
   assert.ok(!t.table("duties").has("full") && !t.table("attachments").size && !t.table("note_sources").size && !t.table("threads").size);
   assert.ok(calls - idle <= REMOVAL_CALLS, `one removal made ${calls - idle} calls, more than REMOVAL_CALLS (${REMOVAL_CALLS})`);
   return calls - idle;
-})();
-
-// WAKE_CALLS is the most one wake costs: a stalled deploy filed by a token with a webhook, woken by the clock
-// in a run whose deployment settings are not yet read. Measured against the same run with nothing to wake.
-const wakeBound = await (async () => {
-  const t = testStore();
-  const p = platform(t);
-  await t.store.putOne("projects", "cleanup", { owner_uid: "owner", name: "Cleanup" });
-  await t.store.putOne("tokens", "hooked", { project_id: "cleanup", owner_uid: "owner", name: "Hooked" });
-  await t.store.putOne("webhooks", "hooked", { url: "https://hooks.example/dutyboard" });
-  const idle = (await run(p, "cron")).calls;
-  await stalledWait(t, "stalled", 1);
-  // A minute on, so the webhook settings read once per isolate are read again in this run.
-  const realNow = Date.now;
-  const later = realNow() + 61_000;
-  Date.now = () => later;
-  try {
-    const { body, calls } = await run(p, "cron");
-    assert.equal(body.woken, 1);
-    assert.equal(t.table("duties").get("stalled").status, "queued");
-    assert.equal(p.count.by.tasks, 1, "its webhook was queued");
-    assert.ok(calls - idle <= WAKE_CALLS, `one wake made ${calls - idle} calls, more than WAKE_CALLS (${WAKE_CALLS})`);
-    return calls - idle;
-  } finally {
-    Date.now = realNow;
-  }
 })();
 
 // The meter on each hosted shape: every call counted, made on the binding itself, and secrets, absent

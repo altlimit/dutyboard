@@ -244,6 +244,16 @@ with affinity cleared. The clock's run is metered (`functions/src/budget.js`): t
 calls, as `sweepExpiredDuties` does with `REMOVAL_CALLS`. `scripts/budget-check.mjs` gets a busy
 minute with stalled waits in it.
 
+Each work duty and agent row carries a revision. An update or deletion claims the revision it
+read under the unique `duty_writes.replaces` index, in the transaction that changes the state,
+holder and thread. One competing writer commits. A report whose wait has moved returns 409.
+The function may retry a report after a concurrent note or edit if the park's internal
+`waiting_rev` still identifies the same wait on the same machine. After three attempts with
+that wait still open it returns 503. The clock tries a conflicted wait again on a later tick
+if it is still due. Its separate bounded lock sweep retains recent revisions, including
+deletions. Older rows start at revision zero, and writes use the guard once their function
+has been upgraded.
+
 No browser grant changes: the console already reads `duties` rows.
 
 ### Daemon (`cli/`)
@@ -334,6 +344,10 @@ Each can be shipped and tested on its own. Filed in this order (`external_ref` i
    - `complete: true`: done, with the same side effects as `/duty/complete` (acceptance duty, schedule
      outcome);
    - a 409 for a second wake, from another machine, or after a person moved the duty;
+   - use transaction barriers to race park, wake and finish against cancellation or other
+     moves, a late report against a subsequent claim, and report against the clock. Check
+     that the winner's row, assignment and side effects stand. Send concurrent reports over
+     REST and verify that one wakes or completes the duty;
    - resolve, update and cancel each clear the wait;
    - the sweep wakes a duty past `wake_at`, skips one that has moved, and takes at most 20;
    - the merge rules for the three fields; removing a secret drops it from `deploy.secrets`;

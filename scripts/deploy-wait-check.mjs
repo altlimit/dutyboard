@@ -5,7 +5,7 @@
 // waking a duty whose machine never reported.
 import assert from "node:assert/strict";
 import {
-  enqueueDuty, claimDuty, checkpointDuty, completeDuty, resolveDuty, updateDuty, cancelDuty, handoffDuty, getDuty, pollDuties,
+  enqueueDuty, claimDuty, checkpointDuty, completeDuty, resolveDuty, updateDuty, cancelDuty, handoffDuty, getDuty, deleteDuty, pollDuties,
   deployingDuty, deployedDuty, wakeStalledDeploys, WAKE_CALLS,
 } from "../functions/src/duties.js";
 import { updateProfile, proposeProfile, mergeProfile, MAX_DEPLOY_SECRETS } from "../functions/src/profile.js";
@@ -15,6 +15,8 @@ import { handleMcp } from "../functions/src/mcp.js";
 import { ROUTE_PATHS } from "../functions/src/index.js";
 import { RUN_RESERVE } from "../functions/src/budget.js";
 import { testStore } from "./test-store.mjs";
+import { DUTY_LOCKS, sweepDutyLocks } from "../functions/src/duty-write.js";
+import { attachToDuty } from "../functions/src/attachments.js";
 
 const MINUTE = 60_000;
 let now = 1_800_000_000_000;
@@ -62,6 +64,199 @@ async function refused(f, status, fn, re = /./) {
     return true;
   });
   assert.deepEqual(structuredClone([[...f.table("duties")], [...f.table("agents")], [...f.table("threads")]]), before, "a refusal writes nothing");
+}
+
+/** Pause the first matching transaction after its reads. Commit the competing operation, then let
+ * the pending one try to commit. Only the transport is intercepted; the store enforces its indexes. */
+async function interleave(f, collection, id, matches, start, commitFirst) {
+  const transaction = f.store.transaction;
+  const paused = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  let reached = false;
+  f.store.transaction = async (ops) => {
+    if (!reached && ops.some((op) => op.collection === collection && op.key === id && matches(op.data))) {
+      reached = true;
+      paused.resolve();
+      await resume.promise;
+    }
+    return transaction(ops);
+  };
+  const pending = start().then((value) => ({ value }), (error) => ({ error }));
+  const deadline = setTimeout(() => paused.reject(new Error("the pending write never reached its transaction")), 3000);
+  try {
+    await Promise.race([paused.promise, pending.then(() => assert.fail("the pending write finished before the barrier"))]);
+    await commitFirst();
+  } finally {
+    clearTimeout(deadline);
+    f.store.transaction = transaction;
+    resume.resolve();
+    await pending;
+  }
+  return pending;
+}
+
+const reportDeploy = (f, id, report = "Deployed.", complete = false) =>
+  deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report, complete });
+
+const stopWork = (f, id) => cancelDuty(f.ctx(), { duty_id: id, reason: "Stop this work." });
+
+// Force the interleaving reported by QA, including writes that raced after the clock's re-read.
+for (const mode of ["report", "sweep", "finish", "park"]) {
+  const f = await fixture();
+  const id = mode === "park" ? await f.held() : await f.waiting();
+  const start = {
+    report: () => reportDeploy(f, id),
+    sweep: () => wakeStalledDeploys(f.ctx(), now + 90 * MINUTE),
+    finish: () => reportDeploy(f, id, "Nothing deployed.", true),
+    park: () => deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Landed." }),
+  }[mode];
+  const pendingStatus = { report: "queued", sweep: "queued", finish: "done", park: "blocked" }[mode];
+  const loser = await interleave(f, "duties", id, (row) => row?.status === pendingStatus, start, () => stopWork(f, id));
+  if (mode === "sweep") assert.equal(loser.value, 0, "a conflicted sweep wakes nothing");
+  else assert.equal(loser.error?.status, 409, mode);
+  assert.deepEqual([f.row(id).status, f.row(id).holder, f.row(id).lane], ["failed", null, null], mode);
+  assert.equal(f.table("agents").get("board:m1/1").active_duty_id, null, mode);
+  assert.deepEqual(f.thread(id).map((entry) => entry.metadata?.terminal), mode === "park" ? ["failed"] : [undefined, "failed"], mode);
+  assert.equal(f.table("finishes").size, 0, mode);
+}
+for (const move of [
+  (f, id) => updateDuty(f.ctx(), { duty_id: id, status: "needs_decision" }),
+  (f, id) => resolveDuty(f.ctx(), { duty_id: id, resolution_text: "I checked it." }),
+  (f, id) => checkpointDuty(f.ctx(), { duty_id: id, set_status: "needs_decision", message: "Hold on." }),
+  (f, id) => completeDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Checked." }),
+  (f, id) => deleteDuty(f.ctx(), { duty_id: id }),
+]) {
+  const f = await fixture();
+  const id = await f.waiting();
+  const lost = await interleave(f, "duties", id, (row) => row?.status === "queued", () => reportDeploy(f, id), () => move(f, id));
+  assert.equal(lost.error?.status, 409);
+  assert.ok(!f.row(id)?.deploy_report, "the move or removal stands without the late report");
+}
+{
+  const f = await fixture();
+  const id = await f.waiting();
+  const late = await interleave(f, "duties", id, (row) => row?.status === "queued", () => reportDeploy(f, id, "Late duplicate."), async () => {
+    await reportDeploy(f, id, "First report.");
+    await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
+  });
+  assert.equal(late.error?.status, 409);
+  assert.deepEqual([f.row(id).status, f.row(id).holder, f.row(id).lane, f.row(id).deploy_report], ["active", "board:m1/1", "board#1", "First report."]);
+  assert.equal(f.table("agents").get("board:m1/1").active_duty_id, id);
+  assert.equal(f.thread(id).filter((entry) => entry.metadata?.deploy_report).length, 1);
+}
+{
+  const f = await fixture();
+  const id = await f.waiting();
+  await reportDeploy(f, id);
+  const claim = () => claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
+  const stale = await interleave(f, "duties", id, (row) => row?.status === "active", claim, () => stopWork(f, id));
+  assert.equal(stale.error?.status, 409);
+  assert.equal(f.row(id).status, "failed");
+  assert.equal(f.table("agents").get("board:m1/1").active_duty_id, null);
+}
+{
+  const f = await fixture();
+  const id = await f.waiting();
+  const late = await interleave(f, "duties", id, (row) => row?.status === "queued", () => reportDeploy(f, id), async () => {
+    await reportDeploy(f, id);
+    await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
+    await deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Landed again." });
+  });
+  assert.equal(late.error?.status, 409, "an in-flight report never crosses into a new wait");
+  assert.deepEqual([f.row(id).status, f.row(id).pending_outcome], ["blocked", "Landed again."]);
+}
+for (const sweepFirst of [false, true]) {
+  const f = await fixture();
+  const id = await f.waiting();
+  const sweep = () => wakeStalledDeploys(f.ctx(), now + 90 * MINUTE);
+  const report = () => reportDeploy(f, id);
+  const loser = await interleave(f, "duties", id, (row) => row?.status === "queued", sweepFirst ? report : sweep, sweepFirst ? sweep : report);
+  if (sweepFirst) assert.equal(loser.error?.status, 409);
+  else assert.equal(loser.value, 0);
+  assert.equal(f.thread(id).filter((entry) => entry.metadata?.deploy_report).length, 1);
+  assert.match(f.row(id).deploy_report, sweepFirst ? /did not report back/ : /^Deployed\.$/);
+}
+{
+  const f = await fixture();
+  const id = await f.waiting();
+  const result = await interleave(f, "duties", id, (row) => row?.status === "done", () => reportDeploy(f, id, "Nothing deployed.", true), () =>
+    checkpointDuty(f.ctx(), { duty_id: id, message: "Please check this one anyway." }));
+  assert.equal(result.value?.status, "queued", "a report retries the same wait when a note wins and wakes for the note");
+  assert.equal(f.table("finishes").size, 0);
+  assert.ok(f.thread(id).some((entry) => entry.author_type === "human"));
+}
+{
+  const f = await fixture();
+  const id = await f.waiting();
+  const transaction = f.store.transaction;
+  let edits = 0;
+  f.store.transaction = async (ops) => {
+    if (edits < 4 && ops.some((op) => op.collection === "duties" && op.key === id && op.data?.status === "queued")) {
+      await updateDuty(f.ctx(), { duty_id: id, title: `Edited ${++edits}` });
+    }
+    return transaction(ops);
+  };
+  await assert.rejects(() => reportDeploy(f, id), { status: 503 });
+  assert.equal(edits, 3, "one report makes at most three attempts");
+  assert.equal(f.row(id).waiting_on, "deploy");
+  f.store.transaction = transaction;
+  assert.equal((await reportDeploy(f, id)).status, "queued");
+}
+{
+  const f = await fixture();
+  const id = await f.held();
+  now += MINUTE;
+  const key = "board:m1/1";
+  const parked = await interleave(f, "agents", key, (row) => row?.active_duty_id === id, () => pollDuties(f.ctx(laptop), { agent_id: "m1/1" }), () =>
+    deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Landed." }));
+  assert.ok(parked.value);
+  assert.equal(f.table("agents").get(key).active_duty_id, null, "a late heartbeat cannot restore an old assignment");
+}
+{
+  const f = await fixture();
+  const id = await f.held();
+  const ctx = f.ctx();
+  const deleted = [];
+  ctx.cfg.blobInstance = "files";
+  ctx.env.blob = { uploadUrl: async () => ({ id: "upload" }), delete: async (_, keys) => deleted.push(...keys) };
+  const stale = await interleave(f, "duties", id, (row) => row?.attachment_count === 1, () => attachToDuty(ctx, { duty_id: id, name: "screen.png", size: 200 }), () =>
+    deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Landed." }));
+  assert.ok(stale.value?.attachment_id);
+  assert.equal(f.row(id).waiting_on, "deploy");
+  assert.equal(f.row(id).attachment_count, 1);
+  assert.equal(f.table("attachments").size, 1);
+  assert.deepEqual(deleted, []);
+}
+{
+  const f = await fixture();
+  const id = await f.held();
+  const ctx = f.ctx();
+  const deleted = [];
+  ctx.cfg.blobInstance = "files";
+  ctx.env.blob = { uploadUrl: async () => ({ id: "upload" }), delete: async (_, keys) => deleted.push(...keys) };
+  const stale = await interleave(f, "duties", id, (row) => row?.attachment_count === 1, () => attachToDuty(ctx, { duty_id: id, name: "screen.png", size: 200 }), () => deleteDuty(f.ctx(), { duty_id: id }));
+  assert.equal(stale.error?.status, 404);
+  assert.equal(f.row(id), undefined);
+  assert.equal(f.table("attachments").size, 0);
+  assert.deepEqual(deleted, ["upload"]);
+}
+{
+  const f = await fixture();
+  const id = await f.held();
+  const ensure = f.store.ensureUniqueIndex;
+  f.store.ensureUniqueIndex = async (name, fields) => name === DUTY_LOCKS ? false : ensure(name, fields);
+  await refused(f, 503, () => deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Landed." }), /index/);
+}
+{
+  const f = await fixture();
+  for (let n = 0; n < 205; n++) await f.store.putOne(DUTY_LOCKS, `old-${n}`, { at: now - 11 * MINUTE });
+  await f.store.putOne(DUTY_LOCKS, "recent", { at: now - 9 * MINUTE });
+  await sweepDutyLocks({ ...f.ctx(), budget: { left: () => RUN_RESERVE + 1 } }, now);
+  assert.equal(f.table(DUTY_LOCKS).size, 206, "the lock sweep waits until it can afford the query and delete");
+  await sweepDutyLocks(f.ctx(), now);
+  assert.equal(f.table(DUTY_LOCKS).size, 6, "only one page of old locks is removed per tick");
+  await sweepDutyLocks(f.ctx(), now);
+  assert.deepEqual([...f.table(DUTY_LOCKS).keys()], ["recent"], "recent revisions, including deletes, stay protected");
 }
 
 // --- the routes: REST for the machine, never a session's tool --------------------------------------
@@ -276,7 +471,13 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   const id = f.table("schedules").get(sched).last_duty_id;
   await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
   await deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Released 1.4." });
-  await deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "Nothing deployed for abc.", complete: true });
+  const writes = f.table("schedules").writes;
+  const report = () => reportDeploy(f, id, "Nothing deployed for abc.", true);
+  const stale = await interleave(f, "duties", id, (row) => row?.status === "done", report, report);
+  assert.equal(stale.error?.status, 409);
+  assert.equal(f.table("schedules").writes - writes, 1, "one report updates the schedule");
+  assert.equal(f.table("finishes").writes, 1, "one report counts as a finish");
+  assert.equal(f.thread(id).filter((entry) => entry.metadata?.terminal === "done").length, 1);
   assert.match(f.table("schedules").get(sched).last_outcome, /Released 1\.4\.[\s\S]*Nothing deployed for abc\./);
 }
 {
@@ -297,7 +498,9 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   await deployingDuty(f.ctx(laptop), { duty_id: piece, agent_id: "m1/1", outcome_summary: "Verified and landed." });
   const wholeOf = () => [...f.table("duties").values()].filter((d) => d.acceptance_of === big);
   assert.equal(wholeOf().length, 0, "not while the last piece waits for its deploy");
-  await deployedDuty(f.ctx(laptop), { duty_id: piece, agent_id: "m1/1", report: "Nothing deployed.", complete: true });
+  const report = () => reportDeploy(f, piece, "Nothing deployed.", true);
+  const stale = await interleave(f, "duties", piece, (row) => row?.status === "done", report, report);
+  assert.equal(stale.error?.status, 409);
   assert.equal(wholeOf().length, 1, "the check of the whole is filed when it is done");
   assert.equal(wholeOf()[0].role, "qa");
 }
@@ -456,7 +659,7 @@ for (const move of [
   now += 90 * MINUTE;
   assert.equal(await wakeStalledDeploys(f.ctx(), now), 1, "the real wait is woken");
   assert.equal(f.row(fresh).status, "queued");
-  assert.deepEqual({ ...f.row(stale), waiting_on: "deploy", waiting_for: before.waiting_for, wake_at: 1 }, before, "the stale one changes only by losing its wait");
+  assert.deepEqual(f.row(stale), { ...before, waiting_on: null, waiting_for: null, wake_at: null, waiting_rev: null, rev: before.rev + 1 }, "the stale one changes only by losing its wait and advancing its revision");
   assert.deepEqual([f.row(stale).waiting_on, f.row(stale).wake_at], [null, null]);
   assert.equal(await wakeStalledDeploys(f.ctx(), now), 0);
 }

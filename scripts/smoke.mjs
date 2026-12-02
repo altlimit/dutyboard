@@ -634,10 +634,7 @@ async function main() {
     tooBigInline.json,
   );
 
-  // Concurrent uploads all read the same count and all write the same +1, so the cached
-  // number under-counts. The rows are the truth and a read reconciles to them — a paperclip
-  // saying 1 next to three files is small, but it is the kind of small that never gets fixed
-  // unless something asserts it.
+  // Concurrent uploads each commit their file and count against a current duty revision.
   const beforeConcurrent = (await call("/duty/attachments", { duty_id: soon.duty_id }, human)).attachments.length;
   const three = await Promise.all(
     [1, 2, 3].map((n) =>
@@ -645,7 +642,7 @@ async function main() {
     ),
   );
   for (const m of three) await fetch(m.upload_url, { method: "PUT", headers: m.required_headers, body: "hello" });
-  const drifted = await dsGet("duties", soon.duty_id, human);
+  const countedAfterUploads = await dsGet("duties", soon.duty_id, human);
   const reconciled = await call("/duty/attachments", { duty_id: soon.duty_id }, human);
   const expectedFiles = beforeConcurrent + 3;
   check(
@@ -655,9 +652,9 @@ async function main() {
   );
   const healed = await dsGet("duties", soon.duty_id, human);
   check(
-    `and reading the duty reconciles its count (${drifted.attachment_count} → ${healed.attachment_count})`,
-    healed.attachment_count === expectedFiles,
-    { before: drifted.attachment_count, after: healed.attachment_count },
+    "each upload is counted before the list reconciles the duty",
+    countedAfterUploads.attachment_count === expectedFiles && healed.attachment_count === expectedFiles,
+    { before: countedAfterUploads.attachment_count, after: healed.attachment_count },
   );
 
   const unattached = await call("/duty/attachment/delete", { attachment_id: mint.attachment_id }, human);
@@ -1824,9 +1821,13 @@ async function main() {
     check("and its agent and lane are free for other work meanwhile", meanwhileClaim.status === 200, meanwhileClaim);
     await call("/duty/complete", { duty_id: meanwhile.duty_id, agent_id: lane1, outcome_summary: "Done meanwhile." }, mkey, onDeploys);
     const report = "deploy.yml deployed 3f2a9c1b7d4e: https://github.com/example/deploys/actions/runs/1";
-    const woke = await call("/duty/deployed", { duty_id: landed.duty_id, agent_id: lane1, report }, mkey, onDeploys);
-    const wokeAgain = await call("/duty/deployed", { duty_id: landed.duty_id, agent_id: lane1, report }, mkey, { ...onDeploys, expectStatus: true });
-    check("its machine wakes it with the deploy's report, once", woke.status === "queued" && wokeAgain.status === 409, { woke, wokeAgain });
+    const reportRace = (duty_id, report, complete = false) => Promise.all(
+      Array.from({ length: 5 }, () => call("/duty/deployed", { duty_id, agent_id: lane1, report, complete }, mkey, { ...onDeploys, expectStatus: true })),
+    );
+    const onlyOne = (responses, state) =>
+      responses.filter((r) => r.status === 200 && r.json.status === state).length === 1 && responses.filter((r) => r.status === 409).length === 4;
+    const wakes = await reportRace(landed.duty_id, report);
+    check("exactly one of five concurrent reports wakes the duty", onlyOne(wakes, "queued"), wakes);
     const resumed = await call("/duty/claim", { duty_id: landed.duty_id, agent_id: lane1 }, mkey, onDeploys);
     check(
       "and the session it wakes is handed the report, and what it said it did",
@@ -1851,13 +1852,13 @@ async function main() {
     await roleTurn(invoices.duty_id, "qa");
     await call("/duty/claim", { duty_id: invoices.duty_id, agent_id: lane1 }, mkey, onDeploys);
     await call("/duty/deploying", { duty_id: invoices.duty_id, agent_id: lane1, outcome_summary: "Verified and landed." }, mkey, onDeploys);
-    const noDeploy = await call("/duty/deployed", { duty_id: invoices.duty_id, agent_id: lane1, report: "Nothing deployed for 9e8d7c6b: no workflow started.", complete: true }, mkey, onDeploys);
+    const noDeploy = await reportRace(invoices.duty_id, "Nothing deployed for 9e8d7c6b: no workflow started.", true);
     const invoicesRow = (await call("/duty/get", { duty_id: invoices.duty_id }, human)).duty;
     const billingRow = (await call("/duty/get", { duty_id: billing.duty_id }, human)).duty;
     check(
       "a deploy with nothing to deploy finishes the duty with no session, with what it did and the report",
-      noDeploy.status === "done" && invoicesRow.status === "done" && /Verified and landed\.[\s\S]*Nothing deployed for 9e8d7c6b/.test(invoicesRow.outcome_summary || ""),
-      invoicesRow,
+      onlyOne(noDeploy, "done") && invoicesRow.status === "done" && /Verified and landed\.[\s\S]*Nothing deployed for 9e8d7c6b/.test(invoicesRow.outcome_summary || ""),
+      { noDeploy, invoicesRow },
     );
     check("and, as any finish, files the check of a split duty's pieces together", !!billingRow.acceptance_duty_id, billingRow);
 

@@ -31,8 +31,9 @@ import { dutyAgentOptions } from "./profile.js";
 import { scheduleId } from "./ids.js";
 import { putOp } from "./store.js";
 import { requireHuman, resolveProject } from "./identity.js";
-import { STANDARD_PRIORITIES as PRIORITIES, RANK, UNFINISHED, MAX_OPEN_DUTIES, expireDays, seedDuty, stripMeta } from "./duties.js";
+import { STANDARD_PRIORITIES as PRIORITIES, RANK, PARKED, UNFINISHED, MAX_OPEN_DUTIES, expireDays, seedDuty, stripMeta } from "./duties.js";
 import { notifyNeedsYou } from "./notify.js";
+import { putDuty, writeDutyOps } from "./duty-write.js";
 
 /**
  * Bounds, in the spirit of the ones in duties.js: they exist to protect the bill from software
@@ -697,8 +698,8 @@ async function fireSchedule(ctx, row, now) {
       // Only a duty nobody is working is parked: interrupting a session that is mid-duty to say
       // "this duty is taking a while" would be the board making the problem it is reporting.
       ops.push(
-        putOp("duties", open.key, {
-          ...stripMeta(open),
+        ...putDuty(open, {
+          ...PARKED,
           status: "needs_decision",
           last_question: question,
           last_resolution: null,
@@ -708,7 +709,7 @@ async function fireSchedule(ctx, row, now) {
         }),
       );
     }
-    await ctx.store.transaction(ops);
+    await writeDutyOps(ctx, ops);
     if (ask) {
       const project = { key: row.project_id, owner_uid: row.owner_uid };
       await ctx.publish(row.project_id, open.key, { t: "duty", id: open.key, status: "needs_decision" });

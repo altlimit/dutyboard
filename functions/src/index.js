@@ -96,6 +96,7 @@ import { VERSION } from "./version.js";
 import { releaseStatus } from "./release.js";
 import { BOARD_LOCKS } from "./board-write.js";
 import { NOTE_LOCKS } from "./note-write.js";
+import { DUTY_LOCKS, sweepDutyLocks } from "./duty-write.js";
 
 
 
@@ -389,6 +390,7 @@ export default {
           return 0;
         });
         if (woken) console.log(`duties: woke ${woken} whose deploy was not reported`);
+        await sweepDutyLocks(ctx, at).catch((err) => console.log("forgetting old duty revisions:", err && err.message));
         // And finished duties whose time on the board is up. Never able to stop the schedules above.
         const expired = await sweepExpiredDuties(ctx, at).catch((err) => {
           console.log("expiring duties:", err && err.message);
@@ -452,6 +454,7 @@ export default {
         board_writes: await health.ensureUniqueIndex(BOARD_LOCKS, ["replaces"]).catch(() => false),
         // And the same for a note's row (note-write.js).
         note_writes: await health.ensureUniqueIndex(NOTE_LOCKS, ["replaces"]).catch(() => false),
+        duty_writes: await health.ensureUniqueIndex(DUTY_LOCKS, ["replaces"]).catch(() => false),
       });
     }
 

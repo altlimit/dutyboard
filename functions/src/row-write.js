@@ -7,8 +7,7 @@
 // commits; the index refuses the other, which reads the row again and is built again from it.
 //
 // A guarded row is only ever written this way: a write that does not come through here puts back an
-// older revision and whatever the row held then. Board rows (board-write.js) and notes (note-write.js)
-// are guarded.
+// older revision and whatever the row held then. Boards, notes, duties and their holders are guarded.
 
 import { deleteOp, putOp, stripMeta } from "./store.js";
 import { ulid } from "./ids.js";
@@ -22,7 +21,7 @@ import { ulid } from "./ids.js";
 export const LOCK_KEPT_MS = 10 * 60_000;
 
 export const rowRev = (row) => (row && row.rev) || 0;
-const replaces = (key, rev) => `${key}:${rev}`;
+const replaces = (guard, key, rev) => `${guard.prefix || ""}${key}:${rev}`;
 
 /**
  * The lock for one write of `row` (key `key`, as read), and the locks it keeps listed on the row: its
@@ -32,22 +31,26 @@ const replaces = (key, rev) => `${key}:${rev}`;
  */
 function lockFor(guard, key, row, now) {
   const rev = rowRev(row);
-  const lock = `${key}:${rev}:${ulid(now)}`;
+  const previous = replaces(guard, key, rev);
+  const lock = putOp(guard.locks, `${previous}:${ulid(now)}`, { project_id: guard.projectOf(key, row), replaces: previous, at: now });
+  // A clock can sweep these locks by age instead of growing a list on a frequently written row.
+  if (guard.sweepLocks) return { rev, ops: [lock] };
   const held = row.rev_locks || [];
   return {
     rev,
     ops: [
-      putOp(guard.locks, lock, { project_id: guard.projectOf(key, row), replaces: replaces(key, rev), at: now }),
+      lock,
       ...held.filter(([, at]) => now - at >= LOCK_KEPT_MS).map(([k]) => deleteOp(guard.locks, k)),
     ],
-    revLocks: [...held.filter(([, at]) => now - at < LOCK_KEPT_MS), [lock, now]],
+    revLocks: [...held.filter(([, at]) => now - at < LOCK_KEPT_MS), [lock.key, now]],
   };
 }
 
 /** The operations that write `row` (as read) with `set` applied, under a lock on the revision read. */
 export function guardedPut(guard, collection, key, row, set, now) {
   const lock = lockFor(guard, key, row, now);
-  const next = { ...stripMeta(row), ...set, rev: lock.rev + 1, rev_locks: lock.revLocks };
+  const next = { ...stripMeta(row), ...set, rev: lock.rev + 1 };
+  if (lock.revLocks) next.rev_locks = lock.revLocks;
   return { next, ops: [...lock.ops, putOp(collection, key, next)] };
 }
 
@@ -75,7 +78,7 @@ export function guardedDelete(guard, collection, key, row, now) {
 export async function lostRace(ctx, guard, key, rev, current) {
   if (rowRev(current) !== rev) return true;
   // At most one: the index allows one lock per revision.
-  const { rows } = await ctx.store.query(guard.locks, { where: [{ field: "replaces", op: "=", value: replaces(key, rev) }], limit: 2 });
+  const { rows } = await ctx.store.query(guard.locks, { where: [{ field: "replaces", op: "=", value: replaces(guard, key, rev) }], limit: 2 });
   if (!rows.length) return false;
   const now = Date.now();
   const aged = rows.filter((r) => now - (r.at || 0) >= LOCK_KEPT_MS);

@@ -28,6 +28,7 @@ import { requireHuman, requireMachine, resolveProject, memberKey, linkKey } from
 import { liveConfigured, mintMachineLive, machinesPresent, publishMachine } from "./live.js";
 import { olderRelease } from "./version.js";
 import { runnableDuties, dutyRunnerTooOld, MAX_OPEN_DUTIES, activeDuties, seedDuty, stripMeta, blockBehindSetup, notesReviewDue, runDueNoteReviews } from "./duties.js";
+import { writeDutyOps } from "./duty-write.js";
 import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl, boardSecretName, SECRET_KINDS, stampProfile } from "./profile.js";
 import { createProjectFor } from "./projects.js";
 import { runDueSchedules } from "./schedules.js";
@@ -728,12 +729,12 @@ export async function linkMachine(ctx, body) {
   // run at once — which a daemon would read as "as many as this machine allows". The first machine
   // to link it gives it the defaults, one duty at a time, and the owner raises it from there.
   let runnerSet = false;
-  if (project.runner) await ctx.store.transaction(ops);
+  if (project.runner) await writeDutyOps(ctx, ops);
   else {
-    await writeBoard(ctx, project.key, (row) => {
+    await writeDutyOps(ctx, ops, () => writeBoard(ctx, project.key, (row) => {
       runnerSet = !row.runner;
       return { set: runnerSet ? { runner: mergeRunner(null, {}), updated_at: now } : {}, ops };
-    });
+    }));
   }
   if (setup) await ctx.publish(project.key, setup.id, { t: "duty", id: setup.id, status: "queued" });
   for (const e of paused.events) await ctx.publish(project.key, e.id, e.payload);

@@ -20,14 +20,22 @@ import { badRequest, forbidden, notFound, str } from "./http.js";
 import { ulid } from "./ids.js";
 import { putOp, deleteOp } from "./store.js";
 import { projectOfDuty, authorOf, checkAgentId } from "./identity.js";
-import { loadDuty, stripMeta } from "./duties.js";
+import { loadDuty } from "./duties.js";
 import { writeNotes } from "./note-write.js";
+import { putDuty, writeDutyOps } from "./duty-write.js";
 
 const attachmentId = () => "att_" + ulid();
 
 /** Per duty. A board is a coordination surface, not a file share — twenty files on one
  *  duty means the duty is really several. */
 export const MAX_ATTACHMENTS = 20;
+const COUNT_ATTEMPTS = 10;
+
+function attachmentCount(duty) {
+  const count = duty.attachment_count || 0;
+  if (count >= MAX_ATTACHMENTS) throw badRequest(`this duty already has ${count} attachments — the limit is ${MAX_ATTACHMENTS}`);
+  return count;
+}
 
 /** The ceiling this function will sign for. The blob instance has its own `maxObjectBytes`
  *  and the smaller of the two wins; this one exists so the refusal names a number before
@@ -155,11 +163,9 @@ export async function attachToDuty(ctx, body) {
     throw badRequest(`'${name}' is ${(size / 1048576).toFixed(1)}MB — the limit is ${MAX_BYTES / 1048576}MB`);
   }
 
-  const count = duty.attachment_count || 0;
-  if (count >= MAX_ATTACHMENTS) {
-    throw badRequest(`this duty already has ${count} attachments — the limit is ${MAX_ATTACHMENTS}`);
-  }
+  attachmentCount(duty);
 
+  const author = authorOf(ctx.caller, checkAgentId(ctx.caller, str(body.agent_id ?? ctx.defaultAgentId, "agent_id", { max: 64 })));
   // Enough to trace an object back to what it belongs to without reading our datastore.
   const meta = { duty: duty.key, project: project.key };
   const stored = inline
@@ -176,13 +182,24 @@ export async function attachToDuty(ctx, body) {
     name,
     content_type: contentType,
     size,
-    ...authorOf(ctx.caller, checkAgentId(ctx.caller, str(body.agent_id ?? ctx.defaultAgentId, "agent_id", { max: 64 }))),
+    ...author,
     created_at: now,
   };
 
   // The count moves with the row, in one transaction, so a poll or a claim can say "this
   // duty has two screenshots" without reading the attachments collection.
-  await writeCount(ctx, duty, (current) => ({ set: { attachment_count: (current.attachment_count || 0) + 1, updated_at: now }, ops: [putOp("attachments", id, row)] }));
+  try {
+    await writeCount(ctx, duty, (current) => ({
+      set: { attachment_count: attachmentCount(current) + 1, updated_at: Math.max(now, current.updated_at || 0) },
+      ops: [putOp("attachments", id, row)],
+    }));
+  } catch (err) {
+    if ([400, 404, 409, 503].includes(err.status)) {
+      // A guarded write refused before commit leaves no attachment row to clean up the object.
+      await ctx.env.blob.delete(target, [stored.id]).catch((error) => console.log("removing a refused attachment:", error && error.message));
+    }
+    throw err;
+  }
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: duty.status });
 
   // Inline: the bytes are already stored, so there is nothing for the caller to do next and
@@ -203,15 +220,23 @@ export async function attachToDuty(ctx, body) {
 
 /**
  * Change a duty's file count. `change(duty)` answers `{ set, ops }` — the count, and the writes of the
- * attachments it counts — or null when there is nothing to do. A note goes through its guard
- * (note-write.js) and `change` is asked again on every attempt, from the note as it is then, so it reads
- * again anything else it depends on; any other duty is written once, from the row this request read.
+ * attachments it counts — or null when there is nothing to do. On a conflict, `change` starts
+ * again from the current row. Uploads on the same duty can commit without losing each other's count.
  */
 async function writeCount(ctx, duty, change) {
   if (duty.kind !== "note") {
-    const out = await change(duty);
-    if (out) await ctx.store.transaction([...out.ops, putOp("duties", duty.key, { ...stripMeta(duty), ...out.set })]);
-    return;
+    let current = duty;
+    for (let attempt = 1; ; attempt++) {
+      const out = await change(current);
+      if (!out) return;
+      try {
+        await writeDutyOps(ctx, [...out.ops, ...putDuty(current, out.set)]);
+        return;
+      } catch (err) {
+        if (!err.details?.concurrent_write || attempt >= COUNT_ATTEMPTS) throw err;
+        current = await loadDuty(ctx, duty.key);
+      }
+    }
   }
   await writeNotes(ctx, [duty.key], async (rows) => {
     if (!rows.has(duty.key)) throw notFound(`note '${duty.key}' not found`);
@@ -261,28 +286,25 @@ export async function listAttachments(ctx, body) {
   // Sweep what never arrived, and reconcile the count in the same breath.
   //
   // The count is set to what was actually just read, not decremented by what was swept.
-  // Two things drift it, in both directions: a closed tab leaves a duty claiming a file
-  // nobody can open, and two uploads landing together both read the same count and write
-  // the same +1, so a duty with two files says one. The rows are the truth; this is where
-  // the cached number is made to agree with them.
+  // A closed tab can leave a duty claiming a file nobody can open. Older writes also left counts
+  // that were too small. The attachment rows are the truth for either case.
   const trueCount = out.length;
   const stale = await ctx.store.get("duties", duty.key);
   const cached = stale ? stale.attachment_count || 0 : 0;
-  if (!ctx.readOnly && (abandoned.length || cached !== trueCount)) {
+  if (!ctx.readOnly && stale && (abandoned.length || cached !== trueCount)) {
     // Not a change anyone made: reconciliation leaves `updated_at`, so the duty is not pushed to the top
     // of a board ordered by it.
-    const counted = () => ({ set: { attachment_count: trueCount }, ops: abandoned.map((key) => deleteOp("attachments", key)) });
-    await writeCount(ctx, stale || duty, duty.kind === "note" ? () => recountNote(ctx, duty.key, abandoned) : counted);
+    await writeCount(ctx, stale, () => recountAttachments(ctx, duty.key, abandoned));
   }
 
   return { duty_id: duty.key, attachments: out };
 }
 
 /**
- * A note's files counted again, as they are now, for a reconciliation that may be retried: a file added
+ * A duty's files counted again, as they are now, for a reconciliation that may be retried: a file added
  * or removed since the listing is counted too. `abandoned` are deleted with the count.
  */
-async function recountNote(ctx, key, abandoned) {
+async function recountAttachments(ctx, key, abandoned) {
   const { rows } = await ctx.store.query("attachments", { where: [{ field: "duty_id", op: "=", value: key }], limit: MAX_ATTACHMENTS, keys_only: true });
   const gone = new Set(abandoned);
   return {
@@ -337,7 +359,7 @@ export async function deleteAttachment(ctx, body) {
   // Read again on every attempt: the same file removed twice at once is counted out once.
   await writeCount(ctx, duty, async (current) =>
     (await ctx.store.get("attachments", key))
-      ? { set: { attachment_count: Math.max(0, (current.attachment_count || 0) - 1), updated_at: now }, ops: [deleteOp("attachments", key)] }
+      ? { set: { attachment_count: Math.max(0, (current.attachment_count || 0) - 1), updated_at: Math.max(now, current.updated_at || 0) }, ops: [deleteOp("attachments", key)] }
       : null,
   );
   await ctx.env.blob.delete(target, [row.blob_id]).catch(() => {});

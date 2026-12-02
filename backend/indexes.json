@@ -563,6 +563,17 @@
       "for": "the function: deleting a board's locks with it"
     }
   ],
+  "duty_writes": [
+    {
+      "fields": ["replaces"],
+      "unique": true,
+      "for": "function: a duty or agent update claims the revision it read in the same transaction as the update"
+    },
+    {
+      "fields": ["at"],
+      "for": "function: bounded removal of old revision locks, including locks on deleted duties"
+    }
+  ],
   "note_writes": [
     {
       "fields": [
