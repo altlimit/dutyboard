@@ -152,8 +152,9 @@ lives. If it is not written there, the next session does not know it.
 
 Something you noticed that is not your duty and need not happen now — a missing test next door, an
 outdated dependency, a finding that should not hold this work up — goes on the board's Notes with
-**`note_add`** (`title`, `brief`), not into the queue. A note runs nothing: a person asks for duties to
-be suggested from the notes and approves the ones worth doing. Write it for someone reading it weeks
+**`note_add`** (`title`, `brief`), not into the queue. A note runs nothing: duties are suggested from
+the notes when a person asks, or by the board itself if its owner turned that on, and a person
+approves the ones worth doing. Write it for someone reading it weeks
 later: what you saw, where, why it matters. Only while you hold a duty here, at most five per duty;
 the same title again answers the note you already left. Anything that blocks your duty is
 `duty_enqueue` with `immediate_blocker`; anything only about your duty belongs in its outcome.
@@ -163,7 +164,9 @@ the same title again answers the note you already left. Anything that blocks you
 Notes are source material outside the runnable queue. They appear as a separate sticky board in **Notes**. Use **`note_list`** to browse them,
 or **`duty_list`** with `status: "needs_decision"` to inspect Needs you. Pass the returned `cursor`
 until it is null. Reading a note never authorizes implementing it. A person chooses **Suggest
-duties** to queue a separate `note_review` duty for notes without current linked suggestions; only work that review after it is assigned to you.
+duties**, or the board does it by itself when its owner turned on automatic suggestions, to queue a
+separate `note_review` duty for notes without current linked suggestions; only work that review after
+it is assigned to you. Either way, every suggestion waits for a person's approval.
 
 1. Read ALL `source_note_ids` on the review (legacy: `source_note_id`) using **`duty_get`**,
    every note's discussion with **`duty_thread`**, and its files
@@ -188,9 +191,11 @@ Each **Suggest duties** request after a review ends snapshots only notes without
 `note_list` and `duty_get` expose `has_suggestions` on notes. A person can **Clear link** on one note
 to make it eligible again; past duties and source history remain. Deleting a suggestion removes it
 from current link tracking. Read history before suggesting again. Notes with no proposal remain eligible;
-newly added notes belong to the next review. Do not extend a review beyond its `source_note_ids`.
-Creating notes, starting reviews, clearing note links and approving/rejecting suggestions are human actions,
-not agent MCP tools.
+newly added notes belong to the next review. An automatic review is given only notes no earlier
+review was given. Do not extend a review beyond its `source_note_ids`. A board may delete a note once
+the work from it is done; the finished duty keeps its `source_note_ids`, and its thread names the notes
+that went. Creating notes, starting reviews, choosing a board's Notes settings, clearing note links and
+approving/rejecting suggestions are human actions, not agent MCP tools.
 
 ## Work that comes back
 

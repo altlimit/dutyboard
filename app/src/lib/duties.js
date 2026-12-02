@@ -86,6 +86,24 @@ export function expiryChoices(days) {
   return [...EXPIRY_CHOICES, { days, label: `Remove it ${days} days after it is done` }].sort((a, b) => a.days - b.days);
 }
 
+/** How often a board reviews its new notes by itself, as the console offers it. 0 waits for a person. */
+export const NOTES_REVIEW_CHOICES = [
+  { hours: 0, label: "Only when someone asks" },
+  { hours: 1, label: "Every hour" },
+  { hours: 6, label: "Every 6 hours" },
+  { hours: 24, label: "Every day" },
+  { hours: 168, label: "Every week" },
+];
+
+/** The choices, with `hours` among them even when it was set some other way (the function takes 0 to 720). */
+export function notesReviewChoices(hours) {
+  if (!hours || NOTES_REVIEW_CHOICES.some((c) => c.hours === hours)) return NOTES_REVIEW_CHOICES;
+  return [...NOTES_REVIEW_CHOICES, { hours, label: `Every ${hours} hours` }].sort((a, b) => a.hours - b.hours);
+}
+
+/** "every day", for a sentence. */
+export const notesReviewEvery = (hours) => notesReviewChoices(hours).find((c) => c.hours === hours).label.toLowerCase();
+
 export const ALL_STATUSES = ["queued", "active", "needs_decision", "blocked", "done", "failed"];
 
 const LABELS = {

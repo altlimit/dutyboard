@@ -26,7 +26,7 @@ import { putOp, deleteOp } from "./store.js";
 import { requireHuman, requireMachine, resolveProject, memberKey, linkKey } from "./identity.js";
 import { liveConfigured, mintMachineLive, machinesPresent, publishMachine } from "./live.js";
 import { olderRelease } from "./version.js";
-import { runnableDuties, dutyRunnerTooOld, MAX_OPEN_DUTIES, activeDuties, seedDuty, stripMeta, blockBehindSetup } from "./duties.js";
+import { runnableDuties, dutyRunnerTooOld, MAX_OPEN_DUTIES, activeDuties, seedDuty, stripMeta, blockBehindSetup, notesReviewDue, runDueNoteReviews } from "./duties.js";
 import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl, boardSecretName, SECRET_KINDS } from "./profile.js";
 import { createProjectFor } from "./projects.js";
 import { runDueSchedules } from "./schedules.js";
@@ -968,6 +968,10 @@ export async function pollMachine(ctx, body) {
     // A couple per board: the function's own clock is what files them; this only covers a minute it
     // missed, and a poll that fired a board's whole backlog could run out of calls for the rest.
     await runDueSchedules(ctx, { projectKey: l.project_id, limit: 2 }).catch(() => ({}));
+    // And an automatic note review, for the same reason. Only a board whose row says one is due: a poll
+    // of a board with nothing due asks nothing more.
+    const project = projects.get(l.project_id);
+    if (notesReviewDue(project, Date.now())) await runDueNoteReviews(ctx, { project }).catch(() => ({}));
   }
 
   const now = Date.now();

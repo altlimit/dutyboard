@@ -51,6 +51,7 @@ import {
   handoffDuty,
   reportUsage,
   sweepOldRoleEvents,
+  runDueNoteReviews,
 } from "./duties.js";
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster } from "./roster.js";
 import { getMemory, writeMemory, memoryHistory } from "./memory.js";
@@ -359,6 +360,13 @@ export default {
         const at = Date.now();
         const ran = await tickAllSchedules(ctx, at);
         if (ran.filed || ran.skipped) console.log(`schedules: filed ${ran.filed}, skipped ${ran.skipped}`);
+        // Boards whose owner asked for their notes to be reviewed on a clock. After the schedules, and
+        // never able to stop them: both share this run's datastore calls.
+        const reviews = await runDueNoteReviews(ctx, { now: at }).catch((err) => {
+          console.log("note reviews:", err && err.message);
+          return { filed: 0 };
+        });
+        if (reviews.filed) console.log(`notes: started ${reviews.filed} automatic reviews`);
         // And finished duties whose time on the board is up. Never able to stop the schedules above.
         const expired = await sweepExpiredDuties(ctx, at).catch((err) => {
           console.log("expiring duties:", err && err.message);
@@ -368,7 +376,7 @@ export default {
         // The boards page counts a fortnight of finishes; these are the ones past what it keeps.
         await sweepOldFinishes(ctx, at).catch((err) => console.log("forgetting old finishes:", err && err.message));
         await sweepOldRoleEvents(ctx, at).catch((err) => console.log("forgetting old role events:", err && err.message));
-        return json({ ok: true, ...ran, expired, at });
+        return json({ ok: true, ...ran, expired, note_reviews: reviews.filed, at });
       } catch (err) {
         console.log("scheduled run:", err && err.message);
         return json({ ok: false }, 500);

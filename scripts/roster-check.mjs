@@ -888,7 +888,7 @@ await store.putOne("agents", "team:r2", { project_id: "team", agent_id: "r2", ac
 await rejects(() => addAgentNote(ctx(token("r2")), { title: "From a review", brief: "b" }), /does not add notes/);
 await store.delete("duties", ["review2"]);
 const noteTools = Object.fromEntries((await mcp("tools/list", {})).tools.map((t) => [t.name, t]));
-assert.ok(noteTools.note_add && /costs nothing until a person/.test(noteTools.note_add.description));
+assert.ok(noteTools.note_add && /none is worked until a person approves it/.test(noteTools.note_add.description));
 assert.ok(!(await mcp("tools/list", {}, { ...token(), scope: "submit" })).tools.some((t) => t.name === "note_add"), "not a submit token's");
 assert.match((await mcp("initialize", {})).instructions, /does not block it .*note_add/s);
 for (const r of rolesFrom(PRESETS.software.roles).filter((r) => r.reviews)) assert.match(r.charter, /note_add/, "a reviewer leaves what need not block the work as a note");

@@ -795,15 +795,19 @@ async function noteSuggestions(ctx, note, value, since = 0) {
 
 // Clearing eligibility keeps provenance intact. Each new suggestion records the note's
 // current round. Legacy proposals count until a note is explicitly cleared by this
-// version (older clear actions did not detach suggestion links). Deleted duties
-// are absent from this lookup and therefore no longer prevent another suggestion.
+// version (older clear actions did not detach suggestion links).
+const isCurrentSuggestion = (note, d) =>
+  (!note.suggestions_cleared_at || d.created_at >= note.suggestions_cleared_at) &&
+  (d.source_note_rounds
+    ? (d.source_note_rounds[note.key] || "initial") === (note.suggestion_round || "initial")
+    : !note.suggestions_cleared_at);
+
+// Deleted duties are absent from this lookup and therefore no longer prevent another suggestion.
 async function hasNoteSuggestions(ctx, note) {
   let cursor;
   do {
     const page = await noteSuggestions(ctx, note, cursor, note.suggestions_cleared_at || 0);
-    if (page.rows.some(d => d.source_note_rounds
-      ? (d.source_note_rounds[note.key] || "initial") === (note.suggestion_round || "initial")
-      : !note.suggestions_cleared_at)) return true;
+    if (page.rows.some(d => isCurrentSuggestion(note, d))) return true;
     cursor = page.cursor;
   } while (cursor);
   return false;
@@ -919,10 +923,194 @@ export async function processNote(ctx, body) {
   if ([...legacy.values()].some(r => UNFINISHED.includes(r.status))) throw conflict("finish or cancel the existing note review first");
   const eligible = notes.filter(n => !n.has_suggestions);
   if (!eligible.length) throw badRequest("all notes already have linked suggestions; clear a note link to suggest again");
-  return enqueueDuty(ctx, {
-    project_id: project.key, title: `Suggest duties from ${eligible.length} ${eligible.length === 1 ? "note" : "notes"}`,
-    brief: `This review includes only notes without a current linked suggestion. Review ALL source_note_ids on this review, including each note's files, discussion and linked suggestions. Consider related notes together; one proposed duty can use several notes. Use duty_suggest with source_note_ids naming the notes that support each proposal, a complete brief and an optional question. Avoid duplicating existing work. Every suggestion requires human approval. Do not implement, change accounts, schedule work, commit, integrate or deploy. Finish with duty_complete and the suggested IDs, or explain why none are needed. Notes added after this review was requested belong to the next review.`,
-  }, { reviewNotes: eligible.map(n => n.id), reviewAfter: project.notes_review_duty_id || project.notes_review_round || "initial" });
+  return enqueueDuty(ctx, { project_id: project.key, ...noteReviewText(eligible.length) }, {
+    reviewNotes: eligible.map(n => n.id),
+    reviewAfter: reviewRound(project),
+    // Every note listed has now been looked at by a board review, so the clock leaves them be.
+    reviewedThrough: Math.max(project.notes_reviewed_through || 0, ...notes.map(n => n.created_at || 0)),
+  });
+}
+
+/** What every board review is called, whoever starts it: one text, so the two cannot drift apart. */
+function noteReviewText(count, { automatic = false } = {}) {
+  return {
+    title: `Suggest duties from ${count} ${count === 1 ? "note" : "notes"}`,
+    brief: (automatic ? "The board started this review by itself, under its Notes setting for automatic suggestions. " : "") +
+      `This review includes only notes without a current linked suggestion. Review ALL source_note_ids on this review, including each note's files, discussion and linked suggestions. Consider related notes together; one proposed duty can use several notes. Use duty_suggest with source_note_ids naming the notes that support each proposal, a complete brief and an optional question. Avoid duplicating existing work. Every suggestion requires human approval. Do not implement, change accounts, schedule work, commit, integrate or deploy. Finish with duty_complete and the suggested IDs, or explain why none are needed. Notes added after this review was requested belong to the next review.`,
+  };
+}
+
+/**
+ * Which round of board reviews comes next: the review before it, or the round a person's clear
+ * started. Part of every board review's `api_ref`, under a unique index, so two starts of the same
+ * round — a person and the clock, or two clicks — file one review.
+ */
+const reviewRound = (project) => project.notes_review_duty_id || project.notes_review_round || "initial";
+
+const notesSettingsOf = (project) => (project.profile && project.profile.notes) || {};
+
+/** Notes one automatic review is given. More wait for the next, which comes an hour later. */
+const AUTO_REVIEW_NOTES = 50;
+/** Boards the function's clock starts reviews for per run. It shares the run's calls with
+ *  recurring duties, so the rest wait for the next run, a minute later. */
+const AUTO_REVIEW_BOARDS = 2;
+
+/** Whether a board's automatic note review is due: what a machine's poll checks before asking anything. */
+export const notesReviewDue = (project, now) => project.notes_auto_due_at > 0 && project.notes_auto_due_at <= now;
+
+/**
+ * Start the board reviews that are due under a board's Notes setting (`profile.notes.auto_suggest_hours`).
+ *
+ * Called from the function's clock, which reads the boards that are due with one indexed query, and
+ * from a machine's poll with the board it already holds, for a deployment whose clock was never set.
+ * Both may run at once: see `autoReviewNotes`. Answers a small summary rather than throwing, like the
+ * schedules' tick: one board that cannot be reviewed must not stop the rest.
+ */
+export async function runDueNoteReviews(ctx, { now = Date.now(), project = null, limit = AUTO_REVIEW_BOARDS } = {}) {
+  let boards;
+  if (project) {
+    boards = notesReviewDue(project, now) ? [project] : [];
+  } else {
+    ({ rows: boards } = await ctx.store.query("projects", {
+      where: [
+        { field: "notes_auto_due_at", op: ">", value: 0 },
+        { field: "notes_auto_due_at", op: "<=", value: now },
+      ],
+      order: [{ field: "notes_auto_due_at", dir: "asc" }],
+      limit,
+    }));
+  }
+  let filed = 0;
+  for (const board of boards) {
+    try {
+      if (await autoReviewNotes(ctx, board, now)) filed++;
+    } catch (err) {
+      console.log(`notes: ${board.key} automatic review:`, err && err.message);
+    }
+  }
+  return { filed, checked: boards.length };
+}
+
+/**
+ * One board's turn of the clock. Files a review only when there are notes no board review has looked
+ * at yet: `notes_reviewed_through` is the newest note any board review was given, and every board
+ * review moves it when it is filed. So a note a review made nothing from is not reviewed again by the
+ * clock, and neither is a note whose suggestion was deleted — each note is reviewed automatically at
+ * most once, and the clock never spends a session for ever on the same notes. A person's Suggest
+ * duties still includes them.
+ *
+ * Never two reviews: one still running is a reason to wait; a person or another tick filing in the
+ * same moment shares this review's `api_ref` under a unique index; and the board row, which has no
+ * compare-and-set, is read again just before it is written.
+ */
+async function autoReviewNotes(ctx, project, now) {
+  const hours = notesSettingsOf(project).auto_suggest_hours || 0;
+  // Turned off after the stamp was written.
+  if (!hours) return moveNotesClock(ctx, project, { due: null });
+  const nextDue = now + hours * HOUR_MS;
+
+  if (project.notes_review_duty_id) {
+    const running = await ctx.store.get("duties", project.notes_review_duty_id);
+    if (running && UNFINISHED.includes(running.status)) return moveNotesClock(ctx, project, { due: nextDue });
+  }
+
+  const { rows } = await ctx.store.query("duties", {
+    where: [
+      { field: "project_id", op: "=", value: project.key },
+      { field: "status", op: "=", value: "note" },
+      { field: "created_at", op: ">", value: project.notes_reviewed_through || 0 },
+    ],
+    order: [{ field: "created_at", dir: "asc" }],
+    limit: AUTO_REVIEW_NOTES + 1,
+  });
+  const truncated = rows.length > AUTO_REVIEW_NOTES;
+  let notes = rows.slice(0, AUTO_REVIEW_NOTES);
+  // The mark is a time, so notes sharing the millisecond of the first one left out wait with it.
+  if (truncated) {
+    const earlier = notes.filter((n) => n.created_at < rows[AUTO_REVIEW_NOTES].created_at);
+    if (earlier.length) notes = earlier;
+  }
+  // A backlog is worked through an hour at a time, not one interval at a time.
+  const due = truncated ? now + HOUR_MS : nextDue;
+  if (!notes.length) return moveNotesClock(ctx, project, { due });
+
+  const legacyIDs = [...new Set(notes.map((n) => n.review_duty_id).filter(Boolean))];
+  const legacy = await ctx.store.getMany("duties", legacyIDs);
+  if ([...legacy.values()].some((r) => UNFINISHED.includes(r.status))) return moveNotesClock(ctx, project, { due });
+
+  const linked = await Promise.all(notes.map((n) => hasNoteSuggestions(ctx, n)));
+  const eligible = notes.filter((_, i) => !linked[i]);
+  const through = notes.at(-1).created_at;
+  if (!eligible.length) return moveNotesClock(ctx, project, { due, through });
+
+  const open = await ctx.store.countAtMost(
+    "duties",
+    [
+      { field: "project_id", op: "=", value: project.key },
+      { field: "status", op: "in", value: UNFINISHED },
+    ],
+    MAX_OPEN_DUTIES,
+  );
+  // Left for when the board has room: the mark stays, so these notes are still new then.
+  if (open >= MAX_OPEN_DUTIES) return moveNotesClock(ctx, project, { due });
+
+  const current = await ctx.store.get("projects", project.key);
+  // Another tick, a person's review, or the owner changing the setting got there since this one read the row.
+  if (!current || (current.notes_auto_due_at ?? null) !== (project.notes_auto_due_at ?? null) ||
+      (current.notes_review_duty_id || null) !== (project.notes_review_duty_id || null)) return false;
+  const apiRef = `notes-review:${project.key}:${reviewRound(current)}`;
+  const { id, op } = seedDuty(current, {
+    ...noteReviewText(eligible.length, { automatic: true }),
+    kind: "note_review",
+    now,
+    fields: {
+      source_note_id: eligible[0].key,
+      source_note_ids: eligible.map((n) => n.key),
+      review_scope: "board",
+      approval_required: false,
+      api_ref: apiRef,
+      role: null,
+      agent_options: null,
+      expire_after_days: 0,
+      expires_at: null,
+    },
+  });
+  await ctx.store.ensureUniqueIndex("duties", ["api_ref"]);
+  try {
+    await ctx.store.transaction([
+      op,
+      putOp("projects", project.key, {
+        ...stripMeta(current),
+        notes_review_duty_id: id,
+        notes_reviewed_through: Math.max(current.notes_reviewed_through || 0, through),
+        notes_auto_due_at: due,
+      }),
+    ]);
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err;
+    // A person pressed Suggest duties in the same moment, and theirs is the review.
+    return moveNotesClock(ctx, current, { due });
+  }
+  await ctx.publish(project.key, id, { t: "duty", id, status: "queued" });
+  await ctx.publish(project.key, null, { t: "notes" });
+  return true;
+}
+
+/**
+ * Move the clock on: the next due time, and the mark when this tick looked at notes. Written onto the
+ * board row as it is now, not as the tick first read it, because the row also holds the profile and
+ * the team, and an owner's save in between must not be undone. When someone else has moved the due
+ * time since, theirs stands; the mark only ever moves forward. Answers false: nothing was filed.
+ */
+async function moveNotesClock(ctx, seen, { due, through = 0 }) {
+  const row = await ctx.store.get("projects", seen.key);
+  if (!row || (row.notes_auto_due_at ?? null) !== (seen.notes_auto_due_at ?? null)) return false;
+  await ctx.store.putOne("projects", seen.key, {
+    ...stripMeta(row),
+    notes_auto_due_at: due,
+    ...(through > (row.notes_reviewed_through || 0) ? { notes_reviewed_through: through } : {}),
+  });
+  return false;
 }
 
 export async function clearNoteSuggestions(ctx, body) {
@@ -1106,7 +1294,13 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   };
   const id = dutyId();
   const ops = [putOp("duties", id, duty)];
-  if (internal.reviewNotes) ops.push(putOp("projects", project.key, { ...stripMeta(project), notes_review_duty_id: id }));
+  if (internal.reviewNotes) {
+    ops.push(putOp("projects", project.key, {
+      ...stripMeta(project),
+      notes_review_duty_id: id,
+      notes_reviewed_through: Math.max(project.notes_reviewed_through || 0, internal.reviewedThrough || 0),
+    }));
+  }
   for (const source of sources.slice(1)) ops.push(putOp("note_sources", `${source.key}:${id}`, {
     project_id: project.key, owner_uid: project.owner_uid, note_id: source.key, duty_id: id, created_at: now,
   }));
@@ -1863,8 +2057,99 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
   // And, if a schedule filed this duty, what it should tell the next run. Same reasoning as the
   // line above: after the transaction, and unable to fail the finish.
   await noteScheduleOutcome(ctx, duty, summary);
+  // And the notes it came from, when the board says a note goes once its work is done. Same again.
+  await removeFinishedSourceNotes(ctx, project, duty, terminal);
 
   return { ok: true, status: terminal, duty_id: duty.key, unblocked_duty_id: parent };
+}
+
+/** How far through a note's linked duties a finish reads to judge it. A note with more is kept. */
+const MAX_LINK_PAGES = 8;
+
+/**
+ * Under the board's Notes setting `delete_when_done`, delete the notes a finished `work` duty came
+ * from once the work from each is done. A note goes when:
+ *
+ *   1. a current suggestion from it is done — the one finishing counts;
+ *   2. no other duty linked to it, of any round, is unfinished: a sibling still waiting, or waiting
+ *      for approval, needs the note and its files;
+ *   3. the finishing duty is still a current suggestion of it: a person who cleared the note's link
+ *      asked for new suggestions from it;
+ *   4. no review still running was given it.
+ *
+ * Judged on `failed` as well as `done`, so the answer does not depend on which of two siblings ended
+ * first. A `note_review` also carries `source_note_ids` and is never `work`: finishing a review deletes
+ * nothing. Two siblings finishing at the same moment may each still see the other open, and then the
+ * note stays: the safe way round. After the finish's transaction and unable to fail it, like indexing.
+ */
+async function removeFinishedSourceNotes(ctx, project, duty, terminal) {
+  const ids = sourceNoteIDs(duty);
+  if ((duty.kind || "work") !== "work" || !ids.length) return;
+  try {
+    const board = await ctx.store.get("projects", project.key);
+    if (!board || notesSettingsOf(board).delete_when_done !== true) return;
+    const found = await ctx.store.getMany("duties", ids.slice(0, 50));
+    const notes = [...found.values()].filter((n) => n.kind === "note" && n.project_id === project.key);
+    if (!notes.length) return;
+    const reviewing = await notesInRunningReviews(ctx, board, notes);
+    const finishing = { ...duty, status: terminal };
+    const removed = [];
+    for (const note of notes) {
+      if (reviewing.has(note.key) || !(await workFromNoteIsDone(ctx, note, finishing))) continue;
+      await removeDuty(ctx, note, project.key);
+      removed.push(note);
+    }
+    if (!removed.length) return;
+    const now = Date.now();
+    const titles = removed.map((n) => `“${clip(n.title, 120)}”`).join(", ");
+    await ctx.store.putOne("threads", threadId(), {
+      duty_id: duty.key,
+      project_id: project.key,
+      owner_uid: project.owner_uid,
+      author_type: "agent",
+      author_id: "DutyBoard",
+      kind: "note",
+      message: `The work from ${removed.length === 1 ? "this note" : "these notes"} is done, so ${removed.length === 1 ? "it was" : "they were"} deleted, as the board's Notes settings ask: ${titles}.`,
+      metadata: { removed_note_ids: removed.map((n) => n.key) },
+      created_at: now,
+    });
+    // A thread event, not a duty one: the finish was already published, and its webhook already sent.
+    await ctx.publish(project.key, duty.key, { t: "thread", id: duty.key, status: terminal });
+    await ctx.publish(project.key, null, { t: "notes" });
+  } catch (err) {
+    // The note stays, and a person can delete it. Not worth failing a finished duty over.
+    console.log(`notes: ${duty.key} could not remove the notes it came from:`, err && err.message);
+  }
+}
+
+/** The notes a review that is still running was given: the board's review, or an older single-note one. */
+async function notesInRunningReviews(ctx, board, notes) {
+  const reviewIDs = [...new Set([board.notes_review_duty_id, ...notes.map((n) => n.review_duty_id)].filter(Boolean))];
+  const reviews = await ctx.store.getMany("duties", reviewIDs);
+  const running = new Set();
+  for (const review of reviews.values()) {
+    if (UNFINISHED.includes(review.status)) for (const id of sourceNoteIDs(review)) running.add(id);
+  }
+  return running;
+}
+
+/** Rules 1 to 3 of `removeFinishedSourceNotes`, for one note. `finishing` carries its new status. */
+async function workFromNoteIsDone(ctx, note, finishing) {
+  if (!isCurrentSuggestion(note, finishing)) return false;
+  let done = finishing.status === "done";
+  let cursor;
+  let pages = 0;
+  do {
+    const page = await noteSuggestions(ctx, note, cursor);
+    for (const d of page.rows) {
+      if (d.key === finishing.key) continue;
+      if (UNFINISHED.includes(d.status)) return false;
+      if (d.status === "done" && isCurrentSuggestion(note, d)) done = true;
+    }
+    cursor = page.cursor;
+  } while (cursor && ++pages < MAX_LINK_PAGES);
+  // Not read to the end: kept, since an open duty may be on a page not read.
+  return done && !cursor;
 }
 
 /**
@@ -2214,6 +2499,8 @@ export async function updateDuty(ctx, body) {
   const wasTerminal = duty.status === "done" || duty.status === "failed";
   const isTerminal = next.status === "done" || next.status === "failed";
   if (wasTerminal && !isTerminal) await unindexDuties(ctx, [duty.key]);
+  // Finished by hand is finished: the notes it came from go as they would on duty_complete.
+  if (isTerminal && next.status !== duty.status) await removeFinishedSourceNotes(ctx, project, duty, next.status);
 
   return { ok: true, duty_id: duty.key, status: next.status };
 }

@@ -255,6 +255,34 @@ const obj = (v, field) => {
   return v;
 };
 
+/** The longest an owner may have the board wait between automatic note reviews: a month. */
+const MAX_NOTES_AUTO_HOURS = 720;
+
+/**
+ * The board's Notes settings, merged key by key like `git`. `auto_suggest_hours`: how often the board
+ * starts a review of new notes by itself, 0 for only when a person asks (duties.js, `runDueNoteReviews`).
+ * `delete_when_done`: whether a note is deleted once the work from it is done (`removeFinishedSourceNotes`).
+ * Refused rather than clamped when out of range: a number the owner did not ask for would spend sessions.
+ */
+function notesSettings(v, stored) {
+  const o = obj(v, "profile.notes");
+  const notes = { auto_suggest_hours: 0, delete_when_done: false, ...(stored || {}) };
+  if (has(o, "auto_suggest_hours")) {
+    const hours = o.auto_suggest_hours;
+    if (!Number.isInteger(hours) || hours < 0 || hours > MAX_NOTES_AUTO_HOURS) {
+      throw badRequest(`'profile.notes.auto_suggest_hours' must be a whole number of hours from 0 to ${MAX_NOTES_AUTO_HOURS}`);
+    }
+    notes.auto_suggest_hours = hours;
+  }
+  if (has(o, "delete_when_done")) {
+    if (typeof o.delete_when_done !== "boolean") throw badRequest("'profile.notes.delete_when_done' must be true or false");
+    notes.delete_when_done = o.delete_when_done;
+  }
+  return notes;
+}
+
+const autoSuggestHours = (profile) => (profile && profile.notes && profile.notes.auto_suggest_hours) || 0;
+
 /**
  * Merge a partial profile onto the one stored. Only the fields present are touched, so the console
  * can save one section and a setup duty can propose one part without either erasing the rest.
@@ -352,6 +380,7 @@ export function mergeProfile(stored, input) {
     next.secrets = secrets;
   }
   if (has(p, "worktree")) next.worktree = worktreeSettings(p.worktree, "profile.worktree");
+  if (has(p, "notes")) next.notes = notesSettings(p.notes, next.notes);
   if (has(p, "repos")) {
     // The board's other repositories, beside the main one above. Replaced as a list — the console
     // edits it in one form — but each keeps the test command and worktree preparation a setup duty
@@ -474,12 +503,18 @@ export async function updateProfile(ctx, body) {
   requireHuman(ctx.caller);
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store, { ownerOnly: true });
   if (body.profile == null && body.runner == null) throw badRequest("send 'profile', 'runner', or both");
+  const now = Date.now();
   const next = {
     ...stripMeta(project),
     profile: body.profile != null ? mergeProfile(project.profile, body.profile) : project.profile || null,
     runner: body.runner != null ? mergeRunner(project.runner, body.runner) : project.runner || null,
-    updated_at: Date.now(),
+    updated_at: now,
   };
+  // The function's clock reads only boards with a due time (duties.js, `runDueNoteReviews`). A new
+  // interval is due now, so turning it on reviews what is waiting within a minute; off clears it. A
+  // save that leaves the interval as it was leaves the clock alone.
+  const hours = autoSuggestHours(next.profile);
+  if (hours !== autoSuggestHours(project.profile)) next.notes_auto_due_at = hours ? now : null;
   await ctx.store.putOne("projects", project.key, next);
   await ctx.publish(project.key, null, { t: "board", what: "profile" });
   return profileView({ ...next, key: project.key });

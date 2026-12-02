@@ -25,6 +25,10 @@
       "for": "server: earliest future deadline for the machine wake timer"
     },
     {
+      "fields": ["project_id", "status", "created_at"],
+      "for": "the function: a board's notes oldest first, and those newer than the last board review's (the automatic note review)"
+    },
+    {
       "fields": [
         "project_id",
         "status",
@@ -227,6 +231,10 @@
         "created_at:desc"
       ],
       "for": "both: a person's boards"
+    },
+    {
+      "fields": ["notes_auto_due_at"],
+      "for": "the function's clock: boards whose automatic note review is due, longest overdue first"
     }
   ],
   "tokens": [

@@ -8,7 +8,7 @@ import { useDutyPanel } from "../lib/useDutyPanel.js";
 import { api, putSigned, subscribeLive } from "../lib/altengine.js";
 import { plain } from "../lib/markdown.js";
 import { pastedFiles } from "../lib/paste.js";
-import { statusLabel } from "../lib/duties.js";
+import { notesReviewEvery, statusLabel } from "../lib/duties.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
 const board = ref(null), notes = ref([]), review = ref(null);
@@ -25,6 +25,8 @@ async function openForm() {
   document.getElementById("note-title")?.focus();
 }
 const eligible = computed(() => notes.value.filter(n => !n.has_suggestions));
+/** How often the board reviews new notes by itself, under its Notes setting; 0 when only people ask. */
+const autoHours = computed(() => board.value?.profile?.notes?.auto_suggest_hours || 0);
 const position = (n, i) => n.note_position || { x: 24 + (i % 3) * 300, y: 24 + Math.floor(i / 3) * 300 };
 const canvasSize = computed(() => ({
   width: `${Math.max(920, ...notes.value.map((n, i) => position(n, i).x + 300))}px`,
@@ -148,6 +150,7 @@ function nudge(event, n, i) {
         <button v-if="eligible.length" @click="suggest()" :disabled="busy || saving || !!review || !!clearing.size">{{ busy ? 'Requesting…' : 'Suggest duties' }}</button>
       </div>
     </div>
+    <p v-if="autoHours" class="hint">The board also suggests duties from new notes by itself, {{ notesReviewEvery(autoHours) }}. <RouterLink :to="{ name: 'settings', params: { projectId }, query: { tab: 'notes' } }">Notes settings</RouterLink></p>
     <p v-if="notes.length" class="hint">Suggest duties reviews notes without a linked suggestion. Related notes can become one duty, which waits for your approval in Needs you. Clear a note’s link to include it again; existing duties and source history stay.</p>
     <p v-if="notes.length && !review" class="hint">{{ eligible.length ? `${eligible.length} ${eligible.length === 1 ? 'note ready' : 'notes ready'} for suggestions.` : 'All notes have linked suggestions. Add a note or clear a link to suggest again.' }}</p>
     <p v-if="notes.length && review" class="notice"><DutyLink :project-id="projectId" :duty-id="review.id">{{ review.title }}</DutyLink> · {{ statusLabel(review.status) }}. Notes added now will be included in the next review.</p>

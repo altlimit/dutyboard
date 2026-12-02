@@ -196,6 +196,10 @@ export function profileDraft(profile, runner) {
     stack: (p.stack || []).join(", "),
     test_command: p.test_command || "",
     expire_after_days: p.expire_after_days || 0,
+    // The Notes tab: how often the board reviews new notes by itself (0: only when someone asks), and
+    // whether a note goes once the work from it is done.
+    notes_auto_hours: (p.notes && p.notes.auto_suggest_hours) || 0,
+    notes_delete_done: !!(p.notes && p.notes.delete_when_done),
     deploy_method: (p.deploy && p.deploy.method) || "none",
     deploy_workflow: (p.deploy && p.deploy.workflow) || "",
     deploy_command: (p.deploy && p.deploy.command) || "",
@@ -262,6 +266,7 @@ export function profilePayload(d) {
         .filter(Boolean),
       test_command: d.test_command.trim(),
       expire_after_days: Number(d.expire_after_days) || 0,
+      notes: { auto_suggest_hours: Number(d.notes_auto_hours) || 0, delete_when_done: !!d.notes_delete_done },
       deploy,
       // Replaced whole on the function, so always the complete list.
       mcp_servers: (d.mcp_servers || []).map(mcpServerPayload),

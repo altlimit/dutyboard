@@ -130,8 +130,9 @@ board, in this order, with `interval = auto_suggest_hours` hours:
 2. `notes_review_duty_id` names an unfinished duty: a review is running. Write
    `notes_auto_due_at: now + interval`. Stop.
 3. Read up to 51 notes: `project_id`, `status = "note"`, `created_at > notes_reviewed_through`,
-   oldest first. Keep 50 (`AUTO_REVIEW_NOTES`); a 51st means truncated. None: advance the stamp.
-   Stop.
+   oldest first. Keep 50 (`AUTO_REVIEW_NOTES`); a 51st means truncated. When truncated, notes that
+   share the 51st's `created_at` are left for the next batch with it (unless all 50 do), because the
+   mark is a time and a note at the mark is never read again. None: advance the stamp. Stop.
 4. Any of them carries a legacy `review_duty_id` that is unfinished (one `getMany`): advance the
    stamp. Stop.
 5. Drop the ones `hasNoteSuggestions` says are linked. `through` is the `created_at` of the last
@@ -151,6 +152,13 @@ board, in this order, with `interval = auto_suggest_hours` hours:
 "Advance the stamp" is `now + interval`, except after a truncated read, where it is `now + 1 hour`,
 so a backlog of several hundred notes is worked through in hours and not weeks.
 
+Every write that only moves the clock (steps 1, 2, 3, 4, 6, 7 and the swallowed unique violation in
+9) re-reads the project row first and writes onto that, not onto the row the tick started from: the
+row also holds the profile, and a tick spends a hundred calls between its first read and its write.
+If `notes_auto_due_at` changed in between (the owner changed the setting, another tick moved it),
+the write is skipped. `notes_reviewed_through` only ever moves forward, so a person's review filed
+in between is not undone.
+
 The title and brief come from one helper shared with `processNote`, so the two reviews cannot
 drift. The automatic one's brief starts with a sentence saying the board started it under its Notes
 setting. `processNote` (through `enqueueDuty`'s existing project write) also sets
@@ -159,7 +167,8 @@ setting. `processNote` (through `enqueueDuty`'s existing project write) also set
 Callers:
 
 - `functions/src/index.js`, cron branch: after `tickAllSchedules`, wrapped like the sweeps
-  (`.catch` and log), so it can never stop recurring duties.
+  (`.catch` and log), so it can never stop recurring duties. The run's answer gains
+  `note_reviews`, the number filed.
 - `pollMachine`: for a linked board whose row has `notes_auto_due_at <= now`, call it with that
   `project`. No query when nothing is due. This is the same fallback recurring duties have for a
   deployment whose clock was never set.
@@ -181,10 +190,11 @@ When a `work` duty with `source_note_ids` reaches `done` or `failed`, and
 `profile.notes.delete_when_done` is on, each of its source notes that still exists on this board is
 deleted when all of these hold:
 
-1. At least one duty linked to the note is `done` (the one finishing counts).
-2. No other duty linked to the note is unfinished (`queued`, `active`, `needs_decision`, `blocked`).
-   A suggestion still waiting for approval keeps the note: its session will need the note and its
-   files.
+1. At least one *current* suggestion of the note is `done` (the one finishing counts). A duty
+   from before a person cleared the note's link does not count: they asked for more from it.
+2. No other duty linked to the note, of any round, is unfinished (`queued`, `active`,
+   `needs_decision`, `blocked`). A suggestion still waiting for approval keeps the note: its
+   session will need the note and its files.
 3. The finishing duty is a *current* link of the note: the note's link has not been cleared since
    (the test `hasNoteSuggestions` applies to one duty; extract it). Someone who cleared a link
    asked for new suggestions from that note.
@@ -210,12 +220,20 @@ The `note_review` duty itself also carries `source_note_ids` (every note it revi
   logs: like indexing, it must not be able to fail a finish;
 - from `updateDuty`, when a person moves a duty to `done` or `failed` by hand.
 
-It treats the finishing duty as `terminal` whatever a query returns for it. For each source note
-(at most 50) it pages `noteSuggestions` to the end. Deleting is `removeDuty(ctx, note, project.key)`.
+It reads the project row (the finish only holds `{ key, owner_uid }`), and only for a `work` duty
+with source notes. It treats the finishing duty as `terminal` whatever a query returns for it. For
+each source note (at most 50) it pages `noteSuggestions`, stopping at the first open sibling, and at
+most 8 pages (200 linked duties, `MAX_LINK_PAGES`): a note it could not read to the end is kept.
+Running reviews are one `getMany` of the board's review and any legacy `review_duty_id`s. Deleting is
+`removeDuty(ctx, note, project.key)`.
 Afterwards, when anything was removed: one thread entry on the finished duty, authored like the
 schedule's own notes (`author_type: "agent"`, `author_id: "DutyBoard"`, `kind: "note"`), naming the
-removed notes by title; and `publish(project.key, null, { t: "notes" })` so an open Notes page
-reloads.
+removed notes by title, with their ids in `metadata.removed_note_ids`; a `{ t: "thread" }` event
+on the duty (not `t: "duty"`, which would send its webhook a second time); and
+`publish(project.key, null, { t: "notes" })` so an open Notes page reloads.
+
+Two siblings finishing at the same moment may each still see the other open: the note then stays,
+which is the safe way round.
 
 ### Hard delete, not an archive
 
@@ -289,7 +307,8 @@ Automatic review
 - 60 new notes → 50 in the review, stamp one hour out; after it finishes, the other 10.
 - Board at `MAX_OPEN_DUTIES` → nothing filed, mark unmoved.
 - Setting off with a stale stamp → stamp cleared, nothing filed.
-- The 50-note case makes fewer than 150 store calls (count them with a wrapper).
+- The 50-note case makes fewer than 150 store calls (count them with a wrapper). Measured: 108,
+  not counting an empty `getMany`, which the real store answers without a call.
 - `pollMachine` on a linked board that is due files the review; on one that is not, makes no
   extra query.
 

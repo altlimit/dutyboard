@@ -9,7 +9,7 @@ import { api, subscribeLive } from "../lib/altengine.js";
 import { user as me } from "../lib/session.js";
 import { config } from "../config.js";
 import { deployLink } from "../lib/version.js";
-import { ago, expiryChoices, statusLabel } from "../lib/duties.js";
+import { ago, expiryChoices, notesReviewChoices, statusLabel } from "../lib/duties.js";
 import { newRepoDraft, noRepo, profileDraft, profilePayload, requestNewRepo, runnerLimited, runStateLabel } from "../lib/runners.js";
 import BoardAccess from "../components/BoardAccess.vue";
 import ProfileForm from "../components/ProfileForm.vue";
@@ -820,6 +820,7 @@ const tabs = computed(() => [
   { key: "rules", label: "Rules", alert: !!rules.value.draft },
   { key: "team", label: "Team", alert: teamDraft.value },
   { key: "recurring", label: "Recurring", count: schedules.value.length },
+  { key: "notes", label: "Notes" },
   { key: "members", label: "Members", count: members.value.length },
   { key: "access", label: "Board access" },
   ...(isOwner.value ? [{ key: "tokens", label: "Tokens" }] : []),
@@ -1274,6 +1275,47 @@ function tabKey(event) {
           </p>
         </div>
       </section>
+    </div>
+    <div
+      v-show="tab === 'notes'"
+      id="panel-notes"
+      role="tabpanel"
+      :aria-labelledby="`tab-notes`"
+      class="stack"
+      tabindex="0"
+    >
+      <form v-if="role" aria-labelledby="notes-h" class="panel stack" @submit.prevent="saveProfile">
+        <h2 id="notes-h" style="margin: 0">Notes</h2>
+        <p class="muted small" style="margin: 0">
+          How the board's <RouterLink :to="{ name: 'notes', params: { projectId } }">notes</RouterLink> become duties.
+          <template v-if="!isOwner">Only the owner can change it: each review is an agent session.</template>
+        </p>
+        <fieldset class="stack" :disabled="!isOwner || busy">
+          <div class="field">
+            <label for="notes-auto">Suggest duties from notes</label>
+            <select id="notes-auto" v-model.number="profile.notes_auto_hours" aria-describedby="notes-auto-hint">
+              <option v-for="c in notesReviewChoices(profile.notes_auto_hours)" :key="c.hours" :value="c.hours">{{ c.label }}</option>
+            </select>
+            <p id="notes-auto-hint" class="hint">
+              The board starts the same review as <strong>Suggest duties</strong> by itself, when there are notes it
+              has not reviewed yet. Each review is one agent session, and each note is reviewed this way once. What it
+              suggests still waits in Needs you for your approval.
+            </p>
+          </div>
+          <label class="choice choice--block">
+            <input v-model="profile.notes_delete_done" type="checkbox" />
+            <span>
+              Delete a note when the work from it is done
+              <span class="hint" style="display: block; margin: 0">
+                The note goes with its files and discussion once a duty from it is done and no other duty from it is
+                still open. A note whose duties failed or were rejected is kept. This applies to reviews you start and
+                to automatic ones.
+              </span>
+            </span>
+          </label>
+        </fieldset>
+        <div v-if="isOwner"><button class="primary" type="submit" :disabled="busy">Save</button></div>
+      </form>
     </div>
     <div
       v-show="tab === 'members'"
