@@ -4,7 +4,7 @@ import SidePanel from "../components/SidePanel.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import DutyLink from "../components/DutyLink.vue";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
-import { useDutyPanel } from "../lib/useDutyPanel.js";
+import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import { api, putSigned, subscribeLive } from "../lib/altengine.js";
 import { plain } from "../lib/markdown.js";
 import { pastedFiles } from "../lib/paste.js";
@@ -50,6 +50,7 @@ async function load() {
   finally { if (current === generation) loading.value = false; }
 }
 function refreshSoon() { clearTimeout(timer); timer = setTimeout(load, 200); }
+useDutyWrites({ changed: load, deleted: load });
 watch(() => props.projectId, async () => {
   const current = ++generation;
   socket?.close(); clearTimeout(timer);
@@ -167,7 +168,7 @@ function nudge(event, n, i) {
       <div class="row"><button class="primary" :disabled="saving || !title.trim() || (!brief.trim() && !files.length)">{{ saving ? 'Saving…' : 'Save note' }}</button><button type="button" :disabled="saving" @click="showForm = false">Cancel</button></div>
     </form>
     </SidePanel>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="load" @changed="load" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
     <p v-if="loading" role="status">Loading notes…</p>
     <div v-else-if="!notes.length" class="panel empty">Your notes board is empty. Add an idea, reference or file to get started.</div>
     <template v-else>

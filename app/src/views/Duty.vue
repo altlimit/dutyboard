@@ -4,6 +4,7 @@ import DutyAgentPriority from "../components/DutyAgentPriority.vue";
 import BoardNav from "../components/BoardNav.vue";
 import { computed, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
+import { announceDutyWrite } from "../lib/useDutyPanel.js";
 import { api, getDocs, query, subscribeLive } from "../lib/altengine.js";
 import { dutyRoleId, roleNameFromId, duration } from "../lib/team.js";
 import { useClock } from "../lib/useClock.js";
@@ -21,10 +22,7 @@ const props = defineProps({
   // Shown inside the office, in a panel over it: no board navigation, and deleting it closes the panel.
   embedded: { type: Boolean, default: false },
 });
-// `deleted` (with the duty's id) tells the page behind the panel to drop it, and `changed` (with the
-// duty as re-read after a write) to move or redraw it: a write's own live event is this tab's echo,
-// which subscribeLive ignores, so the page would not hear of it otherwise.
-const emit = defineEmits(["close", "deleted", "changed"]);
+const emit = defineEmits(["close"]);
 const router = useRouter();
 
 /** One page of the decision log. Newest first, because almost every visit is about the
@@ -231,10 +229,11 @@ function connect() {
   );
 }
 
-/** Re-read the duty after a write here, and tell the page behind the panel what it is now. */
+/** Re-read the duty after a write here, and tell the page behind the panel what it is now — even
+ *  if the panel was closed meanwhile (see announceDutyWrite). */
 async function reloadChanged() {
   await load();
-  if (duty.value) emit("changed", duty.value);
+  if (duty.value) announceDutyWrite("changed", duty.value);
 }
 
 /** Run a write, then reload — unless the write already told us everything that changed,
@@ -315,7 +314,7 @@ async function remove() {
     async () => {
       await api("/duty/delete", { duty_id: props.dutyId });
       if (!props.embedded) return router.push({ name: destination, params: { projectId: props.projectId } });
-      emit("deleted", props.dutyId);
+      announceDutyWrite("deleted", props.dutyId);
       emit("close");
     },
     "",

@@ -9,7 +9,7 @@ const props = defineProps({
   projectId: { type: String, required: true },
   dutyId: { type: String, required: true },
 });
-const emit = defineEmits(["close", "deleted", "changed"]);
+const emit = defineEmits(["close"]);
 const panel = ref(null);
 watch(() => props.dutyId, () => panel.value && panel.value.toTop());
 </script>
@@ -31,6 +31,6 @@ watch(() => props.dutyId, () => panel.value && panel.value.toTop());
         </svg>
       </router-link>
     </template>
-    <Duty :project-id="projectId" :duty-id="dutyId" embedded @deleted="emit('deleted', $event)" @changed="emit('changed', $event)" @close="panel && panel.close()" />
+    <Duty :project-id="projectId" :duty-id="dutyId" embedded @close="panel && panel.close()" />
   </SidePanel>
 </template>

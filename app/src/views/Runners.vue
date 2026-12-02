@@ -10,7 +10,7 @@ import MachineSecrets from "../components/MachineSecrets.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import PairMachine from "../components/PairMachine.vue";
 import SidePanel from "../components/SidePanel.vue";
-import { useDutyPanel } from "../lib/useDutyPanel.js";
+import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import { AGENTS, runnerLimited, runStateLabel, readinessStatus } from "../lib/runners.js";
 import { boardSecretEntries, machineSecrets } from "../lib/secrets.js";
 import { CONSOLE_VERSION, deployLink, differs, releaseStatus, serviceVersion } from "../lib/version.js";
@@ -205,6 +205,7 @@ function dropRun(dutyId) {
 
 /** A duty changed in the panel — cancelled, say, so a machine stops it: read what the machines report. */
 const rereadRuns = () => load({ quiet: true });
+useDutyWrites({ changed: rereadRuns, deleted: dropRun });
 
 async function load({ quiet = false } = {}) {
   if (!quiet) loading.value = true;
@@ -621,7 +622,7 @@ onUnmounted(() => {
     <SidePanel v-if="pairing" label="Pair a machine" @close="pairing = false">
       <PairMachine in-panel @paired="awaitPaired" @close="pairing = false" />
     </SidePanel>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="dropRun" @changed="rereadRuns" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
   </div>
 </template>
 

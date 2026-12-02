@@ -14,7 +14,7 @@ import TrendBars from "../components/TrendBars.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 import { plainClick } from "../lib/clicks.js";
-import { useDutyPanel } from "../lib/useDutyPanel.js";
+import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 
 /** Questions agents have asked, across every board, longest-waiting first. */
 const waiting = ref([]);
@@ -67,6 +67,7 @@ async function loadDashboard() {
 const { all, nameOf, loading, error, counts, runners, upcoming, loadStatus } = useBoards({ onStatus: loadDashboard });
 // A duty, or what is next on a schedule, read over the dashboard in a panel (see useDutyPanel).
 const { reading, readingSchedule, openDuty, openSchedule, closeDuty, closeSchedule } = useDutyPanel();
+useDutyWrites({ changed: loadStatus, deleted: loadStatus });
 /** "Up next": a plain click reads the recurring duty over the dashboard; a modified one opens its settings. */
 function scheduleClick(event, s, navigate) {
   if (!plainClick(event)) return navigate(event);
@@ -277,7 +278,7 @@ const runNote = (d) => noteFor(runs.value[d.key]);
       </div>
 
     </template>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="loadStatus" @changed="loadStatus" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
     <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
   </div>
 </template>

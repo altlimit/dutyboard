@@ -14,7 +14,7 @@ import QuickDuty from "../components/QuickDuty.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 import { useRouter } from "vue-router";
-import { useDutyPanel } from "../lib/useDutyPanel.js";
+import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import { plainClick } from "../lib/clicks.js";
 import { api, query, subscribeLive } from "../lib/altengine.js";
 import { ago } from "../lib/duties.js";
@@ -148,6 +148,7 @@ function onEvent(frame) {
 function rereadDuties() {
   loadDuties().catch((err) => (error.value = err.message));
 }
+useDutyWrites({ changed: rereadDuties, deleted: rereadDuties });
 
 watch(
   () => props.projectId,
@@ -258,7 +259,7 @@ function readHere(event, dutyId) {
         </aside>
       </div>
     </template>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @deleted="rereadDuties" @changed="rereadDuties" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
     <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="({ dutyId }) => openDuty(dutyId)" />
   </div>
 </template>

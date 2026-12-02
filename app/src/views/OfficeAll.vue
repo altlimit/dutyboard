@@ -7,7 +7,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { api, query, subscribeLive } from "../lib/altengine.js";
 import { isQuiet, runsByDuty } from "../lib/boards.js";
 import { useBoards } from "../lib/useBoards.js";
-import { useDutyPanel } from "../lib/useDutyPanel.js";
+import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
 import QuickDuty from "../components/QuickDuty.vue";
@@ -118,6 +118,7 @@ function rereadDuties() {
   loadStatus();
   loadOfficeDuties().catch(() => {});
 }
+useDutyWrites({ changed: rereadDuties, deleted: rereadDuties });
 function watchLive() {
   if (socket) socket.close();
   socket = null;
@@ -171,7 +172,7 @@ onUnmounted(() => {
           @schedule="openSchedule"
         />
         <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="loadOfficeDuties" @open="openDuty" />
-        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="rereadDuties" @changed="rereadDuties" @close="closeDuty" />
+        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
         <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
       </template>
     </template>

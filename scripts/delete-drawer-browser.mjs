@@ -223,6 +223,47 @@ try {
       await card("failed", called).waitFor({ timeout: 5000 });
       await card("queued", called).waitFor({ state: "detached", timeout: 5000 });
       assert.equal(await page.evaluate(() => window.__notReloaded), true, "cancel: no reload");
+
+      // Closed the moment the answer is sent, by Escape or by Back: the panel is gone before its write
+      // lands, and the card still moves.
+      for (const [how, close] of [["Escape", () => page.keyboard.press("Escape")], ["Back", () => page.goBack()]]) {
+        const quick = `Answer then ${how} ${width}`;
+        const quickId = await asking(quick);
+        await open(`/b/${board}`);
+        await card("needs_decision", quick).waitFor();
+        await card("needs_decision", quick).locator("a").first().click();
+        await drawer.getByRole("heading", { name: quick }).waitFor();
+        await page.evaluate(() => (window.__notReloaded = true));
+        await drawer.getByLabel("Your answer", { exact: true }).fill("Go ahead.");
+        const resolved = page.waitForResponse(r => r.url().endsWith("/duty/resolve"));
+        await drawer.getByRole("button", { name: "Send answer", exact: true }).click();
+        await close();
+        await drawer.waitFor({ state: "hidden" });
+        assert.equal((await resolved).status(), 200, `answer then ${how}: resolve`);
+        await card("queued", quick).waitFor({ timeout: 5000 }).catch(() => {
+          throw new Error(`board at ${width}px never moved "${quick}" to Queued after the panel closed`);
+        });
+        await card("needs_decision", quick).waitFor({ state: "detached", timeout: 5000 });
+        assert.equal(await page.evaluate(() => window.__notReloaded), true, `answer then ${how}: no reload`);
+        assert.equal((await api("/duty/get", { duty_id: quickId })).duty.status, "queued", `answer then ${how}: answered`);
+      }
+
+      // Deleted, and closed before the delete lands: the card still goes.
+      const gone = `Delete then Escape ${width}`;
+      const goneId = await queued(gone);
+      await open(`/b/${board}?duty=${goneId}`);
+      await drawer.getByRole("heading", { name: gone }).waitFor();
+      await card("queued", gone).waitFor();
+      await page.evaluate(() => (window.__notReloaded = true));
+      await drawer.getByRole("button", { name: "Edit", exact: true }).click();
+      const removed = page.waitForResponse(r => r.url().endsWith("/duty/delete"));
+      await drawer.getByRole("button", { name: "Delete", exact: true }).click();
+      await page.keyboard.press("Escape");
+      assert.equal((await removed).status(), 200, "delete then Escape: delete");
+      await card("queued", gone).waitFor({ state: "detached", timeout: 5000 }).catch(() => {
+        throw new Error(`board at ${width}px still lists "${gone}" after deleting it and closing the panel`);
+      });
+      assert.equal(await page.evaluate(() => window.__notReloaded), true, "delete then Escape: no reload");
     }
 
     {

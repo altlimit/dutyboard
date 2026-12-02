@@ -6,7 +6,7 @@
 // answers. Anything below the page that links to a duty — a card, a search hit — gets `openDuty`
 // through `provide`, so it can open in the panel on a plain click and still open its own page on a
 // middle click or with a key held.
-import { computed, inject, provide, unref } from "vue";
+import { computed, inject, onUnmounted, provide, unref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { plainClick } from "./clicks.js";
 
@@ -41,6 +41,29 @@ export function useDutyPanel({ projectId = null, enabled = () => true } = {}) {
   }
   provide(KEY, openDuty);
   return { reading, readingSchedule, openDuty, openSchedule, closeDuty: close, closeSchedule: close };
+}
+
+/**
+ * What was written in a panel, for the page behind it. A write's own live event is this tab's echo,
+ * which subscribeLive ignores, so the page would not hear of it otherwise. Not an emit from the panel:
+ * a panel closed while its write is under way is unmounted by the time the write lands, and Vue drops
+ * an unmounted component's emits — the page must still hear of it.
+ */
+const listeners = new Set();
+
+/** Said by the duty panel once a write lands: `changed` with the duty as re-read, `deleted` with its id. */
+export function announceDutyWrite(kind, payload) {
+  for (const listener of listeners) listener(kind, payload);
+}
+
+/** For a page that draws the duty panel: hear what was written in it while the page is mounted. */
+export function useDutyWrites({ changed, deleted }) {
+  const listener = (kind, payload) => {
+    if (kind === "changed" && changed) changed(payload);
+    if (kind === "deleted" && deleted) deleted(payload);
+  };
+  listeners.add(listener);
+  onUnmounted(() => listeners.delete(listener));
 }
 
 /**

@@ -23,7 +23,7 @@ import NewRepoFields from "../components/NewRepoFields.vue";
 import TeamSettings from "../components/TeamSettings.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import SidePanel from "../components/SidePanel.vue";
-import { useDutyPanel } from "../lib/useDutyPanel.js";
+import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import { DAYS, REPEATS, allZones, browserZone, knownZone, repeatText, runText, scheduleDraft, schedulePayload, zoneOffsets } from "../lib/schedules.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
@@ -103,6 +103,7 @@ function patchDuty(duty) {
     if (h) h.duties = h.duties.map((d) => (d.duty_id === duty.key ? { ...d, title: duty.title, status: duty.status } : d));
   }
 }
+useDutyWrites({ changed: patchDuty, deleted: dropDuty });
 
 async function loadSchedules() {
   const res = await api("/schedules/list", { project_id: props.projectId });
@@ -1667,6 +1668,6 @@ function tabKey(event) {
       <BoardAccess :project-id="projectId" :owner="isOwner" />
     </section>
     </div>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="dropDuty" @changed="patchDuty" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
   </div>
 </template>
