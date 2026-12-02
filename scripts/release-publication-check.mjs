@@ -498,14 +498,48 @@ try {
   buried.releases = newestFirst.toReversed();
   const keptBehind = buried.releases.filter(r => !lost.includes(r));
   assert.equal((await buried.releasePage(1)).pages, 4);
-  for (const [n, page, tag] of [[2400, 2, 'v2.60.0'], [2401, 3, 'v2.61.0'], [2402, 4, 'v2.62.0']]) {
+  const buriedPages = new Set();
+  for (let n = 2400; lost.some(r => buried.releases.includes(r)); n++) {
     const before = buried.requests.length;
-    assert.deepEqual(await run('prune-drafts', buried.adapter(), runOf(n)), { pruned: [tag], pages: [1, page], of: 4 });
+    const { pruned, pages } = await pruneDrafts(buried.adapter(), runOf(n));
+    buriedPages.add(pages[1]);
+    assert.ok(pruned.every(tag => lost.some(r => r.tag_name === tag)), 'only the lost drafts');
     assert.equal(buried.requests.slice(before).filter(r => r.path === '/releases').length, 2);
+    assert.ok(n < 2400 + 12, 'reached within three times as many runs as there are pages');
   }
-  assert.deepEqual((await run('prune-drafts', buried.adapter(), runOf(2403))).pruned, [], 'nothing eligible is left');
-  assert.deepEqual(buried.deleted, ['v2.60.0', 'v2.61.0', 'v2.62.0']);
+  assert.deepEqual([...buriedPages].sort(), [2, 3, 4]);
+  assert.deepEqual(buried.deleted.sort(), ['v2.60.0', 'v2.61.0', 'v2.62.0']);
   assert.ok(keptBehind.every(r => buried.releases.includes(r)), 'published releases and protected drafts stay');
+
+  // As on a shared main, each run of either product publishes a release ahead of everything, so the
+  // list grows while cleanup sweeps it, and the page count grows with the run number. A draft at
+  // the very end and one in the middle are still reached, by every run's cleanup and when some
+  // successful runs skip theirs, two pages a run. (The run number modulo the page count grew along,
+  // stayed on pages 2 to 51 and never reached the end.) Modeled over many list sizes and skip
+  // patterns, the golden-ratio pick needs at most about seven times as many runs as there are pages.
+  const growing = async skipsCleanup => {
+    const remote = new HTTPRemote();
+    const published = n => ['', 'site-'].map(prefix => ({ id: remote.next++, tag_name: `${prefix}v2.${n}.0`, draft: false, assets: [] }));
+    const atEnd = draftBy(remote, runOf(60, 'site'));
+    const inMiddle = draftBy(remote, runOf(61, 'site'));
+    remote.releases.push(atEnd);
+    for (let n = 1; n <= 3000; n++) {
+      remote.releases.push(...published(n));
+      if (n === 1500) remote.releases.push(inMiddle, draftBy(remote, runOf(62, 'site'), { created_at: ago(day / 2) }));
+    }
+    let cleanups = 0;
+    for (let n = 3001; remote.releases.includes(atEnd) || remote.releases.includes(inMiddle); n++) {
+      remote.releases.push(...published(n));
+      if (skipsCleanup(n)) continue;
+      const before = remote.requests.length;
+      const { of } = await pruneDrafts(remote.adapter(), runOf(n, 'site'));
+      assert.equal(remote.requests.slice(before).filter(r => r.path === '/releases').length, 2);
+      assert.ok(++cleanups <= 8 * of, `${cleanups} cleanups over ${of} pages`);
+    }
+    assert.deepEqual(remote.deleted.sort(), ['site-v2.60.0', 'site-v2.61.0'], 'only the abandoned drafts');
+    return cleanups;
+  };
+  const grown = [await growing(() => false), await growing(n => n % 2 === 0), await growing(n => n % 3 === 0 || n % 7 === 0)];
 
   // Over 2,000 releases and tags of each product: inspection, publication, the activation guard,
   // restore and pruning each read a fixed handful of responses, never the history or a second page.
@@ -543,15 +577,15 @@ try {
   assert.equal((await counted(21, api => restore(api, { out: bigOut, expectedTag: bigSite.tag }))).folder, bigSite.tag);
   assert.equal(JSON.parse(readFileSync(join(bigOut, 'latest/altengine.json'))).version, bigSite.version);
   assert.deepEqual(readdirSync(bigOut).sort(), ['latest', 'site-v2.2296.0', 'site-v2.2297.0', 'site-v2.2298.0', 'site-v2.2299.0', 'site-v2.2300.0', 'v2.39.0']);
-  // A draft some 3,400 releases deep is reached within one sweep of the pages, at most four
-  // requests a run: two pages, then a re-read and the deletion.
+  // A draft some 3,400 releases deep is reached, at most four requests a run: two pages, then a
+  // re-read and the deletion.
   let sweeps = 0;
   for (let n = 2301; big.releases.includes(deepDraft); n++) {
     const { of } = await counted(4, api => pruneDrafts(api, bigRun(n, 'site')), 1);
-    assert.ok(++sweeps < of, `reached within ${of - 1} runs`);
+    assert.ok(++sweeps <= 8 * of, `${sweeps} cleanups over ${of} pages`);
   }
   assert.deepEqual(big.deleted, ['site-v2.60.0']);
-  console.log(`bounded history passed: own release and retained releases by tag, newer releases from tags, a published release over a duplicate draft, draft-only pruning that sweeps every page (a draft 3,400 deep in ${sweeps} runs), and over 2,000 releases in a fixed number of requests`);
+  console.log(`bounded history passed: own release and retained releases by tag, newer releases from tags, a published release over a duplicate draft, draft-only pruning that reaches buried drafts as the list grows (${grown.join(', ')} cleanups with every run, every other and some skipped; 3,400 deep in ${sweeps}), and over 2,000 releases in a fixed number of requests`);
   const release = n => ({ tag_name: `site-v2.${n}.0`, assets: [{ name: `dutyboard-deploy_2.${n}.0.tar.gz` }, { name: 'checksums.txt' }] });
   const history = Array.from({ length: 8 }, (_, i) => release(i + 7));
   history.push(...Array.from({ length: 8 }, (_, i) => ({ ...release(i + 31), tag_name: `v2.${i + 31}.0` })), { tag_name: 'v2.99.0', assets: [] });

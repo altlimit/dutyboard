@@ -48,6 +48,8 @@ async function ownDraft(api, id) {
 // Only drafts this automation created are deleted, never a person's, and each is re-read just
 // before deletion because GitHub has no conditional delete.
 const DRAFT_GRACE_MS = 24 * 60 * 60 * 1000;
+// The fractional part of the golden ratio: its multiples spread evenly over [0, 1) at every scale.
+const GOLDEN = (Math.sqrt(5) - 1) / 2;
 export async function pruneDrafts(api, id, now = Date.now()) {
   const abandoned = release => {
     const number = numberOf(release.tag_name, id.product);
@@ -57,14 +59,16 @@ export async function pruneDrafts(api, id, now = Date.now()) {
       now - Date.parse(release.created_at) > DRAFT_GRACE_MS;
   };
   // A draft starts on the newest page, but can fall behind it before its grace ends, or be listed
-  // further down by its commit's day. So each run also reads one older page, chosen by its run
-  // number: successive runs sweep the whole list a page at a time, keeping no state and never
-  // reading more than two pages.
+  // further down by its commit's day, so each run also reads one older page, never more. It is the
+  // run number times the golden ratio, scaled to the older pages: successive runs, consecutive or
+  // not, spread evenly over them however long the list has grown. (The run number modulo the page
+  // count grows with it and stays in a band, never reaching the end.) A draft behind the newest
+  // page is so reached within a few times as many runs as there are pages, but by no hard bound.
   const newest = await api.releasePage(1);
   const pages = [1];
   const listed = [...newest.releases];
   if (newest.pages > 1) {
-    pages.push(2 + id.run_number % (newest.pages - 1));
+    pages.push(2 + Math.floor((id.run_number * GOLDEN) % 1 * (newest.pages - 1)));
     listed.push(...(await api.releasePage(pages[1])).releases);
   }
   const pruned = [];

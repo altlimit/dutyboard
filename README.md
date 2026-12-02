@@ -255,8 +255,10 @@ product's drafts that older runs of that product left more than a day ago; it ne
 published release or a draft it did not create. Runs never read the whole release history: they
 look up their own release and the retained ones by tag, find newer releases from the product's tags,
 and read only the newest page for their own draft, so publication keeps working as releases
-accumulate. Pruning reads the newest page and one older page chosen by the run number, so successive
-runs sweep every page without reading more than two each.
+accumulate. Pruning reads the newest page and one older page, picked by the run number times the
+golden ratio so that successive runs spread evenly over the older pages as the list grows: a draft
+behind the newest page is reached within a few times as many runs as there are pages, not by a fixed
+bound, and no run reads more than two pages.
 Published assets and tags are immutable
 in this automation. Completed reruns skip builds/publication; a failed site activation restores the
 same published bytes. Separate serialized workflow groups and stale-run checks prevent an old rerun
