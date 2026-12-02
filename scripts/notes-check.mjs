@@ -878,6 +878,33 @@ const namedGone = (b) => [...b.t.table('threads').values()].filter((e) => e.auth
   }
   console.log(`Cut short passed: a finish's clean-up cut off at each of its ${points} calls after its intent is written, and a clock run cut off at each of its ${clockPoints}, are finished by the clock.`);
 }
+// Sent back on bab0b63: a note whose own removal takes more than one run. Its thread of 2,500 entries goes
+// a thousand at a time; until the last, the note and its link stay and it is due again at once, judged
+// afresh each time, so work reopened in between keeps it.
+{
+  const { b, ids: [short, long], s } = await twoNoteWork();
+  const threadOf = (id) => [...b.t.table('threads').values()].filter((e) => e.duty_id === id);
+  for (let n = 0; n < 2500; n++) await b.t.store.putOne('threads', `${long}-entry-${n}`, { project_id: 'tidy', duty_id: long, created_at: n, message: 'Context' });
+  await completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' });
+  assert.ok(!b.exists(short), 'the short one goes at once');
+  assert.ok(b.exists(long), 'the long one is not through');
+  assert.equal(threadOf(long).length, 1500, 'a thousand of its entries went');
+  assert.equal(linksOf(b, long).length, 1, 'and its link to the work stays');
+  const waiting = b.t.table('note_cleanups').get(long);
+  assert.ok(waiting.announced && waiting.due_at <= Date.now(), 'due again at once, already said');
+  await updateDuty(b.c(human), { duty_id: s, status: 'queued' });
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), Date.now()), 0);
+  assert.ok(b.exists(long) && !b.t.table('note_cleanups').has(long), 'reopened work keeps it');
+  assert.deepEqual(saidOn(b.t, s).find((e) => e.metadata.kept_note_ids).metadata.kept_note_ids, [long]);
+  await b.complete(s);
+  assert.equal(threadOf(long).length, 500, 'done again, another thousand went');
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), Date.now()), 1, 'and the next run is through');
+  assert.ok(!b.exists(long));
+  assert.deepEqual(threadOf(long), []);
+  assert.deepEqual(linksOf(b, long), []);
+  assert.equal(b.t.table('note_cleanups').size, 0);
+  assert.deepEqual(namedGone(b).sort(), [short, long, long].sort(), 'said going each time its work was done');
+}
 // 4. Waiting notes on a board that turned the setting off stay, and so does a note deleted by hand: their rows go.
 {
   const b = await tidyBoard();

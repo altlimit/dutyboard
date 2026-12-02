@@ -2,9 +2,10 @@
 //
 // The platform allows one run of the function RUN_CALLS calls to its services in all — the datastore,
 // channels, search, blob storage, tasks, auth — and stops the run at the next one, wherever it is: half
-// way through removing a duty, before the write that settles what the run started. The function's clock
-// does several kinds of work that can each wait a minute, so it meters its run and every sweep asks
-// before each piece whether the run can still afford it, leaving the rest for the next run.
+// way through removing a duty, before the write that settles what the run started. Every run is metered
+// (index.js): the clock's, and each request's. Work that can wait — the clock's sweeps, the notes a
+// finish lets go — asks before each piece, at what that piece costs at the most, whether the run can
+// still afford it, and leaves the rest for a later run.
 
 /** The calls the platform allows one run of the function. */
 export const RUN_CALLS = 500;
@@ -41,9 +42,13 @@ export function meterRun(env) {
 
 /**
  * How many pieces of work costing at most `each` calls the run can still afford, at most `max`, keeping
- * RUN_RESERVE back. A run that is not metered — a request answering someone — is bounded by `max` alone.
+ * RUN_RESERVE back. A context that is not metered — a handler called on its own, as tests do — is
+ * bounded by `max` alone.
  */
 export function affordable(ctx, each, max) {
   if (!ctx.budget) return max;
   return Math.max(0, Math.min(max, Math.floor((ctx.budget.left() - RUN_RESERVE) / each)));
 }
+
+/** Whether the run can still afford one more piece of work costing at most `calls`. */
+export const canAfford = (ctx, calls) => affordable(ctx, calls, 1) === 1;

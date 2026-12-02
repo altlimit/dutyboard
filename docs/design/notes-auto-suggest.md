@@ -251,9 +251,9 @@ It reads the project row (the finish only holds `{ key, owner_uid }`), and acts 
 duty with source notes or a `note_review`.
 
 **A `work` duty.** Its source notes (at most 50) are read with one `getMany`, and every one of them
-is written to `note_cleanups` in one transaction *before* anything is judged: the first 10
-(`NOTES_JUDGED_PER_RUN`) due in 10 minutes (left to this request), the rest due now (the clock's).
-The first 10 are then judged: the finishing duty counts with its new status whatever a query returns
+is written to `note_cleanups` in one transaction *before* anything is judged: as many as the request
+can still afford at `NOTE_CALLS` each, 10 at most (`NOTES_JUDGED_PER_RUN`), due in 10 minutes (left
+to this request), the rest due now (the clock's). Those are then judged: the finishing duty counts with its new status whatever a query returns
 for it; for each note it pages `noteSuggestions`, stopping at the first open sibling, and at most 8
 pages (200 linked duties, `MAX_LINK_PAGES`): a note it could not read to the end is kept. Running
 reviews are one `getMany` of the board's review and any legacy `review_duty_id`s.
@@ -273,12 +273,16 @@ authorises a removal.
    title, with their ids in `metadata.removed_note_ids`, on the finishing duty when it is done,
    otherwise on a done current suggestion of the note; a `{ t: "thread" }` event on it (not
    `t: "duty"`, which would send its webhook a second time).
-2. Each is removed with `removeDuty(ctx, note, board)`. One that fails does not stop the rest.
+2. Each is removed with `removeDuty(ctx, note, board)`, if the run can still afford a removal at its
+   most (`REMOVAL_CALLS`), asked before each. One that fails does not stop the rest. One with a
+   thread longer than a removal deletes is not through (see "A removal is bounded").
 3. A note judged to stay whose row is `announced` — an earlier run said it goes, was cut short, and
    its work was reopened since — gets a second entry on that duty saying it was kept after all
    (`metadata.kept_note_ids`).
 4. One transaction settles `note_cleanups`: a note removed or kept loses its row; one a running
-   review holds, or whose removal failed, is due again in an hour.
+   review holds, or whose removal failed, is due again in an hour; one whose removal is not through,
+   or that the run had no calls left to remove, is due again at once, `announced`, and is judged
+   afresh when its turn comes.
 5. `publish(board, null, { t: "notes" })` when anything went, so an open Notes page reloads.
 
 **A note's links outlive it.** `removeDuty` deletes a duty's `note_sources` rows *after* the duty's
@@ -290,22 +294,39 @@ removal (`removing: true`, trusting the earlier "done" because the links might b
 note whose work had been reopened, and, when the run was cut short before writing the marker, lost
 the retry altogether; it is replaced by the above.
 
-What a removal cut short has already deleted stays deleted: if the work is reopened before the
-retry, the note stays with its title and brief, but the part of its discussion and files that went
-before the cut is gone. The "kept after all" entry names the note on the duty that said it went.
+What a removal cut short, or not through, has already deleted stays deleted: if the work is reopened
+before the retry, the note stays with its title and brief, but the part of its discussion and files
+that went is gone. The "kept after all" entry names the note on the duty that said it went.
+
+**A removal is bounded.** A thread has no length limit, so `removeDuty` deletes at most 5 pages of
+200 entries (`THREAD_PAGES_PER_REMOVAL`) and answers `false` when more are left, before touching
+anything else: the row, and with it every link, stays. Its links go at most 2 pages of 200 a side
+(`LINK_PAGES_PER_REMOVAL`); a note's that are left are deleted by the clock, whose row for the gone
+note stays due until they are. Files are at most `MAX_ATTACHMENTS`, one page. So one call costs at
+most `REMOVAL_CALLS` (34: thread 10, files 3, search, usage and row 3, links 8, what it held up and
+its holder 4, its event on two channels and a webhook 6; measured 24 at its most). Who comes back:
+
+- a note: its row in `note_cleanups`, due again at once (above);
+- an expired duty: it is still expired and due, and the next run's expiry sweep goes on with it;
+- a person deleting a duty, and a scheduled duty whose check found nothing (`removeWholly`):
+  removals go on while the request can afford one more; a thread longer than that is refused with
+  `409` (`partial: true`, "delete the duty again to go on"), with what went gone and the duty still
+  there. A 50,000-entry thread takes two requests (432 and 82 calls).
 
 **The clock.** `sweepNoteCleanups(ctx, now)` runs last on the function's clock, after the expiry and
 history sweeps, in its own `catch`: one indexed query for rows with `due_at <= now`, longest waiting
 first, at most 10 per run and only as many as the run can still afford, grouped by board. A board
 that is gone or has the setting off has its rows deleted; a row whose note is gone has the note's
-leftover links and the row deleted; the rest are judged. A board whose turn throws has its rows moved
-on an hour and logged, so a few failing notes cannot take every turn. The run's answer gains
-`notes_removed`.
+leftover links and then the row deleted; the rest are judged. A board whose turn throws has its rows
+moved on an hour, as they stand after the turn (so an `announced` it wrote is kept), and logged, so a
+few failing notes cannot take every turn. The run's answer gains `notes_removed`.
 
-Bounds: judging a note reads a page of its links (3 calls, 8 pages at most) and removing it about
-ten more; it is counted as 45 calls (`NOTE_CALLS`). Measured on the test store: finishing a duty
-from 50 notes, 120 calls (558 before the cap); each clock run of 10, 106. A deployment whose clock
-never runs (provisioned before the cron existed) removes only the first 10 of a finish, and what a
+Bounds: judging a note reads at most 8 pages of its links at 3 calls; with a removal and its share of
+the reads and writes around it, a note is counted as 64 calls (`NOTE_CALLS`), an upper bound, not an
+estimate. Measured on the test store: finishing a duty from 50 notes, 120 calls; each clock run of 10,
+106 (neither metered there). Through the entry point, metered: a finish from 50 notes, the first ten
+with 4,001-entry threads, 97 calls, the rest in 13 clock runs of at most 112. A deployment whose clock
+never runs (provisioned before the cron existed) removes only what a finish affords, and what a
 review's end picks up; expiry has the same limit there.
 
 ### The run's calls
@@ -316,15 +337,20 @@ work together could pass that: 25 recurring duties, two 50-note reviews, 20 expi
 measured 528 datastore calls alone, and the run was stopped in the seventh note, before the history
 sweeps, while still answering `ok: true`.
 
-So the cron branch of `functions/src/index.js` meters its run (`meterRun` in
-`functions/src/budget.js`): every method called on a service binding in `env` is counted, and the
-sweeps after the schedules ask `affordable(ctx, each, max)` how many pieces of work at `each` calls
-the run can still take, keeping 40 back (`RUN_RESERVE`) for the writes that settle what a run started
-and for estimates that ran over. In order: recurring duties (bounded on their own, first, never
-metered down), automatic reviews (150 a board), expiry (20 a duty), the two history sweeps (2 each),
-note clean-up (45 a note). What a run cannot afford waits in its own queue and is first in line next
-time; the answer gains `calls`, what the run used. A request answering someone is not metered: its
-bounds are the caps above.
+So `functions/src/index.js` meters every run — the clock's, and every request but `/health` and
+`/release` (`meterRun` in `functions/src/budget.js`): every method called on a service binding in
+`env` is counted. Work that can wait asks `affordable(ctx, each, max)` how many pieces at `each`
+calls the run can still take, and `canAfford(ctx, each)` again before each piece, keeping 40 back
+(`RUN_RESERVE`) for the writes that settle what a run started. Each `each` is an upper bound for its
+piece, because each piece is bounded (above); a fixed estimate of an unbounded sweep, as the first
+version had (45 a note, 20 an expiry, both passed by a long thread), bounds nothing.
+
+On the clock, in order: recurring duties (bounded on their own, first, never metered down),
+automatic reviews (150 a board), expiry (`REMOVAL_CALLS` a duty), the two history sweeps (2 each),
+note clean-up (`NOTE_CALLS` a note). In a request: the notes a finish judges, after the finish
+itself. What a run cannot afford waits in its own queue and is first in line next time; the clock's
+answer gains `calls`, what the run used. A handler called without a meter, as tests call them, is
+bounded by the caps alone.
 
 Two siblings finishing at the same moment may each still see the other open: the note then stays,
 which is the safe way round. Or each may see the other done: then each removes the note and each
@@ -449,12 +475,32 @@ Sent back by QA on `7531497`, each failing before its fix:
   written), and a clock run of two waiting notes cut off at each of its calls (26): later clock runs
   finish the job, no link is left behind, and each note is named exactly once. Cut before the intent
   is written, nothing is removed.
-- `scripts/clock-budget-check.mjs`: the cron entry point of `functions/src/index.js` with every
-  service counted and refused past 500 calls; 25 due recurring duties on three boards, two due
-  50-note reviews, 20 expired duties, history past the fortnight and 10 waiting notes. Every run
-  stays within 500, the recurring duties and history sweeps are all reached in the first run,
-  everything left waits in its queue, and all of it is done within three runs (measured 418, 255,
-  67). The run's own `calls` matches the count. Before: the first run was stopped at call 501.
+- `scripts/budget-check.mjs` (first `clock-budget-check.mjs`): the cron entry point of
+  `functions/src/index.js` with every service counted and refused past 500 calls; 25 due recurring
+  duties on three boards, two due 50-note reviews, 20 expired duties, history past the fortnight and
+  10 waiting notes. Every run stays within 500, the recurring duties and history sweeps are all
+  reached in the first run, everything left waits in its queue, and all of it is done within three
+  runs (measured 398, 211, 131). The run's own `calls` matches the count. Before: the first run was
+  stopped at call 501.
+
+Sent back by QA on `bab0b63` (the estimates were not bounds: a removal deleted a thread of any
+length), each failing before its fix, in `scripts/budget-check.mjs` through the real entry point:
+- The busy minute with 2,401 entries in each expired duty's thread: every run within 500, history in
+  the first, every run further on than the one before, done in 7 (413, 211, 207, 191, 76, 86, 81).
+  Before: stopped at call 501.
+- `/duty/complete` for a suggestion from 50 notes, the first ten with 4,001-entry threads: 97 calls,
+  6 notes started; then 13 clock runs of at most 112 remove the rest. Each note keeps its link while
+  it is there; at the end no note, thread entry or link is left, and each note is named once. Before:
+  stopped at call 501 (503 attempted).
+- `/duty/delete` by the owner of a duty with a 50,000-entry thread: `409` after 432 calls, then
+  `200` after 82. Before: stopped at call 501.
+- One removal at its most (999 thread entries, 20 files, 49 links, usage, search and a webhook),
+  measured against the same clock run with nothing to remove: 24 calls, within `REMOVAL_CALLS` (34).
+- In `notes-check.mjs`: a note with a 2,500-entry thread goes a thousand at a time, keeping its link
+  and due again at once; reopened in between, it is kept and said so; done again, the next run is
+  through, and it is named each time its work was done. Before: removed in one go.
+- QA's note on a stale retry (`duty_01M8VG7A00C03V6E81CCGXFMYG`): a board whose turn fails moves its
+  rows on as they stand, so a note said to go in that turn is not said again.
 
 Emulator (`npm run smoke`): the owner saves `profile.notes` and reads it back; a member is refused.
 No route is added, so the outsider matrix does not change. End to end, on a board of its own: turn
@@ -474,13 +520,15 @@ the Notes page hint linking back to the tab.
 | --- | --- | --- |
 | The clock spends sessions for nothing | One review per interval, never while one runs, each note once | The loop, running-review and deleted-suggestion tests |
 | A note someone still needs is deleted | Rules 1 to 3, read afresh from all links on every judgement; a note's links are deleted after it; reviews are never `work`; off by default | The sibling, cleared-link, running-review, review-completion and reopened-after-a-failed-removal tests |
-| A finish from many notes runs out of calls, or is cut short | 10 notes per request; every note written to `note_cleanups` before anything is removed and its row kept until it is gone or kept; the entry and its `announced` mark before the removals | The 50-note call count, the failing-removal and cut-at-every-call tests |
+| A finish from many notes runs out of calls, or is cut short | The request is metered and judges only the notes it can afford at their most; every note written to `note_cleanups` before anything is removed and its row kept until it is gone or kept; the entry and its `announced` mark before the removals | The 50-note finish through `/duty/complete`, the failing-removal and cut-at-every-call tests |
+| A long thread makes one removal unbounded | 5 pages a removal, the row and links kept until the thread is gone; whoever removes comes back (a note's row, expiry, or the person deleting again) | `budget-check.mjs`, the 2,500-entry note in `notes-check.mjs` |
 | A note that keeps failing, or a board whose turn keeps failing, starves the rest | Each is moved on an hour | The failing-board and failed-removal tests |
-| The clock's run passes the platform's 500 calls and is stopped half way | The run is metered; each sweep after the schedules takes only what it can afford, 40 kept back; what waits is first next time | `clock-budget-check.mjs` through the real entry point |
-| The clock starves recurring duties | They run first and are never metered down | `clock-budget-check.mjs` |
+| A run passes the platform's 500 calls and is stopped half way | Every run is metered; each piece of work that can wait is bounded and asked for before it starts, 40 kept back; what waits is first next time | `budget-check.mjs` through the real entry point |
+| The clock starves recurring duties | They run first and are never metered down | `budget-check.mjs` |
 | A lost update on the project row | Re-read before the write; the stamp is written once per interval | Review of step 8 |
 | Clean-up dies half way | The note stays with its links and its row in `note_cleanups`; the clock finishes or keeps it | The cut-at-every-call tests |
 | A long expiry backlog delays note clean-up | Notes go last; they wait, durably, and are never removed without being judged | Accepted: expiry drains 20 a minute |
+| A very long thread takes many runs to go | A thousand entries a run for each duty or note in turn; a person's delete refuses part way and says to delete again | Accepted: a thread that long is rare, and nothing is lost meanwhile |
 
 ## Rollout
 

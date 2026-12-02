@@ -359,8 +359,8 @@ export default {
       try {
         const cfg = configure(env);
         // Every call this run makes to the platform's services is counted (budget.js): the sweeps after
-        // the schedules take only what the run can still afford and leave the rest for the next run,
-        // rather than being stopped half way by the platform.
+        // the schedules take only what the run can still afford, piece by piece, and leave the rest
+        // for the next run, rather than being stopped half way by the platform.
         const run = meterRun(env);
         const ctx = { env: run.env, cfg, store: makeStore(run.env, cfg.datastoreInstance, cfg.datastoreNamespace), budget: run.budget };
         ctx.publish = withWebhooks(ctx, makePublisher(run.env, cfg, "cron"));
@@ -445,29 +445,33 @@ export default {
 
     try {
       const cfg = configure(env);
-      const store = makeStore(env, cfg.datastoreInstance, cfg.datastoreNamespace);
+      // Metered like the clock's run, from the first call: what a request does after answering for
+      // itself — the notes a finish lets go — takes only what the request can still afford.
+      const run = meterRun(env);
+      const store = makeStore(run.env, cfg.datastoreInstance, cfg.datastoreNamespace);
 
       const open = PUBLIC_ROUTES[path];
       if (open) {
         if (request.method !== "POST") throw new HttpError(405, "METHOD_NOT_ALLOWED", `use POST for '${path}'`);
-        return json(await open({ env, cfg, store, caller: { kind: "anonymous" }, requestId }, await readJson(request)));
+        return json(await open({ env: run.env, cfg, store, budget: run.budget, caller: { kind: "anonymous" }, requestId }, await readJson(request)));
       }
 
-      const caller = await identify(request, env, cfg, store);
+      const caller = await identify(request, run.env, cfg, store);
       if (caller.scope === "submit" && path !== "/mcp" && !SUBMIT_ROUTES.has(path)) {
         throw forbidden("this token files duties and follows the ones it filed — it cannot call this");
       }
       const ctx = {
-        env,
+        env: run.env,
         cfg,
         store,
+        budget: run.budget,
         caller,
         requestId,
         defaultAgentId: defaultAgentId(url, request, caller),
         // The `dutyboard` release making this call, when a machine makes it.
         clientVersion: str(request.headers.get("x-dutyboard-version") || "", "version", { max: 40 }),
       };
-      ctx.publish = withWebhooks(ctx, makePublisher(env, cfg, request.headers.get("x-dutyboard-origin") || ""));
+      ctx.publish = withWebhooks(ctx, makePublisher(run.env, cfg, request.headers.get("x-dutyboard-origin") || ""));
       // Fire-and-forget in spirit; awaited because a function has no waitUntil. It
       // writes at most once a minute per token, so it is not on the hot path.
       await noteTokenUse(ctx, caller);

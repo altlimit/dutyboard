@@ -1,0 +1,253 @@
+#!/usr/bin/env node
+// Runs of the function, through its real entry point, against the platform's limit on the calls a run
+// makes to its services: the clock's busiest minute, the same with long threads to delete, a finish that
+// lets fifty notes go with long threads of their own, and a person deleting a duty whose thread is longer
+// than one request can delete. Every run must stay within the limit; what does not fit waits for a later
+// run, and nothing is lost or left behind on the way.
+import assert from "node:assert/strict";
+import app from "../functions/src/index.js";
+import { createSchedule } from "../functions/src/schedules.js";
+import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, REMOVAL_CALLS } from "../functions/src/duties.js";
+import { updateProfile } from "../functions/src/profile.js";
+import { RUN_CALLS } from "../functions/src/budget.js";
+import { sha256Hex } from "../functions/src/ids.js";
+import { testStore } from "./test-store.mjs";
+
+const owner = { kind: "human", uid: "owner", name: "Owner" };
+const OLD = Date.now() - 100 * 24 * 3600e3;
+
+/**
+ * The platform's services over a test store, as a run sees them: every call counted, and past the limit
+ * refused, as the platform stops a run at its next call. A person's token is any bearer that is not a
+ * project token: the auth service vouches for the board's owner.
+ */
+function platform(t) {
+  const count = { calls: 0, by: {} };
+  const service = (name, methods) =>
+    Object.fromEntries(
+      Object.entries(methods).map(([method, fn]) => [
+        method,
+        async (...args) => {
+          count.calls++;
+          count.by[name] = (count.by[name] || 0) + 1;
+          if (count.calls > RUN_CALLS) throw new Error(`call ${count.calls} is past the run's ${RUN_CALLS}`);
+          return fn(...args);
+        },
+      ]),
+    );
+  const doc = ({ key, ...data }) => ({ key, data });
+  const env = {
+    DUTYBOARD_TASKS: "hooks",
+    datastore: service("datastore", {
+      get: async (_, c, keys) => ({ documents: [...(await t.store.getMany(c, keys)).values()].map(doc) }),
+      put: async (_, c, docs) => ({ keys: await Promise.all(docs.map((d) => t.store.putOne(c, d.key, d.data))) }),
+      query: async (_, c, req) => {
+        const r = await t.store.query(c, req);
+        return { documents: r.rows.map(doc), cursor: r.cursor };
+      },
+      transaction: async (_, ops) => t.store.transaction(ops),
+      delete: async (_, c, keys) => ({ deleted: await t.store.delete(c, keys) }),
+      createIndex: async (_, c, fields) => t.store.ensureUniqueIndex(c, fields),
+    }),
+    channel: service("channel", { publish: async () => ({}), token: async () => ({ token: "x" }), presence: async () => ({}) }),
+    search: service("search", { index: async () => ({}), delete: async () => ({}), search: async () => ({ hits: [] }) }),
+    blob: service("blob", { delete: async () => ({}) }),
+    tasks: service("tasks", { add: async () => [{}] }),
+    auth: service("auth", { verifyToken: async () => ({ sub: "owner", profile: { name: "Owner" } }) }),
+  };
+  return { t, env, count };
+}
+
+/** One run of the function: the clock's (`"cron"`), or a request to `path`. Answers what it said and the calls it made. */
+async function run(p, path, { token = "", body = {} } = {}) {
+  p.count.calls = 0;
+  p.count.by = {};
+  const request =
+    path === "cron"
+      ? new Request("https://local/", { headers: { "x-ae-trigger": "cron" } })
+      : new Request(`https://local${path}`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+  const res = await app.fetch(request, p.env);
+  const calls = p.count.calls;
+  assert.ok(calls <= RUN_CALLS, `${path} made ${calls} calls: ${JSON.stringify(p.count.by)}`);
+  return { status: res.status, body: await res.json(), calls };
+}
+
+const threadOf = (t, id) => [...t.table("threads").values()].filter((e) => e.duty_id === id);
+const seedThread = async (t, project, id, entries) => {
+  for (let n = 0; n < entries; n++) await t.store.putOne("threads", `${id}-entry-${n}`, { project_id: project, duty_id: id, owner_uid: "owner", created_at: n, message: "Progress" });
+};
+
+/**
+ * Every kind of work the clock does, each at its most: 25 recurring duties due across three boards, two
+ * boards due a 50-note automatic review, ten notes waiting for the clock, twenty expired duties (each with
+ * `threads` entries) and history past what the boards page keeps.
+ */
+async function busyMinute(threads) {
+  const t = testStore();
+  const now = Date.now();
+  for (const board of ["review-0", "review-1"]) {
+    await t.store.putOne("projects", board, { owner_uid: "owner", name: board, profile: { notes: { auto_suggest_hours: 24 } }, notes_auto_due_at: 1 });
+    for (let n = 0; n < 50; n++) await t.store.putOne("duties", `${board}-note-${n}`, { project_id: board, owner_uid: "owner", kind: "note", status: "note", title: `Note ${n}`, brief: "Review me", created_at: 100 + n });
+  }
+  await t.store.putOne("projects", "cleanup", { owner_uid: "owner", name: "Cleanup", profile: { notes: { delete_when_done: true } } });
+  for (let n = 0; n < 10; n++) {
+    await t.store.putOne("duties", `cleanup-note-${n}`, { project_id: "cleanup", owner_uid: "owner", kind: "note", status: "note", title: `Note ${n}`, brief: "Done", created_at: 100 + n });
+    await t.store.putOne("duties", `cleanup-work-${n}`, { project_id: "cleanup", owner_uid: "owner", kind: "work", status: "done", title: "Done", brief: "Done", source_note_id: `cleanup-note-${n}`, source_note_ids: [`cleanup-note-${n}`], created_at: 200 + n });
+    await t.store.putOne("note_cleanups", `cleanup-note-${n}`, { project_id: "cleanup", duty_id: `cleanup-work-${n}`, due_at: 1 });
+  }
+  for (let n = 0; n < 20; n++) {
+    await t.store.putOne("duties", `expired-${n}`, { project_id: "cleanup", owner_uid: "owner", kind: "work", status: "done", title: "Expired", brief: "Done", expires_at: now - 1, created_at: 1 });
+    await seedThread(t, "cleanup", `expired-${n}`, threads);
+  }
+  for (let n = 0; n < 5; n++) {
+    await t.store.putOne("finishes", `old-finish-${n}`, { project_id: "cleanup", owner_uid: "owner", finished_at: OLD, hour: 1 });
+    await t.store.putOne("role_events", `old-role-${n}`, { project_id: "cleanup", owner_uid: "owner", at: OLD });
+  }
+  for (let n = 0; n < 25; n++) {
+    const ctx = { caller: owner, store: t.store, cfg: {}, env: {}, publish: async () => {} };
+    const made = await createSchedule(ctx, { project_id: ["cleanup", "review-0", "review-1"][Math.floor(n / 10)], title: `Hourly ${n}`, brief: "Scheduled work", cron: "0 * * * *" });
+    const row = t.table("schedules").get(made.schedule.schedule_id);
+    await t.store.putOne("schedules", row.key, { ...row, next_due_at: now - 100 });
+  }
+  return { t, now };
+}
+
+/** The busy minute, run by run until nothing is left: every run within its calls, and each one getting further. */
+async function clockThrough(threads, most) {
+  const { t, now } = await busyMinute(threads);
+  const p = platform(t);
+  const left = () => ({
+    reviews: ["review-0", "review-1"].filter((b) => t.table("projects").get(b).notes_auto_due_at <= now).length,
+    expired: [...t.table("duties").keys()].filter((k) => k.startsWith("expired-")).length,
+    expiring: [...t.table("threads").values()].filter((e) => e.duty_id.startsWith("expired-")).length,
+    notes: [...t.table("duties").values()].filter((d) => d.project_id === "cleanup" && d.kind === "note").length,
+  });
+  const runs = [];
+  let before = left();
+  for (let n = 1; Object.values(before).some(Boolean); n++) {
+    assert.ok(n <= most, `not done within ${most} runs: ${JSON.stringify(runs)}`);
+    const { body, calls } = await run(p, "cron");
+    assert.equal(body.ok, true, JSON.stringify(body));
+    assert.equal(body.calls, calls, "the run's own count sees every call to every service");
+    const after = left();
+    runs.push({ calls, ...after });
+    // Nothing a run could not afford is lost: each note still there still waits for the clock.
+    assert.equal(after.notes, t.table("note_cleanups").size, `run ${n}: every note left still waits`);
+    if (n === 1) {
+      assert.equal(body.filed, 25, "the recurring duties come first, all of them");
+      assert.ok(!t.table("finishes").size && !t.table("role_events").size, "and the history sweeps are reached");
+    }
+    const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
+    assert.ok(sum(after) < sum(before), `run ${n} got further: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
+    before = after;
+  }
+  return runs;
+}
+
+// The busy minute fits, and is done within three runs.
+const busy = await clockThrough(0, 3);
+// The same with 2,401 entries in each expired duty's thread: a removal deletes at most five pages of a
+// thread, keeping the duty, due, for the next run to go on with.
+const long = await clockThrough(2401, 12);
+
+// A finish that lets fifty notes go, the first ten with 4,001 entries in their threads, through the request
+// that ends the duty: it judges what it can afford and leaves the rest to the clock, which removes them
+// over the runs that follow, each within its calls.
+const fifty = await (async () => {
+  const t = testStore();
+  const p = platform(t);
+  const c = (caller) => ({ caller, defaultAgentId: caller.defaultAgentId, store: t.store, cfg: {}, env: {}, publish: async () => {} });
+  const agent = { kind: "agent", projectId: "tidy", defaultAgentId: "reviewer" };
+  await t.store.putOne("projects", "tidy", { owner_uid: "owner", name: "Tidy" });
+  await updateProfile(c(owner), { project_id: "tidy", profile: { notes: { delete_when_done: true } } });
+  await t.store.putOne("tokens", sha256Hex("db_budget"), { project_id: "tidy", owner_uid: "owner", name: "Budget", default_agent_id: "reviewer" });
+  const ids = [];
+  for (let n = 0; n < 50; n++) ids.push((await createNote(c(owner), { project_id: "tidy", title: `Source ${n}`, brief: "Context" })).duty_id);
+  const review = await processNote(c(owner), { project_id: "tidy" });
+  await claimDuty(c(agent), { duty_id: review.duty_id });
+  const { duty_id: work } = await suggestDuty(c(agent), { title: "From fifty", brief: "All of them", source_note_ids: ids });
+  await completeDuty(c(agent), { duty_id: review.duty_id, outcome_summary: "Suggested." });
+  await resolveDuty(c(owner), { duty_id: work, approve: true, resolution_text: "Approved" });
+  await claimDuty(c(agent), { duty_id: work });
+  for (const id of ids.slice(0, 10)) await seedThread(t, "tidy", id, 4001);
+
+  const finish = await run(p, "/duty/complete", { token: "db_budget", body: { duty_id: work, outcome_summary: "Done." } });
+  assert.equal(finish.status, 200, JSON.stringify(finish.body));
+  assert.equal(finish.body.status, "done");
+  assert.equal(t.table("note_cleanups").size, 50, "every note waits until it is gone");
+  const started = ids.slice(0, 10).filter((id) => threadOf(t, id).length < 4001).length;
+  assert.ok(started > 0, "the request removed what it could afford");
+
+  const runs = [];
+  for (let n = 1; t.table("note_cleanups").size; n++) {
+    assert.ok(n <= 20, `not done within 20 runs: ${runs.join(", ")}`);
+    const { body, calls } = await run(p, "cron");
+    assert.equal(body.ok, true);
+    runs.push(calls);
+    for (const id of ids) {
+      // A note still there has every link to its work: each run judges it afresh.
+      if (t.table("duties").has(id)) assert.ok(id === ids[0] || [...t.table("note_sources").values()].some((r) => r.note_id === id), `${id} kept its link`);
+    }
+  }
+  assert.deepEqual(ids.filter((id) => t.table("duties").has(id)), [], "every note went");
+  assert.deepEqual(ids.flatMap((id) => threadOf(t, id)), [], "with all of its thread");
+  assert.equal(t.table("note_sources").size, 0, "and its links");
+  const named = threadOf(t, work).flatMap((e) => (e.metadata && e.metadata.removed_note_ids) || []);
+  assert.deepEqual(named.sort(), [...ids].sort(), "each named once, on the done work");
+  return { finish: finish.calls, started, runs };
+})();
+
+// A person deleting a duty with 50,000 entries in its thread: one request deletes what it can afford and
+// says so; deleting it again goes on, and the last one removes the duty.
+const deleted = await (async () => {
+  const t = testStore();
+  const p = platform(t);
+  await t.store.putOne("projects", "tidy", { owner_uid: "owner", name: "Tidy" });
+  await t.store.putOne("duties", "chatty", { project_id: "tidy", owner_uid: "owner", kind: "work", status: "done", title: "Chatty", brief: "Long", created_at: 1 });
+  await seedThread(t, "tidy", "chatty", 50000);
+  const answers = [];
+  for (let n = 1; t.table("duties").has("chatty"); n++) {
+    assert.ok(n <= 5, `not deleted within 5 requests: ${JSON.stringify(answers)}`);
+    const { status, body, calls } = await run(p, "/duty/delete", { token: "person", body: { duty_id: "chatty" } });
+    answers.push({ status, calls, left: threadOf(t, "chatty").length });
+    if (t.table("duties").has("chatty")) {
+      assert.equal(status, 409, JSON.stringify(body));
+      assert.match(JSON.stringify(body), /delete the duty again/);
+    } else {
+      assert.equal(status, 200, JSON.stringify(body));
+    }
+  }
+  assert.ok(answers.length > 1, "more than one request was needed");
+  assert.deepEqual(threadOf(t, "chatty"), []);
+  return answers;
+})();
+
+// REMOVAL_CALLS is the most one removal costs: an expired duty with five pages of thread (the last one
+// short, so this removal goes all the way), the most files a duty can have, 49 links to notes, usage, a
+// search entry and a webhook, removed by the clock. Measured against the same run with nothing to remove.
+const bound = await (async () => {
+  const t = testStore();
+  const p = platform(t);
+  await t.store.putOne("projects", "tidy", { owner_uid: "owner", name: "Tidy" });
+  const idle = (await run(p, "cron")).calls;
+  await t.store.putOne("tokens", "hooked", { project_id: "tidy", owner_uid: "owner", name: "Hooked" });
+  await t.store.putOne("webhooks", "hooked", { url: "https://hooks.example/dutyboard" });
+  await t.store.putOne("duties", "full", { project_id: "tidy", owner_uid: "owner", kind: "work", status: "done", title: "Full", brief: "All of it", filed_by_token: "hooked", expires_at: 1, created_at: 1 });
+  await seedThread(t, "tidy", "full", 999);
+  for (let n = 0; n < 20; n++) await t.store.putOne("attachments", `file-${n}`, { duty_id: "full", project_id: "tidy", blob_id: `blob-${n}` });
+  for (let n = 0; n < 49; n++) await t.store.putOne("note_sources", `note-${n}:full`, { note_id: `note-${n}`, duty_id: "full", project_id: "tidy", created_at: n });
+  await t.store.putOne("duty_usage", "full", { project_id: "tidy", seconds: 1 });
+  const { body, calls } = await run(p, "cron");
+  assert.equal(body.expired, 1);
+  assert.ok(!t.table("duties").has("full") && !t.table("attachments").size && !t.table("note_sources").size && !t.table("threads").size);
+  assert.ok(calls - idle <= REMOVAL_CALLS, `one removal made ${calls - idle} calls, more than REMOVAL_CALLS (${REMOVAL_CALLS})`);
+  return calls - idle;
+})();
+
+console.log(
+  `Run budget passed: every run within ${RUN_CALLS} calls. A busy minute in ${busy.length} runs (${busy.map((r) => r.calls).join(", ")}); ` +
+    `with long threads to delete, ${long.length} runs (${long.map((r) => r.calls).join(", ")}). ` +
+    `A finish from fifty notes, ten with long threads: ${fifty.finish} calls, ${fifty.started} notes started, the rest in ${fifty.runs.length} clock runs (${fifty.runs.join(", ")}). ` +
+    `A person deleting a 50,000-entry thread: ${deleted.map((a) => `${a.status} in ${a.calls} calls`).join(", ")}. ` +
+    `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}.`,
+);

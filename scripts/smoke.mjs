@@ -1819,7 +1819,8 @@ async function main() {
     const doneThread = (await call("/duty/thread", { duty_id: fromClock.duty_id }, human)).entries || [];
     check("and the finished duty says which note went", doneThread.some((e) => e.author_id === "DutyBoard" && /Print a menu card/.test(e.message)), doneThread.map((e) => e.message));
 
-    // A suggestion from many notes: its finish judges the first ten, and the function's clock the rest.
+    // A suggestion from many notes: its finish judges the first ones, as many as the request can still
+    // afford at what each could cost at the most (ten at the most), and the function's clock the rest.
     const items = [];
     for (let i = 0; i < 12; i++) items.push((await call("/note/create", { project_id: notesPid, title: `Menu item ${i}`, brief: "One line." }, human)).duty_id);
     const byHand = await call("/note/process", { project_id: notesPid }, human);
@@ -1835,9 +1836,14 @@ async function main() {
       return left;
     };
     const leftByFinish = await remaining();
-    check("a finish from twelve notes deletes ten of them at once", leftByFinish.join() === items.slice(10).join(), leftByFinish);
+    const deletedByFinish = items.length - leftByFinish.length;
+    check(
+      "a finish from twelve notes deletes the first of them at once, as many as it can afford",
+      deletedByFinish >= 1 && deletedByFinish <= 10 && leftByFinish.join() === items.slice(deletedByFinish).join(),
+      leftByFinish,
+    );
     const clockTookRest = await eventually(async () => (await remaining()).length === 0, 150_000);
-    check("and the function's clock deletes the other two", clockTookRest);
+    check("and the function's clock deletes the rest", clockTookRest);
     const broadThread = (await call("/duty/thread", { duty_id: broad.duty_id }, human)).entries || [];
     const named = broadThread.filter((e) => e.author_id === "DutyBoard").flatMap((e) => (e.metadata && e.metadata.removed_note_ids) || []);
     check("and the finished duty names each note once", named.length === 12 && new Set(named).size === 12, named);
