@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -40,12 +41,16 @@ const (
 // returning.
 const outputGrace = 5 * time.Second
 
+// askWithin is how long the daemon is given to answer. It reads each value from the keyring, which is
+// quick unless something is wrong. A variable, so tests can wait less.
+var askWithin = 30 * time.Second
+
 // Main is `dutyboard with-secrets` with this process's streams and signals. It returns the exit code.
 func Main(args []string) int {
-	// Caught from the start, so a signal that comes while the secrets are being set up still leaves
-	// nothing behind.
-	signals := make(chan os.Signal, 2)
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	// Caught from the start: one that comes while the daemon is asked ends the wrapper there, and one
+	// after the command has started removes its files and reaches the command.
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, stopSignals...)
 	defer signal.Stop(signals)
 	return Run(args, os.Stdin, os.Stdout, os.Stderr, signals)
 }
@@ -62,12 +67,34 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, signals <-cha
 		fmt.Fprintln(stderr, "dutyboard with-secrets works only in a session the dutyboard daemon started: it gives that session's commands the secrets of the board it works.")
 		return exitRefused
 	}
-	grant, err := ask(runToken, names)
-	if err != nil {
-		fmt.Fprintf(stderr, "dutyboard with-secrets: %v\n", err)
-		return exitRefused
+
+	type answer struct {
+		grant *localmcp.Grant
+		err   error
 	}
-	return run(grant, command, stdin, stdout, stderr, signals)
+	answered := make(chan answer, 1)
+	go func() {
+		grant, err := ask(runToken, names)
+		answered <- answer{grant, err}
+	}()
+	for {
+		select {
+		case sig := <-signals:
+			if sig == syscall.SIGPIPE {
+				// Nothing is written to the output yet: this is the daemon's connection breaking, which the
+				// answer reports.
+				continue
+			}
+			// Nothing has been given or written yet, so there is nothing to remove or to pass on.
+			return signalled(sig)
+		case a := <-answered:
+			if a.err != nil {
+				fmt.Fprintf(stderr, "dutyboard with-secrets: %v\n", a.err)
+				return exitRefused
+			}
+			return run(a.grant, command, stdin, stdout, stderr, signals)
+		}
+	}
 }
 
 // parse splits the arguments into the secrets' names and the command.
@@ -90,12 +117,12 @@ func ask(runToken string, names []string) (*localmcp.Grant, error) {
 		return nil, err
 	}
 	defer c.Close()
-	return c.Secrets(runToken, names)
+	return c.Secrets(runToken, names, askWithin)
 }
 
 // run starts the command with its secrets, passes its output on masked, and answers its exit code.
 func run(grant *localmcp.Grant, command []string, stdin io.Reader, stdout, stderr io.Writer, signals <-chan os.Signal) int {
-	files := &secretFiles{}
+	files := &secretFiles{root: grant.Dir}
 	defer files.remove()
 	env, err := environment(grant.Secrets, files)
 	if err != nil {
@@ -116,9 +143,17 @@ func run(grant *localmcp.Grant, command []string, stdin io.Reader, stdout, stder
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, out, errOut
 	cmd.WaitDelay = outputGrace
+	// Stopped while its files were being written: the command is not started at all.
+	select {
+	case sig := <-signals:
+		if sig != syscall.SIGPIPE {
+			return signalled(sig)
+		}
+	default:
+	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(stderr, "dutyboard with-secrets: %s\n", masker.String(err.Error()))
-		if errors.Is(err, exec.ErrNotFound) {
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 			return exitNotFound
 		}
 		return exitCannotRun
@@ -129,9 +164,10 @@ func run(grant *localmcp.Grant, command []string, stdin io.Reader, stdout, stder
 		for {
 			select {
 			case sig := <-signals:
-				// The command is being stopped: what it was given goes now, not when it has finished.
-				forward(cmd.Process, sig)
+				// The command is being stopped, or what reads its output has gone (SIGPIPE): its files go
+				// first, then it is told as it would have been without the wrapper.
 				files.remove()
+				forward(cmd.Process, sig)
 			case <-done:
 				return
 			}
@@ -146,6 +182,14 @@ func run(grant *localmcp.Grant, command []string, stdin io.Reader, stdout, stder
 		return exitCannotRun
 	}
 	return exitCode(cmd.ProcessState)
+}
+
+// signalled is the exit code of a process a signal ended, as a shell says it.
+func signalled(sig os.Signal) int {
+	if s, ok := sig.(syscall.Signal); ok {
+		return 128 + int(s)
+	}
+	return exitRefused
 }
 
 // environment is this process's environment, with a variable for each secret: its value, or the path
@@ -172,19 +216,26 @@ func environment(secrets []localmcp.Secret, files *secretFiles) ([]string, error
 	return env, nil
 }
 
-// secretFiles is the private folder file secrets are written to. It is removed once: when the command
-// ends, or when the wrapper is signalled, whichever comes first.
+// secretFiles is the folder one command's file secrets are written to, inside the session's folder for
+// them, which the daemon removes when the session ends. It is removed when the command ends or the
+// wrapper is signalled, whichever comes first; a removal that fails — on Windows, a file the command
+// still holds open — is tried again at the end.
 type secretFiles struct {
+	root string
+	mu   sync.Mutex
 	dir  string
-	once sync.Once
 }
 
 // write puts value in a file of its own, readable by this user only, and answers its path. The folder
-// is made with the first: os.MkdirTemp makes it 0700. On Windows it is in the user's own temporary
-// folder, which only they can read.
+// is made with the first: os.MkdirTemp makes it 0700.
 func (f *secretFiles) write(name, value string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.dir == "" {
-		dir, err := os.MkdirTemp("", "dutyboard-secrets-")
+		if !filepath.IsAbs(f.root) {
+			return "", errors.New("the daemon gave no folder to put file secrets in")
+		}
+		dir, err := os.MkdirTemp(f.root, "command-")
 		if err != nil {
 			return "", fmt.Errorf("making a private folder for %s: %w", name, err)
 		}
@@ -197,10 +248,11 @@ func (f *secretFiles) write(name, value string) (string, error) {
 	return path, nil
 }
 
+// remove removes the folder. Removing one already gone succeeds, so it can be called again.
 func (f *secretFiles) remove() {
-	f.once.Do(func() {
-		if f.dir != "" {
-			_ = os.RemoveAll(f.dir)
-		}
-	})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.dir != "" {
+		_ = os.RemoveAll(f.dir)
+	}
 }

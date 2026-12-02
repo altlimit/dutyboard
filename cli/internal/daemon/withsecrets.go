@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"strings"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
 	"github.com/altlimit/dutyboard/cli/internal/prompt"
+	"github.com/altlimit/dutyboard/cli/internal/state"
 )
 
 // runTokenLabel stands in for a session's run token where it is masked.
@@ -83,12 +86,53 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 		return nil, fmt.Errorf("this machine has no value for %s — ask on the board for the owner to set it under board settings → Secrets, never for the value itself", strings.Join(unset, ", "))
 	}
 
+	for _, s := range grant.Secrets {
+		if s.As != board.SecretFile {
+			continue
+		}
+		if grant.Dir = d.secretFilesDir(run, v); grant.Dir == "" {
+			return nil, errors.New("this machine could not make a private folder for file secrets — its log says why")
+		}
+		break
+	}
 	for _, s := range all {
 		grant.Mask = append(grant.Mask, localmcp.Masked{Label: s.Label, Value: s.Value})
 	}
 	grant.Mask = append(grant.Mask, localmcp.Masked{Label: runTokenLabel, Value: run.Token})
 	d.log.Printf("%s: gave %s to a command of %q", run.Board, strings.Join(given, ", "), clip(run.Title, 60))
 	return &grant, nil
+}
+
+// secretFilesDir is the run's folder for file secrets, made for a session that may be given them on a
+// board that declares any, so that a sandboxed agent can be let write there; "" otherwise.
+func (d *Daemon) secretFilesDir(run *Run, v board.BoardView) string {
+	if run.SecretsDir == "" || !usesSecrets(run.Kind) || len(v.DeclaredSecrets()) == 0 {
+		return ""
+	}
+	if err := os.MkdirAll(run.SecretsDir, 0o700); err != nil {
+		d.log.Printf("%s: making the folder for file secrets: %v", run.Board, err)
+		return ""
+	}
+	return run.SecretsDir
+}
+
+// removeSecretFiles removes the files a run's commands were given secrets in, once the run has ended:
+// a wrapper killed outright (SIGKILL, or taskkill on Windows) had no moment to.
+func (d *Daemon) removeSecretFiles(run *Run) {
+	if run.SecretsDir == "" {
+		return
+	}
+	if err := os.RemoveAll(run.SecretsDir); err != nil {
+		d.log.Printf("%s: removing the files secrets were given in: %v", run.Board, err)
+	}
+}
+
+// removeLeftSecretFiles removes the file secrets of the sessions an earlier daemon ran: one that was
+// killed could not remove them, and those sessions are not this daemon's to give them to.
+func removeLeftSecretFiles(l *log.Logger) {
+	if err := os.RemoveAll(state.Path("run", "secrets")); err != nil {
+		l.Printf("removing the file secrets an earlier run left: %v", err)
+	}
 }
 
 // sayName is a name a session asked for, as a refusal repeats it. What could not be a secret's name is

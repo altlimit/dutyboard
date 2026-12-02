@@ -207,6 +207,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.log.Printf("tool %s no longer works; its next setup duty will reinstall it", missing)
 	}
 
+	removeLeftSecretFiles(d.log)
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- localmcp.Serve(ctx, d, d.opt.Version) }()
 	interval := pollNoLive

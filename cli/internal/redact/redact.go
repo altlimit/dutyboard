@@ -185,16 +185,48 @@ func base64Core(raw *base64.Encoding, value string, shift int) string {
 	return encoded[lead:end]
 }
 
-// percentForms are value percent-encoded as URL tools write it: every reserved character escaped,
-// with a space as + or as %20; JavaScript's encodeURIComponent; and Go's path escaping.
+// percentEncoders are how the common URL tools percent-encode a value: the characters besides ASCII
+// letters and digits each leaves as they are, and how it writes a space.
+var percentEncoders = []struct{ keep, space string }{
+	{"-_.~", "+"},        // Go's QueryEscape, Python's quote_plus
+	{"-_.~", "%20"},      // Python's quote with safe=''
+	{"-_.~/", "%20"},     // Python's quote
+	{"-_.!~*'()", "%20"}, // JavaScript's encodeURIComponent
+	{"-_.*", "+"},        // URLSearchParams and HTML forms
+	{"-_.!*()", "+"},     // .NET's HttpUtility.UrlEncode
+}
+
+// percentForms are value percent-encoded as each of percentEncoders writes it, with uppercase and with
+// lowercase hex, and as Go's PathEscape writes it. An encoder that leaves another set of characters
+// as they are is not matched.
 func percentForms(value string) []string {
-	query := url.QueryEscape(value)
-	strict := strings.ReplaceAll(query, "+", "%20")
-	component := strict
-	for _, c := range "!'()*" {
-		component = strings.ReplaceAll(component, url.QueryEscape(string(c)), string(c))
+	forms := []string{url.PathEscape(value)}
+	for _, e := range percentEncoders {
+		for _, hex := range []string{"0123456789ABCDEF", "0123456789abcdef"} {
+			forms = append(forms, percentEncode(value, e.keep, e.space, hex))
+		}
 	}
-	return []string{query, strict, component, url.PathEscape(value)}
+	return forms
+}
+
+// percentEncode writes every byte of value as %XX in the given hex digits, except ASCII letters and
+// digits and the characters in keep, which stay as they are, and a space, which is written as space.
+func percentEncode(value, keep, space, hex string) string {
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', strings.IndexByte(keep, c) >= 0:
+			b.WriteByte(c)
+		case c == ' ':
+			b.WriteString(space)
+		default:
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		}
+	}
+	return b.String()
 }
 
 // String is s with every value masked.

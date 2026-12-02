@@ -44,6 +44,9 @@ type Run struct {
 	// or on one that runs an account through its MCP servers (Service).
 	Files   bool
 	Service bool
+	// SecretsDir is where the session's commands are given file secrets (`dutyboard with-secrets`):
+	// removed when the run ends, so one killed outright leaves nothing behind it.
+	SecretsDir string
 
 	mu         sync.Mutex
 	st, det    string
@@ -141,7 +144,8 @@ func (r *Run) integration() *worktree.Result {
 // launch starts a session for a claimed (or already held) duty.
 func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.Duty, resuming bool) {
 	rctx, cancel := context.WithCancel(ctx)
-	run := &Run{Board: boardID, DutyID: duty.ID, Agent: agent, Kind: duty.Kind, Title: duty.Title, Token: randomHex(24), cancel: cancel, team: duty.Team}
+	run := &Run{Board: boardID, DutyID: duty.ID, Agent: agent, Kind: duty.Kind, Title: duty.Title, Token: randomHex(24), cancel: cancel, team: duty.Team,
+		SecretsDir: state.Path("run", "secrets", randomHex(12))}
 	// A claim hands over the notes so far. A duty resumed after this daemon was stopped may have more,
 	// written while nothing was listening.
 	run.notesWaiting.Store(resuming)
@@ -157,10 +161,7 @@ func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.
 		defer d.wg.Done()
 		defer cancel()
 		d.execute(ctx, rctx, run, duty, resuming)
-		d.mu.Lock()
-		delete(d.runs, run.DutyID)
-		delete(d.tokens, run.Token)
-		d.mu.Unlock()
+		d.endRun(run)
 		if ctx.Err() == nil {
 			report, cancelReport := context.WithTimeout(context.Background(), 30*time.Second)
 			d.report(report, boardID)
@@ -168,6 +169,16 @@ func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.
 			d.wake() // finishing a duty emits no event for the next one
 		}
 	}()
+}
+
+// endRun forgets a run whose session has ended: its token no longer answers on the bridge, and the
+// files its commands were given secrets in are removed.
+func (d *Daemon) endRun(run *Run) {
+	d.mu.Lock()
+	delete(d.runs, run.DutyID)
+	delete(d.tokens, run.Token)
+	d.mu.Unlock()
+	d.removeSecretFiles(run)
 }
 
 func (d *Daemon) view(boardID string) board.BoardView {
@@ -778,6 +789,9 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 	}
 	if run.Spec.Repo != "" {
 		j.Writable = append(j.Writable, filepath.Join(run.Spec.Repo, ".git"))
+	}
+	if dir := d.secretFilesDir(run, v); dir != "" {
+		j.Writable = append(j.Writable, dir)
 	}
 	if run.Kind == "setup" && !run.Files {
 		j.AddDirs = append(j.AddDirs, run.Spec.CopyFrom)

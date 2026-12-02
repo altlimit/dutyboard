@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
+	"github.com/altlimit/dutyboard/cli/internal/state"
 )
 
 const (
@@ -34,6 +36,12 @@ var values = []string{apiKey, certPEM, "MIIBszCCAVmgAwIBAgIUQ2VydGlmaWNhdGU", ot
 // The test binary is also the command the wrapper starts: with WITHSECRETS_HELPER set it does what
 // that names, instead of running the tests.
 func TestMain(m *testing.M) {
+	if os.Getenv("WITHSECRETS_AS_WRAPPER") != "" {
+		// The wrapper itself, as a process of its own with real signals. The command it starts must not
+		// be the wrapper again.
+		_ = os.Unsetenv("WITHSECRETS_AS_WRAPPER")
+		os.Exit(Main(os.Args[1:]))
+	}
 	switch os.Getenv("WITHSECRETS_HELPER") {
 	case "report":
 		os.Exit(reportAndPrint())
@@ -110,10 +118,13 @@ func waitToBeStopped() int {
 }
 
 // daemon answers the bridge as the daemon would for a session on a board declaring API_KEY and CERT
-// (a file), with one more value it masks but does not give.
+// (a file), with one more value it masks but does not give. dir is the session's folder for file
+// secrets; answer, when set, is what it answers instead.
 type daemon struct {
-	mu    sync.Mutex
-	asked [][]string
+	mu     sync.Mutex
+	asked  [][]string
+	dir    string
+	answer func(names []string) *localmcp.Grant
 }
 
 func (*daemon) MCP(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
@@ -131,6 +142,9 @@ func (d *daemon) Secrets(_ context.Context, token string, names []string) (*loca
 	if token != runToken {
 		return nil, errors.New("this is not a session the dutyboard daemon is running")
 	}
+	if d.answer != nil {
+		return d.answer(names), nil
+	}
 	grant := &localmcp.Grant{Mask: []localmcp.Masked{
 		{Label: "API_KEY", Value: apiKey}, {Label: "CERT", Value: certPEM},
 		{Label: "OTHER", Value: other}, {Label: "DUTYBOARD_RUN_TOKEN", Value: runToken},
@@ -141,6 +155,7 @@ func (d *daemon) Secrets(_ context.Context, token string, names []string) (*loca
 			grant.Secrets = append(grant.Secrets, localmcp.Secret{Name: name, As: "env", Value: apiKey})
 		case "CERT":
 			grant.Secrets = append(grant.Secrets, localmcp.Secret{Name: name, As: "file", Value: certPEM})
+			grant.Dir = d.dir
 		default:
 			return nil, fmt.Errorf("board shop declares no secret %s; it declares API_KEY, CERT", name)
 		}
@@ -159,7 +174,10 @@ func session(t *testing.T) *daemon {
 	t.Helper()
 	t.Setenv("DUTYBOARD_HOME", t.TempDir())
 	t.Setenv("DUTYBOARD_RUN_TOKEN", runToken)
-	d := &daemon{}
+	d := &daemon{dir: filepath.Join(t.TempDir(), "secrets")}
+	if err := os.Mkdir(d.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go func() { _ = localmcp.Serve(ctx, d, "test") }()
@@ -192,7 +210,7 @@ func assertNoValue(t *testing.T, where, text string) {
 }
 
 func TestTheCommandGetsItsSecretsAndPrintsThemMasked(t *testing.T) {
-	session(t)
+	d := session(t)
 	reportPath := filepath.Join(t.TempDir(), "report.json")
 	t.Setenv("WITHSECRETS_HELPER", "report")
 	t.Setenv("HELPER_REPORT", reportPath)
@@ -245,6 +263,9 @@ func TestTheCommandGetsItsSecretsAndPrintsThemMasked(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && (r.CertMode != "-rw-------" || r.DirMode != "-rwx------") {
 		t.Errorf("the CERT file is %s in a folder %s, want 0600 in 0700", r.CertMode, r.DirMode)
+	}
+	if filepath.Dir(filepath.Dir(r.CertPath)) != d.dir {
+		t.Errorf("the CERT file is at %s, not in a folder of its own in the session's %s", r.CertPath, d.dir)
 	}
 	if _, err := os.Stat(filepath.Dir(r.CertPath)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the CERT file's folder is still there after the command: %v", err)
@@ -323,5 +344,119 @@ func TestACommandThatCannotBeFoundExits127(t *testing.T) {
 	res := wrap("", nil, "API_KEY", "--", "no-such-command-anywhere-7f3a")
 	if res.code != 127 || !strings.Contains(res.stderr, "no-such-command-anywhere-7f3a") {
 		t.Fatalf("exit %d, stderr %q", res.code, res.stderr)
+	}
+}
+
+func TestAPathThatDoesNotExistExits127(t *testing.T) {
+	session(t)
+	res := wrap("", nil, "API_KEY", "--", "./no-such-file-7f3a")
+	if res.code != 127 {
+		t.Fatalf("exit %d, stderr %q", res.code, res.stderr)
+	}
+}
+
+// What the daemon answers is checked too: a name that is a path, or a variable that changes how the
+// command loads, is not used.
+func TestANameNoSecretCanHaveIsNotUsed(t *testing.T) {
+	d := session(t)
+	reportPath := filepath.Join(t.TempDir(), "report.json")
+	t.Setenv("WITHSECRETS_HELPER", "report")
+	t.Setenv("HELPER_REPORT", reportPath)
+	for _, s := range []localmcp.Secret{
+		{Name: "../x", As: "file", Value: certPEM},
+		{Name: "LD_PRELOAD", As: "env", Value: apiKey},
+	} {
+		d.answer = func([]string) *localmcp.Grant {
+			return &localmcp.Grant{Secrets: []localmcp.Secret{s}, Dir: d.dir}
+		}
+		res := wrap("", nil, "API_KEY", "--", os.Args[0])
+		if res.code != 2 || !strings.Contains(res.stderr, "a name no secret can have") {
+			t.Errorf("%s: exit %d, stderr %q", s.Name, res.code, res.stderr)
+		}
+		assertNoValue(t, "stderr", res.stderr)
+	}
+	if _, err := os.Stat(reportPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the command ran")
+	}
+	if written, _ := os.ReadDir(d.dir); len(written) != 0 {
+		t.Fatalf("written in the session's folder: %v", written)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(d.dir), "x")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a file was written outside the session's folder")
+	}
+}
+
+// hungDaemon is a daemon that takes a connection and never answers. accepted is told each time one is
+// taken.
+func hungDaemon(t *testing.T) (accepted chan struct{}) {
+	t.Helper()
+	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	t.Setenv("DUTYBOARD_RUN_TOKEN", runToken)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	accepted = make(chan struct{}, 8)
+	go func() {
+		var held []net.Conn
+		defer func() {
+			for _, c := range held {
+				c.Close()
+			}
+		}()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			held = append(held, c)
+			accepted <- struct{}{}
+		}
+	}()
+	if err := os.MkdirAll(state.Path("run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.WriteJSON(state.Path("run", "daemon.json"), localmcp.Endpoint{Addr: ln.Addr().String(), Secret: "s"}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return accepted
+}
+
+func TestADaemonThatDoesNotAnswerIsGivenUpOn(t *testing.T) {
+	hungDaemon(t)
+	defer func(was time.Duration) { askWithin = was }(askWithin)
+	askWithin = 200 * time.Millisecond
+	started := time.Now()
+	res := wrap("", nil, "API_KEY", "--", os.Args[0])
+	if res.code != 2 || res.stderr != "dutyboard with-secrets: the dutyboard daemon did not answer within 200ms\n" {
+		t.Fatalf("exit %d, stderr %q", res.code, res.stderr)
+	}
+	if waited := time.Since(started); waited > 3*time.Second {
+		t.Fatalf("waited %s", waited)
+	}
+}
+
+// A signal while the daemon is being asked ends the wrapper there, with nothing started.
+func TestASignalWhileTheDaemonIsAskedEndsTheWrapper(t *testing.T) {
+	accepted := hungDaemon(t)
+	reportPath := filepath.Join(t.TempDir(), "report.json")
+	t.Setenv("WITHSECRETS_HELPER", "report")
+	t.Setenv("HELPER_REPORT", reportPath)
+	signals := make(chan os.Signal, 1)
+	exit := make(chan int, 1)
+	go func() { exit <- wrap("", signals, "API_KEY", "--", os.Args[0]).code }()
+	<-accepted
+	signals <- syscall.SIGTERM
+	select {
+	case code := <-exit:
+		if code != 128+int(syscall.SIGTERM) {
+			t.Fatalf("exit %d, want %d", code, 128+int(syscall.SIGTERM))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wrapper went on waiting for the daemon after it was signalled")
+	}
+	if _, err := os.Stat(reportPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the command ran")
 	}
 }

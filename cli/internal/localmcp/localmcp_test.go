@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/altlimit/dutyboard/cli/internal/state"
 )
 
 type fakeDaemon struct {
@@ -58,14 +61,14 @@ func TestSecretsCrossTheBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	grant, err := c.Secrets("tok", []string{"API_KEY"})
+	grant, err := c.Secrets("tok", []string{"API_KEY"}, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(grant.Secrets) != 1 || grant.Secrets[0] != (Secret{Name: "API_KEY", As: "env", Value: "value-of-api-key"}) || len(grant.Mask) != 2 {
 		t.Fatalf("granted %+v", grant)
 	}
-	if _, err := c.Secrets("tok", []string{"NOPE"}); err == nil || err.Error() != "board shop declares no secret NOPE" {
+	if _, err := c.Secrets("tok", []string{"NOPE"}, 5*time.Second); err == nil || err.Error() != "board shop declares no secret NOPE" {
 		t.Fatalf("a refusal came back as %v", err)
 	}
 }
@@ -167,5 +170,43 @@ func TestStoppingRemovesOnlyTheEndpointThisDaemonWrote(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if b, err := os.ReadFile(own); err != nil || !strings.Contains(string(b), "a newer daemon's") {
 		t.Fatalf("stopping removed the newer daemon's endpoint: %v", err)
+	}
+}
+
+// A daemon that takes the question and never answers is given up on, not waited for.
+func TestSecretsGivesUpOnADaemonThatDoesNotAnswer(t *testing.T) {
+	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+		}
+	}()
+	if err := os.MkdirAll(state.Path("run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.WriteJSON(endpointPath(), Endpoint{Addr: ln.Addr().String(), Secret: "s"}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	started := time.Now()
+	_, err = c.Secrets("tok", []string{"API_KEY"}, 200*time.Millisecond)
+	if !errors.Is(err, ErrNoAnswer) || err.Error() != "the dutyboard daemon did not answer within 200ms" {
+		t.Fatalf("asked a daemon that never answers: %v", err)
+	}
+	if waited := time.Since(started); waited > 2*time.Second {
+		t.Fatalf("waited %s for a daemon that never answers", waited)
 	}
 }

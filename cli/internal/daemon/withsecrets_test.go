@@ -3,6 +3,10 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,6 +14,7 @@ import (
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
 	"github.com/altlimit/dutyboard/cli/internal/prompt"
 	"github.com/altlimit/dutyboard/cli/internal/state"
+	"github.com/altlimit/dutyboard/cli/internal/tools"
 )
 
 const (
@@ -49,7 +54,7 @@ func grantingDaemon(t *testing.T) (*Daemon, *syncBuffer) {
 		"work": "tok-work", "setup": "tok-setup", "note_review": "tok-review",
 		"rules": "tok-rules", "roster": "tok-roster", "retro": "tok-retro",
 	} {
-		d.tokens[token] = &Run{Board: "shop", DutyID: "duty_" + kind, Kind: kind, Title: "Publish v2", Token: token}
+		d.tokens[token] = &Run{Board: "shop", DutyID: "duty_" + kind, Kind: kind, Title: "Publish v2", Token: token, SecretsDir: state.Path("run", "secrets", kind)}
 	}
 	d.tokens["tok-legacy"] = &Run{Board: "shop", DutyID: "duty_legacy", Title: "Old work", Token: "tok-legacy"}
 	d.tokens["tok-other"] = &Run{Board: "other", DutyID: "duty_o", Kind: "work", Title: "Other work", Token: "tok-other"}
@@ -155,5 +160,97 @@ func TestSessionsAreToldWhichSecretsThisMachineHas(t *testing.T) {
 		if usesSecrets(kind) != uses {
 			t.Errorf("usesSecrets(%q) = %v", kind, !uses)
 		}
+	}
+}
+
+func TestFileSecretsAreGivenInTheRunsOwnFolder(t *testing.T) {
+	d, _ := grantingDaemon(t)
+	run := d.tokens["tok-work"]
+	grant, err := d.Secrets(context.Background(), "tok-work", []string{"SIGNING_KEY"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.Dir != run.SecretsDir {
+		t.Fatalf("file secrets go in %q, want the run's %q", grant.Dir, run.SecretsDir)
+	}
+	info, err := os.Stat(grant.Dir)
+	if err != nil || !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o700) {
+		t.Fatalf("the run's folder is %v, %v", info, err)
+	}
+	if grant, err := d.Secrets(context.Background(), "tok-work", []string{"NPM_TOKEN"}); err != nil || grant.Dir != "" {
+		t.Fatalf("a command given no file secret is given a folder: %+v, %v", grant, err)
+	}
+}
+
+// A sandboxed agent may write only where it is let: the run's folder is let for a session that may be
+// given secrets on a board that declares them, and for no other.
+func TestTheRunsFolderIsWritableWhereSecretsCanBeGiven(t *testing.T) {
+	d, _ := grantingDaemon(t)
+	reg, err := tools.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.tools = reg
+	none := declaring("none")
+	work, review := d.tokens["tok-work"], d.tokens["tok-review"]
+	cases := []struct {
+		name     string
+		run      *Run
+		v        board.BoardView
+		writable bool
+	}{
+		{"a work session on a board with secrets", work, d.views["shop"], true},
+		{"a note review", review, d.views["shop"], false},
+		{"a board with none", &Run{Board: "none", Kind: "work", SecretsDir: state.Path("run", "secrets", "none")}, none, false},
+	}
+	for _, c := range cases {
+		j := d.job(c.run, c.v, t.TempDir(), "", "", state.RunRecord{}, false)
+		if slices.Contains(j.Writable, c.run.SecretsDir) != c.writable {
+			t.Errorf("%s: writable %v", c.name, j.Writable)
+		}
+		if _, err := os.Stat(c.run.SecretsDir); (err == nil) != c.writable {
+			t.Errorf("%s: the folder exists: %v", c.name, err == nil)
+		}
+	}
+}
+
+// A run that ends takes its file secrets with it, whatever became of the command given them; a daemon
+// starting removes what one before it left.
+func TestFileSecretsGoWhenTheRunEndsAndWhenADaemonStarts(t *testing.T) {
+	d, _ := grantingDaemon(t)
+	run := d.tokens["tok-work"]
+	grant, err := d.Secrets(context.Background(), "tok-work", []string{"SIGNING_KEY"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(grant.Dir) {
+		t.Fatalf("file secrets are given no folder: %q", grant.Dir)
+	}
+	// What a wrapper killed outright leaves.
+	left := filepath.Join(grant.Dir, "command-1", "SIGNING_KEY")
+	if err := os.MkdirAll(filepath.Dir(left), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(left, []byte(signingKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.endRun(run)
+	if _, err := os.Stat(run.SecretsDir); !os.IsNotExist(err) {
+		t.Fatalf("the run's folder outlived it: %v", err)
+	}
+	if _, err := d.Secrets(context.Background(), "tok-work", []string{"NPM_TOKEN"}); err == nil {
+		t.Fatal("an ended run's token is still given secrets")
+	}
+
+	earlier := state.Path("run", "secrets", "an-earlier-run", "command-1", "SIGNING_KEY")
+	if err := os.MkdirAll(filepath.Dir(earlier), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(earlier, []byte(signingKey), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	removeLeftSecretFiles(d.log)
+	if _, err := os.Stat(state.Path("run", "secrets")); !os.IsNotExist(err) {
+		t.Fatalf("what an earlier daemon left is still there: %v", err)
 	}
 }

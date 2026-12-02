@@ -469,7 +469,11 @@ const withSecrets = (...argv) => {
   return { code: r.status, stdout: r.stdout, stderr: r.stderr };
 };
 const secrets = instructions.includes("# Secrets on this board")
-  ? { given: withSecrets("SMOKE_TOKEN", "--", "sh", "-c", 'echo "token=$SMOKE_TOKEN"'), refused: withSecrets("NOPE", "--", "sh", "-c", "echo ran") }
+  ? {
+      given: withSecrets("SMOKE_TOKEN", "--", "sh", "-c", 'echo "token=$SMOKE_TOKEN"'),
+      file: withSecrets("SMOKE_FILE", "--", "sh", "-c", 'cat "$SMOKE_FILE"; echo "path=$SMOKE_FILE"'),
+      refused: withSecrets("NOPE", "--", "sh", "-c", "echo ran"),
+    }
   : null;
 const claim = await tool("duty_claim", { duty_id: dutyId });
 const notMine = await tool("duty_complete", { duty_id: "duty_NOTMINE", outcome_summary: "not mine" });

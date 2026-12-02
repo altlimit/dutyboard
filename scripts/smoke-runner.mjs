@@ -117,7 +117,7 @@ async function main() {
           { name: "helper", command: "node", args: ["-e", "0"], env: { HELPER_MODE: "smoke" }, secrets: ["HELPER_TOKEN"], tools: ["ping"], note: "A helper for the smoke test" },
           { name: "absent", url: "https://mcp.example.com/mcp", secrets: ["Authorization"], note: "Nobody set its secret here" },
         ],
-        secrets: [{ name: "SMOKE_TOKEN", note: "A board secret for the smoke test" }],
+        secrets: [{ name: "SMOKE_TOKEN", note: "A board secret for the smoke test" }, { name: "SMOKE_FILE", as: "file" }],
       },
       runner: { parallel: 1, agent: "claude-code" },
     },
@@ -134,6 +134,7 @@ async function main() {
   // So is a secret for one of the board's MCP servers, and one for the board itself — set here as
   // `dutyboard --mcp-secrets` and `dutyboard --secrets` would.
   const boardSecretValue = "smoke-board-value-4f2a9c";
+  const boardSecretFile = "smoke file secret, line one\nand its second line\n";
   writeFileSync(
     join(home, "credentials.json"),
     JSON.stringify({
@@ -141,6 +142,7 @@ async function main() {
       "altengine-key": "dev",
       [`mcp:${boardId}:helper:HELPER_TOKEN`]: "s3cret",
       [`secret:${boardId}:SMOKE_TOKEN`]: boardSecretValue,
+      [`secret:${boardId}:SMOKE_FILE`]: boardSecretFile,
     }),
   );
 
@@ -245,7 +247,18 @@ async function main() {
     );
     const given = doneEvent?.secrets?.given;
     check("a command given a board secret through with-secrets prints it masked", given?.code === 0 && given.stdout === "token=[secret:SMOKE_TOKEN]\n", given);
-    check("and the value is nowhere in what the session read", !JSON.stringify(doneEvent?.secrets || {}).includes(boardSecretValue));
+    const fileGiven = doneEvent?.secrets?.file;
+    const filePath = (fileGiven?.stdout.match(/^path=(.+)$/m) || [])[1] || "";
+    check(
+      "a file secret is given as a path in the session's own folder, and its contents print masked",
+      fileGiven?.code === 0 && fileGiven.stdout.startsWith("[secret:SMOKE_FILE]\npath=") && filePath.startsWith(join(home, "run", "secrets") + "/"),
+      fileGiven,
+    );
+    check("and the file is gone once the command is", !!filePath && !existsSync(filePath) && !existsSync(dirname(filePath)));
+    check(
+      "and the value is nowhere in what the session read",
+      !JSON.stringify(doneEvent?.secrets || {}).includes(boardSecretValue) && !JSON.stringify(doneEvent?.secrets || {}).includes("line one"),
+    );
     const refused = doneEvent?.secrets?.refused;
     check("a name the board does not declare is refused, and the command does not run", refused?.code === 2 && /declares no secret NOPE/.test(refused.stderr) && !refused.stdout.includes("ran"), refused);
     check("the daemon logs the grant by name", /gave SMOKE_TOKEN to a command of "Add a hello file"/.test(daemonOut) && !daemonOut.includes(boardSecretValue));
@@ -253,6 +266,8 @@ async function main() {
     check("and the outcome names the commit", done && done.outcome_summary.includes(doneEvent?.integrate?.commit || "missing"), done?.outcome_summary);
     const worktrees = () => (existsSync(join(home, "worktrees", boardId)) ? readdirSync(join(home, "worktrees", boardId)).filter((n) => !n.startsWith(".")) : []);
     await until("worktree removed", () => !worktrees().includes(hello.duty_id), 10_000);
+    const sessionFolderGone = await until("file secrets folder removed", () => !!filePath && !existsSync(dirname(dirname(filePath))), 10_000);
+    check("and so is the session's folder for file secrets, once its duty is done", !!sessionFolderGone);
     check("its worktree is gone once it is done", !worktrees().includes(hello.duty_id), worktrees());
 
     // No change event is published at expiry: the daemon must wake itself, not wait for fallback.

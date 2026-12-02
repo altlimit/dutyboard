@@ -26,7 +26,7 @@ func TestEveryFormOfAValueIsMasked(t *testing.T) {
 		"plain":                    value,
 		"JSON, as JavaScript":      jsInner,
 		"JSON, as Go":              strings.Trim(string(goJSON), `"`),
-		"JSON, as Python":          strings.ReplaceAll(jsInner, "é", `é`),
+		"JSON, as Python":          strings.ReplaceAll(jsInner, "é", `\u00e9`),
 		"JSON, as PHP":             strings.ReplaceAll(jsInner, "/", `\/`),
 		"base64":                   base64.StdEncoding.EncodeToString([]byte(value)),
 		"base64, unpadded":         base64.RawStdEncoding.EncodeToString([]byte(value)),
@@ -39,6 +39,28 @@ func TestEveryFormOfAValueIsMasked(t *testing.T) {
 	for name, text := range cases {
 		got := m.String("before " + text + " after")
 		if got != "before [secret:API_KEY] after" {
+			t.Errorf("%s: %q masked as %q", name, text, got)
+		}
+	}
+}
+
+// Each URL tool percent-encodes a different set of characters; these are what Python, Node and .NET
+// print for the value.
+func TestEveryPercentEncodingIsMasked(t *testing.T) {
+	const value = "Ab9+/=!(x)*'~ é"
+	m := New([]Entry{{Label: "K", Value: value}})
+	cases := map[string]string{
+		"Python quote_plus, Go QueryEscape": "Ab9%2B%2F%3D%21%28x%29%2A%27~+%C3%A9",
+		"Python quote with safe=''":         "Ab9%2B%2F%3D%21%28x%29%2A%27~%20%C3%A9",
+		"Python quote, which keeps /":       "Ab9%2B/%3D%21%28x%29%2A%27~%20%C3%A9",
+		"JavaScript encodeURIComponent":     "Ab9%2B%2F%3D!(x)*'~%20%C3%A9",
+		"URLSearchParams":                   "Ab9%2B%2F%3D%21%28x%29*%27%7E+%C3%A9",
+		".NET HttpUtility.UrlEncode":        "Ab9%2b%2f%3d!(x)*%27%7e+%c3%a9",
+		"lowercase hex":                     "Ab9%2b%2f%3d%21%28x%29%2a%27~%20%c3%a9",
+		"Go PathEscape":                     url.PathEscape(value),
+	}
+	for name, text := range cases {
+		if got := m.String("?k=" + text + "&n=1"); got != "?k=[secret:K]&n=1" {
 			t.Errorf("%s: %q masked as %q", name, text, got)
 		}
 	}

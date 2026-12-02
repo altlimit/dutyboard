@@ -61,6 +61,9 @@ type Grant struct {
 	// Mask is every value of the session's board, and its run token: masked in the command's output
 	// whether or not the command was given it.
 	Mask []Masked `json:"mask"`
+	// Dir is the session's folder for file secrets, when one is given: the command's files go in a
+	// folder of their own inside it, and the daemon removes it when the session ends.
+	Dir string `json:"dir,omitempty"`
 }
 
 // Secret is one board secret's value, and how the command is given it: board.SecretEnv or
@@ -247,7 +250,14 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) do(req request) (*response, error) {
+// ErrNoAnswer is a daemon that took a request and did not answer it in time.
+var ErrNoAnswer = errors.New("the dutyboard daemon did not answer")
+
+func (c *Client) do(req request) (*response, error) { return c.doWithin(req, 0) }
+
+// doWithin is do, giving up once within has passed. Zero waits as long as the answer takes: an MCP
+// call can run a project's whole test suite.
+func (c *Client) doWithin(req request, within time.Duration) (*response, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	req.Secret = c.ep.Secret
@@ -258,9 +268,15 @@ func (c *Client) do(req request) (*response, error) {
 				return nil, ErrNotRunning
 			}
 		}
-		if _, err := c.conn.Write(append(b, '\n')); err == nil {
-			line, err := c.reader.ReadBytes('\n')
-			if err == nil {
+		var deadline time.Time
+		if within > 0 {
+			deadline = time.Now().Add(within)
+		}
+		_ = c.conn.SetDeadline(deadline)
+		_, err := c.conn.Write(append(b, '\n'))
+		if err == nil {
+			var line []byte
+			if line, err = c.reader.ReadBytes('\n'); err == nil {
 				var res response
 				if err := json.Unmarshal(line, &res); err != nil {
 					return nil, err
@@ -270,6 +286,10 @@ func (c *Client) do(req request) (*response, error) {
 		}
 		c.conn.Close()
 		c.conn = nil
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			// Asking again would only wait as long again.
+			return nil, fmt.Errorf("%w within %s", ErrNoAnswer, within)
+		}
 	}
 	return nil, ErrNotRunning
 }
@@ -302,9 +322,9 @@ func (c *Client) Accept(id string) error {
 }
 
 // Secrets asks the daemon for the named board secrets, for one command of the session holding
-// runToken.
-func (c *Client) Secrets(runToken string, names []string) (*Grant, error) {
-	res, err := c.do(request{Op: "secrets", RunToken: runToken, Names: names})
+// runToken, and gives up once within has passed.
+func (c *Client) Secrets(runToken string, names []string, within time.Duration) (*Grant, error) {
+	res, err := c.doWithin(request{Op: "secrets", RunToken: runToken, Names: names}, within)
 	if err != nil {
 		return nil, err
 	}

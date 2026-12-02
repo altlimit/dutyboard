@@ -78,7 +78,9 @@ dutyboard with-secrets NAME [NAME…] -- command [args…]
 - Works only in a session the daemon started: it needs `DUTYBOARD_RUN_TOKEN`. Anywhere else it
   exits 2 saying so.
 - Asks the daemon over the existing loopback bridge (`localmcp.Dial`) with a new op, `secrets`:
-  request `{ op: "secrets", run_token, names }`, reply `{ secrets: [{ name, as, value }], mask: [{ label, value }] }`.
+  request `{ op: "secrets", run_token, names }`, reply `{ secrets: [{ name, as, value }], mask: [{ label, value }], dir }`
+  (`dir` only when a `file` secret is given). A daemon that has not answered within 30 seconds is
+  given up on: exit 2, "the dutyboard daemon did not answer within 30s".
 - The daemon (`Handler.Secrets`) resolves the run from the token and answers only when: the run is
   live; its kind is `work` or `setup` (a note review, rules, roster or retro session is refused);
   every name is declared in **that board's** `profile.secrets`; every name has a value on this
@@ -90,17 +92,30 @@ dutyboard with-secrets NAME [NAME…] -- command [args…]
   secret by `server/NAME`, and only names the board declares now.
 - The command is started directly, not through a shell, with the session's environment plus one
   variable per name. `as: "env"`: the value. `as: "file"`: the path of a 0600 file holding the
-  value, in a private folder the wrapper makes with `os.MkdirTemp` and removes when the command ends
-  or the wrapper is signalled.
+  value, in a folder of its own the wrapper makes with `os.MkdirTemp` inside `dir`. A name the
+  daemon answers that no board secret could have (a path, `LD_PRELOAD`) is refused, exit 2.
+- `dir` is the session's folder for file secrets, `run/secrets/<random>` under the daemon's home,
+  0700: made when a session that may be given secrets starts on a board that declares any, and
+  given to a sandboxed agent as writable (Codex's writable roots). The daemon removes it when the
+  run ends and sweeps `run/secrets` when it starts, so a wrapper killed outright (SIGKILL, Windows
+  `taskkill`) leaves nothing past its session.
+- The wrapper removes its own folder when the command ends, and first thing on SIGINT, SIGTERM,
+  SIGHUP, SIGQUIT or SIGPIPE (Unix), before passing the signal on; a removal that fails (a file the
+  command still holds open on Windows) is tried again when the command ends. SIGPIPE is what the
+  wrapper gets when what reads its output goes away (`… | head -1`): the command is sent SIGPIPE, as
+  the closed pipe would have ended it, and neither is left running.
+- A signal that comes before the command has started — while the daemon is asked, or the files
+  written — ends the wrapper there, 128 + the signal's number, with nothing started or left.
 - stdout and stderr pass through the masker; stdin is passed through; the exit code is the
-  command's (128 + the signal's number for one a signal ended, as a shell says it); SIGINT and
-  SIGTERM are forwarded. The child inherits the session's mark and stays in the session's process
-  group, so stopping the session still stops it (it may be told twice). On Windows nothing is
-  forwarded: a console event reaches the child itself, and a stopped session is ended with
-  `taskkill /T`, which leaves the wrapper no moment to remove the file folder.
-- The wrapper's own refusals exit 2 (no token, bad arguments, a refused name, no daemon); a command
-  it cannot find exits 127, one it cannot start 126. Output something the command left running in
-  the background still holds is waited for 5 seconds after it exits.
+  command's (128 + the signal's number for one a signal ended, as a shell says it). The child
+  inherits the session's mark and stays in the session's process group, so stopping the session
+  still stops it (it may be told twice). On Windows nothing is forwarded: a console event reaches
+  the child itself, and a stopped session is ended with `taskkill /T`; the daemon then removes the
+  files.
+- The wrapper's own refusals exit 2 (no token, bad arguments, a refused name, no daemon, no
+  answer); a command it cannot find, or a path that does not exist, exits 127, one it cannot start
+  126. Output something the command left running in the background still holds is waited for 5
+  seconds after it exits.
 - It never accepts or prints a value, and never puts one on a command line.
 - The mask's label for the run token is `DUTYBOARD_RUN_TOKEN`. A rules, roster or retro session is
   refused like a note review; a duty with no kind (an older board's) counts as work.
@@ -118,9 +133,11 @@ The session prompt gives the binary's absolute path (`d.exe`), as `Job.Hook` alr
   JavaScript, Python with `\u` escapes, Go with `<>&` escaped, and PHP with `\/` write it); its
   base64 (standard and URL-safe, padded and not), and the characters that encode only the value at
   each of the three offsets it can start at, so a token inside a larger encoded text (an HTTP Basic
-  credential) is found; its percent-encoded form (`QueryEscape`, with `%20` for a space,
-  `encodeURIComponent`, `PathEscape`); and, for a value of several lines, each line of 16
-  characters or more, without the spaces around it.
+  credential) is found; its percent-encoded form as Go's `QueryEscape` and `PathEscape`, Python's
+  `quote_plus`, `quote` (which keeps `/`) and `quote(safe='')`, JavaScript's `encodeURIComponent`,
+  `URLSearchParams` and .NET's `HttpUtility.UrlEncode` write it, each in upper- and lowercase hex (an
+  encoder that leaves another set of characters unescaped is not matched); and, for a value of
+  several lines, each line of 16 characters or more, without the spaces around it.
 - The whitespace around a value (a file's last line break) is not part of its plain form: printed,
   it is the output's own line structure, and `$(cat file)` drops it. The encoded forms are matched
   with and without it. The 8-character floor applies to what is inside it.
@@ -328,6 +345,9 @@ In this order. Each lands on its own and breaks nothing if the next is late.
   one value containing another; a quiet stream is flushed; refused without a token, for an unknown
   or unset name, for a note-review run, for another board's name; the exit code and stdin pass
   through; a `file` secret exists at 0600 during the command and is gone after; no value in argv.
+  The wrapper as a process of its own, with real signals: its reader going away (`| head -1`), a
+  hang-up, SIGTERM and SIGINT while a daemon that never answers is asked; a daemon that never answers
+  is given up on; the run's folder is removed when the run ends and when a daemon starts.
 - **Backstops**: one test per row of the table above that fails when the mask or the refusal is
   removed.
 - **End to end** (`scripts/smoke-runner.mjs` or `smoke-team.mjs`, on the emulator): a value sealed
