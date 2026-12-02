@@ -51,15 +51,20 @@ export function useDutyPanel({ projectId = null, enabled = () => true } = {}) {
     const { duty, ...rest } = route.query;
     openChild({ ...rest, schedule: scheduleId, on: on(id) });
   }
+  function resolvedAddress({ path, query, hash }) {
+    const orderedQuery = Object.fromEntries(Object.keys(query).sort().map((key) => [key, query[key]]));
+    return router.resolve({ path, query: orderedQuery, hash }).fullPath;
+  }
   function close() {
     const { duty, schedule, on: _on, ...rest } = route.query;
-    const deskPath = router.resolve({ path: route.path, query: rest }).fullPath;
+    const target = { path: route.path, query: rest, hash: route.hash };
+    const previous = router.options.history.state.back;
     // Step back only when that entry is the desk we would show anyway. A bookmark may have
     // arrived from an unrelated page, so close its upper panel in place.
-    if (readingDesk.value && router.options.history.state.back === deskPath) {
+    if (readingDesk.value && typeof previous === "string" && resolvedAddress(router.resolve(previous)) === resolvedAddress(target)) {
       router.back();
     } else {
-      router.replace({ query: rest });
+      router.replace(target);
     }
   }
   provide(KEY, openDuty);

@@ -35,7 +35,7 @@ const details = computed(() => entry.value?.details);
 const question = computed(() => details.value?.message || props.duty.last_question || "");
 const options = computed(() => details.value?.options || []);
 const answer = ref("");
-const sending = computed(() => questions.pending.has(props.duty.key));
+const answerStatus = computed(() => questions.answerStatus(props.duty.key));
 const error = ref("");
 const box = ref(null);
 const loadButton = ref(null);
@@ -48,6 +48,11 @@ watch(() => [props.duty, props.lazyOptions], () => {
   if (!props.lazyOptions) questions.load(props.duty);
 }, { immediate: true });
 
+watch([() => props.duty.claimed_at, () => props.duty.resolved_at, () => props.duty.last_question], () => {
+  answer.value = "";
+  error.value = "";
+});
+
 watch(details, async (loaded) => {
   if (!loaded || document.activeElement !== loadButton.value) return;
   await nextTick();
@@ -55,21 +60,22 @@ watch(details, async (loaded) => {
 });
 
 async function send(text, call = "resolve") {
-  if (sending.value) return;
   const duty = props.duty;
-  questions.pending.add(duty.key);
+  const finish = questions.beginAnswer(duty);
+  if (!finish) return;
   error.value = "";
   try {
     if (call === "reject") await api("/duty/cancel", { duty_id: duty.key, reason: text || "Suggestion rejected." });
     else await api("/duty/resolve", { duty_id: duty.key, resolution_text: text, ...(duty.approval_required ? { approve: true } : {}) });
-    const result = { duty, rejected: call === "reject" };
-    if (mounted) emit("answered", result);
-    else announceDutyWrite("answered", result);
   } catch (err) {
+    finish(false);
     error.value = err.message;
-  } finally {
-    questions.pending.delete(duty.key);
+    return;
   }
+  finish(true);
+  const result = { duty, rejected: call === "reject" };
+  if (mounted) emit("answered", result);
+  else announceDutyWrite("answered", result);
 }
 const approve = () => send(answer.value.trim() || "Approved. Proceed with the suggested duty.");
 function submit() {
@@ -100,11 +106,11 @@ defineExpose({ focus });
 
     <form class="stack ask__form" @submit.prevent="submit">
       <div v-if="duty.approval_required" class="row">
-        <button class="primary" type="button" :disabled="sending" @click="approve">{{ answer.trim() ? "Approve with answer" : "Approve duty" }}</button>
-        <button type="button" :disabled="sending" @click="send(answer.trim(), 'reject')">Reject suggestion</button>
+        <button class="primary" type="button" :disabled="!!answerStatus" @click="approve">{{ answer.trim() ? "Approve with answer" : "Approve duty" }}</button>
+        <button type="button" :disabled="!!answerStatus" @click="send(answer.trim(), 'reject')">Reject suggestion</button>
       </div>
       <div v-else-if="options.length" ref="choices" class="options">
-        <button v-for="opt in options" :key="opt" type="button" :disabled="sending" @click="send(opt)">{{ opt }}</button>
+        <button v-for="opt in options" :key="opt" type="button" :disabled="!!answerStatus" @click="send(opt)">{{ opt }}</button>
       </div>
       <div v-else-if="lazyOptions && !details">
         <button ref="loadButton" type="button" class="link small" :aria-disabled="entry?.loading || undefined" @click="questions.load(duty)">
@@ -123,8 +129,9 @@ defineExpose({ focus });
           :placeholder="duty.approval_required ? 'Instructions with your approval (optional)' : options.length ? 'Or answer in your own words' : 'Your answer'"
           @keydown.enter.exact.prevent="submit"
         ></textarea>
-        <button v-if="!duty.approval_required" class="primary" type="submit" :disabled="sending || !answer.trim()">{{ sending ? "Sending…" : "Send" }}</button>
+        <button v-if="!duty.approval_required" class="primary" type="submit" :disabled="!!answerStatus || !answer.trim()">{{ answerStatus === "sending" ? "Sending…" : "Send" }}</button>
       </div>
+      <p v-if="answerStatus === 'accepted'" class="hint" role="status">Response saved. Updating the Office…</p>
       <p v-if="error" class="notice notice--error small" role="alert" style="margin: 0">{{ error }}</p>
     </form>
   </article>

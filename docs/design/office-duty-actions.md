@@ -91,8 +91,9 @@ them can be changed by writing on this duty or on the piece that builds it.
 **Address.** `useDutyPanel` also answers `readingDesk` (the `desk` query string, or null),
 `openDesk(key)` (a `router.push` that keeps the other query keys), and `closeDesk()` (a
 `router.replace` that drops `desk`, `duty`, `schedule` and `on`). The duty and schedule panels
-share one history entry above the desk. Closing that panel goes back when the previous entry is
-the desk's address, so the next Back returns to the cubicle. A direct link without that entry
+share one history entry above the desk. Closing that panel goes back when the previous entry
+resolves to the desk's address, including URL-encoded desk keys. The next Back returns to the
+cubicle. A direct link without that entry
 closes the upper panel in place. Both paths keep `desk`.
 The key is the desk's own `desk.key`, `<project_id>:<role_id>` (a board with no team has
 `<project_id>:`). It names its board, so `/office` needs no `on` for it.
@@ -114,9 +115,10 @@ It computes `deskOf(buildingFloor(...), deskKey)` and draws, top to bottom:
    (only on `/office`), and `roleTraits` as small badges.
 2. **Waiting on you**: an `AnswerCard` for each `desk.asking`. It re-emits `answered` and `open`.
    The card shows the question immediately and reuses options already read by the floor. For an
-   uncached question, “Show answer options” loads them on demand. A pending answer accepts one
-   submission across the floor and drawer. If the focused card leaves, focus moves to the desk's
-   Close button.
+   uncached question, “Show answer options” loads them on demand. The floor and drawer block repeat
+   submissions during the write and while an accepted answer is still waiting for the Office to
+   refresh. A failed write can be retried. A later question on the same duty can be answered.
+   If the focused card leaves, focus moves to the desk's Close button.
 3. **Working**: a `DutyCard` for each `desk.working`, with `:activity="w.activity"`. That card
    carries Retry now.
 4. **On call**: when `desk.onCall` is set, "“title” is due in 3h" (`until`) as a button that emits
@@ -135,7 +137,8 @@ after the panel closes still refreshes the Office through `useDutyWrites`.
 **The pages.** `Office.vue` and `OfficeAll.vue` render `<DeskDrawer v-if="readingDesk && <loaded>">`
 **before** `DutyDrawer`/`ScheduleDrawer`, as a sibling, **not** in their `v-if`/`v-else-if` chain.
 A duty opened from a desk then opens over the desk panel. Closing the duty shows the desk again,
-with focus on the card that opened it. A reload with both `desk` and `duty` mounts both, the duty
+with focus on the card that opened it or on Close if a live update removed that card. A reload with
+both `desk` and `duty` mounts both, the duty
 on top. The panel's `answered` re-reads the duties (`loadDuties` / `loadOfficeDuties`), and its
 `open`/`schedule` go to the page's `openDuty`/`openSchedule`. `OfficeAll`'s `openAsking` and the
 building's `@ask` keep serving the plate's "? N need you".
@@ -264,8 +267,9 @@ change, so the rules also want the browser: `npm run demo`, then `npm run dev`. 
 
 `npm run smoke` is not needed: no function, auth, datastore rule or API changes.
 
-Piece 1's browser check also counts requests for repeated Enter and a 12-question desk. It checks
-Back after Escape, a failed working-set read, and a stale desk bookmark in an Office with no boards.
+Piece 1's browser check counts requests for repeated Enter before and after the response and for a
+12-question desk. It checks Back after Escape from an encoded desk, Escape after a live update
+removes the opener, a failed working-set read, and a stale bookmark in an Office with no boards.
 
 ## Risks
 

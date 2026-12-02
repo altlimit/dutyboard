@@ -273,12 +273,12 @@ try {
       const officeId = await asking(office);
       await open(`/b/${board}/office?duty=${officeId}`);
       await drawer.getByRole("heading", { name: office }).waitFor();
-      const waiting = page.locator(".room--you").getByText(office);
+      const waiting = page.locator(".waiting-room").getByText(office);
       await waiting.first().waitFor();
       await page.evaluate(() => (window.__notReloaded = true));
       await drawer.getByLabel("Your answer", { exact: true }).fill("Go ahead.");
       await drawer.getByRole("button", { name: "Send answer", exact: true }).click();
-      await page.waitForFunction(t => ![...document.querySelectorAll(".room--you")].some(e => e.textContent.includes(t)), office, { timeout: 5000 }).catch(() => {
+      await page.waitForFunction(t => ![...document.querySelectorAll(".waiting-room")].some(e => e.textContent.includes(t)), office, { timeout: 5000 }).catch(() => {
         throw new Error(`office at ${width}px still waits on "${office}" after answering it`);
       });
       assert.equal(await page.evaluate(() => window.__notReloaded), true, "office answer: no reload");

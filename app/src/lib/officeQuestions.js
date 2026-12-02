@@ -16,11 +16,18 @@ async function readQuestion(dutyId) {
   return { options: [] };
 }
 
+function sameQuestion(before, current) {
+  // An edit can change updated_at while the same question is still waiting. A new
+  // claim or resolution distinguishes later questions even when the wording repeats.
+  return !!current && before.project_id === current.project_id && before.claimed_at === current.claimed_at
+    && before.resolved_at === current.resolved_at && before.last_question === current.last_question;
+}
+
 /** The floor and its desk share the same question reads for as long as the question is waiting. */
 export function provideOfficeQuestions(asking) {
   const entries = shallowReactive(new Map());
   // The same question can be on the floor and in a drawer that closes during the write.
-  const pending = shallowReactive(new Set());
+  const answers = shallowReactive(new Map());
 
   function get(duty) {
     const entry = entries.get(duty.key);
@@ -34,7 +41,23 @@ export function provideOfficeQuestions(asking) {
     for (const id of entries.keys()) {
       if (!current.has(id)) entries.delete(id);
     }
+    const waiting = new Map(duties.map((duty) => [duty.key, duty]));
+    for (const [id, answer] of answers) {
+      if (answer.status === "accepted" && !sameQuestion(answer.duty, waiting.get(id))) answers.delete(id);
+    }
   });
+
+  function beginAnswer(duty) {
+    const id = duty.key;
+    if (answers.has(id)) return null;
+    answers.set(id, { duty, status: "sending" });
+    return (accepted) => {
+      // A read may have reconciled the question while the response was still in flight.
+      const waiting = asking.value.find((row) => row.key === id);
+      if (accepted && sameQuestion(duty, waiting)) answers.set(id, { duty, status: "accepted" });
+      else answers.delete(id);
+    };
+  }
 
   async function load(duty) {
     const cached = get(duty);
@@ -50,7 +73,7 @@ export function provideOfficeQuestions(asking) {
     }
   }
 
-  provide(key, { get, load, pending });
+  provide(key, { get, load, beginAnswer, answerStatus: (id) => answers.get(id)?.status });
 }
 
 export function useOfficeQuestions() {

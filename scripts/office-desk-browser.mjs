@@ -91,12 +91,16 @@ async function signIn(page, path, identifier = email) {
   await page.getByRole("button", { name: "Sign in", exact: true }).press("Enter");
 }
 
-async function ask(title, agentId, projectId = board) {
-  const { dutyId, token } = await claim(title, agentId, projectId);
+async function parkQuestion(dutyId, agentId, token) {
   await api("/duty/checkpoint", {
     duty_id: dutyId, agent_id: agentId, kind: "question", set_status: "needs_decision",
     message: "Which option should we use?", suggested_options: ["Use the first option", "Use the second option"],
   }, token);
+}
+
+async function ask(title, agentId, projectId = board) {
+  const { dutyId, token } = await claim(title, agentId, projectId);
+  await parkQuestion(dutyId, agentId, token);
   return dutyId;
 }
 
@@ -169,6 +173,23 @@ async function deskCheck(page, { all, width, theme }) {
   await page.keyboard.press("Escape");
   await duty.waitFor({ state: "detached" });
   await focused(card);
+  await page.goBack();
+  await desk.waitFor({ state: "detached" });
+  await focused(cube);
+  assert.equal(routeOf(page).search, "?keep=1");
+
+  await page.goto(`${site}/#${path}?desk=${encodeURIComponent(deskKey)}&keep=%31&filter=left+right&filter=next`);
+  await desk.waitFor();
+  const encodedDesk = await page.evaluate(() => history.state.current);
+  assert.match(encodedDesk, /%3A/);
+  await tabTo(page, card);
+  await page.keyboard.press("Enter");
+  await duty.getByRole("heading", { name: "Second in the tray", exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await duty.waitFor({ state: "detached" });
+  await focused(card);
+  assert.equal(await page.evaluate(() => history.state.current), encodedDesk, "Escape returns to the encoded desk entry");
+  assert.deepEqual(routeOf(page).searchParams.getAll("filter"), ["left right", "next"]);
   await page.goBack();
   await desk.waitFor({ state: "detached" });
   await focused(cube);
@@ -287,6 +308,111 @@ async function deskCheck(page, { all, width, theme }) {
   console.log(`  ✓ ${path}, ${width}px ${theme}: stacked drawers, focus, reload, new-tab link, tray, Retry now, answer`);
 }
 
+async function acceptedAnswerCheck(page) {
+  const title = "Answer reconciliation";
+  const agentId = "desk-reconcile";
+  const { dutyId, token } = await claim(title, agentId);
+  await parkQuestion(dutyId, agentId, token);
+  await page.goto(`${site}/#/b/${board}/office`);
+  const cube = page.locator(`a[data-desk="${deskKey}"]`);
+  await tabTo(page, cube);
+  await page.keyboard.press("Enter");
+  const desk = page.getByRole("dialog", { name: "Agent", exact: true });
+  const card = desk.locator(".ask").filter({ has: page.getByRole("link", { name: title, exact: true }) });
+  const box = card.getByRole("textbox", { name: "Your answer" });
+  const send = card.getByRole("button", { name: "Send", exact: true });
+  const saved = card.getByRole("status").filter({ hasText: "Response saved" });
+  const resolvePath = "**/duty/resolve";
+  const isAnswer = (request) => request.method() === "POST" && request.url().endsWith("/duty/resolve");
+  const postAndEnter = async () => {
+    const [response] = await Promise.all([
+      page.waitForResponse((response) => isAnswer(response.request())),
+      page.keyboard.press("Enter"),
+    ]);
+    assert.equal(response.status(), 200);
+  };
+  const posts = [];
+  page.on("request", (request) => {
+    if (isAnswer(request)) posts.push(request.postDataJSON().resolution_text);
+  });
+
+  await page.route(resolvePath, (route) => route.abort(), { times: 1 });
+  await tabTo(page, box);
+  await page.keyboard.type("Save the first answer once.");
+  await page.keyboard.press("Enter");
+  await card.getByRole("alert").waitFor();
+  assert.equal(await send.isEnabled(), true, "a failed answer can be retried");
+
+  const hold = Promise.withResolvers();
+  await page.route("**/col/duties/query", async (route) => {
+    if (route.request().postDataJSON().where.some((field) => field.field === "status" && field.op === "in")) {
+      await hold.promise;
+    }
+    await route.continue();
+  });
+  try {
+    await postAndEnter();
+    await saved.waitFor();
+    assert.equal(await send.isDisabled(), true, "the accepted answer stays locked until reconciliation");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Escape");
+    await desk.waitFor({ state: "detached" });
+    const floorCard = page.locator(".waiting .ask").filter({ has: page.getByRole("link", { name: title, exact: true }) });
+    const floorBox = floorCard.getByRole("textbox", { name: "Your answer" });
+    await tabTo(page, floorBox);
+    await page.keyboard.type("The floor must not submit a duplicate.");
+    await page.keyboard.press("Enter");
+    await tabTo(page, cube);
+    await page.keyboard.press("Enter");
+    await saved.waitFor();
+    assert.deepEqual(posts, ["Save the first answer once.", "Save the first answer once."], "only the failed write and its retry sent POSTs");
+
+    // Re-ask with identical wording before the floor ever sees an intermediate queued row.
+    await api("/duty/claim", { duty_id: dutyId, agent_id: agentId }, token);
+    await parkQuestion(dutyId, agentId, token);
+  } finally {
+    hold.resolve();
+  }
+  await saved.waitFor({ state: "detached" });
+  assert.equal(await box.inputValue(), "", "the next question starts with a clean answer");
+  await tabTo(page, box);
+  await page.keyboard.type("Answer the next question once.");
+  await postAndEnter();
+  await card.waitFor({ state: "detached" });
+  const queued = desk.getByRole("link", { name: new RegExp(`^${title}`) });
+  await tabTo(page, queued);
+  await page.keyboard.press("Enter");
+  const timeline = page.getByRole("dialog", { name: "Duty", exact: true }).locator(".entry--resolution");
+  await timeline.filter({ hasText: "Answer the next question once." }).waitFor();
+  assert.equal(await timeline.count(), 2, "there is one resolution per question");
+  assert.equal(await timeline.filter({ hasText: "Save the first answer once." }).count(), 1);
+  await api("/duty/update", { duty_id: dutyId, status: "done" });
+  console.log("  ✓ an accepted answer stays locked across cards, a failed answer retries, and a later identical question can be answered");
+}
+
+async function liveOpenerCheck(page) {
+  const title = "Second in the tray";
+  await page.goto(`${site}/#/b/${board}/office`);
+  await page.getByRole("status").filter({ hasText: /^Live$/ }).waitFor({ timeout: 20_000 });
+  const cube = page.locator(`a[data-desk="${deskKey}"]`);
+  await tabTo(page, cube);
+  await page.keyboard.press("Enter");
+  const desk = page.getByRole("dialog", { name: "Agent", exact: true });
+  const card = desk.getByRole("link", { name: new RegExp(`^${title}`) });
+  await tabTo(page, card);
+  await page.keyboard.press("Enter");
+  const duty = page.getByRole("dialog", { name: "Duty", exact: true });
+  await duty.getByRole("heading", { name: title, exact: true }).waitFor();
+  await api("/duty/update", { duty_id: second, status: "done" });
+  // The desk is inert while the child is open, so check the actual DOM rather than its roles.
+  await page.locator(`dialog[aria-label="Agent"] a[href$="${second}"]`).waitFor({ state: "detached" });
+  assert.equal(await duty.isVisible(), true);
+  await page.keyboard.press("Escape");
+  await duty.waitFor({ state: "detached" });
+  await focused(desk.getByRole("button", { name: "Close", exact: true }));
+  console.log("  ✓ after a live update removes the child panel's opening card, Escape focuses Close in the desk");
+}
+
 async function questionReadsCheck(page) {
   const projectId = `${board}-questions`;
   await api("/projects/create", { project_id: projectId, name: "Questions desk check" });
@@ -373,7 +499,7 @@ async function failedLoadCheck(page) {
   await page.goto(`${site}/#/b/${board}/office?desk=${deskKey}&duty=${second}`);
   await page.getByRole("alert").filter({ hasText: /failed to fetch/i }).waitFor();
   assert.equal(await page.locator("dialog[open]").count(), 0);
-  assert.equal(await page.getByText(/on a break/).count(), 0);
+  assert.equal(await page.getByText(/Nothing at this desk/).count(), 0);
   console.log("  ✓ a failed working-set read leaves the error accessible");
 }
 
@@ -495,6 +621,12 @@ try {
       if (width === 390) {
         await failedLoadCheck(await context.newPage());
         await questionReadsCheck(await context.newPage());
+        const accepted = await context.newPage();
+        await acceptedAnswerCheck(accepted);
+        await accepted.close();
+        const live = await context.newPage();
+        await liveOpenerCheck(live);
+        await live.close();
       }
       assert.deepEqual(errors, []);
       console.log(`  ✓ ${width}px ${theme}: on-call, empty, and missing desk states`);
