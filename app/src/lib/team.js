@@ -184,7 +184,7 @@ const SOLO = { id: "", name: "Agent", summary: "Whoever claims a duty works it s
  * and one breakroom every board shares.
  *
  * `boards` is `[{ project_id, name, roster }]`, where `roster` is `{ intake, roles }` or null for a
- * board with no team. `duties` are the unfinished duties of all of them. A role working a duty sits
+ * board with no team. `duties` are the working set of all of them. A role working a duty sits
  * at its cubicle; one with nothing in hand is in the breakroom, with whatever is waiting for it
  * stacked in its tray. A role that asked a person something stays at its desk with the question
  * (`asking`) — that is the one thing on the floor waiting for whoever is looking.
@@ -209,7 +209,7 @@ export function buildingFloor({ boards, duties, activity = {}, next = {} }) {
     const desks = roles.map((role) => ({ key: `${b.project_id}:${role.id}`, role, working: [], asking: [], tray: [], onCall: null }));
     const deskOf = new Map(desks.map((d) => [d.role.id, d]));
     const front = (teamed && deskOf.get(pointer.intake)) || desks[0];
-    const room = { board: b, color: boardColor(b.project_id), teamed, desks, needsYou: [], blocked: 0 };
+    const room = { board: b, color: boardColor(b.project_id), teamed, desks, needsYou: [], blocked: 0, failed: 0 };
     for (const duty of byBoard.get(b.project_id) || []) {
       // The board's own housekeeping (rules, setup, drafting the team) is done at the front desk.
       const desk = teamed && (duty.kind || "work") === "work" ? deskOf.get(dutyRoleId(duty, pointer)) || front : front;
@@ -220,6 +220,7 @@ export function buildingFloor({ boards, duties, activity = {}, next = {} }) {
         desk.asking.push(duty);
       }
       else if (duty.status === "blocked") room.blocked++;
+      else if (duty.status === "failed") room.failed++;
     }
     for (const d of desks) d.tray.sort(queueOrder);
     room.needsYou.sort((a, c) => (a.updated_at || 0) - (c.updated_at || 0));
@@ -233,6 +234,11 @@ export function buildingFloor({ boards, duties, activity = {}, next = {} }) {
     room.desks.filter((d) => !atDesk(d) && !d.onCall).map((d) => ({ key: d.key, role: d.role, board: room.board, color: room.color, waiting: d.tray.length })),
   );
   return { rooms, breakroom, working: rooms.reduce((n, r) => n + r.desks.filter((d) => d.working.length).length, 0) };
+}
+
+export function waitingBehind(duty, byKey) {
+  const blocker = byKey.get(duty.blocked_by);
+  return blocker?.title ? `behind “${blocker.title}”` : "behind another duty";
 }
 
 /** Whether a role is at its desk: working a duty, or waiting there for a person's answer. */

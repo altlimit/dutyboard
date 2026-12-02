@@ -105,7 +105,7 @@ async function parseError(res) {
   return new ApiError({ code, message, status: res.status, details });
 }
 
-async function raw(method, url, { body, bearer, headers } = {}) {
+async function raw(method, url, { body, bearer, headers, signal } = {}) {
   const h = { ...(headers || {}) };
   if (bearer) h.authorization = "Bearer " + bearer;
   let payload;
@@ -113,7 +113,7 @@ async function raw(method, url, { body, bearer, headers } = {}) {
     h["content-type"] = "application/json";
     payload = JSON.stringify(body);
   }
-  const res = await fetch(url, { method, headers: h, body: payload });
+  const res = await fetch(url, { method, headers: h, body: payload, signal });
   if (res.status === 204) return undefined;
   if (!res.ok) throw await parseError(res);
   return res.json();
@@ -265,7 +265,7 @@ const dsCol = (collection) =>
 
 /** Query a collection. The backend ANDs `owner_uid = you` into `where` before it runs,
  *  so there is nothing to add here and no way to ask for someone else's rows. */
-export const query = (collection, req = {}) => authed("POST", `${dsCol(collection)}/query`, { body: req });
+export const query = (collection, req = {}, { signal } = {}) => authed("POST", `${dsCol(collection)}/query`, { body: req, signal });
 
 /** Grouped counts, scoped by the same row rules as a query — so the board can say how many
  *  duties a column really holds without reading them. */

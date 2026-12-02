@@ -159,14 +159,14 @@ Across the floor, Out tray) move onto it unchanged.
 - The rooms beside the building, in this order:
   1. Waiting on you (unchanged).
   2. **Failed** (only when there is one; `tone="fail"`): first 4, then "Show all N". The note is
-     the first lines of `plain(outcome_summary)` and `ago(finished_at || updated_at)`. "Did not
+     `ago(finished_at || updated_at)` followed by the first lines of `plain(outcome_summary)`. "Did not
      work?" and Delete are in the duty panel it opens.
   3. **Waiting room** (blocked): first 4, then "Show all N", each noted `waitingBehind`.
   4. Across the floor (unchanged).
   5. Report duties' In tray goes here.
   6. **Out tray**: newest 6. "Show more" appends the next 6 from the `done` read's `cursor`, as
-     `Board.vue`'s `loadColumn(…, { append: true })` does. A refresh re-reads as deep as is shown,
-     at most 60. The note is the outcome's first lines and the time.
+     `Board.vue`'s `loadColumn(…, { append: true })` does, up to 60 rows. A refresh re-reads as deep
+     as is shown. The note is the time followed by the outcome's first lines.
 - In the header, "N of M machines online" becomes a `router-link` to the board's settings, as the
   Duties page's runner pill is.
 
@@ -178,7 +178,8 @@ Across the floor, Out tray) move onto it unchanged.
 - Under `WaitingOnYou`, a row of rooms (`grid-template-columns: repeat(auto-fill,
   minmax(min(100%, 18rem), 1fr))`): **Failed** and **Waiting room** (each only when not empty),
   and **Out tray** (newest 8 of the 30 `done` rows already read, "Show all" up to those 30). Every
-  row carries its board's name and `boardColor`.
+  row carries its board's name and `boardColor`. When the board isn't in the projects page already
+  in hand, the tag shows its ID.
 
 ### Piece 3: search in one board's Office
 
@@ -211,7 +212,8 @@ Across the floor, Out tray) move onto it unchanged.
     response has no `auto_indexed`.
   - The desk panel reads nothing. It is computed from rows in hand.
 - **Failure.** Search errors show in the panel, as on the Duties page. A desk that no longer exists
-  says so. A failed read leaves the lists as they were and shows the page's error.
+  says so. Office duty reads time out after 10 seconds. A failed read leaves the lists as they
+  were and shows the page's error.
 - **Compatibility.**
   - Old links to `/b/:id/office?duty=…` still open the duty.
   - A bookmarked `?desk=` for a removed role says it is not there.

@@ -6,9 +6,12 @@
 import { computed, onUnmounted, ref, watch } from "vue";
 import { api, query, subscribeLive } from "../lib/altengine.js";
 import { isQuiet, runsByDuty } from "../lib/boards.js";
+import { officeRoomRow, outcomeNote } from "../lib/officeRooms.js";
+import { boardColor, waitingBehind } from "../lib/team.js";
 import { useBoards } from "../lib/useBoards.js";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
+import OfficeRoom from "../components/OfficeRoom.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
 import QuickDuty from "../components/QuickDuty.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
@@ -20,8 +23,9 @@ const { all, loading, error, counts, runners, upcoming, loadRunners, loadStatus 
 const MAX_ROOMS = 24;
 /** Boards one live token watches; the server holds it to the same. */
 const MAX_LIVE = 40;
-/** Unfinished duties read per status, across every board. */
+/** Duties read per working-set status, across every board. */
 const PER_STATUS = 200;
+const DUTY_READ_TIMEOUT = 10000;
 
 const showQuiet = ref(false);
 const rosters = ref({});
@@ -29,6 +33,7 @@ const officeDuties = ref([]);
 /** Duties finished lately: one that leaves a desk is shown as done, not just gone. */
 const officeDone = ref([]);
 const officeLoaded = ref(false);
+const officeError = ref("");
 const liveState = ref("");
 
 /**
@@ -45,6 +50,18 @@ const activity = computed(() => runsByDuty(runners.value));
 /** Questions waiting on you, answered under the building; a "?" in it brings one here. */
 const asking = computed(() => officeDuties.value.filter((d) => d.status === "needs_decision").sort((a, b) => (a.updated_at || 0) - (b.updated_at || 0)));
 const boardsById = computed(() => Object.fromEntries(officeBoards.value.map((b) => [b.project_id, b])));
+const roomTags = computed(() => new Map(all.value.map((b) => [b.project_id, { name: b.name, color: boardColor(b.project_id) }])));
+const roomTag = (id) => roomTags.value.get(id) || { name: id, color: boardColor(id) };
+const byKey = computed(() => new Map([...officeDuties.value, ...officeDone.value].map((d) => [d.key, d])));
+const blocked = computed(() => officeDuties.value.filter((d) => d.status === "blocked").map((d) => officeRoomRow(d, {
+  note: waitingBehind(d, byKey.value), board: roomTag(d.project_id),
+})));
+const failed = computed(() => officeDuties.value.filter((d) => d.status === "failed").map((d) => officeRoomRow(d, {
+  note: outcomeNote(d), noteTone: "fail", board: roomTag(d.project_id),
+})));
+const finished = computed(() => officeDone.value.map((d) => officeRoomRow(d, {
+  note: outcomeNote(d), board: roomTag(d.project_id),
+})));
 const waiting = ref(null);
 const quick = ref(null);
 
@@ -59,19 +76,25 @@ function openAsking(key) {
 
 const rowsOf = (res) => (res.documents || []).map((d) => ({ ...d.data, key: String(d.key) }));
 
-/** Every board's unfinished duties, three reads — the same shapes the dashboard already asks for. */
+/** Each status uses the same indexed read as the dashboard. */
 async function loadOfficeDuties() {
-  const read = (status, dir) =>
-    query("duties", { where: [{ field: "status", op: "=", value: status }], order: [{ field: "updated_at", dir }], limit: PER_STATUS }).then(rowsOf);
-  const [active, queued, asks, done] = await Promise.all([
+  const signal = AbortSignal.timeout(DUTY_READ_TIMEOUT);
+  const read = (status, dir, limit = PER_STATUS) => query("duties", {
+    where: [{ field: "status", op: "=", value: status }],
+    order: [{ field: "updated_at", dir }],
+    limit,
+  }, { signal }).then(rowsOf);
+  const [active, queued, asks, blocked, failed, done] = await Promise.all([
     read("active", "desc"),
     read("queued", "desc"),
     read("needs_decision", "asc"),
-    query("duties", { where: [{ field: "status", op: "=", value: "done" }], order: [{ field: "updated_at", dir: "desc" }], limit: 30 }).then(rowsOf),
+    read("blocked", "desc"),
+    read("failed", "desc"),
+    read("done", "desc", 30),
   ]);
   // Together, so a duty that left a desk and the record of it being done arrive in the same reading.
   officeDone.value = done;
-  officeDuties.value = [...active, ...queued, ...asks];
+  officeDuties.value = [...active, ...queued, ...asks, ...blocked, ...failed];
 }
 
 async function loadRosters() {
@@ -89,8 +112,9 @@ async function loadOffice() {
   try {
     await Promise.all([loadOfficeDuties(), officeLoaded.value ? null : loadRosters()]);
     officeLoaded.value = true;
+    officeError.value = "";
   } catch (err) {
-    error.value = err.message;
+    officeError.value = err.message;
   }
 }
 
@@ -111,12 +135,12 @@ function onEvent(frame) {
     return;
   }
   if (ev.t === "notes") return;
-  if (!dutyTimer) dutyTimer = setTimeout(() => ((dutyTimer = null), loadOfficeDuties().catch(() => {})), 500);
+  if (!dutyTimer) dutyTimer = setTimeout(() => ((dutyTimer = null), loadOffice()), 500);
 }
 /** A duty deleted or changed in the panel. Its live event is this tab's echo and never arrives, so read again here. */
 function rereadDuties() {
   loadStatus();
-  loadOfficeDuties().catch(() => {});
+  loadOffice();
 }
 useDutyWrites({ changed: rereadDuties, deleted: rereadDuties });
 function watchLive() {
@@ -144,7 +168,7 @@ onUnmounted(() => {
       <p class="muted small" style="margin: 0">Each board is a room of cubicles, one per role. Whoever has nothing in hand is in the breakroom.</p>
     </div>
 
-    <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
+    <p v-if="error || officeError" class="notice notice--error" role="alert">{{ error || officeError }}</p>
     <p v-if="loading" class="muted" role="status">Loading…</p>
     <p v-else-if="!all.length" class="empty">No boards yet, so the building is empty. Create one, then put it on a machine.</p>
     <template v-else>
@@ -156,7 +180,7 @@ onUnmounted(() => {
           <button v-else-if="showQuiet" type="button" class="link small" @click="showQuiet = false">Hide quiet boards</button>
         </p>
         <!-- At the top, and opening over the office: no scrolling down to file something. -->
-        <QuickDuty ref="quick" :boards="officeBoards" @added="loadOfficeDuties" />
+        <QuickDuty ref="quick" :boards="officeBoards" @added="loadOffice" />
       </div>
       <p v-if="!officeLoaded" class="muted" role="status">Opening the office…</p>
       <template v-else>
@@ -171,10 +195,19 @@ onUnmounted(() => {
           @open="openDuty"
           @schedule="openSchedule"
         />
-        <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="loadOfficeDuties" @open="openDuty" />
+        <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="loadOffice" @open="openDuty" />
+        <div class="office-rooms">
+          <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
+          <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
+          <OfficeRoom title="Out tray" sub="finished" :rows="finished" :shown="8" empty="Nothing finished yet." tone="done" />
+        </div>
         <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
         <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
       </template>
     </template>
   </div>
 </template>
+
+<style scoped>
+.office-rooms { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr)); align-items: start; gap: 0.75rem; }
+</style>

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import {
   LEVELS, MIN_JUDGED, atDesk, boardColor, buildingFloor, characterLook, dutyRoleId, duration, floorMoves, levelLabel, officeFeed, percent, roleNameFromId, roleNames, roleRecord,
-  roleRecordRequest, roleTraits, topRoles,
+  roleRecordRequest, roleTraits, topRoles, waitingBehind,
 } from "../app/src/lib/team.js";
 import { LEVELS as SERVER_LEVELS } from "../functions/src/roster.js";
 import { PRESETS } from "../functions/src/charters.js";
@@ -80,9 +80,10 @@ const duties = [
   { key: "d4", title: "Sent back", kind: "work", status: "queued", role: "engineer", prio_rank: 0.5, created_at: 1, handoff: { from: "qa", to: "engineer", sent_back: true, at: 300 } },
   { key: "d5", title: "A question", kind: "work", status: "needs_decision", role: "architect", updated_at: 9 },
   { key: "d6", title: "Older question", kind: "work", status: "needs_decision", role: "qa", updated_at: 3 },
-  { key: "d7", title: "Stuck", kind: "work", status: "blocked", role: "engineer" },
+  { key: "d7", title: "Stuck", kind: "work", status: "blocked", role: "engineer", blocked_by: "d3" },
   { key: "d8", title: "Gone role", kind: "work", status: "queued", role: "astronaut", prio_rank: 1, created_at: 9 },
   { key: "d9", title: "Rules", kind: "rules", status: "active" },
+  { key: "d10", title: "Failed build", kind: "work", status: "failed", role: "engineer" },
   { key: "n1", title: "A note", kind: "note", status: "note" },
 ];
 const done = [
@@ -108,6 +109,12 @@ assert.deepEqual(desk("engineer").tray.map((d) => d.key), ["d4"]);
 assert.ok(desk("duty-officer").working.some((w) => w.duty.key === "d9"), "the board's own housekeeping is done at the front desk");
 assert.deepEqual(shopRoom.needsYou.map((d) => d.key), ["d6", "d5"], "longest waiting first");
 assert.equal(shopRoom.blocked, 1);
+assert.equal(shopRoom.failed, 1);
+assert.equal(blogRoom.failed, 0);
+assert.ok(!shopRoom.desks.some((d) => [...d.tray, ...d.asking, ...d.working.map((w) => w.duty)].some((x) => x.key === "d10")), "failed duties sit on no desk");
+const byKey = new Map(duties.map((d) => [d.key, d]));
+assert.equal(waitingBehind(byKey.get("d7"), byKey), "behind “Building”");
+assert.equal(waitingBehind(byKey.get("d7"), new Map()), "behind another duty");
 assert.ok(!shopRoom.desks.some((d) => [...d.tray, ...d.working.map((w) => w.duty)].some((x) => x.key === "n1")), "notes are not work");
 assert.equal(blogRoom.teamed, false, "a board with no team");
 assert.deepEqual(blogRoom.desks.map((d) => [d.key, d.role.name, d.working.length, d.tray.length]), [["blog:", "Agent", 1, 1]], "one agent's cubicle");

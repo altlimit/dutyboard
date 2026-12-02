@@ -109,7 +109,7 @@ function openDesk(event, t) {
 /** How a person in the breakroom is named on hover. */
 const whoIs = (p, doing) => `${p.role.name}${props.single ? "" : ` · ${p.board.name}`} — ${doing}${p.waiting ? ` (${p.waiting} waiting)` : ""}`;
 
-/** A room's state in a few words, beside its name: how many are working, waiting, blocked. */
+/** A room's state in a few words, beside its name. */
 function roomSays(room) {
   const working = room.desks.reduce((n, d) => n + d.working.length, 0);
   const queued = room.desks.reduce((n, d) => n + d.tray.length, 0);
@@ -117,6 +117,7 @@ function roomSays(room) {
   if (working) parts.push(`${working} working`);
   if (queued) parts.push(`${queued} queued`);
   if (room.blocked) parts.push(`${room.blocked} blocked`);
+  if (room.failed) parts.push(`${room.failed} failed`);
   if (!room.teamed) parts.push("no team");
   return parts.join(" · ");
 }

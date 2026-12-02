@@ -9,32 +9,38 @@
 import { computed, onUnmounted, ref, watch } from "vue";
 import BoardNav from "../components/BoardNav.vue";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
+import OfficeRoom from "../components/OfficeRoom.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
 import QuickDuty from "../components/QuickDuty.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
-import { useRouter } from "vue-router";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
-import { plainClick } from "../lib/clicks.js";
 import { api, query, subscribeLive } from "../lib/altengine.js";
 import { ago } from "../lib/duties.js";
+import { officeRoomRow, outcomeNote } from "../lib/officeRooms.js";
 import { activityByDuty } from "../lib/runners.js";
-import { officeFeed, roleNames } from "../lib/team.js";
+import { officeFeed, roleNames, waitingBehind } from "../lib/team.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
 
-/** Unfinished work is read whole, as on the Duties page; past this a board is too big to draw as desks. */
+/** Read the same working set as the Duties page, up to the office's drawing limit. */
 const WORKING_SET = 200;
-const DONE_SHOWN = 6;
-const LIVE_STATUSES = ["queued", "active", "needs_decision", "blocked"];
+const DONE_PAGE = 6;
+const DONE_MAX = 60;
+const DUTY_READ_TIMEOUT = 10000;
+const LIVE_STATUSES = ["queued", "active", "needs_decision", "blocked", "failed"];
 
 const board = ref(null);
 const roles = ref([]);
 const duties = ref([]);
 const done = ref([]);
+const doneCursor = ref(null);
+const refreshingDuties = ref(false);
+const loadingMore = ref(false);
 const runners = ref([]);
 const loading = ref(true);
 const error = ref("");
+const dutyError = ref("");
 const liveState = ref("connecting");
 const truncated = ref(false);
 
@@ -45,35 +51,93 @@ const activity = computed(() => activityByDuty(runners.value));
 const rooms = computed(() => (board.value ? [{ project_id: props.projectId, name: board.value.name, roster: pointer.value && pointer.value.intake ? { intake: pointer.value.intake, roles: roles.value } : null }] : []));
 const teamed = computed(() => !!(pointer.value && pointer.value.intake && roles.value.length));
 const needsYou = computed(() => duties.value.filter((d) => d.status === "needs_decision").sort((a, b) => (a.updated_at || 0) - (b.updated_at || 0)));
-const blocked = computed(() => duties.value.filter((d) => d.status === "blocked"));
-const finished = computed(() => [...done.value].sort((a, b) => (b.finished_at || b.updated_at || 0) - (a.finished_at || a.updated_at || 0)));
-const feed = computed(() => officeFeed([...duties.value, ...done.value], names.value));
+const recent = computed(() => done.value.slice(0, DONE_PAGE));
+const byKey = computed(() => new Map([...duties.value, ...done.value].map((d) => [d.key, d])));
+const blocked = computed(() => duties.value.filter((d) => d.status === "blocked").map((d) => officeRoomRow(d, { note: waitingBehind(d, byKey.value) })));
+const failed = computed(() => duties.value.filter((d) => d.status === "failed").map((d) => officeRoomRow(d, { note: outcomeNote(d), noteTone: "fail" })));
+const finished = computed(() => [...done.value]
+  .sort((a, b) => (b.finished_at || b.updated_at || 0) - (a.finished_at || a.updated_at || 0))
+  .map((d) => officeRoomRow(d, { note: outcomeNote(d) })));
+const feed = computed(() => officeFeed([...duties.value, ...recent.value], names.value).map((e) => ({
+  key: e.key, projectId: props.projectId, dutyId: e.duty_id, title: e.title,
+  note: `${e.text} · ${ago(e.at)}`, noteTone: e.sent_back ? "back" : "", board: null,
+})));
 const machinesOnline = computed(() => runners.value.filter((r) => r.online !== false).length);
+const moreDone = computed(() => !!doneCursor.value && done.value.length < DONE_MAX);
 
 const flat = (doc) => ({ ...doc.data, key: String(doc.key) });
+const readDone = (projectId, limit, signal, cursor) => query("duties", {
+  where: [
+    { field: "project_id", op: "=", value: projectId },
+    { field: "status", op: "=", value: "done" },
+  ],
+  order: [{ field: "updated_at", dir: "desc" }],
+  limit,
+  cursor,
+}, { signal });
+
+let dutyRead = 0;
+let pendingAppend = null;
 
 async function loadDuties() {
-  const [live, finished] = await Promise.all([
-    query("duties", {
-      where: [
-        { field: "project_id", op: "=", value: props.projectId },
-        { field: "status", op: "in", value: LIVE_STATUSES },
-      ],
-      order: [{ field: "updated_at", dir: "desc" }],
-      limit: WORKING_SET,
-    }),
-    query("duties", {
-      where: [
-        { field: "project_id", op: "=", value: props.projectId },
-        { field: "status", op: "=", value: "done" },
-      ],
-      order: [{ field: "updated_at", dir: "desc" }],
-      limit: DONE_SHOWN,
-    }),
-  ]);
-  duties.value = (live.documents || []).map(flat);
-  truncated.value = duties.value.length >= WORKING_SET;
-  done.value = (finished.documents || []).map(flat);
+  const projectId = props.projectId;
+  const read = ++dutyRead;
+  refreshingDuties.value = true;
+  try {
+    // An append in flight belongs to the displayed depth, even if a live event arrives first.
+    if (pendingAppend) await pendingAppend;
+    if (read !== dutyRead) return;
+    const limit = Math.min(DONE_MAX, Math.max(DONE_PAGE, done.value.length));
+    const signal = AbortSignal.timeout(DUTY_READ_TIMEOUT);
+    const [live, finished] = await Promise.all([
+      query("duties", {
+        where: [
+          { field: "project_id", op: "=", value: projectId },
+          { field: "status", op: "in", value: LIVE_STATUSES },
+        ],
+        order: [{ field: "updated_at", dir: "desc" }],
+        limit: WORKING_SET,
+      }, { signal }),
+      readDone(projectId, limit, signal),
+    ]);
+    if (read !== dutyRead) return;
+    duties.value = (live.documents || []).map(flat);
+    truncated.value = duties.value.length >= WORKING_SET;
+    done.value = (finished.documents || []).map(flat);
+    doneCursor.value = done.value.length === limit ? finished.cursor : null;
+    dutyError.value = "";
+  } catch (err) {
+    if (read === dutyRead) dutyError.value = err.message;
+  } finally {
+    if (read === dutyRead) refreshingDuties.value = false;
+  }
+}
+
+function loadMoreDone() {
+  if (!moreDone.value || refreshingDuties.value || pendingAppend) return;
+  const limit = Math.min(DONE_PAGE, DONE_MAX - done.value.length);
+  loadingMore.value = true;
+  const request = readDone(props.projectId, limit, AbortSignal.timeout(DUTY_READ_TIMEOUT), doneCursor.value)
+    .then((page) => {
+      if (pendingAppend !== request) return;
+      const rows = (page.documents || []).map(flat);
+      const shown = new Set(done.value.map((d) => d.key));
+      done.value = [...done.value, ...rows.filter((d) => !shown.has(d.key))];
+      doneCursor.value = rows.length === limit ? page.cursor : null;
+      dutyError.value = "";
+    })
+    .catch((err) => {
+      if (pendingAppend === request) {
+        dutyError.value = err.name === "TimeoutError" ? "The Out tray took too long to load. Try Show more again." : err.message;
+      }
+    })
+    .finally(() => {
+      if (pendingAppend === request) {
+        pendingAppend = null;
+        loadingMore.value = false;
+      }
+    });
+  pendingAppend = request;
 }
 
 async function loadTeam() {
@@ -102,18 +166,20 @@ async function loadNext() {
 const nextTimer = setInterval(loadNext, 3 * 60 * 1000);
 
 async function open() {
+  const projectId = props.projectId;
   loading.value = true;
   error.value = "";
   try {
-    const res = await api("/board/open", { project_id: props.projectId });
+    const res = await api("/board/open", { project_id: projectId });
+    if (props.projectId !== projectId) return;
     board.value = res.project || null;
     runners.value = res.runners || [];
     await Promise.all([loadTeam(), loadDuties(), loadNext()]);
-    connect(res.live || null);
+    if (props.projectId === projectId) connect(res.live || null);
   } catch (err) {
-    error.value = err.message;
+    if (props.projectId === projectId) error.value = err.message;
   } finally {
-    loading.value = false;
+    if (props.projectId === projectId) loading.value = false;
   }
 }
 
@@ -140,28 +206,32 @@ function onEvent(frame) {
   if (dutyTimer) return;
   dutyTimer = setTimeout(() => {
     dutyTimer = null;
-    loadDuties().catch((err) => (error.value = err.message));
+    loadDuties();
   }, 400);
 }
 
 /** A duty deleted or changed in the panel. Its live event is this tab's echo and never arrives, so read again here. */
-function rereadDuties() {
-  loadDuties().catch((err) => (error.value = err.message));
-}
-useDutyWrites({ changed: rereadDuties, deleted: rereadDuties });
+useDutyWrites({ changed: loadDuties, deleted: loadDuties });
 
 watch(
   () => props.projectId,
   async () => {
     if (socket) socket.close();
+    dutyRead++;
+    pendingAppend = null;
     board.value = null;
     duties.value = [];
     done.value = [];
+    doneCursor.value = null;
+    loadingMore.value = false;
+    dutyError.value = "";
     await open();
   },
   { immediate: true },
 );
 onUnmounted(() => {
+  dutyRead++;
+  pendingAppend = null;
   clearInterval(nextTimer);
   if (socket) socket.close();
   if (dutyTimer) clearTimeout(dutyTimer);
@@ -174,19 +244,10 @@ const quick = ref(null);
 
 // The duty read over the office — or the recurring duty the on-call desk is waiting for — kept in the
 // address so Back closes it and a reload opens it again (see useDutyPanel).
-const router = useRouter();
 const panel = useDutyPanel({ projectId: computed(() => props.projectId) });
 const { reading, readingSchedule, closeDuty, closeSchedule } = panel;
 const openDuty = (dutyId) => panel.openDuty({ projectId: props.projectId, dutyId });
 const openSchedule = ({ scheduleId }) => panel.openSchedule({ projectId: props.projectId, scheduleId });
-/** A duty's own address, so its link still opens in a new tab when asked to. */
-const hrefOf = (dutyId) => router.resolve({ name: "duty", params: { projectId: props.projectId, dutyId } }).href;
-/** A link to a duty in the side lists: a plain click reads it here, anything else is the browser's. */
-function readHere(event, dutyId) {
-  if (!plainClick(event)) return;
-  event.preventDefault();
-  openDuty(dutyId);
-}
 </script>
 
 <template>
@@ -197,7 +258,7 @@ function readHere(event, dutyId) {
         <h1>{{ board ? board.name : projectId }} <span class="muted" style="font-weight: 500">— the office</span></h1>
         <p class="row small muted" style="margin: 0; gap: 0.6rem">
           <span class="livedot" :class="`livedot--${liveState}`" role="status">{{ liveState === "live" ? "Live" : liveState }}</span>
-          <span v-if="runners.length">{{ machinesOnline }} of {{ runners.length }} {{ runners.length === 1 ? "machine" : "machines" }} online</span>
+          <router-link v-if="runners.length" :to="{ name: 'settings', params: { projectId } }">{{ machinesOnline }} of {{ runners.length }} {{ runners.length === 1 ? "machine" : "machines" }} online</router-link>
           <span v-else>No machine works this board yet</span>
           <span v-if="teamed">{{ roles.length }} roles</span>
         </p>
@@ -208,7 +269,7 @@ function readHere(event, dutyId) {
       </div>
     </div>
 
-    <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
+    <p v-if="error || dutyError" class="notice notice--error" role="alert">{{ error || dutyError }}</p>
     <p v-if="loading" class="muted" role="status">Loading…</p>
 
     <template v-else-if="board">
@@ -217,45 +278,21 @@ function readHere(event, dutyId) {
         <router-link :to="{ name: 'settings', params: { projectId }, query: { tab: 'team' } }">Give it a team</router-link>
         to see duties pass from role to role.
       </p>
-      <p v-if="truncated" class="notice notice--warn">This board has more unfinished duties than the office draws. The most recently touched {{ WORKING_SET }} are shown.</p>
+      <p v-if="truncated" class="notice notice--warn">This board has more duties in its working set than the office draws. The most recently touched {{ WORKING_SET }} are shown.</p>
 
       <div class="office">
         <section aria-labelledby="floor-h" style="min-width: 0">
           <h2 id="floor-h" class="sr-only">The team</h2>
-          <OfficeBuilding :boards="rooms" :duties="duties" :recent="done" :next="next" :activity="activity" single @ask="openDuty" @open="({ dutyId }) => openDuty(dutyId)" @schedule="openSchedule" @add="() => quick && quick.open(projectId)" />
+          <OfficeBuilding :boards="rooms" :duties="duties" :recent="recent" :next="next" :activity="activity" single @ask="openDuty" @open="({ dutyId }) => openDuty(dutyId)" @schedule="openSchedule" @add="() => quick && quick.open(projectId)" />
         </section>
 
         <aside class="rooms">
           <WaitingOnYou ref="waiting" class="room room--you" @open="({ dutyId }) => openDuty(dutyId)" :duties="needsYou" :boards="{ [projectId]: rooms[0] || {} }" single @answered="loadDuties" />
 
-          <section v-if="blocked.length" class="room" aria-labelledby="room-blocked-h">
-            <h2 id="room-blocked-h" class="room__h">Waiting room <span class="room__sub">behind other work · {{ blocked.length }}</span></h2>
-            <ul class="room__list">
-              <li v-for="d in blocked.slice(0, 4)" :key="d.key"><a :href="hrefOf(d.key)" @click="readHere($event, d.key)">{{ d.title }}</a></li>
-            </ul>
-          </section>
-
-          <section class="room" aria-labelledby="room-feed-h">
-            <h2 id="room-feed-h" class="room__h">Across the floor <span class="room__sub">latest handoffs</span></h2>
-            <ul v-if="feed.length" class="room__list">
-              <li v-for="e in feed" :key="e.key">
-                <a :href="hrefOf(e.duty_id)" @click="readHere($event, e.duty_id)">{{ e.title }}</a>
-                <span class="room__note" :class="{ 'room__note--back': e.sent_back }">{{ e.text }} · {{ ago(e.at) }}</span>
-              </li>
-            </ul>
-            <p v-else class="room__empty">{{ teamed ? "No duty has been handed on yet." : "Handoffs appear here once the board has a team." }}</p>
-          </section>
-
-          <section class="room room--done" aria-labelledby="room-done-h">
-            <h2 id="room-done-h" class="room__h">Out tray <span class="room__sub">finished</span></h2>
-            <ul v-if="finished.length" class="room__list">
-              <li v-for="d in finished" :key="d.key">
-                <a :href="hrefOf(d.key)" @click="readHere($event, d.key)">{{ d.title }}</a>
-                <span class="room__note">{{ ago(d.finished_at || d.updated_at) }}</span>
-              </li>
-            </ul>
-            <p v-else class="room__empty">Nothing finished yet.</p>
-          </section>
+          <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
+          <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
+          <OfficeRoom title="Across the floor" sub="latest handoffs" :rows="feed" :empty="teamed ? 'No duty has been handed on yet.' : 'Handoffs appear here once the board has a team.'" />
+          <OfficeRoom title="Out tray" sub="finished" :rows="finished" empty="Nothing finished yet." tone="done" :more="moreDone" :loading="loadingMore || (moreDone && refreshingDuties)" @more="loadMoreDone" />
         </aside>
       </div>
     </template>
@@ -271,14 +308,4 @@ function readHere(event, dutyId) {
 }
 
 .rooms { display: grid; gap: 0.75rem; min-width: 0; }
-.room { border: 2px solid var(--border); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; min-width: 0; }
-.room--you { border-color: var(--warn); }
-.room__h { margin: 0 0 0.35rem; font-family: var(--mono); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.02em; }
-.room__sub { font-family: inherit; text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--text-dim); font-size: 0.78rem; margin-left: 0.3rem; }
-.room__list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; font-size: 0.88rem; }
-.room__list li { min-width: 0; }
-.room__list a { color: var(--text); font-weight: 550; overflow-wrap: anywhere; }
-.room__note { display: block; font-size: 0.78rem; color: var(--text-dim); display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.room__note--back { color: var(--warn); }
-.room__empty { margin: 0; font-size: 0.85rem; color: var(--text-dim); }
 </style>
