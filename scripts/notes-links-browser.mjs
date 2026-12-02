@@ -58,13 +58,23 @@ try {
   assert.equal(await stickies.nth(1).locator(".sticky__links").count(), 1, "and not the other source of the same suggestion");
   await page.getByText(`${NOTES - 2} notes ready for suggestions.`).waitFor();
 
+  // A linked note moved by keyboard: its place is saved, and it is still linked.
+  await page.getByRole("button", { name: "Move Note 1. Use arrow keys to arrange.", exact: true }).focus();
+  await page.keyboard.press("Shift+ArrowRight");
+  const noteOne = async () => (await api("/note/list", { project_id: board })).notes.find((n) => n.id === ids[1]);
+  for (let i = 0; i < 50 && !(await noteOne()).note_position; i++) await new Promise((done) => setTimeout(done, 100));
+  const moved = await noteOne();
+  assert.deepEqual(moved.note_position, { x: 364, y: 24 }, "the move is saved");
+  assert.equal(moved.has_suggestions, true, "and the note is still linked");
+  assert.equal(await stickies.nth(1).locator(".sticky__links").count(), 1);
+
   await page.getByRole("button", { name: "Suggest duties", exact: true }).click();
   await page.getByRole("status").filter({ hasText: "Review requested." }).waitFor();
   const { review } = await api("/note/list", { project_id: board });
   assert.equal(review.source_note_ids.length, NOTES - 2, "the review is given every unlinked note, across pages");
   assert.ok(!review.source_note_ids.includes(ids[1]) && review.source_note_ids.includes(ids[0]));
   assert.deepEqual(errors, []);
-  console.log(`Notes links passed: ${NOTES} notes across pages, three linked, Clear link on one source of a shared suggestion, and Suggest duties over the ${NOTES - 2} unlinked.`);
+  console.log(`Notes links passed: ${NOTES} notes across pages, three linked, Clear link on one source of a shared suggestion, a linked note moved by keyboard, and Suggest duties over the ${NOTES - 2} unlinked.`);
 } finally {
   await browser.close();
   await api("/projects/delete", { project_id: board, confirm: board });

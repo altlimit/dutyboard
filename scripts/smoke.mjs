@@ -230,6 +230,7 @@ async function main() {
   // production, which is the worst way to find out.
   check("the single-holder constraint is in place", health.single_holder === true, health);
   check("and the one that keeps two writes of a board's row from undoing each other", health.board_writes === true, health);
+  check("and the same for a note's row", health.note_writes === true, health);
   // The provisioner records where the console is; a machine being paired reads it here.
   check("it says where the console is", /^https?:\/\//.test(health.console_url || ""), health);
 
@@ -1880,15 +1881,37 @@ async function main() {
   flags = await linkFlags();
   check("removing the last suggestion unlinks its other source", !flags[linkNotes[1]], flags);
   check("in the same write that removes it", JSON.stringify(await recordOf(linkNotes[1])) === "[]");
-  // Notes from before the record: written as an older server wrote them, then read once and stamped.
+  // Ten suggestions from one note at once, then all ten removed at once: no write undoes another.
+  const popular = (await call("/note/create", { project_id: linksPid, title: "Popular", brief: "Many ideas" }, human)).duty_id;
+  const raceReview = await call("/note/process", { project_id: linksPid }, human);
+  await call("/duty/claim", { duty_id: raceReview.duty_id }, linksAgent);
+  const filedAtOnce = await Promise.all(Array.from({ length: 10 }, (_, i) => call("/duty/suggest", { title: `Idea ${i}`, brief: `Idea ${i}.`, source_note_ids: [popular] }, linksAgent, { expectStatus: true })));
+  await call("/duty/complete", { duty_id: raceReview.duty_id, outcome_summary: "Ten at once." }, linksAgent);
+  const filedIDs = filedAtOnce.filter((r) => r.status === 200).map((r) => r.json.duty_id).sort();
+  check("ten suggestions from one note filed at once are all filed", filedIDs.length === 10, filedAtOnce.map((r) => r.status));
+  check("and all ten are on its row", JSON.stringify([...((await recordOf(popular)) || [])].sort()) === JSON.stringify(filedIDs), await recordOf(popular));
+  const removedAtOnce = await Promise.all(filedIDs.map((duty_id) => call("/duty/delete", { duty_id }, human, { expectStatus: true })));
+  check("removed at once, all ten go", removedAtOnce.every((r) => r.status === 200), removedAtOnce.map((r) => r.status));
+  check("and none is left on its row", JSON.stringify(await recordOf(popular)) === "[]" && (await call("/duty/get", { duty_id: popular }, human)).duty.has_suggestions === false);
+  // A file on a note is a write of the note's row too, and goes through the same guard.
+  const noteFile = await call("/duty/attach", { duty_id: linkNotes[1], name: "sketch.txt", content_type: "text/plain", content_base64: btoa("sketch") }, human);
+  const withFile = await dsGet("duties", linkNotes[1], human);
+  check("a file on a note is counted, and the note keeps its record", withFile.attachment_count === 1 && JSON.stringify(withFile.suggestion_ids) === "[]" && withFile.rev > 0, withFile);
+  await call("/duty/attachment/delete", { attachment_id: noteFile.attachment_id }, human);
+  check("and removing it counts it out", (await dsGet("duties", linkNotes[1], human)).attachment_count === 0);
+  // Notes from before the record: written as an older server wrote them, with a suggestion that names two
+  // of them, then read once and recorded.
   if (LOCAL) {
-    const { key: _key, suggestion_ids: _ids, ...older } = await dsGet("duties", linkNotes[2], human);
+    const { key: _key, suggestion_ids: _ids, rev: _rev, rev_locks: _locks, ...older } = await dsGet("duties", linkNotes[2], human);
     const olderNotes = Array.from({ length: 120 }, (_, i) => ({ key: `${linksPid}-older-${String(i).padStart(3, "0")}`, data: { ...older, title: `Older ${i}`, created_at: older.created_at + 1 + i } }));
-    await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/duties/documents`, {
+    const olderSuggestion = `${linksPid}-older-suggestion`;
+    const devWrite = (collection, documents) => fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/${collection}/documents`, {
       method: "POST",
       headers: { "content-type": "application/json", authorization: "Bearer dev" },
-      body: JSON.stringify({ documents: olderNotes }),
+      body: JSON.stringify({ documents }),
     });
+    await devWrite("duties", [...olderNotes, { key: olderSuggestion, data: { project_id: linksPid, owner_uid: older.owner_uid, kind: "work", status: "done", title: "Older suggestion", brief: "From two older notes", source_note_id: olderNotes[0].key, source_note_ids: [olderNotes[0].key, olderNotes[1].key], created_at: older.created_at + 500 } }]);
+    await devWrite("note_sources", [{ key: `${olderNotes[1].key}:${olderSuggestion}`, data: { project_id: linksPid, owner_uid: older.owner_uid, note_id: olderNotes[1].key, duty_id: olderSuggestion, created_at: older.created_at + 500 } }]);
     const pages = [];
     let cursor;
     do {
@@ -1896,9 +1919,11 @@ async function main() {
       pages.push(page.notes);
       cursor = page.cursor;
     } while (cursor);
-    check("notes from before the record are listed as unlinked", pages.flat().length === 123 && pages.flat().every((n) => n.has_suggestions === false), pages.map((p) => p.length));
-    const stamped = await Promise.all([olderNotes[0], olderNotes[99], olderNotes[119]].map((n) => recordOf(n.key)));
-    check("and stamped by that first look, a page at a time", stamped.every((r) => JSON.stringify(r) === "[]"), stamped);
+    const listed = Object.fromEntries(pages.flat().map((n) => [n.id, n.has_suggestions]));
+    const olderLinked = olderNotes.filter((n) => listed[n.key]).map((n) => n.key);
+    check("notes from before the record are read from their links, both kinds", pages.flat().length === 124 && JSON.stringify(olderLinked) === JSON.stringify([olderNotes[0].key, olderNotes[1].key]), olderLinked);
+    const stamped = await Promise.all([olderNotes[0], olderNotes[1], olderNotes[2], olderNotes[119]].map((n) => recordOf(n.key)));
+    check("and recorded by that first look", JSON.stringify(stamped) === JSON.stringify([[olderSuggestion], [olderSuggestion], [], []]), stamped);
   }
   await call("/projects/delete", { project_id: linksPid, confirm: linksPid }, human);
 

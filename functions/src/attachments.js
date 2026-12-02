@@ -21,6 +21,7 @@ import { ulid } from "./ids.js";
 import { putOp, deleteOp } from "./store.js";
 import { projectOfDuty, authorOf, checkAgentId } from "./identity.js";
 import { loadDuty, stripMeta } from "./duties.js";
+import { changeNote } from "./note-write.js";
 
 const attachmentId = () => "att_" + ulid();
 
@@ -181,10 +182,7 @@ export async function attachToDuty(ctx, body) {
 
   // The count moves with the row, in one transaction, so a poll or a claim can say "this
   // duty has two screenshots" without reading the attachments collection.
-  await ctx.store.transaction([
-    putOp("attachments", id, row),
-    putOp("duties", duty.key, { ...stripMeta(duty), attachment_count: count + 1, updated_at: now }),
-  ]);
+  await writeCount(ctx, duty, (current) => ({ attachment_count: (current.attachment_count || 0) + 1, updated_at: now }), [putOp("attachments", id, row)]);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: duty.status });
 
   // Inline: the bytes are already stored, so there is nothing for the caller to do next and
@@ -201,6 +199,15 @@ export async function attachToDuty(ctx, body) {
     expires_at: stored.expires_at,
     size,
   };
+}
+
+/**
+ * Write a duty's file count with `ops`, `fields(row)` building it from the row: a note through its guard
+ * (note-write.js), from the note as it is then; any other duty from the row this request read.
+ */
+async function writeCount(ctx, duty, fields, ops) {
+  if (duty.kind === "note") await changeNote(ctx, duty.key, fields, ops);
+  else await ctx.store.transaction([...ops, putOp("duties", duty.key, { ...stripMeta(duty), ...fields(duty) })]);
 }
 
 /**
@@ -252,16 +259,9 @@ export async function listAttachments(ctx, body) {
   const stale = await ctx.store.get("duties", duty.key);
   const cached = stale ? stale.attachment_count || 0 : 0;
   if (!ctx.readOnly && (abandoned.length || cached !== trueCount)) {
-    await ctx.store.transaction([
-      ...abandoned.map((key) => deleteOp("attachments", key)),
-      putOp("duties", duty.key, {
-        ...stripMeta(stale || duty),
-        attachment_count: trueCount,
-        // Not a change anyone made — reconciliation must not push the duty to the top of a
-        // board ordered by updated_at.
-        updated_at: stale ? stale.updated_at : duty.updated_at,
-      }),
-    ]);
+    // Not a change anyone made: reconciliation leaves `updated_at`, so the duty is not pushed to the top
+    // of a board ordered by it.
+    await writeCount(ctx, stale || duty, () => ({ attachment_count: trueCount }), abandoned.map((key) => deleteOp("attachments", key)));
   }
 
   return { duty_id: duty.key, attachments: out };
@@ -310,14 +310,7 @@ export async function deleteAttachment(ctx, body) {
   // where an object with no row is invisible and merely costs storage. Neither is good,
   // but only one of them is confusing.
   const now = Date.now();
-  await ctx.store.transaction([
-    deleteOp("attachments", key),
-    putOp("duties", duty.key, {
-      ...stripMeta(duty),
-      attachment_count: Math.max(0, (duty.attachment_count || 0) - 1),
-      updated_at: now,
-    }),
-  ]);
+  await writeCount(ctx, duty, (current) => ({ attachment_count: Math.max(0, (current.attachment_count || 0) - 1), updated_at: now }), [deleteOp("attachments", key)]);
   await ctx.env.blob.delete(target, [row.blob_id]).catch(() => {});
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: duty.status });
 

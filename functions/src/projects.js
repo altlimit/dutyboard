@@ -6,6 +6,7 @@
 import { badRequest, conflict, forbidden, notFound, str, intIn } from "./http.js";
 import { putOp } from "./store.js";
 import { BOARD_LOCKS, writeBoard } from "./board-write.js";
+import { NOTE_LOCKS } from "./note-write.js";
 import { slugify } from "./ids.js";
 import { isMember, requireHuman, resolveProject } from "./identity.js";
 import { liveConfigured, mintLive, mintBoardsLive } from "./live.js";
@@ -314,6 +315,8 @@ export async function deleteProject(ctx, body) {
     memory_history: await sweep(ctx, "memory_history", project.key),
     // The locks its row's writes took (board-write.js).
     board_writes: await sweep(ctx, BOARD_LOCKS, project.key),
+    // And those its notes' writes took (note-write.js), including a deleted note's last ones.
+    note_writes: await sweep(ctx, NOTE_LOCKS, project.key),
     // The team and what it wrote down, each one row keyed by the board.
     roster: await ctx.store.delete("rosters", [project.key]).catch(() => 0),
     memory: await ctx.store.delete("memories", [project.key]).catch(() => 0),

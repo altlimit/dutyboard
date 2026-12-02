@@ -92,6 +92,7 @@ import { setBoardAccess, removeBoardAccess, listBoardAccess, linkedBoards } from
 import { VERSION } from "./version.js";
 import { releaseStatus } from "./release.js";
 import { BOARD_LOCKS } from "./board-write.js";
+import { NOTE_LOCKS } from "./note-write.js";
 
 
 
@@ -435,6 +436,8 @@ export default {
           .catch(() => false),
         // And the one that stops two writes of a board's row from undoing each other (board-write.js).
         board_writes: await health.ensureUniqueIndex(BOARD_LOCKS, ["replaces"]).catch(() => false),
+        // And the same for a note's row (note-write.js).
+        note_writes: await health.ensureUniqueIndex(NOTE_LOCKS, ["replaces"]).catch(() => false),
       });
     }
 

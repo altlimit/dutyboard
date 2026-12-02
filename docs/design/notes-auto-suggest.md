@@ -32,7 +32,7 @@ Out of scope, and why:
 | What | Where |
 | --- | --- |
 | Starting a board review: snapshot of notes without a current suggestion link, one review at a time, `api_ref` `notes-review:<board>:<previous review or round>` under a unique index | `processNote`, `enqueueDuty` (`internal.reviewNotes`) in `functions/src/duties.js` |
-| Whether a note has a current suggestion link, and every duty linked to a note | the note's `suggestion_ids` (`noteHasSuggestions`), `noteSuggestions` |
+| Whether a note has a current suggestion link, and every duty linked to a note | the note's `suggestion_ids`, written only through `functions/src/note-write.js` (`noteSuggestionFlags`), `noteSuggestions` |
 | Filing a duty from the server with no caller | `seedDuty`; used by `fireSchedule` in `functions/src/schedules.js` |
 | The function's clock, every minute, and its fallback on a machine's poll | the `x-ae-trigger: cron` branch in `functions/src/index.js`; `pollMachine` in `functions/src/machines.js` |
 | A due stamp read by one indexed query that usually finds nothing | `sweepExpiredDuties` (`expires_at > 0 and <= now`) |
@@ -149,8 +149,10 @@ board, in this order, with `interval = auto_suggest_hours` hours:
 4. Any of them carries a legacy `review_duty_id` that is unfinished (one `getMany`): advance the
    stamp. Stop.
 5. Drop the ones that are linked: the note's own record, `suggestion_ids`, or its links for a note
-   from before that record. `through` is the `created_at` of the last note read in step 3, linked
-   or not.
+   from before that record (`recordLegacyNotes`, which records it). If the run had no calls left to
+   look at such a note, advance the stamp an hour and stop: the notes it did look at are recorded,
+   and the next run goes on from there. `through` is the `created_at` of the last note read in step
+   3, linked or not.
 6. None left: write `notes_reviewed_through: through` and advance the stamp. Stop.
 7. The board has `MAX_OPEN_DUTIES` unfinished duties: advance the stamp only. Stop.
 8. Re-read the project row. If `notes_auto_due_at` or `notes_review_duty_id` changed since step 1,
@@ -191,11 +193,11 @@ A board whose turn throws has its stamp moved to `now + 1 hour` (through the sam
 clock write, so a turn that got as far as moving it itself stands), and the error is logged. Left due,
 it would be the longest overdue on every tick, and two such boards would take every turn from the rest.
 
-Bounds: 2 boards per tick; per board at most 1 + 1 + 1 + 1 + 1 + 1 datastore calls, plus two for
-each note from before `suggestion_ids` was recorded (50 × 2 at most; measured: 107), counted as 150
-with its events and a lost race (`AUTO_REVIEW_CALLS`). The tick takes only as many boards as the run
-can still afford (see "The run's calls" below); boards still due go on the next tick, a minute later,
-first in line.
+Bounds: 2 boards per tick; per board at most 1 + 1 + 1 + 1 + 1 + 1 datastore calls, plus at most
+`CLOCK_RECORD_CALLS` (100) to record notes from before `suggestion_ids`, counted as 150 with its
+events and a lost race (`AUTO_REVIEW_CALLS`). The tick takes only as many boards as the run can still
+afford (see "The run's calls" below); boards still due go on the next tick, a minute later, first in
+line.
 
 ### Never two reviews
 

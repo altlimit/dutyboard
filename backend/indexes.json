@@ -187,6 +187,13 @@
     {
       "fields": [
         "project_id",
+        "source_note_id"
+      ],
+      "for": "the function: a board's suggestions in the order of the note each names first, read over a range of notes to record those from before their suggestions were recorded (recordLegacyNotes)"
+    },
+    {
+      "fields": [
+        "project_id",
         "updated_at:desc"
       ],
       "for": "read-only agent duty listing across statuses"
@@ -444,6 +451,13 @@
     },
     {
       "fields": [
+        "project_id",
+        "note_id"
+      ],
+      "for": "the function: a board's secondary source links in note order, read over a range of notes to record those from before their suggestions were recorded (recordLegacyNotes)"
+    },
+    {
+      "fields": [
         "duty_id"
       ],
       "for": "delete source links with their duty"
@@ -540,6 +554,21 @@
         "project_id"
       ],
       "for": "the function: deleting a board's locks with it"
+    }
+  ],
+  "note_writes": [
+    {
+      "fields": [
+        "replaces"
+      ],
+      "unique": true,
+      "for": "A NOTE ROW'S COMPARE-AND-SET (functions/src/note-write.js), the same as board_writes: each write of a note's row, its deletion included, also inserts a lock row naming the revision it replaces, '<note>:<rev>'. Of two writes that read the same revision the second is refused here, and a write that read a note before it was deleted cannot put it back."
+    },
+    {
+      "fields": [
+        "project_id"
+      ],
+      "for": "the function: deleting a board's note locks with it"
     }
   ]
 }

@@ -597,10 +597,11 @@ async function tidyBoard({ on = true } = {}) {
   const n = await b.note('Survives a failure');
   const { ids: [s] } = await b.review(['Finish anyway', [n]]);
   await b.approve(s);
-  const remove = b.t.store.delete;
-  b.t.store.delete = async (collection, keys) => { if (collection === 'duties' && keys.includes(n)) throw new Error('datastore unavailable'); return remove(collection, keys); };
+  // A note is deleted in a transaction with its lock (note-write.js): that is the write that fails.
+  const commit = b.t.store.transaction;
+  b.t.store.transaction = async (ops) => { if (ops.some((op) => op.op === 'delete' && op.collection === 'duties' && op.key === n)) throw new Error('datastore unavailable'); return commit(ops); };
   assert.equal((await b.complete(s)).status, 'done');
-  b.t.store.delete = remove;
+  b.t.store.transaction = commit;
   assert.ok(b.exists(n), 'the note stays when its removal fails');
   assert.equal(b.t.table('duties').get(s).status, 'done');
 
