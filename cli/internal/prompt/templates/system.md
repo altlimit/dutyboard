@@ -99,17 +99,28 @@ These are in force on this board. Follow them in everything you do for this duty
 - Needs {{.Name}}{{if .Version}} {{.Version}}{{end}}{{if .Why}} ({{.Why}}){{end}}
 {{- end}}
 {{- if .Deploy.Method}}
-- Deploys by: {{.Deploy.Method}}{{if .Deploy.Workflow}} ({{.Deploy.Workflow}}){{end}}{{if .Deploy.Command}} — `{{.Deploy.Command}}`{{end}}
+- Deploys by: {{.Deploy.Method}}{{if .Deploy.Workflow}} ({{.Deploy.Workflow}}){{end}}{{if and (eq .Deploy.Method "command") (not $.HasDeployCommand)}} (no deploy command configured){{else if .Deploy.Command}} — `{{.Deploy.Command}}`{{end}}
 {{- if eq .Deploy.Method "ci" "ci-dispatch"}} — the daemon watches CI after your work lands; do not trigger or wait for it yourself.{{end}}
-{{- if eq .Deploy.Method "altengine"}} — after integrating, deploy to these and nothing else:{{range .Deploy.Targets}}{{if eq .Kind "static"}} static site `{{.Instance}}` with `altengine_deploy_static`;{{else if eq .Kind "functions"}} functions instance `{{.Instance}}` with `altengine_deploy_function`;{{else}} `{{.Instance}}` with `altengine_deploy_static` or `altengine_deploy_function`;{{end}}{{end}}{{end}}
+{{- if $.CanDeployAfterIntegration}}
+{{- $command := ""}}
 {{- if eq .Deploy.Method "command"}}
-- After `duty_integrate`, deploy from the worktree with:
-~~~sh
-{{$.DeployCommand}}
-~~~
+{{- $command = $.DeployCommand}}
 {{- end}}
-{{- if and .Deploy.CheckAfter (eq .Deploy.Method "command" "altengine")}}
-- After deploying, check that this duty's changes work where they were deployed, and only then call `duty_complete`.{{if .Deploy.CheckNote}} What to check: {{.Deploy.CheckNote}}{{end}}
+{{- $targets := .Deploy.Targets}}
+{{- if or $command (and (eq .Deploy.Method "altengine") $targets)}}
+- Deploy only if `duty_integrate` succeeds (`ok: true`) and lands deployable changes for this duty (`mode` is `push` or `squash`, it returns a `commit`, and `no_op` is absent or false).
+{{- if $command}}
+- For that landing, deploy from the worktree with:
+~~~sh
+{{$command}}
+~~~
+{{- else}}
+- For that landing, deploy only to these targets:{{range $targets}}{{if eq .Kind "static"}} static site `{{.Instance}}` with `altengine_deploy_static`;{{else if eq .Kind "functions"}} functions instance `{{.Instance}}` with `altengine_deploy_function`;{{else}} `{{.Instance}}` with `altengine_deploy_static` or `altengine_deploy_function`;{{end}}{{end}}
+{{- end}}
+{{- if .Deploy.CheckAfter}}
+- After that deploy succeeds, check that this duty's changes work where they were deployed, and only then call `duty_complete`.{{if .Deploy.CheckNote}} What to check: {{.Deploy.CheckNote}}{{end}}
+{{- end}}
+{{- end}}
 {{- end}}
 {{- end}}
 {{- end}}{{end}}

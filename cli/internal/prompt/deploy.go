@@ -38,6 +38,16 @@ func shellQuote(s string, powershell bool) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// CanDeployAfterIntegration limits deployment instructions to work sessions that can land commits.
+func (in Input) CanDeployAfterIntegration() bool {
+	return (in.Duty.Kind == "work" || in.Duty.Kind == "") && !in.MustHandOff() &&
+		(in.Mode == string(worktree.ModePush) || in.Mode == string(worktree.ModeSquash))
+}
+
+func (in Input) HasDeployCommand() bool {
+	return in.Board.Profile != nil && strings.TrimSpace(in.Board.Profile.Deploy.Command) != ""
+}
+
 // DeployCommand is the command run after landing, with names only: values are supplied by
 // with-secrets to its child process. Windows follows worktree.Shell's Git Bash/PowerShell choice.
 func (in Input) DeployCommand() (string, error) {
@@ -45,7 +55,7 @@ func (in Input) DeployCommand() (string, error) {
 }
 
 func deployCommand(in Input, goos, gitBash string) (string, error) {
-	if in.Board.Profile == nil {
+	if !in.HasDeployCommand() {
 		return "", nil
 	}
 	command := in.Board.Profile.Deploy.Command

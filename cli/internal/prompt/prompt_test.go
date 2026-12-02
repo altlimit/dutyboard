@@ -564,7 +564,7 @@ func TestCommandDeployPrompt(t *testing.T) {
 		{"stale and repeated names", "npm run deploy", "'dutyboard' with-secrets CERT API_KEY -- sh -c 'npm run deploy'", []string{"REMOVED", "CERT", "CERT", "API_KEY", "PATH", "BAD;NAME", "SOCKET"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			in := Input{Board: board.BoardView{Profile: &board.Profile{
+			in := Input{Duty: board.Duty{Kind: "work"}, Mode: "push", Board: board.BoardView{Profile: &board.Profile{
 				Deploy:  board.Deploy{Method: "command", Command: tc.command, Secrets: tc.secrets},
 				Secrets: []board.BoardSecret{{Name: "API_KEY"}, {Name: "CERT", As: "file"}, {Name: "PATH"}, {Name: "BAD;NAME"}, {Name: "SOCKET", As: "socket"}},
 			}}, WithSecrets: "'dutyboard' with-secrets"}
@@ -577,7 +577,7 @@ func TestCommandDeployPrompt(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(sys, "After `duty_integrate`, deploy from the worktree with:") {
+			if !strings.Contains(sys, "deploy from the worktree with:") {
 				t.Fatal("missing deploy instruction")
 			}
 			actual, err := in.DeployCommand()
@@ -612,13 +612,15 @@ func TestDeployChecksOnlyWhenRequested(t *testing.T) {
 	for _, method := range []string{"command", "altengine", "ci", "ci-dispatch", "none"} {
 		for _, enabled := range []bool{false, true} {
 			for _, note := range []string{"", "Open https://example.test/health and check the version."} {
-				in := Input{Board: board.BoardView{Profile: &board.Profile{Deploy: board.Deploy{Method: method, Command: "npm run deploy", CheckAfter: enabled, CheckNote: note}}}}
+				in := Input{Duty: board.Duty{Kind: "work"}, Mode: "push", Board: board.BoardView{Profile: &board.Profile{
+					Deploy: board.Deploy{Method: method, Command: "npm run deploy", AltengineInstances: []string{"demo"}, CheckAfter: enabled, CheckNote: note},
+				}}}
 				out, err := System(in)
 				if err != nil {
 					t.Fatal(err)
 				}
 				want := enabled && (method == "command" || method == "altengine")
-				if strings.Contains(out, "After deploying, check that this duty's changes work where they were deployed, and only then call `duty_complete`.") != want {
+				if strings.Contains(out, "After that deploy succeeds, check that this duty's changes work where they were deployed, and only then call `duty_complete`.") != want {
 					t.Fatalf("%s check_after=%v: wrong check instruction", method, enabled)
 				}
 				if strings.Contains(out, "What to check:") != (want && note != "") {
@@ -636,11 +638,126 @@ func TestDeployChecksOnlyWhenRequested(t *testing.T) {
 }
 
 func TestDeploySecretsNeedWrapper(t *testing.T) {
-	in := Input{Board: board.BoardView{Profile: &board.Profile{Deploy: board.Deploy{Method: "command", Command: "npm run deploy", Secrets: []string{"API_KEY"}}, Secrets: []board.BoardSecret{{Name: "API_KEY"}}}}}
+	in := Input{Duty: board.Duty{Kind: "work"}, Mode: "push", Board: board.BoardView{Profile: &board.Profile{Deploy: board.Deploy{Method: "command", Command: "npm run deploy", Secrets: []string{"API_KEY"}}, Secrets: []board.BoardSecret{{Name: "API_KEY"}}}}}
 	if _, err := System(in); err == nil {
 		t.Fatal("rendered deploy secrets without with-secrets")
 	}
 	if got, err := (Input{}).DeployCommand(); err != nil || got != "" {
 		t.Fatalf("missing profile: %q, %v", got, err)
+	}
+}
+
+func TestDeployPromptRequiresLanding(t *testing.T) {
+	reviewed := &board.Team{Role: board.Role{Reviewed: true}, Others: []board.Role{{ID: "qa", Name: "QA", Reviews: true}}}
+	reviewer := &board.Team{Role: board.Role{ID: "qa", Name: "QA", Reviews: true}}
+	for _, tc := range []struct {
+		name, kind, mode string
+		team             *board.Team
+		wantDeploy       bool
+	}{
+		{name: "push", kind: "work", mode: "push", wantDeploy: true},
+		{name: "default work kind", mode: "push", wantDeploy: true},
+		{name: "squash as QA", kind: "work", mode: "squash", team: reviewer, wantDeploy: true},
+		{name: "reviewed engineer", kind: "work", mode: "push", team: reviewed},
+		{name: "pull request", kind: "work", mode: "pr"},
+		{name: "local branch", kind: "work", mode: "branch"},
+		{name: "rules", kind: "rules", mode: "push"},
+		{name: "setup", kind: "setup", mode: "push"},
+	} {
+		for _, method := range []string{"command", "altengine"} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
+				deploy := board.Deploy{Method: method, CheckAfter: true, CheckNote: "Check the live build ID."}
+				var action string
+				if method == "command" {
+					deploy.Command = "npm run deploy"
+					deploy.Secrets = []string{"DEPLOY_TOKEN"}
+					action = "with-secrets DEPLOY_TOKEN --"
+				} else {
+					deploy.AltengineTargets = []board.AltengineTarget{{Kind: "static", Instance: "demo"}}
+					action = "`altengine_deploy_static`"
+				}
+				in := Input{
+					Duty: board.Duty{Kind: tc.kind, Team: tc.team}, Mode: tc.mode,
+					Board: board.BoardView{Profile: &board.Profile{
+						Deploy: deploy, Secrets: []board.BoardSecret{{Name: "DEPLOY_TOKEN"}},
+					}},
+					WithSecrets: "dutyboard with-secrets",
+				}
+				out, err := System(in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(out, "- Deploys by: "+method) {
+					t.Fatal("missing deploy method description")
+				}
+				for _, instruction := range []string{
+					"Deploy only if `duty_integrate` succeeds (`ok: true`) and lands deployable changes for this duty",
+					"(`mode` is `push` or `squash`, it returns a `commit`, and `no_op` is absent or false)",
+					action,
+					"After that deploy succeeds, check that this duty's changes work where they were deployed, and only then call `duty_complete`.",
+					deploy.CheckNote,
+				} {
+					if strings.Contains(out, instruction) != tc.wantDeploy {
+						t.Errorf("instruction %q present = %v, want %v", instruction, !tc.wantDeploy, tc.wantDeploy)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestBlankDeployCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name, command string
+		secrets       []string
+	}{
+		{name: "no secrets"},
+		{name: "with secrets", secrets: []string{"DEPLOY_TOKEN"}},
+		{name: "only whitespace", command: " \t\n", secrets: []string{"DEPLOY_TOKEN"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := Input{
+				Duty: board.Duty{Kind: "work"}, Mode: "push",
+				Board: board.BoardView{Profile: &board.Profile{
+					Deploy:  board.Deploy{Method: "command", Command: tc.command, Secrets: tc.secrets, CheckAfter: true, CheckNote: "Check the live build ID."},
+					Secrets: []board.BoardSecret{{Name: "DEPLOY_TOKEN"}},
+				}},
+				WithSecrets: "dutyboard with-secrets",
+			}
+			if line, err := in.DeployCommand(); err != nil || line != "" {
+				t.Errorf("blank deploy command = %q, %v", line, err)
+			}
+			out, err := System(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out, "- Deploys by: command (no deploy command configured)") {
+				t.Error("missing configuration notice")
+			}
+			for _, instruction := range []string{"deploy from the worktree", "~~~sh", "Deploy only if", "Check the live build ID."} {
+				if strings.Contains(out, instruction) {
+					t.Errorf("blank command rendered %q", instruction)
+				}
+			}
+		})
+	}
+}
+
+func TestAltengineDeployNeedsATarget(t *testing.T) {
+	in := Input{
+		Duty: board.Duty{Kind: "work"}, Mode: "push",
+		Board: board.BoardView{Profile: &board.Profile{
+			Deploy: board.Deploy{Method: "altengine", CheckAfter: true, CheckNote: "Check the live build ID."},
+		}},
+	}
+	out, err := System(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "- Deploys by: altengine\n") {
+		t.Fatal("missing deploy method description")
+	}
+	if strings.Contains(out, "Deploy only if") || strings.Contains(out, "Check the live build ID.") {
+		t.Error("altengine deploy or check instruction rendered without a target")
 	}
 }

@@ -23,6 +23,7 @@ func TestRenderedDeployRunsWithSecrets(t *testing.T) {
 	t.Setenv("WITHSECRETS_AS_WRAPPER", "1")
 	t.Setenv("API_KEY", "outer-shell-must-not-expand-this")
 	in := prompt.Input{
+		Duty: board.Duty{Kind: "work"}, Mode: "push",
 		Board: board.BoardView{Profile: &board.Profile{
 			Deploy:  board.Deploy{Method: "command", Command: `printf '%s\n' "shipping's credential=$API_KEY"; test -f "$CERT"`, Secrets: []string{"API_KEY", "CERT", "REMOVED", "API_KEY"}},
 			Secrets: []board.BoardSecret{{Name: "API_KEY"}, {Name: "CERT", As: "file"}},

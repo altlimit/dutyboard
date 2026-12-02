@@ -118,8 +118,10 @@ no outcome, no finish count, no webhook ending, and no acceptance duty yet.
   passed on as today, and the daemon logs this once per board.
 
 Otherwise `duty_complete` is passed on unchanged. With `command` and `altengine`, the session deploys
-itself, so nothing is held. With the box ticked, the prompt tells the session to deploy, check what
-it deployed (`check_note`), and only then complete.
+itself, so nothing is held. The prompt gives deploy steps to repository work sessions that can land
+and complete in push or squash mode. Those steps apply when integration succeeds and lands deployable
+changes. A blank `command` is missing configuration. With the box ticked, the prompt asks the session
+to check what it deployed (`check_note`) after a successful deploy, then complete.
 
 The held call answers the session: *"Not done yet: this board checks each deploy before a duty is
 done. The runner is following deploy-site.yml for 3f2a9c1b7d4e and will wake this conversation with
@@ -247,9 +249,11 @@ No browser grant changes: the console already reads `duties` rows.
   the run's report and skips the fix duty. When every repository has `settled`, it calls
   `/duty/deployed`, then clears `RunRecord.Deploy`.
 - On start, `resumeDeployWaits` does the restart handling above.
-- `cli/internal/prompt/templates/work.md`: the wake block. `system.md`: the `Deploys by` line says
-  the duty waits for its deploy when `CheckAfter` is set. For `command` it gives the `with-secrets`
-  line, and for `command` and `altengine` with `CheckAfter` it says to check after deploying.
+- `cli/internal/prompt/templates/work.md`: the wake block. For CI, `system.md` will say the duty
+  waits for its deploy when `CheckAfter` is set. For `command` and `altengine`, `system.md` describes
+  the method and gives eligible sessions the deploy steps after a successful landing, including a
+  `with-secrets` line for commands that need secrets. With `CheckAfter`, it asks them to check after
+  deploying.
 - A readiness item `deploy_checks` (`state: ok`, `needed: false`), present on a daemon that holds
   completes. The console reads its absence to say which machines must be updated. Item keys are
   free strings, so the function needs no change for it.
