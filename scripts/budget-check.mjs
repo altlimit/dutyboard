@@ -9,7 +9,7 @@ import app from "../functions/src/index.js";
 import { createSchedule } from "../functions/src/schedules.js";
 import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, REMOVAL_CALLS } from "../functions/src/duties.js";
 import { updateProfile } from "../functions/src/profile.js";
-import { RUN_CALLS } from "../functions/src/budget.js";
+import { RUN_CALLS, meterRun } from "../functions/src/budget.js";
 import { sha256Hex } from "../functions/src/ids.js";
 import { testStore } from "./test-store.mjs";
 
@@ -56,6 +56,54 @@ function platform(t) {
     auth: service("auth", { verifyToken: async () => ({ sub: "owner", profile: { name: "Owner" } }) }),
   };
   return { t, env, count };
+}
+
+/**
+ * `env` as a runtime other than the emulator may hand it over. The emulator's is a plain object of plain
+ * objects with ordinary methods, and nothing else. site-v2.51.0 and site-v2.52.0 counted calls by copying
+ * `env` and wrapping each binding in a Proxy, and answered "internal error" to every request on the
+ * hosted runtime. Each shape here is a way a host's env can differ, and each broke that meter.
+ */
+const HOSTED = {
+  // Bindings as stubs to another isolate (JS RPC): any name read from one is a remote method, which is
+  // callable but not a Function, so `put.apply` is a call to a remote `put.apply` the service does not have.
+  rpc: (env) => mapBindings(env, rpcStub),
+  // Bindings frozen before user code sees them: a Proxy may not answer for a frozen method with another function.
+  frozen: (env) => mapBindings(env, (service) => Object.freeze({ ...service })),
+  // A host object: bindings and secrets are getters on its prototype, neither own nor enumerable, and a
+  // binding's methods, like a getter, refuse to run on anything but the object they belong to.
+  host: (env) => hostObject(Object.fromEntries(Object.entries(env).map(([name, value]) => [name, typeof value === "object" ? hostObject(value) : value]))),
+};
+
+const mapBindings = (env, as) => Object.fromEntries(Object.entries(env).map(([name, value]) => [name, typeof value === "object" ? as(value) : value]));
+
+function rpcStub(service) {
+  const remote = (path) =>
+    new Proxy(() => {}, {
+      apply: (_, __, args) =>
+        path.length === 1 && Object.hasOwn(service, path[0])
+          ? service[path[0]](...args)
+          : Promise.reject(new TypeError(`The RPC receiver does not implement the method "${path.join(".")}".`)),
+      get: (_, name) => (typeof name === "string" ? remote([...path, name]) : undefined),
+    });
+  return new Proxy({}, { get: (_, name) => (typeof name === "string" ? remote([name]) : undefined) });
+}
+
+function hostObject(members) {
+  const own = new WeakMap();
+  const checked = (self) => {
+    if (!own.has(self)) throw new TypeError("Illegal invocation");
+    return own.get(self);
+  };
+  const proto = {};
+  for (const [name, value] of Object.entries(members)) {
+    const property =
+      typeof value === "function" ? { value: function (...args) { return checked(this)[name](...args); } } : { get() { return checked(this)[name]; } };
+    Object.defineProperty(proto, name, property);
+  }
+  const object = Object.create(proto);
+  own.set(object, members);
+  return object;
 }
 
 /** One run of the function: the clock's (`"cron"`), or a request to `path`. Answers what it said and the calls it made. */
@@ -244,8 +292,53 @@ const bound = await (async () => {
   return calls - idle;
 })();
 
+// The meter on each hosted shape: every call counted, made on the binding itself, and secrets, absent
+// bindings and the checks for an optional method read as they do on `env`.
+for (const [shape, host] of Object.entries(HOSTED)) {
+  const p = platform(testStore());
+  const metered = meterRun(host(p.env));
+  assert.equal(metered.env.DUTYBOARD_TASKS, "hooks", `${shape}: a secret reads through`);
+  assert.equal(metered.env.missing, undefined, `${shape}: a service without a grant is absent`);
+  assert.equal(metered.env.datastore, metered.env.datastore, `${shape}: a binding is the same object each time it is read`);
+  assert.equal(typeof metered.env.channel.presence, "function", `${shape}: a method reads as a function`);
+  await metered.env.channel.publish({ instance: "live" }, "board:x", {});
+  await metered.env.search.search({ instance: "find" }, "duties", {});
+  assert.equal(metered.budget.used(), 2, `${shape}: each call is counted`);
+  assert.equal(p.count.calls, 2, `${shape}: and reaches the service once`);
+}
+
+// The function on each hosted shape: an agent files, claims and finishes a duty with its token, a person
+// lists the board, and the clock removes an expired duty with files, counting every call it makes.
+const hosted = [];
+for (const [shape, host] of Object.entries(HOSTED)) {
+  const t = testStore();
+  const p = platform(t);
+  p.env = host(p.env);
+  await t.store.putOne("projects", "host", { owner_uid: "owner", name: "Host" });
+  await t.store.putOne("tokens", sha256Hex("db_host"), { project_id: "host", owner_uid: "owner", name: "Host", default_agent_id: "worker" });
+  const ok = async (path, token, body) => {
+    const res = await run(p, path, { token, body });
+    assert.equal(res.status, 200, `${shape}: ${path} answered ${res.status} ${JSON.stringify(res.body)}`);
+    return res.body;
+  };
+  const { duty_id } = await ok("/duty/enqueue", "db_host", { title: "On the host", brief: "Work" });
+  await ok("/duty/claim", "db_host", { duty_id });
+  assert.equal((await ok("/duty/complete", "db_host", { duty_id, outcome_summary: "Done." })).status, "done");
+  assert.equal((await ok("/duty/list", "person", { project_id: "host" })).duties.length, 1);
+
+  await t.store.putOne("duties", "expired", { project_id: "host", owner_uid: "owner", kind: "work", status: "done", title: "Old", brief: "Done", expires_at: 1, created_at: 1 });
+  await t.store.putOne("attachments", "file", { duty_id: "expired", project_id: "host", blob_id: "blob" });
+  const clock = await run(p, "cron");
+  assert.equal(clock.status, 200, `${shape}: the clock answered ${JSON.stringify(clock.body)}`);
+  assert.equal(clock.body.expired, 1, `${shape}: the clock removed the expired duty`);
+  assert.equal(clock.body.calls, clock.calls, `${shape}: the clock's own count sees every call to every service`);
+  assert.ok(p.count.by.blob, `${shape}: including the files' service`);
+  hosted.push(shape);
+}
+
 console.log(
-  `Run budget passed: every run within ${RUN_CALLS} calls. A busy minute in ${busy.length} runs (${busy.map((r) => r.calls).join(", ")}); ` +
+  `Run budget passed: every run within ${RUN_CALLS} calls, metered on env as the emulator and as hosts (${hosted.join(", ")}) hand it over. ` +
+    `A busy minute in ${busy.length} runs (${busy.map((r) => r.calls).join(", ")}); ` +
     `with long threads to delete, ${long.length} runs (${long.map((r) => r.calls).join(", ")}). ` +
     `A finish from fifty notes, ten with long threads: ${fifty.finish} calls, ${fifty.started} notes started, the rest in ${fifty.runs.length} clock runs (${fifty.runs.join(", ")}). ` +
     `A person deleting a 50,000-entry thread: ${deleted.map((a) => `${a.status} in ${a.calls} calls`).join(", ")}. ` +

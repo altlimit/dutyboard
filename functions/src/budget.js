@@ -18,26 +18,44 @@ export const RUN_CALLS = 500;
 export const RUN_RESERVE = 40;
 
 /**
- * `env` with every call to a service binding counted. Only the bindings' own methods are counted, called
- * on the binding itself, so the services see exactly the calls they would have seen.
+ * `env` with every call to a service binding counted.
+ *
+ * Neither `env` nor a binding is copied, enumerated or wrapped: the hosted runtime's `env` is not the
+ * emulator's plain object of plain objects. Its bindings may be getters that are neither own nor
+ * enumerable, frozen objects (a Proxy may not answer for a frozen method with another function), or
+ * stubs to another isolate whose methods are callable but are not Functions (`put.apply` is a call to a
+ * remote `put.apply`). site-v2.51.0 copied `env` and put a Proxy around each binding, and answered every
+ * request there with "internal error"; scripts/budget-check.mjs runs the function on each of these shapes.
+ *
+ * So both proxies here stand on objects of their own and only answer reads: a name read from the metered
+ * env is read from `env`, and a method read from a metered binding is read from the binding and called on
+ * it, exactly as `binding[method](...args)` would be.
  */
 export function meterRun(env) {
   let calls = 0;
-  const metered = { ...env };
-  for (const [name, binding] of Object.entries(env)) {
-    if (!binding || typeof binding !== "object") continue;
-    metered[name] = new Proxy(binding, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target);
-        if (typeof value !== "function") return value;
+  const meter = (binding) =>
+    new Proxy({}, {
+      get(_, method) {
+        const member = binding[method];
+        if (typeof member !== "function") return member;
         return (...args) => {
           calls++;
-          return value.apply(target, args);
+          // Not `member.apply`: a stub's method has no Function.prototype to find it on.
+          return Reflect.apply(member, binding, args);
         };
       },
     });
-  }
-  return { env: metered, budget: { used: () => calls, left: () => RUN_CALLS - calls } };
+  const metered = new Map();
+  const meteredEnv = new Proxy({}, {
+    get(_, name) {
+      const binding = env[name];
+      if (!binding || typeof binding !== "object") return binding;
+      // The same metered binding each time it is read, as `env` answers with the same binding.
+      if (!metered.has(name)) metered.set(name, meter(binding));
+      return metered.get(name);
+    },
+  });
+  return { env: meteredEnv, budget: { used: () => calls, left: () => RUN_CALLS - calls } };
 }
 
 /**
