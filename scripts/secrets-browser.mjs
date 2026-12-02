@@ -374,6 +374,30 @@ try {
     await extra.getByRole("button", { name: "Remove X-Extra" }).click();
     assert.equal(await page.locator(".mcp-secret").filter({ has: page.getByText("X-Extra", { exact: true }) }).count(), 0);
 
+    // Two servers of one name are refused before anything is sent: matched by name, the new one would
+    // replace the saved one. Added with a saved server's name, then renamed to another's.
+    const savedStamp = (await api("/board/profile", { project_id: board })).profile.updated_at;
+    const profileWritesBefore = [];
+    const countWrites = req => req.url().endsWith("/projects/profile") && profileWritesBefore.push(req.url());
+    page.on("request", countWrites);
+    const mcpPanel = page.locator("#panel-mcp");
+    await mcpPanel.getByRole("button", { name: "Add an MCP server", exact: true }).click();
+    await page.locator("#set-mcp-2-name").fill("shop");
+    await page.locator("#set-mcp-2-cmd").fill("replacement-command");
+    await mcpPanel.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "Two MCP servers are named shop. Give each its own name, then save." }).waitFor();
+    await page.locator("#set-mcp-2-name").fill("gh");
+    await mcpPanel.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "Two MCP servers are named gh. Give each its own name, then save." }).waitFor();
+    assert.equal(await page.locator("#set-mcp-2-cmd").inputValue(), "replacement-command", "the form is left as it was, to fix");
+    const untouched = (await api("/board/profile", { project_id: board })).profile;
+    assert.equal(untouched.updated_at, savedStamp, "the board's profile was not written");
+    assert.deepEqual(untouched.mcp_servers.map(x => [x.name, x.url || x.command, x.secrets.join()]), [["shop", "https://mcp.example.com/mcp", "Authorization,X-Team,X-Extra"], ["gh", "npx", "GITHUB_TOKEN"]], "the saved servers are untouched");
+    assert.deepEqual(profileWritesBefore, [], "nothing was sent");
+    page.off("request", countWrites);
+    await noSideScroll("duplicate server");
+    await shot("settings-duplicate-server");
+
     // --- Board secrets, on board settings' own Secrets tab. ---
     await page.goto("about:blank");
     await page.goto(`${site}/#/b/${board}/settings?tab=mcp`);

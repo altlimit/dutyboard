@@ -12,6 +12,7 @@ import { deployLink } from "../lib/version.js";
 import { ago, expiryChoices, notesReviewChoices, notesReviewEvery, statusLabel } from "../lib/duties.js";
 import {
   changedElsewhere,
+  duplicateNames,
   mcpServersPayload,
   mergeMcpServers,
   newRepoDraft,
@@ -132,13 +133,21 @@ async function saveProject() {
 
 /** Made to the board's list as it is now: what this page added, removed or changed, and nothing else (lib/runners.js). */
 async function saveMcp() {
-  busy.value = true;
   error.value = "";
   notice.value = "";
+  // Matched by name onto the board's list, two of one name would replace a saved server: said here,
+  // before anything is read or sent, with the form left as it is to fix.
+  const mine = mcpServersPayload(profile.value.mcp_servers);
+  const twice = duplicateNames(mine);
+  if (twice.length) {
+    error.value = `${twice.length === 1 ? `Two MCP servers are named ${twice[0]}` : `More than one MCP server is named ${twice.join(", ")}`}. Give each its own name, then save.`;
+    return;
+  }
+  busy.value = true;
   try {
     const now = await api("/board/profile", { project_id: props.projectId });
     const servers = (now.profile && now.profile.mcp_servers) || [];
-    const { servers: next, conflicts } = mergeMcpServers(mcpRead, mcpServersPayload(profile.value.mcp_servers), servers);
+    const { servers: next, conflicts } = mergeMcpServers(mcpRead, mine, servers);
     if (conflicts.length) {
       takeProfile(now, { saved: "mcp" });
       error.value = `${conflicts.join(", ")} ${conflicts.length === 1 ? "was" : "were"} changed elsewhere since this page read the MCP servers, so nothing was saved. They show what the board has now; make your change again.`;

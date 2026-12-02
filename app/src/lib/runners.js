@@ -212,6 +212,14 @@ export function changedElsewhere(read, now, same) {
   return parts.length ? `This page was out of date: ${parts.join(", ")} elsewhere, and the list shows that now.` : "";
 }
 
+/** The names more than one entry of `list` has, each once, in the order they first repeat. */
+export function duplicateNames(list) {
+  const seen = new Set();
+  const twice = new Set();
+  for (const { name } of list || []) (seen.has(name) ? twice : seen).add(name);
+  return [...twice];
+}
+
 /**
  * This page's MCP server edits, made to the board's list as it is now rather than to the copy the page
  * read. `base`: the list as the page read it; `mine`: the form's, as `mcpServersPayload` makes it; `fresh`:
@@ -219,8 +227,13 @@ export function changedElsewhere(read, now, same) {
  * `fresh`; every other server is kept as `fresh` has it, so one added elsewhere meanwhile stays.
  * `conflicts` names the servers someone else changed too — unless into exactly what this page has — and
  * then nothing should be saved: either change would undo the other.
+ *
+ * Servers are matched by name, so `mine` must name each once (`duplicateNames`): two of one name would
+ * fold into one here and replace the saved server without a word.
  */
 export function mergeMcpServers(base, mine, fresh) {
+  const twice = duplicateNames(mine);
+  if (twice.length) throw new Error(`two MCP servers are named '${twice[0]}'`);
   const byName = (list) => new Map((list || []).map((s) => [s.name, s]));
   const was = byName(base);
   const want = byName(mine);
