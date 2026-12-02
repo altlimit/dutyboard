@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -121,7 +122,7 @@ func (r *Registry) run(ctx context.Context, t Tool) (string, error) {
 	for k, v := range t.Env {
 		env = append(env, k+"="+v)
 	}
-	out, err := worktree.Shell(ctx, t.Path, t.Verify, env)
+	out, err := worktree.Shell(ctx, t.Path, t.Verify, append(os.Environ(), env...))
 	if len(out) > 2000 {
 		out = out[:2000]
 	}
@@ -158,16 +159,18 @@ func (r *Registry) List() []Tool {
 	return append([]Tool(nil), r.Tools...)
 }
 
-// SessionEnv is what a session's environment gains: the tools folder, every working tool's folder
-// on PATH, and their variables.
-func (r *Registry) SessionEnv() []string {
-	tools := r.List()
+// usable is the tools that work, but for those in a folder hide answers true for: sessions are not
+// told of it.
+func (r *Registry) usable(hide func(path string) bool) []Tool {
+	return slices.DeleteFunc(r.List(), func(t Tool) bool { return t.Missing || hide(t.Path) })
+}
+
+// SessionEnv is what a session's environment gains: the tools folder, every usable tool's folder on
+// PATH, and their variables.
+func (r *Registry) SessionEnv(hide func(path string) bool) []string {
 	env := []string{"DUTYBOARD_TOOLS=" + Dir()}
 	var path []string
-	for _, t := range tools {
-		if t.Missing {
-			continue
-		}
+	for _, t := range r.usable(hide) {
 		path = append(path, t.Path)
 		for k, v := range t.Env {
 			env = append(env, k+"="+v)
@@ -179,13 +182,10 @@ func (r *Registry) SessionEnv() []string {
 	return env
 }
 
-// Describe is one line per working tool, for a system prompt.
-func (r *Registry) Describe() string {
+// Describe is one line per usable tool, for a system prompt: only what the session is given.
+func (r *Registry) Describe(hide func(path string) bool) string {
 	var lines []string
-	for _, t := range r.List() {
-		if t.Missing {
-			continue
-		}
+	for _, t := range r.usable(hide) {
 		line := fmt.Sprintf("- %s %s in `%s`", t.Name, t.Version, t.Path)
 		if t.Verify != "" {
 			line += fmt.Sprintf(" (check: `%s`)", t.Verify)

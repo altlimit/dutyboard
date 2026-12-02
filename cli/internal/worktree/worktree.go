@@ -9,7 +9,8 @@
 //
 // The daemon's root is <projects root>/_worktrees, beside the boards' clones and outside its own home:
 // a session works in its worktree, and nothing there leads it to the daemon's state. Worktrees an older
-// dutyboard made in that home move out with MoveEarlier.
+// dutyboard made in that home move out with MoveEarlier. A duty whose worktrees were made under a root
+// the machine has since moved keeps them where they are until it ends (Manager.Recorded).
 //
 // A duty keeps its folder until it is finished. Parked for a decision, it waits with its edits and
 // build output exactly as they were; answered, it resumes in the same place — which is also what
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // Spec is everything about one duty's worktree that comes from its board.
@@ -63,18 +65,25 @@ type Manager struct {
 	// Earlier is where worktrees were made before Root, if anywhere. One still there is worked where
 	// it is until MoveEarlier moves it; nothing new is made there.
 	Earlier string
+	// Recorded answers where a duty's worktree of the board's main repository was made, as the daemon
+	// recorded it, or "". A duty keeps its worktrees there — under the root it had then — until it ends,
+	// wherever Root has been moved to since.
+	Recorded func(board, duty string) string
 	// Log receives the output of git and prep commands worth keeping.
 	Log io.Writer
-	// Env is what the board's own commands (prep, the test command) add to the environment: the
-	// machine's registered tools, so a command finds what a session would.
-	Env func() []string
+	// Environ is the whole environment the board's own commands (prep, the test command) run with:
+	// what a session has, so a command finds what a session would. Nil is this process's own.
+	Environ func() []string
+
+	mu   sync.Mutex
+	told map[string]string // what MoveEarlier last said of each worktree it could not move
 }
 
-func (m *Manager) env() []string {
-	if m.Env == nil {
+func (m *Manager) environ() []string {
+	if m.Environ == nil {
 		return nil
 	}
-	return m.Env()
+	return m.Environ()
 }
 
 var safeID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -85,21 +94,42 @@ func (m *Manager) Path(board, duty string) string { return m.place(board, duty) 
 // PathOf is where a spec's worktree lives: beside the main one, suffixed with the repository's name.
 func (m *Manager) PathOf(s Spec) string { return m.place(s.Board, s.DutyID+suffix(s)) }
 
-// place is where a board's worktree called name is: under Root, or under Earlier while it is still
-// there and nothing of that name is under Root.
+// place is where a board's worktree called name is: beside the duty's recorded worktree, under Root,
+// or under Earlier while it is still there and nothing of that name is under Root — whichever has it
+// first. One that is nowhere yet goes under Root.
 func (m *Manager) place(board, name string) string {
+	if at := m.recordedDir(board, name); at != "" {
+		if p := filepath.Join(at, name); exists(p) {
+			return p
+		}
+	}
 	p := filepath.Join(m.Root, board, name)
-	if m.Earlier == "" {
+	if m.Earlier == "" || exists(p) {
 		return p
 	}
-	if _, err := os.Lstat(p); err == nil {
-		return p
-	}
-	earlier := filepath.Join(m.Earlier, board, name)
-	if _, err := os.Lstat(earlier); err == nil {
+	if earlier := filepath.Join(m.Earlier, board, name); exists(earlier) {
 		return earlier
 	}
 	return p
+}
+
+// recordedDir is the folder the duty of the worktree called name had its worktrees made in, as the
+// daemon recorded it; "" when it recorded none.
+func (m *Manager) recordedDir(board, name string) string {
+	if m.Recorded == nil {
+		return ""
+	}
+	duty, _, _ := strings.Cut(name, "@")
+	at := m.Recorded(board, duty)
+	if !filepath.IsAbs(at) {
+		return ""
+	}
+	return filepath.Dir(at)
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
 }
 
 // BoardDirs are the folders a board's worktrees are in: under Root, and under Earlier, which may still
@@ -282,7 +312,7 @@ func (m *Manager) prepIfNeeded(ctx context.Context, s Spec, path string, fresh b
 		return nil
 	}
 	m.logf("prep: %s", s.Prep)
-	out, err := Shell(ctx, path, s.Prep, m.env())
+	out, err := Shell(ctx, path, s.Prep, m.environ())
 	m.logf("%s", out)
 	if err != nil {
 		return &PrepError{Command: s.Prep, Output: tail(out, 2000), Err: err}
@@ -511,6 +541,6 @@ func (m *Manager) Handing(ctx context.Context, s Spec) (Handing, error) {
 // Test runs a project command in a duty's worktree with the environment the board's commands get,
 // answering the tail of its output.
 func (m *Manager) Test(ctx context.Context, s Spec, command string) (string, error) {
-	out, err := Shell(ctx, m.PathOf(s), command, m.env())
+	out, err := Shell(ctx, m.PathOf(s), command, m.environ())
 	return tail(out, 4000), err
 }

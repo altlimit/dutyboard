@@ -105,6 +105,7 @@ func secretsDaemon(t *testing.T, f *secretsBoardServer) (*Daemon, *syncBuffer) {
 	t.Cleanup(srv.Close)
 	logs := &syncBuffer{}
 	return &Daemon{
+		opt:        Options{Config: &state.Config{}},
 		api:        board.New(srv.URL, "key"),
 		log:        log.New(logs, "", 0),
 		views:      map[string]board.BoardView{},

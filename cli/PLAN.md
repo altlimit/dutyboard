@@ -90,7 +90,7 @@ Local state lives in `~/.dutyboard/` (`%LOCALAPPDATA%\DutyBoard` on Windows):
 | `workspaces.json` | folder → board, agent id |
 | `state.json` | per-duty attempt counts, Claude session ids, backoff timers |
 | `tools/<name>/<version>/`, `tools/registry.json` | installed toolchain and its record |
-| `worktrees/<board>/<duty-id>/`, `worktrees/<board>/.cache/` | one git worktree per unfinished duty, and the caches handed between them (§6); the linked folder itself is never worked in |
+| `worktrees/` | only on a machine an older dutyboard made worktrees on: they move to `<projects root>/_worktrees/` (§6), and no session is told of this folder |
 | `logs/<board>/<duty>/<stamp>.jsonl` | Claude stream-json per session, rotated |
 | `run/daemon.sock` | local API, dir 0700 (named pipe with a user-only ACL on Windows) |
 
@@ -255,8 +255,9 @@ is checked against when it merges.
 ### Every duty in its own worktree, named after the duty
 
 The daemon never works in the linked folder. It stays yours to code in while agents run. Each
-duty gets a git worktree at `~/.dutyboard/worktrees/<board>/<duty-id>/` on branch `duty/<id>`,
-created at its first claim and **kept until the duty is finished**.
+duty gets a git worktree at `<projects root>/_worktrees/<board>/<duty-id>/` on branch `duty/<id>`,
+outside the daemon's own folder, created at its first claim and **kept until the duty is finished**,
+where it was made even if the projects root moves meanwhile.
 
 The daemon creates and manages worktrees; Claude is never asked to. Claude Code has its own
 `--worktree`, but that makes a fresh one per session and puts branch naming back in the model's
@@ -278,7 +279,7 @@ hands.
   branch, with the previous outcome in its prompt.
 - **Caches without slots.** `profile.worktree.cache` names the expensive gitignored folders
   (`node_modules`, Godot's `.godot/`, build caches). When a worktree is removed, those folders are
-  *moved* (same filesystem, instant) into `worktrees/<board>/.cache/`, tagged with the hash of
+  *moved* (same filesystem, instant) into `_worktrees/<board>/.cache/`, tagged with the hash of
   `prep_inputs`. A new worktree moves them in if they are there, so usually one duty's caches go
   to the next. Parallel duties that find the cache already taken run `profile.worktree.prep` from
   scratch. Prep (`npm ci`, a headless Godot import, `git submodule update --init`, `git lfs pull`)
@@ -609,7 +610,7 @@ Each phase ends deployed and usable.
 | 9 | Replace Node provisioning scripts | yes; npm scripts wrap the binary |
 | 10 | CI fails after a push | worker enqueues a fix-deploy blocker |
 | 11 | Parallelism | two limits: `max_sessions` per machine (3), `runner.parallel` per board (1, server-enforced) |
-| 12 | Where agents work | a daemon-managed worktree per duty at `worktrees/<board>/<duty-id>` on `duty/<id>`, kept until the duty finishes; never the linked folder, never worktrees made by the model |
+| 12 | Where agents work | a daemon-managed worktree per duty at `<projects root>/_worktrees/<board>/<duty-id>` on `duty/<id>`, kept until the duty finishes; never the linked folder, never the daemon's own folder, never worktrees made by the model |
 | 13 | Install | `alt install altlimit/dutyboard` |
 | 14 | Parked worktree lifetime | 14 days, then snapshot to `refs/dutyboard/wip/<id>` and remove |
 

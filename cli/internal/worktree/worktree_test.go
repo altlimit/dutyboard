@@ -127,7 +127,7 @@ func TestIntegratePushesAndRefusesUncommittedWork(t *testing.T) {
 	ctx := context.Background()
 	linked, remote := repoWithRemote(t)
 	// The test command sees the machine's registered tools, as a session does.
-	m := &Manager{Root: t.TempDir(), Env: func() []string { return []string{"REGISTERED_TOOL=yes"} }}
+	m := &Manager{Root: t.TempDir(), Environ: func() []string { return append(os.Environ(), "REGISTERED_TOOL=yes") }}
 	s := Spec{Repo: linked, Board: "web", DutyID: "duty_P"}
 	path, _, err := m.Ensure(ctx, s)
 	if err != nil {

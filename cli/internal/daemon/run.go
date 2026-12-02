@@ -365,8 +365,8 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		run.setTeam(duty.Team)
 		in := prompt.Input{
 			Duty: *duty, Board: v, Rules: rules, RulesAt: rulesAt, Branch: spec.Branch(), Worktree: path,
-			Mode: string(modeFor(dctx, v, spec)), Resuming: resume || switched || continuing, Attempt: rec.Attempts,
-			ProjectRoot: spec.Repo, LocalDir: spec.CopyFrom, Tools: d.tools.Describe(), PrepFailed: prepFailed,
+			Mode: string(modeFor(dctx, v, spec)), Resuming: resume || switched || continuing, Moved: continuing, Attempt: rec.Attempts,
+			ProjectRoot: spec.Repo, LocalDir: spec.CopyFrom, Tools: d.tools.Describe(d.hidden), PrepFailed: prepFailed,
 			Repos: d.promptRepos(dctx, run, v), Check: rec.Check, Memory: d.memoryFor(rctx, run.Board),
 			Slim: routesOnly(duty),
 		}
@@ -434,6 +434,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		}
 		started := time.Now()
 		outcome := agent.Run(rctx, job)
+		continuing = false // the conversation the session after this one resumes is this one, in this folder
 		if logFile != nil {
 			logFile.Close()
 		}
@@ -803,8 +804,8 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 		AddDirs:  d.repoPlaceholders(context.Background(), run, v),
 		// The session's own commands reach the daemon at the bridge, with the run token: nothing in the
 		// session's environment says where the daemon's home is.
-		Inherit: withoutHome(os.Environ()),
-		Env:     withoutHome(append(d.tools.SessionEnv(), "DUTYBOARD_RUN_TOKEN="+run.Token, localmcp.BridgeEnv+"="+d.bridge)),
+		Inherit: d.withoutHome(os.Environ()),
+		Env:     d.withoutHome(append(d.tools.SessionEnv(d.hidden), "DUTYBOARD_RUN_TOKEN="+run.Token, localmcp.BridgeEnv+"="+d.bridge)),
 	}
 	if r := v.Runner; r != nil {
 		j.NativeEffort = r.UseMachineDefaults || r.Options != nil
@@ -855,9 +856,10 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 const homeVar = "DUTYBOARD_HOME"
 
 // withoutHome is env without what leads to the daemon's home: homeVar, any other variable naming a
-// folder in the home, and any such folder in a list of them, like PATH. A session that knows where the
-// home is can delete it, and every worktree with it, as one did with `rm -rf "$DUTYBOARD_HOME"`.
-func withoutHome(env []string) []string {
+// hidden folder, and any such folder in a list of them, like PATH. A session that knows where the home
+// is can delete it, and every worktree with it, as one did with `rm -rf "$DUTYBOARD_HOME"`; so can a
+// board's own command, which is a script a session wrote.
+func (d *Daemon) withoutHome(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
 		name, value, _ := strings.Cut(kv, "=")
@@ -865,7 +867,7 @@ func withoutHome(env []string) []string {
 			continue
 		}
 		parts := filepath.SplitList(value)
-		kept := slices.DeleteFunc(slices.Clone(parts), inHome)
+		kept := slices.DeleteFunc(slices.Clone(parts), d.hidden)
 		switch {
 		case len(kept) == len(parts):
 			out = append(out, kv)
@@ -876,9 +878,35 @@ func withoutHome(env []string) []string {
 	return out
 }
 
-// inHome reports whether p is an absolute path to the daemon's home or into it. A relative one leads
-// nowhere by itself — LANG=en_US.UTF-8 is one — and is kept.
-func inHome(p string) bool { return filepath.IsAbs(p) && state.InHome(p) }
+// hidden reports whether p is a path no session, nor any board command, is told of: an absolute one
+// into the daemon's home. The projects root is not, even on a machine that keeps it in the home:
+// sessions work inside it, and could not without what is in it (see sayWhatIsHidden). A relative path
+// leads nowhere by itself — LANG=en_US.UTF-8 is one.
+func (d *Daemon) hidden(p string) bool {
+	return filepath.IsAbs(p) && state.InHome(p) && !within(filepath.Clean(p), filepath.Clean(ProjectsRoot(d.opt.Config)))
+}
+
+// commandEnv is the whole environment a board's own command runs with — prep, the test command, a
+// schedule's check: what a session has, the registered tools included, without what leads to the
+// daemon's home; then extra.
+func (d *Daemon) commandEnv(extra ...string) []string {
+	env := append(d.withoutHome(os.Environ()), d.withoutHome(d.tools.SessionEnv(d.hidden))...)
+	return append(env, extra...)
+}
+
+// sayWhatIsHidden logs, when the daemon starts, what its sessions are not given because it is in the
+// daemon's home: tools a dutyboard older than `<projects root>/_tools` installed there. And it warns of
+// a projects root kept in the home, whose sessions work where the daemon's state is.
+func (d *Daemon) sayWhatIsHidden() {
+	if root := ProjectsRoot(d.opt.Config); state.InHome(root) {
+		d.log.Printf("the projects root %s is inside dutyboard's own folder %s: sessions work there, so they can reach this machine's state — move it with `dutyboard --root <a folder outside it>`", root, state.Home())
+	}
+	for _, t := range d.tools.List() {
+		if !t.Missing && d.hidden(t.Path) {
+			d.log.Printf("tool %s %s is in dutyboard's own folder (%s), which sessions are not told of, so they are not given it: install it again from the console, or under %s", t.Name, t.Version, t.Path, tools.Dir())
+		}
+	}
+}
 
 // sameVar compares the names of two environment variables, as Windows does without regard to case.
 func sameVar(a, b string) bool {

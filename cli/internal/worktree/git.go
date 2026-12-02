@@ -32,8 +32,8 @@ func gitEnv(ctx context.Context, dir string, env []string, args ...string) (stri
 	return strings.TrimSpace(out.String()), nil
 }
 
-// Shell runs a project command — a prep or test command from the profile — in dir, answering its
-// combined output.
+// Shell runs a project command — a prep or test command from the profile — in dir, with env as its
+// whole environment (nil is this process's), answering its combined output.
 //
 // With bash, everywhere it can: the agent that writes these commands writes them for the shell its
 // own sessions use, which on Windows is Git Bash — and `a; b`, `pushd`, `&&` all mean something else,
@@ -54,7 +54,7 @@ func Shell(ctx context.Context, dir, command string, env []string) (string, erro
 		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", command)
 	}
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = env
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	stopTogether(cmd)

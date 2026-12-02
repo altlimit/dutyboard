@@ -527,7 +527,10 @@ outside the machine's own folder (`~/.dutyboard`, or `$DUTYBOARD_HOME`), which n
 or works in, so nothing a session deletes can take the machine's state or another duty's worktree with
 it. Worktrees an earlier version made in `~/.dutyboard/worktrees/` move there when the daemon starts,
 or once the session working in one ends; a duty whose worktree moved starts its next session in a new
-conversation, told to pick up from the files and the duty's thread.
+conversation, told to pick up from the files and the duty's thread. Where the root is on another disk,
+they cannot move: each is worked where it is until its duty ends, and the daemon's log says so once.
+A duty under way when you change `--root` keeps its worktree where it was made; new duties go to the
+new root.
 
 A board can also **start from nothing**: choose *A new project* as what it works on when you make
 it (or *Create the repository* on its settings, while it has no repository). One of your machines makes the repository with its GitHub

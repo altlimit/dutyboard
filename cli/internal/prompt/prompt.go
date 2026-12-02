@@ -24,14 +24,17 @@ var tmpl = template.Must(template.New("").Funcs(template.FuncMap{
 
 // Input is everything a prompt is written from.
 type Input struct {
-	Duty        board.Duty
-	Board       board.BoardView
-	Rules       string
-	RulesAt     int
-	Branch      string
-	Worktree    string
-	Mode        string // push, pr, branch
-	Resuming    bool
+	Duty     board.Duty
+	Board    board.BoardView
+	Rules    string
+	RulesAt  int
+	Branch   string
+	Worktree string
+	Mode     string // push, pr, branch
+	Resuming bool
+	// Moved is a session resuming in a worktree that has moved since the last one: a new conversation,
+	// which has only the files and the thread to go by.
+	Moved       bool
 	Attempt     int
 	ProjectRoot string // the machine's clone of the board's repository
 	LocalDir    string // where the board's untracked files live on this machine

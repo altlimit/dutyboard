@@ -1,5 +1,9 @@
 {{- if .Resuming}}
+{{- if .Moved}}
+You are resuming duty `{{.Duty.ID}}`. Its {{if .Files}}folder{{else}}worktree{{end}} has moved to a new place since it was last worked, so this is a new conversation: the earlier progress is in the files and in the duty's thread (`duty_thread`). Read both, then pick up where it stopped.
+{{- else}}
 You are resuming duty `{{.Duty.ID}}` in the same {{if .Files}}folder{{else}}worktree{{end}}{{if .Attempt}} (attempt {{.Attempt}}){{end}}. Your earlier progress is in the files and in the duty's thread (`duty_thread`). Pick up where it stopped.
+{{- end}}
 {{- if .Duty.UnblockedContext}}
 
 The question you parked on has been answered:

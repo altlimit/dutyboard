@@ -16,7 +16,7 @@ import (
 // daemon itself, nor by any other variable naming a folder in it. One that knew deleted the home, and
 // every worktree in it, with `rm -rf "$DUTYBOARD_HOME"`. Its own commands reach the daemon at the bridge.
 func TestASessionsEnvironmentLeadsNowhereNearTheDaemonsHome(t *testing.T) {
-	d, _ := grantingDaemon(t)
+	d, logs := grantingDaemon(t)
 	// Cleaned, as every path joined to it is, so that finding it in a value is a plain search.
 	home := filepath.Clean(state.Home())
 	elsewhere := filepath.Join(t.TempDir(), "bin")
@@ -69,5 +69,35 @@ func TestASessionsEnvironmentLeadsNowhereNearTheDaemonsHome(t *testing.T) {
 	// The bridge's own server, which the agent starts, is the one thing told where the home is.
 	if j.MCPServers[0].Name != "dutyboard" || j.MCPServers[0].Env[homeVar] != home {
 		t.Errorf("the dutyboard MCP server is not told the home: %+v", j.MCPServers[0].Env)
+	}
+
+	// The prompt lists only the tools the session is given, and the daemon says which it hides.
+	listed := d.tools.Describe(d.hidden)
+	if strings.Contains(listed, home) || strings.Contains(listed, "kept") || !strings.Contains(listed, "node") {
+		t.Errorf("the prompt lists a tool the session is not given:\n%s", listed)
+	}
+	d.sayWhatIsHidden()
+	if said := logs.String(); !strings.Contains(said, "tool kept ") || strings.Contains(said, "tool node ") {
+		t.Errorf("the daemon did not say which tool it hides: %q", said)
+	}
+}
+
+// A machine that keeps its projects root in the daemon's home is warned, and its sessions are still
+// given what is in the root — they work inside it, so hiding it hides nothing.
+func TestAProjectsRootInTheHomeIsWarnedOfAndStillGiven(t *testing.T) {
+	d, logs := grantingDaemon(t)
+	home := filepath.Clean(state.Home())
+	d.opt.Config.ProjectsRoot = filepath.Join(home, "projects")
+	tool := filepath.Join(home, "projects", "_tools", "node", "bin")
+	d.tools = &tools.Registry{Tools: []tools.Tool{{Name: "node", Path: tool}}}
+	if env := d.withoutHome([]string{"PATH=" + tool, "STATE=" + filepath.Join(home, "logs")}); !slices.Equal(env, []string{"PATH=" + tool}) {
+		t.Errorf("the session's environment is %v", env)
+	}
+	if !strings.Contains(d.tools.Describe(d.hidden), tool) {
+		t.Error("a tool in the projects root is not listed")
+	}
+	d.sayWhatIsHidden()
+	if !strings.Contains(logs.String(), "is inside dutyboard's own folder") {
+		t.Errorf("a projects root in the home is not warned of: %q", logs.String())
 	}
 }

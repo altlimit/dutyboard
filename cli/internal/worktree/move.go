@@ -14,6 +14,9 @@ import (
 // repository: the duty's id, and "@<repo>" for one of the board's other repositories.
 var worktreeName = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]*(@[A-Za-z0-9._-]+)?$`)
 
+// sameDisk is onOneDisk, which a test may stand in for: one machine's disks are what they are.
+var sameDisk = onOneDisk
+
 // Moved is a worktree MoveEarlier moved: its board, and its folder's name.
 type Moved struct{ Board, Name string }
 
@@ -29,14 +32,18 @@ func (mv Moved) Duty() string {
 //
 // It leaves where it is, for a later call, the worktree of a duty busy says a session is working, and
 // one any process on this machine is working in, as far as it can tell: what a session holds is not
-// moved from under it. So is anything that will not move — a worktree with submodules, which git
-// refuses to move; a folder Windows holds open; a name already taken under Root — which is logged. A
-// folder the moves empty is removed, Earlier included, so a call with nothing left to move costs one
-// look. It answers what it moved, and how many worktrees it left.
+// moved from under it. It answers what it moved, and how many worktrees wait for that.
+//
+// What will not move — a worktree with submodules, which git refuses to move; a folder Windows holds
+// open; a name already taken under Root — is worked where it is, said once, and tried again by a later
+// call. Nothing is moved when Earlier and Root are on different disks, where a folder cannot be renamed
+// from one to the other: each worktree is said once to stay until its duty ends, and the caches, which
+// nothing takes from there any more, are removed. A folder the moves empty is removed, Earlier
+// included, so a call with nothing left to move costs one look.
 //
 // It is safe to call again at any time: what moved is no longer under Earlier, and Path and PathOf
 // find what is left where it is meanwhile.
-func (m *Manager) MoveEarlier(ctx context.Context, busy func(duty string) bool) (moved []Moved, left int) {
+func (m *Manager) MoveEarlier(ctx context.Context, busy func(duty string) bool) (moved []Moved, waiting int) {
 	if m.Earlier == "" {
 		return nil, 0
 	}
@@ -44,20 +51,31 @@ func (m *Manager) MoveEarlier(ctx context.Context, busy func(duty string) bool) 
 	if err != nil {
 		return nil, 0 // nothing was ever made there, or nothing is left
 	}
-	working := workingDirs()
+	if err := os.MkdirAll(m.Root, 0o755); err != nil {
+		m.tell(m.Root, fmt.Sprintf("making %s, where worktrees go now: %v", m.Root, err))
+		return nil, 0
+	}
+	how := moving{busy: busy, working: workingDirs(), apart: !sameDisk(m.Earlier, m.Root)}
 	for _, b := range boards {
 		if !b.IsDir() || !safeID.MatchString(b.Name()) {
 			continue
 		}
-		bm, bl := m.moveBoard(ctx, b.Name(), busy, working)
-		moved, left = append(moved, bm...), left+bl
+		bm, bw := m.moveBoard(ctx, b.Name(), how)
+		moved, waiting = append(moved, bm...), waiting+bw
 	}
 	_ = os.Remove(m.Earlier) // only once it is empty
-	return moved, left
+	return moved, waiting
+}
+
+// moving is what one call of MoveEarlier goes by.
+type moving struct {
+	busy    func(duty string) bool
+	working []string // the folders processes on this machine are working in
+	apart   bool     // Earlier and Root are on different disks
 }
 
 // moveBoard moves one board's worktrees and caches from Earlier to Root.
-func (m *Manager) moveBoard(ctx context.Context, board string, busy func(string) bool, working []string) (moved []Moved, left int) {
+func (m *Manager) moveBoard(ctx context.Context, board string, how moving) (moved []Moved, waiting int) {
 	from := filepath.Join(m.Earlier, board)
 	entries, err := os.ReadDir(from)
 	if err != nil {
@@ -65,18 +83,19 @@ func (m *Manager) moveBoard(ctx context.Context, board string, busy func(string)
 	}
 	for _, e := range entries {
 		name := e.Name()
-		mv := Moved{Board: board, Name: name}
+		mv, path := Moved{Board: board, Name: name}, filepath.Join(from, name)
 		switch {
 		case !e.IsDir() || name == ".meta":
 		case strings.HasPrefix(name, ".cache"):
-			m.moveCache(board, name)
+			m.moveCache(board, name, how.apart)
 		case !worktreeName.MatchString(name):
-		case busy(mv.Duty()) || inUseBy(working, filepath.Join(from, name)):
-			left++
+		case how.busy(mv.Duty()) || inUseBy(how.working, path):
+			waiting++
+		case how.apart:
+			m.tell(path, fmt.Sprintf("%s stays where it is until its duty ends: %s is on another disk, and a worktree cannot be moved from one disk to another", path, m.Root))
 		default:
 			if err := m.moveOne(ctx, board, name); err != nil {
-				m.logf("moving the worktree %s out of the daemon's home: %v — it is worked where it is until it can move", filepath.Join(from, name), err)
-				left++
+				m.tell(path, fmt.Sprintf("could not move %s out of the daemon's home (%v): its duty is worked where it is, and the move is tried again later", path, err))
 				continue
 			}
 			moved = append(moved, mv)
@@ -86,7 +105,22 @@ func (m *Manager) moveBoard(ctx context.Context, board string, busy func(string)
 	// Only once they are empty: what was prepared in what is still here stays with it.
 	_ = os.Remove(filepath.Join(from, ".meta"))
 	_ = os.Remove(from)
-	return moved, left
+	return moved, waiting
+}
+
+// tell logs what became of a worktree MoveEarlier could not move — once, not again on every later call
+// that finds it as it was.
+func (m *Manager) tell(path, what string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.told[path] == what {
+		return
+	}
+	if m.told == nil {
+		m.told = map[string]string{}
+	}
+	m.told[path] = what
+	m.logf("%s", what)
 }
 
 // removeStaleMeta removes what Earlier records as prepared in worktrees that are no longer there.
@@ -131,22 +165,23 @@ func (m *Manager) moveOne(ctx context.Context, board, name string) error {
 	return nil
 }
 
-// moveCache moves a board's cache from Earlier to Root, unless Root has one already: that one came
-// from a duty that finished since, and the one under Earlier, which nothing takes again, is removed.
-func (m *Manager) moveCache(board, name string) {
+// moveCache moves a board's cache from Earlier to Root. The one under Earlier is removed instead when
+// nothing would take it again: Root has a cache already, from a duty that finished since, or Root is on
+// another disk, from which new worktrees take their caches.
+func (m *Manager) moveCache(board, name string, apart bool) {
 	from, to := filepath.Join(m.Earlier, board, name), filepath.Join(m.Root, board, name)
-	if _, err := os.Lstat(to); err == nil {
+	if apart || exists(to) {
 		if err := os.RemoveAll(from); err != nil {
-			m.logf("removing %s, which %s replaced: %v", from, to, err)
+			m.tell(from, fmt.Sprintf("removing %s, a cache nothing takes again: %v", from, err))
 		}
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
-		m.logf("moving %s: %v", from, err)
+		m.tell(from, fmt.Sprintf("moving %s to %s: %v", from, to, err))
 		return
 	}
 	if err := os.Rename(from, to); err != nil {
-		m.logf("moving %s: %v", from, err)
+		m.tell(from, fmt.Sprintf("moving %s to %s: %v", from, to, err))
 	}
 }
 

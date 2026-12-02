@@ -124,9 +124,14 @@ func TestEveryKindRenders(t *testing.T) {
 		HumanResolution string `json:"human_resolution"`
 	}{"Esc or P?", "Esc."}
 	out, _ = Duty(in)
-	if !strings.Contains(out, "resuming") || !strings.Contains(out, "Answer: Esc.") {
+	if !strings.Contains(out, "resuming") || !strings.Contains(out, "Answer: Esc.") || !strings.Contains(out, "in the same worktree") {
 		t.Errorf("a resumed duty should carry the answer:\n%s", out)
 	}
+	in.Moved = true
+	if out, _ := Duty(in); strings.Contains(out, "same worktree") || !strings.Contains(out, "has moved to a new place") || !strings.Contains(out, "this is a new conversation") || !strings.Contains(out, "Answer: Esc.") {
+		t.Errorf("a session resuming in a worktree that moved is told it is in the same one, or not that its conversation is new:\n%s", out)
+	}
+	in.Moved = false
 
 	in.Duty.Notes = []board.Note{{From: "Sam", Message: "Make P pause too."}}
 	if out, _ := Duty(in); !strings.Contains(out, "- Sam: Make P pause too.") {

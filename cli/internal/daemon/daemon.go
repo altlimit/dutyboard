@@ -105,10 +105,10 @@ type Daemon struct {
 	sweepDue     bool
 	sweptAt      time.Time
 	// moveDue asks for the worktrees still in the daemon's home to be moved out (moveWorktrees); movedAt
-	// is when that was last tried, and movesLeft how many it could not move then.
-	moveDue   bool
-	movedAt   time.Time
-	movesLeft int
+	// is when that was last tried, and movesWaiting how many waited then for what works in them.
+	moveDue      bool
+	movedAt      time.Time
+	movesWaiting int
 
 	ctx    context.Context // Run's, for work a person starts from the control socket
 	wg     sync.WaitGroup
@@ -153,10 +153,10 @@ func New(opt Options) (*Daemon, error) {
 	for _, id := range opt.Accepted {
 		accepted[id] = true
 	}
-	return &Daemon{
+	d := &Daemon{
 		opt:         opt,
 		api:         api,
-		wt:          &worktree.Manager{Root: WorktreesRoot(opt.Config), Earlier: state.Path("worktrees"), Log: logWriter{logger}, Env: reg.SessionEnv},
+		wt:          &worktree.Manager{Root: WorktreesRoot(opt.Config), Earlier: state.Path("worktrees"), Recorded: recordedWorktree, Log: logWriter{logger}},
 		moveDue:     true,
 		tools:       reg,
 		log:         logger,
@@ -181,7 +181,21 @@ func New(opt Options) (*Daemon, error) {
 		access:      map[string]accessCheck{},
 		wakeCh:      make(chan struct{}, 1),
 		relink:      make(chan struct{}, 1),
-	}, nil
+	}
+	d.wt.Environ = func() []string { return d.commandEnv() }
+	return d, nil
+}
+
+// recordedWorktree is where a duty's worktree was made, as its run record says.
+func recordedWorktree(board, duty string) string {
+	records, err := state.RunRecords()
+	if err != nil {
+		return ""
+	}
+	if rec := records[duty]; rec.Board == board {
+		return rec.Worktree
+	}
+	return ""
 }
 
 type logWriter struct{ l *log.Logger }
@@ -217,6 +231,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 
 	removeLeftSecretFiles(d.log)
+	d.sayWhatIsHidden()
 	bridge, err := localmcp.Listen(d.opt.Version)
 	if err != nil {
 		return fmt.Errorf("opening the local MCP bridge: %w", err)
@@ -685,16 +700,17 @@ func (d *Daemon) moveWorktrees(ctx context.Context) {
 	if !due {
 		return
 	}
-	moved, left := d.wt.MoveEarlier(ctx, d.isRunning)
+	// What will not move at all the worktree manager says itself, once each.
+	moved, waiting := d.wt.MoveEarlier(ctx, d.isRunning)
 	d.mu.Lock()
-	changed := left != d.movesLeft
-	d.movesLeft = left
+	changed := waiting != d.movesWaiting
+	d.movesWaiting = waiting
 	d.mu.Unlock()
 	if len(moved) > 0 {
 		d.log.Printf("moved %d worktree(s) out of %s, to %s", len(moved), d.wt.Earlier, d.wt.Root)
 	}
-	if changed && left > 0 {
-		d.log.Printf("%d worktree(s) are still in %s while something works in them; they move once it stops", left, d.wt.Earlier)
+	if changed && waiting > 0 {
+		d.log.Printf("%d worktree(s) wait in %s while a session or another process works in them; they move once it stops", waiting, d.wt.Earlier)
 	}
 }
 

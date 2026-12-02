@@ -488,6 +488,9 @@ func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, 
 		if err := json.Unmarshal(b, &t); err != nil {
 			return toolText(id, "bad arguments: "+err.Error(), true), true
 		}
+		if d.hidden(t.Path) {
+			return toolText(id, "that folder is not one sessions are given tools from: install the tool under $DUTYBOARD_TOOLS", true), true
+		}
 		out, err := d.tools.Register(ctx, t)
 		if err != nil {
 			return toolText(id, err.Error()+"\n"+out, true), true

@@ -36,7 +36,8 @@ func (d *Daemon) check(dctx, rctx context.Context, run *Run, v board.BoardView, 
 	if dir == "" || v.Folder() {
 		dir = stateDir
 	}
-	env := append(d.tools.SessionEnv(), "DUTYBOARD_STATE_DIR="+stateDir, "DUTYBOARD_BOARD="+run.Board, "DUTYBOARD_DUTY_ID="+run.DutyID)
+	// The check keeps its state in the daemon's home, by design: it is the daemon's, not the board's.
+	env := d.commandEnv("DUTYBOARD_STATE_DIR="+stateDir, "DUTYBOARD_BOARD="+run.Board, "DUTYBOARD_DUTY_ID="+run.DutyID)
 
 	run.set("working", "running its check")
 	d.report(dctx, run.Board)
