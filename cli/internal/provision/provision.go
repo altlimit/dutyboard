@@ -185,6 +185,13 @@ func ensureTasks(ctx context.Context, c *altengine.Client, u *ui.UI, inv altengi
 		u.Say("%-10s %s — already there", "tasks", name)
 		return name
 	}
+	// An emulator before 0.2.35 has no tasks service, and its admin API answers what it does not know
+	// with its web UI: creating the instance would look like it worked, and webhooks would then be off
+	// without a word. ListInstances leaves the service out of the inventory exactly then.
+	if _, offered := inv["tasks"]; c.Local() && !offered {
+		u.Warn("%-10s this altengine has no tasks service (the emulator has one from 0.2.35) — token webhooks stay off", "tasks")
+		return ""
+	}
 	if err := c.CreateInstance(ctx, "tasks", name); err != nil {
 		u.Warn("%-10s %s — not created (%v); token webhooks stay off until it exists", "tasks", name, err)
 		return ""

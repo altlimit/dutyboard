@@ -111,14 +111,22 @@ func (d *Daemon) setNotice(ctx context.Context, boardID, notice string) {
 	}
 }
 
+// maxProblem is the longest problem the board keeps. An agent that is not installed is named by its
+// path, twice, so a deep home folder alone can pass it.
+const maxProblem = 300
+
 func (d *Daemon) setProblem(ctx context.Context, boardID, problem string) {
+	// The board refuses the machine's whole report on a problem over its limit, and would then show
+	// none at all. The log keeps all of it.
+	full := problem
+	problem = shorten(problem, maxProblem)
 	d.mu.Lock()
 	changed := d.problems[boardID] != problem
 	d.problems[boardID] = problem
 	d.mu.Unlock()
 	if changed {
-		if problem != "" {
-			d.log.Printf("%s: %s", boardID, problem)
+		if full != "" {
+			d.log.Printf("%s: %s", boardID, full)
 		}
 		d.report(ctx, boardID)
 	}

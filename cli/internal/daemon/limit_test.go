@@ -18,9 +18,10 @@ import (
 
 // fakeStateBoard records the paths a daemon calls and the runs it last reported.
 type fakeStateBoard struct {
-	mu    sync.Mutex
-	paths []string
-	runs  []board.Run
+	mu      sync.Mutex
+	paths   []string
+	runs    []board.Run
+	problem string
 }
 
 func (f *fakeStateBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -29,12 +30,46 @@ func (f *fakeStateBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.paths = append(f.paths, r.URL.Path)
 	if r.URL.Path == "/machine/state" {
 		var body struct {
-			Runs []board.Run `json:"runs"`
+			Runs    []board.Run `json:"runs"`
+			Problem string      `json:"problem"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		f.runs = body.Runs
+		f.runs, f.problem = body.Runs, body.Problem
+		// As the board does: a report it cannot keep is refused whole.
+		if utf8.RuneCountInString(body.Problem) > 300 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":{"code":"INVALID_ARGUMENT","message":"'problem' must be at most 300 characters"}}`))
+			return
+		}
 	}
 	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+func TestALongProblemIsShortenedToWhatTheBoardKeeps(t *testing.T) {
+	f := &fakeStateBoard{}
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	var logged strings.Builder
+	d := &Daemon{
+		api:        board.New(srv.URL, "key"),
+		log:        log.New(&logged, "", 0),
+		runs:       map[string]*Run{},
+		problems:   map[string]string{},
+		reported:   map[string]string{},
+		reportedAt: map[string]time.Time{},
+	}
+	path := "/home/someone/" + strings.Repeat("deep/", 40) + "codex"
+	problem := `Codex is not installed on this machine (exec: "` + path + `": stat ` + path + `: no such file or directory) — install it`
+	d.setProblem(context.Background(), "b", problem)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := utf8.RuneCountInString(f.problem); n == 0 || n > 300 || !strings.HasPrefix(f.problem, "Codex is not installed") {
+		t.Fatalf("reported a %d-character problem %q; want it shortened to at most 300", n, f.problem)
+	}
+	if !strings.Contains(logged.String(), problem) {
+		t.Fatalf("the log should keep the whole problem; it has %q", logged.String())
+	}
 }
 
 func TestUsageLimitIsLiveStatusNotAThreadNote(t *testing.T) {

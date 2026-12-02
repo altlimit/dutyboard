@@ -545,6 +545,7 @@ func (c *Client) SyncSchedules(ctx context.Context, board string, offsets map[st
 type LiveToken struct {
 	Token      string   `json:"token"`
 	WSEndpoint string   `json:"ws_endpoint"`
+	WSURL      string   `json:"ws_url"`
 	ExpiresAt  int64    `json:"expires_at"`
 	Channels   []string `json:"channels"`
 }

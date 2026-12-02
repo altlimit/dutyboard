@@ -34,8 +34,12 @@ func (e Event) Str(k string) string { s, _ := e.Data[k].(string); return s }
 type Token struct {
 	Token      string
 	WSEndpoint string
-	ExpiresAt  int64
-	Channels   []string
+	// WSURL is the subscribe URL with the token in its query. Deprecated by altengine, and dialled only
+	// when there is no WSEndpoint: an emulator before 0.2.32 names nothing else, and reads the token
+	// from the query alone.
+	WSURL     string
+	ExpiresAt int64
+	Channels  []string
 }
 
 // Options configure a Run.
@@ -202,10 +206,14 @@ func (o Options) dial(ctx context.Context) (*conn, error) {
 }
 
 func socketURL(tok *Token, server string) (string, error) {
-	if tok.WSEndpoint == "" {
+	raw := tok.WSEndpoint
+	if raw == "" {
+		raw = tok.WSURL
+	}
+	if raw == "" {
 		return "", errors.New("the channel token names no socket URL")
 	}
-	u, err := url.Parse(tok.WSEndpoint)
+	u, err := url.Parse(raw)
 	if err != nil {
 		return "", err
 	}
