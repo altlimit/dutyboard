@@ -226,7 +226,8 @@ func TestASandboxedSessionBuildsWithItsCaches(t *testing.T) {
 	writeTestFile(t, filepath.Join(m.mine, "main.go"), "package main\n\nfunc main() { println(\"hello\") }\n")
 
 	t.Run("go build", func(t *testing.T) {
-		printed, out := m.session(t, `go build -o hello . && ./hello 2>&1 && echo built`)
+		// These builds exercise sandbox writes, not VCS stamping, which can find ancestor Git markers.
+		printed, out := m.session(t, `go build -buildvcs=false -o hello . && ./hello 2>&1 && echo built`)
 		if out.Err != nil || !strings.Contains(printed, "hello\nbuilt") {
 			t.Fatalf("%v\n%s", out.Err, printed)
 		}
@@ -291,7 +292,8 @@ func TestASandboxedSessionWritesTheCacheItsRegisteredToolNames(t *testing.T) {
 	writeTestFile(t, filepath.Join(m.mine, "go.mod"), "module example.com/hello\n\ngo 1.21\n")
 	writeTestFile(t, filepath.Join(m.mine, "main.go"), "package main\n\nfunc main() { println(\"hello\") }\n")
 
-	printed, out := m.session(t, `go env GOCACHE && go build -o hello . 2>&1 && ./hello 2>&1 && echo built`)
+	// Keep this cache-write fixture independent of Git markers above the temporary worktree.
+	printed, out := m.session(t, `go env GOCACHE && go build -buildvcs=false -o hello . 2>&1 && ./hello 2>&1 && echo built`)
 	if out.Err != nil || !strings.Contains(printed, registered+"\nhello\nbuilt") {
 		t.Fatalf("%v\n%s", out.Err, printed)
 	}
