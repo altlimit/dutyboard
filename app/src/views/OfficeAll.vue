@@ -113,8 +113,8 @@ function onEvent(frame) {
   if (ev.t === "notes") return;
   if (!dutyTimer) dutyTimer = setTimeout(() => ((dutyTimer = null), loadOfficeDuties().catch(() => {})), 500);
 }
-/** A duty deleted in the panel. Its live event is this tab's echo and never arrives, so read again here. */
-function onDeleted() {
+/** A duty deleted or changed in the panel. Its live event is this tab's echo and never arrives, so read again here. */
+function rereadDuties() {
   loadStatus();
   loadOfficeDuties().catch(() => {});
 }
@@ -171,7 +171,7 @@ onUnmounted(() => {
           @schedule="openSchedule"
         />
         <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="loadOfficeDuties" @open="openDuty" />
-        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="onDeleted" @close="closeDuty" />
+        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="rereadDuties" @changed="rereadDuties" @close="closeDuty" />
         <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
       </template>
     </template>

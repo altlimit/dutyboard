@@ -203,6 +203,9 @@ function dropRun(dutyId) {
   for (const m of machines.value) for (const l of m.links) l.runs = l.runs.filter((r) => r.duty_id !== dutyId);
 }
 
+/** A duty changed in the panel — cancelled, say, so a machine stops it: read what the machines report. */
+const rereadRuns = () => load({ quiet: true });
+
 async function load({ quiet = false } = {}) {
   if (!quiet) loading.value = true;
   error.value = "";
@@ -618,7 +621,7 @@ onUnmounted(() => {
     <SidePanel v-if="pairing" label="Pair a machine" @close="pairing = false">
       <PairMachine in-panel @paired="awaitPaired" @close="pairing = false" />
     </SidePanel>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="dropRun" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="dropRun" @changed="rereadRuns" @close="closeDuty" />
   </div>
 </template>
 

@@ -4,6 +4,8 @@ import { ref, watch } from "vue";
 import { api } from "../lib/altengine.js";
 import { statusLabel } from "../lib/duties.js";
 const props = defineProps({ note: { type: Object, required: true }, projectId: String, full: Boolean });
+// `changed` once the note's link is cleared. The duty panel re-reads the note, which reloads this.
+const emit = defineEmits(["changed"]);
 const error = ref("");
 const linked = ref(false), clearing = ref(false);
 const suggestions = ref([]);
@@ -25,7 +27,7 @@ async function load(append = false) {
 }
 async function clearLink() {
   clearing.value = true; error.value = "";
-  try { await api("/note/clear", { note_id: props.note.key }); await load(); }
+  try { await api("/note/clear", { note_id: props.note.key }); emit("changed"); }
   catch (err) { error.value = err.message; }
   finally { clearing.value = false; }
 }

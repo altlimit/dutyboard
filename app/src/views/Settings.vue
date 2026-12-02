@@ -97,6 +97,13 @@ function dropDuty(dutyId) {
   for (const h of Object.values(history.value)) if (h) h.duties = h.duties.filter((d) => d.duty_id !== dutyId);
 }
 
+/** A duty changed in the panel: shown with its new title and status in what its schedule filed. */
+function patchDuty(duty) {
+  for (const h of Object.values(history.value)) {
+    if (h) h.duties = h.duties.map((d) => (d.duty_id === duty.key ? { ...d, title: duty.title, status: duty.status } : d));
+  }
+}
+
 async function loadSchedules() {
   const res = await api("/schedules/list", { project_id: props.projectId });
   schedules.value = res.schedules || [];
@@ -1660,6 +1667,6 @@ function tabKey(event) {
       <BoardAccess :project-id="projectId" :owner="isOwner" />
     </section>
     </div>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="dropDuty" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="dropDuty" @changed="patchDuty" @close="closeDuty" />
   </div>
 </template>

@@ -167,7 +167,7 @@ function nudge(event, n, i) {
       <div class="row"><button class="primary" :disabled="saving || !title.trim() || (!brief.trim() && !files.length)">{{ saving ? 'Saving…' : 'Save note' }}</button><button type="button" :disabled="saving" @click="showForm = false">Cancel</button></div>
     </form>
     </SidePanel>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="load" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="load" @changed="load" @close="closeDuty" />
     <p v-if="loading" role="status">Loading notes…</p>
     <div v-else-if="!notes.length" class="panel empty">Your notes board is empty. Add an idea, reference or file to get started.</div>
     <template v-else>

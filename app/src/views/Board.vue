@@ -475,6 +475,18 @@ function onDeleted(dutyId) {
   refresh(new Set([from, "blocked", "queued"].filter(Boolean)), { agents: from === "active" });
 }
 
+/**
+ * A duty answered, edited, cancelled or sent back in the panel: re-read the column it was in and the
+ * one it is in now. Its live event is this tab's echo and never arrives. `blocked` and `queued` as on
+ * a delete, because cancelling a setup moves what waited on it. A search hit is patched in place.
+ */
+function onChanged(duty) {
+  if (hits.value) hits.value = hits.value.map((h) => (h.duty_id === duty.key ? { ...h, title: duty.title, status: duty.status } : h));
+  const from = columnHolding(duty.key);
+  const keys = new Set([from, duty.status, "blocked", "queued"].filter((k) => k && columns.value[k]));
+  refresh(keys, { agents: from === "active" || duty.status === "active" });
+}
+
 /** A duty the form filed: say so if some of its files did not make it, and show it in its column. */
 async function onAdded({ duty_id, title, failed }) {
   attachFailed.value = failed.length ? { dutyId: duty_id, title, lines: failed } : null;
@@ -586,7 +598,7 @@ onUnmounted(() => {
         @cancel="showForm = false"
       />
     </SidePanel>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="onDeleted" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @deleted="onDeleted" @changed="onChanged" @close="closeDuty" />
 
     <section v-if="agents.length" aria-labelledby="agents-h">
       <h2 id="agents-h" class="sr-only">Agents on this board</h2>

@@ -3,12 +3,13 @@
 // DUTYBOARD_PLAYWRIGHT_MODULE can point at an already installed Playwright index.mjs.
 //
 // Deleting a duty or note from the side panel drops it from the page behind at once, without a
-// reload. The delete's live event is the tab's own echo and is ignored, so this must not rely on it.
+// reload, and answering or editing one there moves or redraws it behind. A write's live event is the
+// tab's own echo and is ignored, so this must not rely on it.
 import assert from "node:assert/strict";
 const { chromium } = await import(process.env.DUTYBOARD_PLAYWRIGHT_MODULE || "playwright");
 const base = process.env.ALTENGINE_URL || "http://127.0.0.1:9191";
 assert.match(base, /^http:\/\/(localhost|127\.0\.0\.1):/, "browser test is emulator-only");
-const site = `http://127.0.0.1:${process.env.DUTYBOARD_PORT || 5173}`;
+const site = `http://localhost:${process.env.DUTYBOARD_PORT || 5173}`;
 const email = process.env.DUTYBOARD_DEMO_EMAIL || "demo@dutyboard.test";
 const password = process.env.DUTYBOARD_DEMO_PASSWORD || "dutyboard-demo-account";
 const auth = await fetch(`${base}/v1/auth/dutyboard-auth/signin`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ identifier: email, password }) }).then(r => r.json());
@@ -151,6 +152,97 @@ try {
       assert.equal(await page.locator("section.column").getByText("Child blocker").count(), 0, "paged: child gone");
     }
 
+    // Retitling a duty or note in the panel shows the new title behind it, on every page that has one.
+    for (const view of pages) {
+      const title = `Retitle on ${view.name} ${width}`;
+      const retitled = `Retitled on ${view.name} ${width}`;
+      const id = await view.make(title);
+      await open(`${view.path}?duty=${id}${view.on ? `&on=${board}` : ""}`);
+      const drawer = page.getByRole("dialog", { name: "Duty", exact: true });
+      await drawer.getByRole("heading", { name: title }).waitFor();
+      await page.waitForFunction(listedBehind, title, { timeout: 10000 });
+      await page.evaluate(() => (window.__notReloaded = true));
+      await drawer.getByRole("button", { name: "Edit", exact: true }).click();
+      await drawer.getByLabel("Title", { exact: true }).fill(retitled);
+      await drawer.getByRole("button", { name: "Save", exact: true }).click();
+      await drawer.getByRole("heading", { name: retitled }).waitFor();
+      // Well inside the pages' own once-a-minute refresh, so only the edit can have done it.
+      await page.waitForFunction(listedBehind, retitled, { timeout: 5000 }).catch(() => {
+        throw new Error(`${view.name} at ${width}px never showed "${retitled}" after the edit`);
+      });
+      // Some pages draw a duty in two places from two reads, so the old title may linger a moment.
+      await page.waitForFunction(`!(${listedBehind})(${JSON.stringify(title)})`, null, { timeout: 5000 }).catch(() => {
+        throw new Error(`${view.name} at ${width}px still shows "${title}" after retitling it`);
+      });
+      assert.equal(await page.evaluate(() => window.__notReloaded), true, `${view.name}: no reload after editing`);
+      // Gone again before the next page: a duty left waiting on a person picks the phone board's column.
+      await api("/duty/delete", { duty_id: id });
+    }
+
+    // Every column on screen at once, so a card can be watched leaving one for another.
+    if (width === 1280) {
+      const drawer = page.getByRole("dialog", { name: "Duty", exact: true });
+      const card = (key, title) => page.locator(`section.column[aria-labelledby="col-${key}"] article.duty`).filter({ hasText: title });
+
+      // Answered in the panel: the card leaves Needs you for Queued.
+      const asked = `Answer on board ${width}`;
+      const askedId = await asking(asked);
+      await open(`/b/${board}?duty=${askedId}`);
+      await drawer.getByRole("heading", { name: asked }).waitFor();
+      await card("needs_decision", asked).waitFor();
+      await page.evaluate(() => (window.__notReloaded = true));
+      await drawer.getByLabel("Your answer", { exact: true }).fill("Go ahead.");
+      await drawer.getByRole("button", { name: "Send answer", exact: true }).click();
+      await card("queued", asked).waitFor({ timeout: 5000 });
+      await card("needs_decision", asked).waitFor({ state: "detached", timeout: 5000 });
+      assert.equal(await page.evaluate(() => window.__notReloaded), true, "answer: no reload");
+
+      // Its status edited in the panel: the card leaves Queued for Needs you.
+      const moved = `Status on board ${width}`;
+      const movedId = await queued(moved);
+      await open(`/b/${board}?duty=${movedId}`);
+      await drawer.getByRole("heading", { name: moved }).waitFor();
+      await card("queued", moved).waitFor();
+      await page.evaluate(() => (window.__notReloaded = true));
+      await drawer.getByRole("button", { name: "Edit", exact: true }).click();
+      await drawer.getByLabel("Status", { exact: true }).selectOption("needs_decision");
+      await drawer.getByRole("button", { name: "Save", exact: true }).click();
+      await card("needs_decision", moved).waitFor({ timeout: 5000 });
+      await card("queued", moved).waitFor({ state: "detached", timeout: 5000 });
+      assert.equal(await page.evaluate(() => window.__notReloaded), true, "status edit: no reload");
+      await api("/duty/delete", { duty_id: movedId });
+
+      // Cancelled in the panel: the card leaves Queued for Failed, which shows only once it has one.
+      const called = `Cancel on board ${width}`;
+      const calledId = await queued(called);
+      await open(`/b/${board}?duty=${calledId}`);
+      await drawer.getByRole("heading", { name: called }).waitFor();
+      await card("queued", called).waitFor();
+      await page.evaluate(() => (window.__notReloaded = true));
+      await drawer.getByRole("button", { name: "Cancel duty", exact: true }).click();
+      await card("failed", called).waitFor({ timeout: 5000 });
+      await card("queued", called).waitFor({ state: "detached", timeout: 5000 });
+      assert.equal(await page.evaluate(() => window.__notReloaded), true, "cancel: no reload");
+    }
+
+    {
+      const drawer = page.getByRole("dialog", { name: "Duty", exact: true });
+      // Answered from the office: it leaves the room of duties waiting on you.
+      const office = `Answer in office ${width}`;
+      const officeId = await asking(office);
+      await open(`/b/${board}/office?duty=${officeId}`);
+      await drawer.getByRole("heading", { name: office }).waitFor();
+      const waiting = page.locator(".room--you").getByText(office);
+      await waiting.first().waitFor();
+      await page.evaluate(() => (window.__notReloaded = true));
+      await drawer.getByLabel("Your answer", { exact: true }).fill("Go ahead.");
+      await drawer.getByRole("button", { name: "Send answer", exact: true }).click();
+      await page.waitForFunction(t => ![...document.querySelectorAll(".room--you")].some(e => e.textContent.includes(t)), office, { timeout: 5000 }).catch(() => {
+        throw new Error(`office at ${width}px still waits on "${office}" after answering it`);
+      });
+      assert.equal(await page.evaluate(() => window.__notReloaded), true, "office answer: no reload");
+    }
+
     // Closing the panel without deleting leaves the duty where it was and reads nothing again.
     const kept = `Kept on board ${width}`;
     const keptId = await queued(kept);
@@ -184,4 +276,4 @@ try {
 } finally {
   await browser.close();
 }
-console.log("delete drawer browser checks passed");
+console.log("drawer delete and change browser checks passed");

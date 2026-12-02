@@ -21,9 +21,10 @@ const props = defineProps({
   // Shown inside the office, in a panel over it: no board navigation, and deleting it closes the panel.
   embedded: { type: Boolean, default: false },
 });
-// `deleted` (with the duty's id) tells the page behind the panel to drop it: the delete's own live
-// event is this tab's echo, which subscribeLive ignores, so the page would not hear of it otherwise.
-const emit = defineEmits(["close", "deleted"]);
+// `deleted` (with the duty's id) tells the page behind the panel to drop it, and `changed` (with the
+// duty as re-read after a write) to move or redraw it: a write's own live event is this tab's echo,
+// which subscribeLive ignores, so the page would not hear of it otherwise.
+const emit = defineEmits(["close", "deleted", "changed"]);
 const router = useRouter();
 
 /** One page of the decision log. Newest first, because almost every visit is about the
@@ -230,6 +231,12 @@ function connect() {
   );
 }
 
+/** Re-read the duty after a write here, and tell the page behind the panel what it is now. */
+async function reloadChanged() {
+  await load();
+  if (duty.value) emit("changed", duty.value);
+}
+
 /** Run a write, then reload — unless the write already told us everything that changed,
  *  in which case `reload: false` and the handler has updated what it needs to. */
 async function act(fn, message, { reload = true } = {}) {
@@ -239,7 +246,7 @@ async function act(fn, message, { reload = true } = {}) {
   try {
     await fn();
     notice.value = message || "";
-    if (reload) await load();
+    if (reload) await reloadChanged();
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -392,7 +399,7 @@ onUnmounted(() => {
         <p v-if="duty.approval_required && needsAnswer">This suggestion will not be worked until you approve it.</p>
       </div>
       <section v-if="duty.kind === 'note'" class="panel">
-        <NoteActions :note="duty" :project-id="projectId" full @changed="load" />
+        <NoteActions :note="duty" :project-id="projectId" full @changed="reloadChanged" />
       </section>
 
       <!-- The brief, and the same panel in edit mode. Editing a duty happens where the
@@ -459,7 +466,7 @@ onUnmounted(() => {
         <span v-if="editing">Keep the delay selected to retain this deadline, or choose a normal priority to remove it. File a new duty for a new delay.</span>
       </p>
       <p v-if="!editing && duty.kind !== 'note'" class="hint">Model priority: {{ duty.agent_options?.length ? duty.agent_options.map(optionLabel).join(' → ') : roleLabel ? `chosen for ${roleLabel}'s level by the machine that works it` : 'Board defaults' }}</p>
-      <Attachments :duty-id="dutyId" :items="attachments" :busy="posting" :accept-paste="editing" @changed="load" />
+      <Attachments :duty-id="dutyId" :items="attachments" :busy="posting" :accept-paste="editing" @changed="reloadChanged" />
 
       <div v-if="duty.outcome_summary" class="panel" :style="`border-left: 3px solid var(--${duty.status === 'failed' ? 'danger' : 'ok'})`">
         <div class="panel__head"><h2>Outcome</h2></div>

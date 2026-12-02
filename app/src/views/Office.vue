@@ -144,8 +144,8 @@ function onEvent(frame) {
   }, 400);
 }
 
-/** A duty deleted in the panel. Its live event is this tab's echo and never arrives, so read again here. */
-function onDeleted() {
+/** A duty deleted or changed in the panel. Its live event is this tab's echo and never arrives, so read again here. */
+function rereadDuties() {
   loadDuties().catch((err) => (error.value = err.message));
 }
 
@@ -258,7 +258,7 @@ function readHere(event, dutyId) {
         </aside>
       </div>
     </template>
-    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @deleted="onDeleted" @close="closeDuty" />
+    <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @deleted="rereadDuties" @changed="rereadDuties" @close="closeDuty" />
     <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="({ dutyId }) => openDuty(dutyId)" />
   </div>
 </template>
