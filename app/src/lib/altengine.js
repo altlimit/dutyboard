@@ -272,8 +272,8 @@ export const query = (collection, req = {}, { signal } = {}) => authed("POST", `
 export const aggregate = (collection, req = {}) => authed("POST", `${dsCol(collection)}/aggregate`, { body: req });
 
 /** Point-read by key. Only rows you may read come back. */
-export const getDocs = (collection, keys) =>
-  authed("POST", `${dsCol(collection)}/documents/get`, { body: { keys } });
+export const getDocs = (collection, keys, { signal } = {}) =>
+  authed("POST", `${dsCol(collection)}/documents/get`, { body: { keys }, signal });
 
 // --- the function ---------------------------------------------------------
 

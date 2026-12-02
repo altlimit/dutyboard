@@ -50,8 +50,8 @@ watch(() => visible.value.length, async (count, previous) => {
 </template>
 
 <style scoped>
-:global(.room) { border: 2px solid var(--border); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; min-width: 0; }
-:global(.room--you) { border-color: var(--warn); }
+.room { border: 2px solid var(--border); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; min-width: 0; }
+.room--you { border-color: var(--warn); }
 .room--done { border-color: var(--ok); }
 .room--fail { border-color: var(--danger); }
 .room__h { margin: 0 0 0.35rem; font-family: var(--mono); font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.02em; }

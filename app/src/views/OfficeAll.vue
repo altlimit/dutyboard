@@ -4,7 +4,7 @@
 // the floor as it is handed on. What waits on you is answered under the building, and any duty, or
 // the recurring duty a desk is on call for, opens in a panel over it.
 import { computed, onUnmounted, ref, watch } from "vue";
-import { api, query, subscribeLive } from "../lib/altengine.js";
+import { api, getDocs, query, subscribeLive } from "../lib/altengine.js";
 import { isQuiet, runsByDuty } from "../lib/boards.js";
 import { officeRoomRow, outcomeNote } from "../lib/officeRooms.js";
 import { boardColor, waitingBehind } from "../lib/team.js";
@@ -25,6 +25,7 @@ const MAX_ROOMS = 24;
 const MAX_LIVE = 40;
 /** Duties read per working-set status, across every board. */
 const PER_STATUS = 200;
+const PROJECT_BATCH = 100;
 const DUTY_READ_TIMEOUT = 10000;
 
 const showQuiet = ref(false);
@@ -32,6 +33,7 @@ const rosters = ref({});
 const officeDuties = ref([]);
 /** Duties finished lately: one that leaves a desk is shown as done, not just gone. */
 const officeDone = ref([]);
+const extraBoardNames = ref(new Map());
 const officeLoaded = ref(false);
 const officeError = ref("");
 const liveState = ref("");
@@ -50,8 +52,8 @@ const activity = computed(() => runsByDuty(runners.value));
 /** Questions waiting on you, answered under the building; a "?" in it brings one here. */
 const asking = computed(() => officeDuties.value.filter((d) => d.status === "needs_decision").sort((a, b) => (a.updated_at || 0) - (b.updated_at || 0)));
 const boardsById = computed(() => Object.fromEntries(officeBoards.value.map((b) => [b.project_id, b])));
-const roomTags = computed(() => new Map(all.value.map((b) => [b.project_id, { name: b.name, color: boardColor(b.project_id) }])));
-const roomTag = (id) => roomTags.value.get(id) || { name: id, color: boardColor(id) };
+const listedBoardNames = computed(() => new Map(all.value.map((board) => [board.project_id, board.name])));
+const roomTag = (id) => ({ name: listedBoardNames.value.get(id) || extraBoardNames.value.get(id) || "Board unavailable", color: boardColor(id) });
 const byKey = computed(() => new Map([...officeDuties.value, ...officeDone.value].map((d) => [d.key, d])));
 const blocked = computed(() => officeDuties.value.filter((d) => d.status === "blocked").map((d) => officeRoomRow(d, {
   note: waitingBehind(d, byKey.value), board: roomTag(d.project_id),
@@ -76,6 +78,16 @@ function openAsking(key) {
 
 const rowsOf = (res) => (res.documents || []).map((d) => ({ ...d.data, key: String(d.key) }));
 
+async function readMissingBoardNames(rows, signal) {
+  const ids = [...new Set(rows.map((duty) => duty.project_id))].filter((id) => !listedBoardNames.value.has(id));
+  const batches = [];
+  for (let start = 0; start < ids.length; start += PROJECT_BATCH) {
+    batches.push(getDocs("projects", ids.slice(start, start + PROJECT_BATCH), { signal }));
+  }
+  const pages = await Promise.all(batches);
+  return new Map(pages.flatMap((page) => (page.documents || []).map((doc) => [doc.key, doc.data.name])));
+}
+
 /** Each status uses the same indexed read as the dashboard. */
 async function loadOfficeDuties() {
   const signal = AbortSignal.timeout(DUTY_READ_TIMEOUT);
@@ -92,29 +104,36 @@ async function loadOfficeDuties() {
     read("failed", "desc"),
     read("done", "desc", 30),
   ]);
-  // Together, so a duty that left a desk and the record of it being done arrive in the same reading.
-  officeDone.value = done;
-  officeDuties.value = [...active, ...queued, ...asks, ...blocked, ...failed];
+  const boardNames = await readMissingBoardNames([...blocked, ...failed, ...done], signal);
+  return { duties: [...active, ...queued, ...asks, ...blocked, ...failed], done, boardNames };
 }
 
-async function loadRosters() {
+async function readRosters() {
   const ids = all.value.map((b) => b.project_id);
-  if (!ids.length) return;
+  if (!ids.length) return {};
   try {
-    rosters.value = (await api("/projects/rosters", { project_ids: ids })).rosters || {};
+    return (await api("/projects/rosters", { project_ids: ids })).rosters || {};
   } catch {
     // A DutyBoard from before teams: every board is drawn with one agent's cubicle.
-    rosters.value = {};
+    return {};
   }
 }
 
+let officeRead = 0;
 async function loadOffice() {
+  const read = ++officeRead;
   try {
-    await Promise.all([loadOfficeDuties(), officeLoaded.value ? null : loadRosters()]);
+    const [snapshot, initialRosters] = await Promise.all([loadOfficeDuties(), officeLoaded.value ? null : readRosters()]);
+    if (read !== officeRead) return;
+    // A duty that moved and the record of where it went must come from the same refresh.
+    officeDuties.value = snapshot.duties;
+    officeDone.value = snapshot.done;
+    extraBoardNames.value = snapshot.boardNames;
+    if (initialRosters) rosters.value = initialRosters;
     officeLoaded.value = true;
     officeError.value = "";
   } catch (err) {
-    officeError.value = err.message;
+    if (read === officeRead) officeError.value = err.message;
   }
 }
 
@@ -131,7 +150,7 @@ function onEvent(frame) {
     return;
   }
   if (ev.t === "board") {
-    if (ev.what === "roster") loadRosters();
+    if (ev.what === "roster") readRosters().then((next) => (rosters.value = next));
     return;
   }
   if (ev.t === "notes") return;
@@ -155,6 +174,7 @@ const liveKey = computed(() => officeBoards.value.map((b) => b.project_id).join(
 watch(() => all.value.length, (n) => n && loadOffice(), { immediate: true });
 watch(liveKey, watchLive);
 onUnmounted(() => {
+  officeRead++;
   if (socket) socket.close();
   clearTimeout(dutyTimer);
   clearTimeout(runnerTimer);
@@ -199,7 +219,7 @@ onUnmounted(() => {
         <div class="office-rooms">
           <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
           <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
-          <OfficeRoom title="Out tray" sub="finished" :rows="finished" :shown="8" empty="Nothing finished yet." tone="done" />
+          <OfficeRoom title="Out tray" sub="recently updated" :rows="finished" :shown="8" empty="Nothing finished yet." tone="done" />
         </div>
         <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
         <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />

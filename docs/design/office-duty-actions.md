@@ -164,9 +164,10 @@ Across the floor, Out tray) move onto it unchanged.
   3. **Waiting room** (blocked): first 4, then "Show all N", each noted `waitingBehind`.
   4. Across the floor (unchanged).
   5. Report duties' In tray goes here.
-  6. **Out tray**: newest 6. "Show more" appends the next 6 from the `done` read's `cursor`, as
+  6. **Out tray**: the 6 most recently updated finished duties. "Show more" appends the next 6 from the `done` read's `cursor`, as
      `Board.vue`'s `loadColumn(…, { append: true })` does, up to 60 rows. A refresh re-reads as deep
-     as is shown. The note is the time followed by the outcome's first lines.
+     as is shown. Both trays keep the datastore's `updated_at desc` order, including after a
+     finished duty is edited. The note is the finish time followed by the outcome's first lines.
 - In the header, "N of M machines online" becomes a `router-link` to the board's settings, as the
   Duties page's runner pill is.
 
@@ -177,9 +178,9 @@ Across the floor, Out tray) move onto it unchanged.
   statuses. Their rows join `officeDuties`, so the plates count them.
 - Under `WaitingOnYou`, a row of rooms (`grid-template-columns: repeat(auto-fill,
   minmax(min(100%, 18rem), 1fr))`): **Failed** and **Waiting room** (each only when not empty),
-  and **Out tray** (newest 8 of the 30 `done` rows already read, "Show all" up to those 30). Every
-  row carries its board's name and `boardColor`. When the board isn't in the projects page already
-  in hand, the tag shows its ID.
+  and **Out tray** (8 of the 30 most recently updated `done` rows, "Show all" up to those 30). Every
+  row carries its board's name and `boardColor`. For boards outside the loaded projects page, the
+  console reads their names by key in authorized batches of up to 100 distinct boards.
 
 ### Piece 3: search in one board's Office
 
@@ -209,11 +210,13 @@ Across the floor, Out tray) move onto it unchanged.
   - `/office`: two more indexed reads per coalesced live event, each at most 200 rows, with the
     same shapes as today's three. `backend/indexes.json` has them already: `owner_uid, status,
     updated_at` for owners, and the member branch as for today's reads. Check that the network
-    response has no `auto_indexed`.
+    response has no `auto_indexed`. Only room rows whose boards are missing from the projects list
+    need point reads for their tags.
   - The desk panel reads nothing. It is computed from rows in hand.
 - **Failure.** Search errors show in the panel, as on the Duties page. A desk that no longer exists
-  says so. Office duty reads time out after 10 seconds. A failed read leaves the lists as they
-  were and shows the page's error.
+  says so. Office duty reads time out after 10 seconds. A failed refresh leaves the lists as they
+  were and shows the page's error. The single-board Out tray appears after its first successful
+  read. Only the latest `/office` duty refresh may update its rows, plate counts, or error.
 - **Compatibility.**
   - Old links to `/b/:id/office?duty=…` still open the duty.
   - A bookmarked `?desk=` for a removed role says it is not there.
@@ -240,7 +243,7 @@ change, so the rules also want the browser: `npm run demo`, then `npm run dev`. 
 | # | Unit (`scripts/*-check.mjs`) | Browser |
 | --- | --- | --- |
 | 1 | `team-ui-check.mjs`: `deskOf` finds a desk in any room, answers null for an unknown key, and finds the `<project>:` desk of a board with no team. `dashboard-check.mjs`: `runsByDuty` carries `machineId`/`machineOwnerUid`. | Select a desk with a queued duty 2nd in its tray and open it from the panel. The duty panel is over the desk panel. Escape returns to the desk panel with focus on that card; Escape again returns to the office with focus on the cubicle. Reload with `?desk=…&duty=…`: both open, the duty on top. Middle-click a cubicle: a new tab at the desk. Answer a question in the desk panel: the floor moves. Use Tab and Enter only. Do the same on `/office` (with `on`). Retry now needs a limited run: say if it was not seen. |
-| 2 | `team-ui-check.mjs`: `buildingFloor` counts `failed` per room and puts it on no desk; `waitingBehind` names a blocker in hand and falls back when it is not. | Cancel a duty: Failed appears with its reason and "N failed" is on the plate. Send it back: it leaves. Waiting room shows more than 4 behind "Show all", each saying what it waits on. Out tray "Show more" pages, and a live event does not collapse it. `/office` plates say "N blocked" and the rooms row folds at 390 px. |
+| 2 | `team-ui-check.mjs`: `buildingFloor` counts `failed` per room and puts it on no desk; `waitingBehind` names a blocker in hand and falls back when it is not. | Cancel a duty and send it back. Expand blocked and finished rows. Verify an edited finished duty has the same order in both trays and paging preserves the existing rows. A live refresh retains the tray's depth. A failed initial read never displays an empty tray. A delayed `/office` refresh cannot replace newer rows or raise an old error. Boards beyond the first projects page have named tags. Check the plate counts, the original building room borders, and the 390 px layout. |
 | 3 | — (no pure logic changes). | Search on one board's Office finds a finished duty, and a hit opens over the results. "Index this board's finished duties" works on a board indexed before search existed. **The Duties page's search works exactly as before** (regression). |
 
 `npm run smoke` is not needed: no function, auth, datastore rule or API changes.

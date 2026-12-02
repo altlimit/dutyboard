@@ -35,6 +35,7 @@ const roles = ref([]);
 const duties = ref([]);
 const done = ref([]);
 const doneCursor = ref(null);
+const doneLoaded = ref(false);
 const refreshingDuties = ref(false);
 const loadingMore = ref(false);
 const runners = ref([]);
@@ -55,9 +56,8 @@ const recent = computed(() => done.value.slice(0, DONE_PAGE));
 const byKey = computed(() => new Map([...duties.value, ...done.value].map((d) => [d.key, d])));
 const blocked = computed(() => duties.value.filter((d) => d.status === "blocked").map((d) => officeRoomRow(d, { note: waitingBehind(d, byKey.value) })));
 const failed = computed(() => duties.value.filter((d) => d.status === "failed").map((d) => officeRoomRow(d, { note: outcomeNote(d), noteTone: "fail" })));
-const finished = computed(() => [...done.value]
-  .sort((a, b) => (b.finished_at || b.updated_at || 0) - (a.finished_at || a.updated_at || 0))
-  .map((d) => officeRoomRow(d, { note: outcomeNote(d) })));
+// Keep display and cursor order aligned when a finished duty is edited.
+const finished = computed(() => done.value.map((d) => officeRoomRow(d, { note: outcomeNote(d) })));
 const feed = computed(() => officeFeed([...duties.value, ...recent.value], names.value).map((e) => ({
   key: e.key, projectId: props.projectId, dutyId: e.duty_id, title: e.title,
   note: `${e.text} · ${ago(e.at)}`, noteTone: e.sent_back ? "back" : "", board: null,
@@ -105,6 +105,7 @@ async function loadDuties() {
     truncated.value = duties.value.length >= WORKING_SET;
     done.value = (finished.documents || []).map(flat);
     doneCursor.value = done.value.length === limit ? finished.cursor : null;
+    doneLoaded.value = true;
     dutyError.value = "";
   } catch (err) {
     if (read === dutyRead) dutyError.value = err.message;
@@ -223,6 +224,7 @@ watch(
     duties.value = [];
     done.value = [];
     doneCursor.value = null;
+    doneLoaded.value = false;
     loadingMore.value = false;
     dutyError.value = "";
     await open();
@@ -287,12 +289,12 @@ const openSchedule = ({ scheduleId }) => panel.openSchedule({ projectId: props.p
         </section>
 
         <aside class="rooms">
-          <WaitingOnYou ref="waiting" class="room room--you" @open="({ dutyId }) => openDuty(dutyId)" :duties="needsYou" :boards="{ [projectId]: rooms[0] || {} }" single @answered="loadDuties" />
+          <WaitingOnYou ref="waiting" class="waiting-room" @open="({ dutyId }) => openDuty(dutyId)" :duties="needsYou" :boards="{ [projectId]: rooms[0] || {} }" single @answered="loadDuties" />
 
           <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
           <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
           <OfficeRoom title="Across the floor" sub="latest handoffs" :rows="feed" :empty="teamed ? 'No duty has been handed on yet.' : 'Handoffs appear here once the board has a team.'" />
-          <OfficeRoom title="Out tray" sub="finished" :rows="finished" empty="Nothing finished yet." tone="done" :more="moreDone" :loading="loadingMore || (moreDone && refreshingDuties)" @more="loadMoreDone" />
+          <OfficeRoom v-if="doneLoaded" title="Out tray" sub="recently updated" :rows="finished" empty="Nothing finished yet." tone="done" :more="moreDone" :loading="loadingMore || (moreDone && refreshingDuties)" @more="loadMoreDone" />
         </aside>
       </div>
     </template>
@@ -308,4 +310,5 @@ const openSchedule = ({ scheduleId }) => panel.openSchedule({ projectId: props.p
 }
 
 .rooms { display: grid; gap: 0.75rem; min-width: 0; }
+.waiting-room { border: 2px solid var(--warn); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; min-width: 0; }
 </style>
