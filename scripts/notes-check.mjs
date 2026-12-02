@@ -621,7 +621,7 @@ console.log('Delete when done passed: off keeps notes, on deletes the note with 
 
 // --- the gaps QA found in the clock and in delete-when-done ---------------------------------------
 const { createProject } = await import('../functions/src/projects.js');
-const { sweepNoteCleanups } = await import('../functions/src/duties.js');
+const { DUTY_DELETIONS, sweepDutyDeletions, sweepNoteCleanups } = await import('../functions/src/duties.js');
 const saidOn = (t, duty) => [...t.table('threads').values()].filter(e => e.duty_id === duty && e.author_id === 'DutyBoard');
 /** Run `fn` with every datastore call on `store` counted; answers the count. */
 async function callsDuring(store, fn) {
@@ -771,24 +771,31 @@ async function twoNoteWork() {
 }
 /** Run the clock until nothing waits, as the next hours of runs would. */
 async function drain(b) {
-  for (let run = 0; run < 5 && b.t.table('note_cleanups').size; run++) await sweepNoteCleanups(clockCtx(b.t.store), Date.now() + 3 * 3600e3);
+  for (let run = 0; run < 5 && (b.t.table('note_cleanups').size || b.t.table(DUTY_DELETIONS).size); run++) {
+    const now = Date.now() + 3 * 3600e3;
+    await sweepDutyDeletions(clockCtx(b.t.store), now);
+    await sweepNoteCleanups(clockCtx(b.t.store), now);
+  }
+  assert.equal(b.t.table(DUTY_DELETIONS).size, 0);
 }
 const linksOf = (b, id) => [...b.t.table('note_sources').values()].filter((r) => r.note_id === id || r.duty_id === id);
 const namedGone = (b) => [...b.t.table('threads').values()].filter((e) => e.author_id === 'DutyBoard').flatMap((e) => (e.metadata && e.metadata.removed_note_ids) || []);
-// Finding 1: work reopened after a removal failed half way keeps the note.
+// Work reopened before a deletion is accepted keeps the note, its links and its original history.
 {
   const { b, ids, s } = await twoNoteWork();
+  await checkpointDuty(b.c(human), { duty_id: ids[1], message: 'Original note history.' });
   // A note is deleted in a transaction with its lock (note-write.js): that is the write that fails.
   const commit = b.t.store.transaction;
   b.t.store.transaction = async (ops) => { if (ops.some((op) => op.op === 'delete' && op.collection === 'duties' && op.key === ids[1])) throw new Error('note delete failed'); return commit(ops); };
   await completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' });
   b.t.store.transaction = commit;
   assert.ok(b.exists(ids[1]));
-  assert.equal(linksOf(b, ids[1]).length, 1, 'the half-removed note still has its link to the work');
+  assert.equal(linksOf(b, ids[1]).length, 1, 'the note still has its link to the work');
   const waiting = b.t.table('note_cleanups').get(ids[1]);
   await updateDuty(b.c(human), { duty_id: s, status: 'queued' });
   assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), waiting.due_at + 1), 0);
   assert.ok(b.exists(ids[1]), 'the retry finds the reopened work and keeps the note');
+  assert.ok([...b.t.table('threads').values()].some((entry) => entry.duty_id === ids[1] && entry.message === 'Original note history.'));
   assert.equal(b.t.table('duties').get(s).status, 'queued');
   assert.ok(!b.t.table('note_cleanups').has(ids[1]));
   const kept = saidOn(b.t, s).find((e) => e.metadata.kept_note_ids);
@@ -878,32 +885,33 @@ const namedGone = (b) => [...b.t.table('threads').values()].filter((e) => e.auth
   }
   console.log(`Cut short passed: a finish's clean-up cut off at each of its ${points} calls after its intent is written, and a clock run cut off at each of its ${clockPoints}, are finished by the clock.`);
 }
-// Sent back on bab0b63: a note whose own removal takes more than one run. Its thread of 2,500 entries goes
-// a thousand at a time; until the last, the note and its link stay and it is due again at once, judged
-// afresh each time, so work reopened in between keeps it.
+// A note whose accepted deletion takes more than one run. Its thread of 2,500 entries goes a
+// thousand at a time, and reopening related work during cleanup cannot bring back a truncated note.
 {
   const { b, ids: [short, long], s } = await twoNoteWork();
   const threadOf = (id) => [...b.t.table('threads').values()].filter((e) => e.duty_id === id);
   for (let n = 0; n < 2500; n++) await b.t.store.putOne('threads', `${long}-entry-${n}`, { project_id: 'tidy', duty_id: long, created_at: n, message: 'Context' });
   await completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' });
   assert.ok(!b.exists(short), 'the short one goes at once');
-  assert.ok(b.exists(long), 'the long one is not through');
+  assert.ok(!b.exists(long), 'the long note was removed from the board before cleanup');
   assert.equal(threadOf(long).length, 1500, 'a thousand of its entries went');
   assert.equal(linksOf(b, long).length, 1, 'and its link to the work stays');
-  const waiting = b.t.table('note_cleanups').get(long);
-  assert.ok(waiting.announced && waiting.due_at <= Date.now(), 'due again at once, already said');
+  const waiting = b.t.table(DUTY_DELETIONS).get(long);
+  assert.ok(waiting?.deletion_started_at <= Date.now(), 'accepted cleanup is due again at once');
+  assert.ok(!b.t.table('note_cleanups').has(long), 'an accepted deletion no longer needs judgment');
   await updateDuty(b.c(human), { duty_id: s, status: 'queued' });
   assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), Date.now()), 0);
-  assert.ok(b.exists(long) && !b.t.table('note_cleanups').has(long), 'reopened work keeps it');
-  assert.deepEqual(saidOn(b.t, s).find((e) => e.metadata.kept_note_ids).metadata.kept_note_ids, [long]);
-  await b.complete(s);
-  assert.equal(threadOf(long).length, 500, 'done again, another thousand went');
-  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), Date.now()), 1, 'and the next run is through');
+  assert.ok(!b.exists(long) && b.t.table(DUTY_DELETIONS).has(long), 'reopened work leaves the accepted deletion intact');
+  assert.ok(!saidOn(b.t, s).some((entry) => entry.metadata.kept_note_ids), 'the removal notice is not retracted');
+  assert.equal(await sweepDutyDeletions(clockCtx(b.t.store)), 0);
+  assert.equal(threadOf(long).length, 500, 'a second pass removed another thousand');
+  assert.equal(await sweepDutyDeletions(clockCtx(b.t.store)), 1, 'the next pass is through');
   assert.ok(!b.exists(long));
   assert.deepEqual(threadOf(long), []);
   assert.deepEqual(linksOf(b, long), []);
   assert.equal(b.t.table('note_cleanups').size, 0);
-  assert.deepEqual(namedGone(b).sort(), [short, long, long].sort(), 'said going each time its work was done');
+  assert.equal(b.t.table(DUTY_DELETIONS).size, 0);
+  assert.deepEqual(namedGone(b).sort(), [short, long].sort(), 'each accepted deletion was announced once');
 }
 // 4. Waiting notes on a board that turned the setting off stay, and so does a note deleted by hand: their rows go.
 {

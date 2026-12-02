@@ -254,6 +254,15 @@ if it is still due. Its separate bounded lock sweep retains recent revisions, in
 deletions. Older rows start at revision zero, and writes use the guard once their function
 has been upgraded.
 
+Deletion, including expiry, claims the same revision before removing any history or files.
+The transaction removes the duty and records its cleanup in `duty_deletions`. If a reopen
+commits first, the deletion loses and leaves the duty's data intact. An accepted deletion
+immediately closes the duty. Its thread and files can be removed in bounded passes by the
+owner's retry or the clock. Failed blob calls leave their attachment rows for retry.
+Automatic Notes deletion also commits before cleanup. Reopening related work can keep a
+note before its deletion is accepted. Once deletion commits, later work changes leave
+the accepted cleanup in place.
+
 No browser grant changes: the console already reads `duties` rows.
 
 ### Daemon (`cli/`)
@@ -348,6 +357,8 @@ Each can be shipped and tested on its own. Filed in this order (`external_ref` i
      moves, a late report against a subsequent claim, and report against the clock. Check
      that the winner's row, assignment and side effects stand. Send concurrent reports over
      REST and verify that one wakes or completes the duty;
+   - race expiry and reopen in both orders, verify unavailable guards leave the data
+     intact, and finish an interrupted deletion from both the owner route and the clock;
    - resolve, update and cancel each clear the wait;
    - the sweep wakes a duty past `wake_at`, skips one that has moved, and takes at most 20;
    - the merge rules for the three fields; removing a secret drops it from `deploy.secrets`;

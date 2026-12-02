@@ -313,32 +313,37 @@ async function recountAttachments(ctx, key, abandoned) {
   };
 }
 
-/**
- * Remove every attachment matching one field, and the objects behind them.
- *
- * Used when a duty is deleted and when a whole board is. The rows are the only record that
- * an object exists, so dropping them without deleting the objects is a leak that nothing
- * can ever find again — storage would hold those bytes for as long as the account does.
- *
- * Blob deletes are best-effort and batched: a failure here must not stop a board from being
- * deleted, and an orphaned object costs storage, where a half-deleted board costs trust.
- */
-export async function sweepAttachments(ctx, match) {
-  if (!ctx.env.blob || !ctx.cfg.blobInstance) return 0;
+const ATTACHMENT_SWEEP_PAGE = 200;
+
+/** An accepted duty deletion can retry a failed blob call while its attachment rows still exist. */
+export async function sweepAttachmentPage(ctx, match, { retryBlobErrors = false } = {}) {
+  if (!ctx.env.blob || !ctx.cfg.blobInstance) return { removed: 0, more: false };
   const target = { instance: ctx.cfg.blobInstance };
+  const { rows } = await ctx.store.query("attachments", {
+    where: [{ field: match.field, op: "=", value: match.value }],
+    limit: ATTACHMENT_SWEEP_PAGE,
+  });
+  if (rows.length) {
+    try {
+      await ctx.env.blob.delete(target, rows.map((r) => r.blob_id).filter(Boolean));
+    } catch (err) {
+      if (retryBlobErrors) throw err;
+      // A board deletion makes a best-effort attempt at its blobs before sweeping their rows.
+      console.log("sweeping board attachments:", err && err.message);
+    }
+    await ctx.store.delete("attachments", rows.map((r) => r.key));
+  }
+  return { removed: rows.length, more: rows.length === ATTACHMENT_SWEEP_PAGE };
+}
+
+/** Remove a board's attachments a page at a time. */
+export async function sweepAttachments(ctx, match) {
   let total = 0;
   for (;;) {
-    const { rows } = await ctx.store.query("attachments", {
-      where: [{ field: match.field, op: "=", value: match.value }],
-      limit: 200,
-    });
-    if (!rows.length) break;
-    await ctx.env.blob.delete(target, rows.map((r) => r.blob_id).filter(Boolean)).catch(() => {});
-    await ctx.store.delete("attachments", rows.map((r) => r.key));
-    total += rows.length;
-    if (rows.length < 200) break;
+    const page = await sweepAttachmentPage(ctx, match);
+    total += page.removed;
+    if (!page.more) return total;
   }
-  return total;
 }
 
 /** `POST /duty/attachment/delete` — remove a file from a duty, and from storage. */

@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+
 /** A collection's rows, counting every write to it, however it is made: a paged query knows when its rows moved. */
 class Table extends Map {
   writes = 0;
@@ -5,7 +7,6 @@ class Table extends Map {
   delete(key) { this.writes++; return super.delete(key); }
   clear() { this.writes++; super.clear(); }
 }
-
 /** Two values of a field in ascending order, a missing one first. */
 const compareValues = (a, b) => (a === b ? 0 : a == null ? (b == null ? 0 : -1) : b == null ? 1 : a < b ? -1 : a > b ? 1 : 0);
 
@@ -108,4 +109,32 @@ export function countCalls(store) {
     };
   }
   return counter;
+}
+
+/** Pause one matching store call just before the transport, and commit the competitor first. */
+export async function interleaveStoreCall(store, method, matches, start, commitFirst) {
+  const original = store[method];
+  const ready = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let paused = false;
+  store[method] = async (...args) => {
+    if (!paused && matches(...args)) {
+      paused = true;
+      ready.resolve();
+      await release.promise;
+    }
+    return original(...args);
+  };
+  const pending = start().then(value => ({ value }), error => ({ error }));
+  const deadline = setTimeout(() => ready.reject(new Error("pending write never reached the barrier")), 3000);
+  try {
+    await Promise.race([ready.promise, pending.then(() => assert.fail("request completed before the barrier"))]);
+    await commitFirst();
+  } finally {
+    clearTimeout(deadline);
+    store[method] = original;
+    release.resolve();
+    await pending;
+  }
+  return pending;
 }

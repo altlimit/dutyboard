@@ -563,6 +563,16 @@
       "for": "the function: deleting a board's locks with it"
     }
   ],
+  "duty_deletions": [
+    {
+      "fields": ["deletion_started_at"],
+      "for": "function: bounded recovery of accepted duty deletions, oldest first"
+    },
+    {
+      "fields": ["project_id"],
+      "for": "function: remove a board's pending cleanup records with the board"
+    }
+  ],
   "duty_writes": [
     {
       "fields": ["replaces"],

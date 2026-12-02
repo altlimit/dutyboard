@@ -44,6 +44,7 @@ import {
   reopenDuty,
   updateDuty,
   deleteDuty,
+  sweepDutyDeletions,
   sweepExpiredDuties,
   wakeStalledDeploys,
   sweepOldFinishes,
@@ -391,6 +392,7 @@ export default {
         });
         if (woken) console.log(`duties: woke ${woken} whose deploy was not reported`);
         await sweepDutyLocks(ctx, at).catch((err) => console.log("forgetting old duty revisions:", err && err.message));
+        await sweepDutyDeletions(ctx, at).catch((err) => console.log("resuming duty deletions:", err && err.message));
         // And finished duties whose time on the board is up. Never able to stop the schedules above.
         const expired = await sweepExpiredDuties(ctx, at).catch((err) => {
           console.log("expiring duties:", err && err.message);

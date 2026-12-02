@@ -17,7 +17,7 @@ import { searchConfigured, unindexDuties } from "./searching.js";
 import { sharedBoards, sweepMembers, syncAccess } from "./members.js";
 import { autoSuggestHours, isFolderBoard, mergeProfile, mergeRunner, stampProfile } from "./profile.js";
 import { rulesDuty, runnersOf, runnersOfBoards, sweepBoardMachines } from "./machines.js";
-import { NOTE_CLEANUPS } from "./duties.js";
+import { DUTY_DELETIONS, NOTE_CLEANUPS } from "./duties.js";
 import { upcomingSchedules } from "./schedules.js";
 import { presetOps, startingPreset, hasRoster, intakeOf, roleCard } from "./roster.js";
 
@@ -298,14 +298,16 @@ export async function deleteProject(ctx, body) {
   }
 
   const removed = {
+    // Commit guarded row removals before deleting the content attached to those rows.
+    duties: await sweep(ctx, "duties", project.key),
+    agents: await sweep(ctx, "agents", project.key),
     board_access: await sweepBoardAccess(ctx, project.key),
     attachments: await sweepAttachments(ctx, { field: "project_id", value: project.key }),
     threads: await sweep(ctx, "threads", project.key),
-    duties: await sweep(ctx, "duties", project.key),
+    pending_duty_deletions: await sweep(ctx, DUTY_DELETIONS, project.key),
     note_sources: await sweep(ctx, "note_sources", project.key),
     // Notes waiting to be judged once their work is done (duties.js, `sweepNoteCleanups`).
     note_cleanups: await sweep(ctx, NOTE_CLEANUPS, project.key),
-    agents:await sweep(ctx, "agents", project.key),
     tokens: await sweep(ctx, "tokens", project.key),
     // Each holding the secret its token's deliveries were signed with.
     webhooks: await sweep(ctx, "webhooks", project.key),
@@ -355,7 +357,7 @@ async function sweep(ctx, collection, projectId) {
     } else {
       await ctx.store.delete(collection, keys);
     }
-    if (collection === "duties") await unindexDuties(ctx, keys);
+    if (collection === "duties" || collection === DUTY_DELETIONS) await unindexDuties(ctx, keys);
     total += keys.length;
     if (keys.length < limit) return total;
   }

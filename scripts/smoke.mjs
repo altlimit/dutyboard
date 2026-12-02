@@ -536,7 +536,12 @@ async function main() {
   // duty and every later claim by that agent was refused as a second active duty.
   const doomed = await call("/duty/enqueue", { project_id: projectId, title: "Deleted mid-work", brief: "gone soon" }, human);
   await call("/duty/claim", { duty_id: doomed.duty_id, agent_id: "alpha" }, agent);
+  await call("/duty/checkpoint", { duty_id: doomed.duty_id, agent_id: "alpha", message: "Working record." }, agent);
+  await call("/duty/attach", { duty_id: doomed.duty_id, name: "evidence.txt", content_base64: "ZXZpZGVuY2U=" }, human);
+  const evidence = (await call("/duty/attachments", { duty_id: doomed.duty_id }, human)).attachments[0];
   await call("/duty/delete", { duty_id: doomed.duty_id, confirm: doomed.duty_id }, human);
+  const deletedThread = await call("/duty/thread", { duty_id: doomed.duty_id }, human, { expectStatus: true });
+  check("deleting a duty removes its history and file", deletedThread.status === 404 && (await fetch(evidence.url)).status === 404);
   const afterDelete = await call("/duty/enqueue", { project_id: projectId, title: "Next for the same agent", brief: "claimable" }, human);
   const freed = await call("/duty/claim", { duty_id: afterDelete.duty_id, agent_id: "alpha" }, agent, { expectStatus: true });
   check("deleting a held duty frees its agent to claim the next", freed.status === 200, freed.json);

@@ -14,7 +14,7 @@ import { createSchedule, runDueSchedules } from "../functions/src/schedules.js";
 import { handleMcp } from "../functions/src/mcp.js";
 import { ROUTE_PATHS } from "../functions/src/index.js";
 import { RUN_RESERVE } from "../functions/src/budget.js";
-import { testStore } from "./test-store.mjs";
+import { interleaveStoreCall, testStore } from "./test-store.mjs";
 import { DUTY_LOCKS, sweepDutyLocks } from "../functions/src/duty-write.js";
 import { attachToDuty } from "../functions/src/attachments.js";
 
@@ -66,34 +66,9 @@ async function refused(f, status, fn, re = /./) {
   assert.deepEqual(structuredClone([[...f.table("duties")], [...f.table("agents")], [...f.table("threads")]]), before, "a refusal writes nothing");
 }
 
-/** Pause the first matching transaction after its reads. Commit the competing operation, then let
- * the pending one try to commit. Only the transport is intercepted; the store enforces its indexes. */
-async function interleave(f, collection, id, matches, start, commitFirst) {
-  const transaction = f.store.transaction;
-  const paused = Promise.withResolvers();
-  const resume = Promise.withResolvers();
-  let reached = false;
-  f.store.transaction = async (ops) => {
-    if (!reached && ops.some((op) => op.collection === collection && op.key === id && matches(op.data))) {
-      reached = true;
-      paused.resolve();
-      await resume.promise;
-    }
-    return transaction(ops);
-  };
-  const pending = start().then((value) => ({ value }), (error) => ({ error }));
-  const deadline = setTimeout(() => paused.reject(new Error("the pending write never reached its transaction")), 3000);
-  try {
-    await Promise.race([paused.promise, pending.then(() => assert.fail("the pending write finished before the barrier"))]);
-    await commitFirst();
-  } finally {
-    clearTimeout(deadline);
-    f.store.transaction = transaction;
-    resume.resolve();
-    await pending;
-  }
-  return pending;
-}
+const interleave = (f, collection, id, matches, start, commitFirst) =>
+  interleaveStoreCall(f.store, "transaction",
+    (ops) => ops.some((op) => op.collection === collection && op.key === id && matches(op.data)), start, commitFirst);
 
 const reportDeploy = (f, id, report = "Deployed.", complete = false) =>
   deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report, complete });

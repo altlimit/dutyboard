@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import app from "../functions/src/index.js";
 import { createSchedule } from "../functions/src/schedules.js";
-import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, REMOVAL_CALLS, WAKE_CALLS } from "../functions/src/duties.js";
+import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, DUTY_DELETIONS, REMOVAL_CALLS, WAKE_CALLS } from "../functions/src/duties.js";
 import { updateProfile } from "../functions/src/profile.js";
 import { RUN_CALLS, meterRun } from "../functions/src/budget.js";
 import { sha256Hex } from "../functions/src/ids.js";
@@ -208,6 +208,7 @@ async function clockThrough(threads, most) {
   const left = () => ({
     reviews: ["review-0", "review-1"].filter((b) => t.table("projects").get(b).notes_auto_due_at <= now).length,
     expired: [...t.table("duties").keys()].filter((k) => k.startsWith("expired-")).length,
+    pendingDeletions: t.table(DUTY_DELETIONS).size,
     expiring: [...t.table("threads").values()].filter((e) => e.duty_id.startsWith("expired-")).length,
     notes: [...t.table("duties").values()].filter((d) => d.project_id === "cleanup" && d.kind === "note").length,
     waits: [...t.table("duties").values()].filter((d) => d.waiting_on === "deploy").length,
@@ -245,7 +246,7 @@ async function clockThrough(threads, most) {
 // The busy minute fits, and is done within three runs.
 const busy = await clockThrough(0, 3);
 // The same with 2,401 entries in each expired duty's thread: a removal deletes at most five pages of a
-// thread, keeping the duty, due, for the next run to go on with.
+// thread and keeps the accepted cleanup due for the next run.
 const long = await clockThrough(2401, 12);
 
 // A finish that lets fifty notes go, the first ten with 4,001 entries in their threads, through the request
@@ -272,12 +273,12 @@ const fifty = await (async () => {
   const finish = await run(p, "/duty/complete", { token: "db_budget", body: { duty_id: work, outcome_summary: "Done." } });
   assert.equal(finish.status, 200, JSON.stringify(finish.body));
   assert.equal(finish.body.status, "done");
-  assert.equal(t.table("note_cleanups").size, 50, "every note waits until it is gone");
+  assert.equal(t.table("note_cleanups").size + t.table(DUTY_DELETIONS).size, 50, "each note is waiting for judgment or has accepted cleanup");
   const started = ids.slice(0, 10).filter((id) => threadOf(t, id).length < 4001).length;
   assert.ok(started > 0, "the request removed what it could afford");
 
   const runs = [];
-  for (let n = 1; t.table("note_cleanups").size; n++) {
+  for (let n = 1; t.table("note_cleanups").size || t.table(DUTY_DELETIONS).size; n++) {
     assert.ok(n <= 20, `not done within 20 runs: ${runs.join(", ")}`);
     const { body, calls } = await run(p, "cron");
     assert.equal(body.ok, true);
@@ -285,6 +286,7 @@ const fifty = await (async () => {
     for (const id of ids) {
       // A note still there has every link to its work: each run judges it afresh.
       if (t.table("duties").has(id)) assert.ok(id === ids[0] || [...t.table("note_sources").values()].some((r) => r.note_id === id), `${id} kept its link`);
+      else if (threadOf(t, id).length) assert.ok(t.table(DUTY_DELETIONS).has(id), `${id} still has a cleanup record`);
     }
   }
   assert.deepEqual(ids.filter((id) => t.table("duties").has(id)), [], "every note went");
@@ -296,7 +298,7 @@ const fifty = await (async () => {
 })();
 
 // A person deleting a duty with 50,000 entries in its thread: one request deletes what it can afford and
-// says so; deleting it again goes on, and the last one removes the duty.
+// says so; the first request removes the duty from the board, and retries finish the cleanup.
 const deleted = await (async () => {
   const t = testStore();
   const p = platform(t);
@@ -304,11 +306,12 @@ const deleted = await (async () => {
   await t.store.putOne("duties", "chatty", { project_id: "tidy", owner_uid: "owner", kind: "work", status: "done", title: "Chatty", brief: "Long", created_at: 1 });
   await seedThread(t, "tidy", "chatty", 50000);
   const answers = [];
-  for (let n = 1; t.table("duties").has("chatty"); n++) {
+  for (let n = 1; t.table("duties").has("chatty") || t.table(DUTY_DELETIONS).has("chatty"); n++) {
     assert.ok(n <= 5, `not deleted within 5 requests: ${JSON.stringify(answers)}`);
     const { status, body, calls } = await run(p, "/duty/delete", { token: "person", body: { duty_id: "chatty" } });
     answers.push({ status, calls, left: threadOf(t, "chatty").length });
-    if (t.table("duties").has("chatty")) {
+    assert.ok(!t.table("duties").has("chatty"), "an accepted deletion cannot be reopened");
+    if (t.table(DUTY_DELETIONS).has("chatty")) {
       assert.equal(status, 409, JSON.stringify(body));
       assert.match(JSON.stringify(body), /delete the duty again/);
     } else {

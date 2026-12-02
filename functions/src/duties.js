@@ -53,7 +53,7 @@ import { changeNote, recordNotes, writeNotes } from "./note-write.js";
 import { deleteDutyRow, putAgent, putDuty, writeDutyOps } from "./duty-write.js";
 import { rowRev } from "./row-write.js";
 import { resolveProject, projectOfDuty, requireHuman, requireAgent, authorOf, checkAgentId } from "./identity.js";
-import { sweepAttachments, MAX_ATTACHMENTS } from "./attachments.js";
+import { sweepAttachmentPage, MAX_ATTACHMENTS } from "./attachments.js";
 import { indexFinished, unindexDuties } from "./searching.js";
 import { machinesPresent } from "./live.js";
 import { noteScheduleOutcome, noteQuietRun, rememberRoute } from "./schedules.js";
@@ -1970,12 +1970,10 @@ export async function checkpointDuty(ctx, body) {
         freed = duty.assigned_agent_id;
       }
     }
-  } else if (humanNote && duty.kind !== "note" && UNFINISHED.includes(duty.status)) {
-    // A finish can rely on its unread-note check only if a human note also takes the revision.
-    ops.push(...putDuty(duty, {}));
   }
 
-  await writeDutyOps(ctx, ops);
+  if (state !== duty.status) await writeDutyOps(ctx, ops);
+  else await writeDutyEntry(ctx, duty, ops);
   await ctx.publish(project.key, duty.key, {
     t: "thread",
     id: duty.key,
@@ -2227,8 +2225,8 @@ async function withinBudget(ctx, duty, board, project, now) {
 /**
  * `POST /duty/usage` — `{ duty_id, ms }`. A machine says how long a session it ran on a duty lasted.
  *
- * Kept in a row of its own, never on the duty: the report arrives after the session, when the duty
- * may already be claimed by someone else, and a late write of the whole duty row would undo that.
+ * Time is kept in a row of its own. Its write shares the duty revision so a late report cannot
+ * recreate usage after the duty is removed.
  */
 export async function reportUsage(ctx, body) {
   if (!ctx.caller.machineId) throw forbidden("only the machine that ran a session reports its time");
@@ -2237,7 +2235,7 @@ export async function reportUsage(ctx, body) {
   const ms = intIn(body.ms, "ms", 0, 24 * 60 * 60 * 1000, 0);
   const row = await ctx.store.get("duty_usage", duty.key);
   const next = { project_id: project.key, owner_uid: project.owner_uid, duty_id: duty.key, ms: ((row && row.ms) || 0) + ms, sessions: ((row && row.sessions) || 0) + 1, updated_at: Date.now() };
-  await ctx.store.putOne("duty_usage", duty.key, next);
+  await writeDutyEntry(ctx, duty, [putOp("duty_usage", duty.key, next)]);
   return { ok: true, duty_id: duty.key, ms: next.ms, sessions: next.sessions };
 }
 
@@ -2461,21 +2459,20 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
   return { ok: true, status: terminal, duty_id: duty.key, unblocked_duty_id: parent };
 }
 
-/** Pages of a duty's thread, 200 entries each, that one `removeDuty` deletes. A thread has no length
- *  limit, so a duty with a longer one is removed over several calls, its row kept until the thread is gone. */
+/** Pages of a duty's thread, 200 entries each, that one cleanup pass deletes. A longer thread
+ *  is removed over several calls, with the accepted deletion kept until cleanup finishes. */
 const THREAD_PAGES_PER_REMOVAL = 5;
-/** Pages of a duty's links to notes, 200 each, that one `removeDuty` deletes on each side. */
+/** Pages of a duty's links to notes, 200 each, that cleanup deletes on each side. */
 const LINK_PAGES_PER_REMOVAL = 2;
 /**
- * The most one `removeDuty` costs, in calls to the platform: its thread pages at 2 each; its files at 3
- * (at most `MAX_ATTACHMENTS`, so one page); its search entry and usage at 1 each; its row at 3, removed
- * through the duty and note guards (two indexes, a read and the write; one that loses a race
- * and goes again is what `RUN_RESERVE` is for); its link pages at 2 each, on both sides; what it held up
- * and its holder at 2 each; and its event: two channels, and a webhook with the reads behind it (4). A
- * setup duty a board is waiting on, removed by a person, also publishes each duty it lets go: no finished
- * duty or note holds anything up.
+ * The most one automatic removal costs, in calls to the platform: its thread pages at 2 each; its files at 3
+ * (one page); its search entry and usage at 1 each; the duty and note guards (two indexes, a read and
+ * the transaction; one that loses a race and goes again is what `RUN_RESERVE` is for); its link pages
+ * at 2 each, on both sides; what it held up
+ * and its holder at 2 each; retiring the cleanup row (1); and its event: two channels, and a webhook
+ * with the reads behind it (4). A setup duty removed by a person also publishes every duty it lets go.
  */
-export const REMOVAL_CALLS = 2 * THREAD_PAGES_PER_REMOVAL + 3 + 2 + 4 + 2 * 2 * LINK_PAGES_PER_REMOVAL + 4 + 6;
+export const REMOVAL_CALLS = 2 * THREAD_PAGES_PER_REMOVAL + 3 + 2 + 4 + 2 * 2 * LINK_PAGES_PER_REMOVAL + 4 + 1 + 6;
 
 /** How far through a note's linked duties a judgement reads. A note with more is kept. */
 const MAX_LINK_PAGES = 8;
@@ -2529,11 +2526,10 @@ const cleanupOp = (board, noteKey, askedBy, dueAt, announced = false) =>
  *
  * Every note is written to `note_cleanups` first, in one call, and as many as the request can still
  * afford (`NOTE_CALLS` each, `NOTES_JUDGED_PER_RUN` at most) are judged here: the rest of a broad
- * suggestion, a note a review still holds, a removal that failed or is not through, and a request cut
- * short are the clock's (`sweepNoteCleanups`). A note judged again is judged afresh, from all its links:
- * `removeDuty` removes a note's links only after the note itself, so a note that is still there has every
- * one of them, and work reopened in between keeps it. After the finish's transaction and unable to fail
- * it, like indexing.
+ * suggestion, a note a review still holds, and a request cut short are the clock's. Before deletion
+ * commits, `sweepNoteCleanups` judges afresh from all the note's links, so reopened work can keep it.
+ * After deletion commits, `sweepDutyDeletions` can finish its physical cleanup. The finish's transaction
+ * is already committed, so a note cleanup cannot fail it.
  *
  * Two siblings ending at the same moment may each still see the other open, and then the note stays: the
  * safe way round. Or each may see the other done, and each says on its own thread that the note went:
@@ -2568,8 +2564,8 @@ async function removeFinishedSourceNotes(ctx, projectKey, duty, status) {
  * was already said — by the rules of `removeFinishedSourceNotes`, and remove the notes whose work is done.
  * Only as many as the run can afford, at `NOTE_CALLS` each; the rest are left as they wait. Each note's row
  * in `note_cleanups` stays until the note is judged to stay or is gone; one a running review holds, or
- * whose removal failed, is moved on by `CLEANUP_RETRY_MS`; one whose removal is not through — a long
- * thread, or a run with no calls left for it — is due again at once, judged afresh when its turn comes.
+ * whose deletion could not be accepted, is moved on by `CLEANUP_RETRY_MS`. A run with too few calls
+ * to start the deletion leaves the note due again at once. Accepted deletions have a cleanup record.
  * `ending` is the duty ending now, with its new status, which a query may not show yet. Answers how many
  * notes went.
  */
@@ -2599,16 +2595,19 @@ async function judgeNotes(ctx, board, all, { ending = null, now }) {
       unfinished.push({ ...item, announced: true });
       continue;
     }
+    let pending;
     try {
-      if (await removeDuty(ctx, item.note, board.key)) {
-        settled.push(item.note.key);
-        removed++;
-      } else {
-        unfinished.push({ ...item, announced: true });
-      }
+      pending = await beginRemoval(ctx, item.note, "note");
+      settled.push(item.note.key);
     } catch (err) {
       console.log(`notes: ${item.note.key} could not be removed, trying again in an hour:`, err && err.message);
       later.push({ ...item, announced: true });
+      continue;
+    }
+    try {
+      if (await cleanRemovedDuty(ctx, pending)) removed++;
+    } catch (err) {
+      console.log(`cleaning up deleted note ${item.note.key}:`, err && err.message);
     }
   }
   // Said to be going by an earlier run that was cut short, and kept now: its work was reopened meanwhile.
@@ -2789,7 +2788,7 @@ async function doneWorkFromNote(ctx, note, ending, prefer) {
 export async function quietDuty(ctx, body) {
   const agentId = agentIdFrom(ctx, body, { required: true });
   const duty = await loadDuty(ctx, body.duty_id);
-  const project = await projectOfDuty(ctx.caller, duty, ctx.store);
+  await projectOfDuty(ctx.caller, duty, ctx.store);
   if (!ctx.caller.machineId) throw forbidden("only the machine that ran a duty's check can say it found nothing");
   if (!duty.check || duty.status !== "active" || duty.assigned_agent_id !== agentId) {
     throw conflict(`duty '${duty.key}' is not a checked duty that '${agentId}' holds`, { status: duty.status });
@@ -2797,8 +2796,7 @@ export async function quietDuty(ctx, body) {
   if ((await peopleNotes(ctx, duty.key)).length) {
     throw conflict(`a person wrote on duty '${duty.key}', so it is worked even though its check found nothing`, { notes: true });
   }
-  await removeWholly(ctx, duty, project.key);
-  await noteQuietRun(ctx, duty);
+  await removeWholly(ctx, await beginRemoval(ctx, duty, "quiet"));
   return { ok: true, removed: duty.key };
 }
 
@@ -3372,43 +3370,46 @@ export async function updateDuty(ctx, body) {
   return { ok: true, duty_id: duty.key, status: next.status };
 }
 
-/** `POST /duty/delete` — remove a duty and its thread. People make mistakes. */
+export const DUTY_DELETIONS = "duty_deletions";
+
+/** `POST /duty/delete` — remove a duty and its thread. Repeated calls can resume cleanup. */
 export async function deleteDuty(ctx, body) {
   requireHuman(ctx.caller);
-  const duty = await loadDuty(ctx, body.duty_id);
+  const key = str(body.duty_id, "duty_id", { required: true, max: 64 });
+  const duty = await ctx.store.get("duties", key);
+  let pending = duty ? null : await ctx.store.get(DUTY_DELETIONS, key);
+  if (!duty && !pending) throw notFound(`duty '${key}' not found`);
   // Owner only. A member does the work on a board; removing work, and its whole decision log,
   // is the owner's call.
-  const project = await projectOfDuty(ctx.caller, duty, ctx.store, { ownerOnly: true });
-  await removeWholly(ctx, duty, project.key);
-  // Deleting a suggestion can leave a sibling that was done the last of a note's work, and deleting a
-  // review lets go of the notes it held: the notes are judged as when either ends.
-  await removeFinishedSourceNotes(ctx, project.key, duty, null);
-  return { ok: true, deleted: duty.key };
+  await projectOfDuty(ctx.caller, duty || pending, ctx.store, { ownerOnly: true });
+  if (duty) {
+    try {
+      pending = await beginRemoval(ctx, duty, "manual");
+    } catch (err) {
+      // A competing deletion already took the row. A competing edit or reopen still wins
+      // over this stale request, leaving the live duty and its content alone.
+      if (err.status !== 409 || await ctx.store.get("duties", key)) throw err;
+      pending = await ctx.store.get(DUTY_DELETIONS, key);
+    }
+  }
+  if (pending) await removeWholly(ctx, pending);
+  return { ok: true, deleted: key };
 }
 
 /**
- * A duty and everything that hangs off it — its thread, its files, its place in search — gone, and
- * whatever it was holding up let go. What a person deleting it, a finished duty expiring and a note whose
- * work is done share. At most `REMOVAL_CALLS`: answers false, with the row and everything after the
- * thread still there, when the thread is longer than one call deletes, so the caller can come back.
+ * Accept the deletion before any thread or file work. Its revision and holder are changed
+ * atomically with the durable cleanup record. If a reopen or another transition wins first,
+ * or a required guard is unavailable, this leaves the duty and all its data in place.
  */
-async function removeDuty(ctx, duty, projectKey) {
-  const project = { key: projectKey };
-  // Threads are keyed independently of the duty, so they have to be swept explicitly. First, and the row
-  // last of all it hangs on: a removal cut short, or stopped by the page limit, can be taken up again.
-  if (!(await removeThread(ctx, duty.key))) return false;
-  // And its files. Leaving the objects behind would be a slow leak nobody can see: the
-  // rows that named them are gone, so nothing would ever list them again.
-  await sweepAttachments(ctx, { field: "duty_id", value: duty.key });
-  await unindexDuties(ctx, [duty.key]);
-  // The time its sessions took, kept in a row of its own (see reportUsage).
-  await ctx.store.delete("duty_usage", [duty.key]);
-  // The revision stays locked after deletion, so a report or another writer cannot put it back.
+async function beginRemoval(ctx, duty, mode) {
+  const projectKey = duty.project_id;
   const now = Date.now();
-  const ops = duty.kind === "note" ? [] : deleteDutyRow(duty);
+  const pending = { ...stripMeta(duty), deletion_started_at: now, deletion_mode: mode };
+  const ops = [putOp(DUTY_DELETIONS, duty.key, pending)];
+  if (duty.kind !== "note") ops.push(...deleteDutyRow(duty));
   const waiting = await unblockWaiting(ctx, duty, now, ops);
   if (duty.status === "active" && duty.assigned_agent_id) {
-    const aKey = agentKey(project.key, duty.assigned_agent_id);
+    const aKey = agentKey(projectKey, duty.assigned_agent_id);
     const agent = await ctx.store.get("agents", aKey);
     if (agent && agent.active_duty_id === duty.key) {
       ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
@@ -3417,16 +3418,37 @@ async function removeDuty(ctx, duty, projectKey) {
   // Suggestions also leave their notes' records in the same transaction.
   const sourceNotes = (duty.kind || "work") === "work" ? sourceNoteIDs(duty).slice(0, 50) : [];
   if (duty.kind === "note") {
-    await writeDutyOps(ctx, ops, () => writeNotes(ctx, [duty.key], (rows) => (rows.has(duty.key) ? { remove: [duty.key], ops } : null)));
+    await writeDutyOps(ctx, ops, () => writeNotes(ctx, [duty.key], (rows) => {
+      const note = rows.get(duty.key);
+      if (!note || rowRev(note) !== rowRev(duty)) throw conflict("this note changed before deletion — try again");
+      return { remove: [duty.key], ops };
+    }));
   } else if (sourceNotes.length) {
-    await writeDutyOps(ctx, ops, () => writeNotes(ctx, [duty.key, ...sourceNotes], (rows) => unlinkSuggestion(rows, duty.key, sourceNotes, ops)));
+    const written = await writeDutyOps(ctx, ops, () => writeNotes(ctx, [duty.key, ...sourceNotes], (rows) => unlinkSuggestion(rows, duty.key, sourceNotes, ops)));
+    if (!written) throw conflict("this duty was already removed — try again");
   } else {
     await writeDutyOps(ctx, ops);
   }
-  await removeLinks(ctx, duty.key);
-  for (const id of waiting) await ctx.publish(project.key, id, { t: "duty", id, status: "queued" });
-  // The row is gone by now; the webhook (webhooks.js) is handed the one this started with.
-  await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "deleted" }, duty);
+  for (const id of waiting) await ctx.publish(projectKey, id, { t: "duty", id, status: "queued" });
+  return { ...pending, key: duty.key };
+}
+
+/**
+ * Clean up a duty whose removal is already committed. Each pass is bounded and can be
+ * repeated after an interruption. Only the request that retires the record publishes deletion.
+ */
+async function cleanRemovedDuty(ctx, duty) {
+  if (!(await removeThread(ctx, duty.key))) return false;
+  const attachments = await sweepAttachmentPage(ctx, { field: "duty_id", value: duty.key }, { retryBlobErrors: true });
+  if (attachments.more) return false;
+  await unindexDuties(ctx, [duty.key]);
+  await ctx.store.delete("duty_usage", [duty.key]);
+  if (!(await removeLinks(ctx, duty.key))) return false;
+  if (await ctx.store.delete(DUTY_DELETIONS, [duty.key])) {
+    await ctx.publish(duty.project_id, duty.key, { t: "duty", id: duty.key, status: "deleted" }, duty);
+    if (duty.deletion_mode === "quiet") await noteQuietRun(ctx, duty);
+    if (duty.deletion_mode === "manual") await removeFinishedSourceNotes(ctx, duty.project_id, duty, null);
+  }
   return true;
 }
 
@@ -3447,21 +3469,20 @@ async function removeThread(ctx, dutyKey) {
 }
 
 /**
- * `removeDuty` until the duty is gone, for a request answering a person, who is waiting for it to go. A
- * thread too long for what the request can still afford is refused part way: what went stays gone, the
- * duty stays, and deleting it again goes on from there.
+ * Continue until cleanup is complete or the request's calls are spent. The owner can resume
+ * the accepted deletion by ID, and the clock can continue it even if the requester went away.
  */
-async function removeWholly(ctx, duty, projectKey) {
-  while (!(await removeDuty(ctx, duty, projectKey))) {
+async function removeWholly(ctx, duty) {
+  while (!(await cleanRemovedDuty(ctx, duty))) {
     if (!canAfford(ctx, REMOVAL_CALLS)) {
-      throw conflict(`duty '${duty.key}' has too long a thread to delete in one go: part of it is deleted; delete the duty again to go on`, { partial: true });
+      throw conflict(`duty '${duty.key}' has more data than this request can remove; delete the duty again to go on`, { partial: true });
     }
   }
 }
 
 /**
  * The `note_sources` rows linking a duty and the notes it came from, whichever side `key` is on, up to
- * `LINK_PAGES_PER_REMOVAL` pages a side. Removed after the row itself (`removeDuty`): while a note or a
+ * `LINK_PAGES_PER_REMOVAL` pages a side. Removed after the duty row: while a note or a
  * duty exists, every link between them is there, so judging whether a note's work is done
  * (`removeFinishedSourceNotes`) cannot miss open work because a removal was cut short. A link left behind
  * names a row that is gone, which `noteSuggestions` skips; a note's are taken up again by the clock
@@ -3489,10 +3510,30 @@ async function removeLinks(ctx, key) {
  *  Each removal is several calls, and a run of the function may make only so many. */
 const EXPIRE_PER_TICK = 20;
 
+/** Resume accepted deletions oldest first, one bounded cleanup pass each. */
+export async function sweepDutyDeletions(ctx, now = Date.now()) {
+  const take = affordable(ctx, REMOVAL_CALLS, EXPIRE_PER_TICK);
+  if (!take) return 0;
+  const { rows } = await ctx.store.query(DUTY_DELETIONS, {
+    where: [{ field: "deletion_started_at", op: "<=", value: now }],
+    order: [{ field: "deletion_started_at", dir: "asc" }],
+    limit: take,
+  });
+  let removed = 0;
+  for (const duty of rows) {
+    if (!canAfford(ctx, REMOVAL_CALLS)) break;
+    try {
+      if (await cleanRemovedDuty(ctx, duty)) removed++;
+    } catch (err) {
+      console.log(`cleaning up deleted duty ${duty.key}:`, err && err.message);
+    }
+  }
+  return removed;
+}
+
 /**
  * Remove the finished duties whose time on the board is up, as many as the run can afford, asked before
- * each. One with a longer thread than a removal takes is still due, with what went gone, and the next run
- * goes on with it. Answers how many went.
+ * each. Once deletion commits, anything left goes through the cleanup queue. Answers how many went.
  */
 export async function sweepExpiredDuties(ctx, now = Date.now(), limit = EXPIRE_PER_TICK) {
   const take = affordable(ctx, REMOVAL_CALLS, limit);
@@ -3507,13 +3548,13 @@ export async function sweepExpiredDuties(ctx, now = Date.now(), limit = EXPIRE_P
   });
   let removed = 0;
   for (const duty of rows) {
-    // Read as it stands: one reopened since the query is not done any more.
+    // A reopen after this query competes for the same revision as the deletion.
     if (duty.status !== "done") continue;
     if (!canAfford(ctx, REMOVAL_CALLS)) break;
     try {
-      if (await removeDuty(ctx, duty, duty.project_id)) removed++;
+      if (await cleanRemovedDuty(ctx, await beginRemoval(ctx, duty, "expiry"))) removed++;
     } catch (err) {
-      console.log(`expiring ${duty.key}:`, err && err.message);
+      if (err.status !== 409) console.log(`expiring ${duty.key}:`, err && err.message);
     }
   }
   return removed;
@@ -3614,6 +3655,15 @@ export async function sweepOldRoleEvents(ctx, now = Date.now(), limit = FINISHES
 }
 
 // --- helpers --------------------------------------------------------------
+
+/** Writes such as checkpoints take the duty revision even when they only add a related row. */
+async function writeDutyEntry(ctx, duty, ops) {
+  if (duty.kind === "note") {
+    await changeNote(ctx, duty.key, () => ({}), ops);
+  } else {
+    await writeDutyOps(ctx, [...putDuty(duty, {}), ...ops]);
+  }
+}
 
 export async function loadDuty(ctx, id) {
   const key = str(id, "duty_id", { required: true, max: 64 });

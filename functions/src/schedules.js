@@ -708,6 +708,9 @@ async function fireSchedule(ctx, row, now) {
           updated_at: now,
         }),
       );
+    } else {
+      // The skipped-run note belongs to this duty revision. A deletion that won leaves no note.
+      ops.push(...putDuty(open, {}));
     }
     await writeDutyOps(ctx, ops);
     if (ask) {
