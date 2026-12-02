@@ -8,8 +8,8 @@ import {
   createNote, processNote, clearNoteSuggestions, suggestDuty, claimDuty, completeDuty, cancelDuty,
   getDuty, listNotes, moveNote, deleteDuty, updateDuty, runDueNoteReviews, sweepExpiredDuties,
 } from "../functions/src/duties.js";
-import { attachToDuty } from "../functions/src/attachments.js";
-import { NOTE_LOCKS } from "../functions/src/note-write.js";
+import { attachToDuty, deleteAttachment, listAttachments } from "../functions/src/attachments.js";
+import { NOTE_LOCKS, changeNote } from "../functions/src/note-write.js";
 import { testStore, countCalls } from "./test-store.mjs";
 
 const owner = () => ({ kind: "human", uid: "owner", name: "Owner" });
@@ -20,12 +20,20 @@ const SUB_REQUESTS = 500;
 async function board(id) {
   const t = testStore();
   const worker = () => ({ kind: "agent", projectId: id, defaultAgentId: "reviewer" });
-  const blob = { put: async () => ({ id: `blob-${Math.random()}` }), uploadUrl: async () => ({ id: `blob-${Math.random()}`, upload_url: "https://upload" }), delete: async () => {} };
+  // Files as storage keeps them: an object is there until it is deleted.
+  const blobs = new Set();
+  const stored = () => { const id = `blob-${blobs.size}-${Math.random()}`; blobs.add(id); return id; };
+  const blob = {
+    put: async () => ({ id: stored() }),
+    uploadUrl: async () => ({ id: stored(), upload_url: "https://upload" }),
+    get: async (_, id) => (blobs.has(id) ? { download_url: `https://download/${id}` } : null),
+    delete: async (_, ids) => { for (const id of ids) blobs.delete(id); },
+  };
   const c = (caller) => ({ caller, defaultAgentId: caller.defaultAgentId, store: t.store, cfg: { blobInstance: "files" }, env: { blob }, publish: async () => {} });
   await t.store.putOne("projects", id, { owner_uid: "owner", name: id });
   await t.store.putOne("memberships", `${id}:member`, { uid: "member", project_id: id });
   const b = {
-    t, c, worker,
+    t, c, worker, blobs,
     note: async (title) => (await createNote(c(owner()), { project_id: id, title, brief: title })).duty_id,
     row: (key) => t.table("duties").get(key),
     record: (key) => t.table("duties").get(key)?.suggestion_ids,
@@ -242,6 +250,82 @@ console.log("Edits at the same moment: a move, an edit or a file and a suggestio
   assert.ok(b.t.table("duties").has(other) && !b.t.table("duties").has(a));
   console.log("Clear link and a removal at the same moment: the clear and the removal are both kept.");
 }
+// A suggestion on its way when its review is stopped and the note's link cleared: the clear moves the
+// note on, so the suggestion's write is refused and built again, and then refused for good: its review is
+// no longer held, and the note is in a round the suggestion was not made in. The clear stands.
+{
+  const b = await board("late");
+  const n = await b.note("Stopped");
+  const review = await b.review();
+  const commit = b.t.store.transaction;
+  b.t.store.transaction = async (ops) => {
+    if (isSuggestion(ops)) {
+      b.t.store.transaction = commit;
+      await cancelDuty(b.c(owner()), { duty_id: review, reason: "Stop the review" });
+      await clearNoteSuggestions(b.c(owner()), { note_id: n });
+    }
+    return commit(ops);
+  };
+  await assert.rejects(() => b.suggest("Too late", [n]), (err) => err.status === 409);
+  b.t.store.transaction = commit;
+  assert.deepEqual(b.linkedTo(n), [], "nothing is filed");
+  assert.deepEqual(b.record(n), []);
+  assert.equal((await b.flags())[n], false, "and the cleared link stays cleared");
+}
+// The round alone refuses it: the review still held, the note moved to a new round on the way.
+{
+  const b = await board("late-round");
+  const n = await b.note("New round");
+  await b.review();
+  const commit = b.t.store.transaction;
+  b.t.store.transaction = async (ops) => {
+    if (isSuggestion(ops)) {
+      b.t.store.transaction = commit;
+      await changeNote(b.c(owner()), n, () => ({ suggestion_round: "another", suggestion_ids: [] }));
+    }
+    return commit(ops);
+  };
+  await assert.rejects(() => b.suggest("Old round", [n]), (err) => err.status === 409 && /cleared/.test(err.message));
+  assert.deepEqual([b.linkedTo(n), b.record(n)], [[], []]);
+}
+console.log("Late suggestion: one still on its way when its review is stopped and its note's link cleared is refused, and the clear stands; a new round alone refuses it too.");
+// The same file removed twice at once: counted out once.
+{
+  const b = await board("file-twice");
+  const n = await b.note("Two files");
+  const first = await attachToDuty(b.c(owner()), { duty_id: n, name: "a.txt", size: 3, content_type: "text/plain" });
+  await attachToDuty(b.c(owner()), { duty_id: n, name: "b.txt", size: 3, content_type: "text/plain" });
+  const free = together(b.t.store, 2, writesNote(n));
+  const results = await Promise.allSettled([1, 2].map(() => deleteAttachment(b.c(owner()), { attachment_id: first.attachment_id })));
+  free();
+  assert.ok(results.every((r) => r.status === "fulfilled"), "removing a file twice is the same as removing it once");
+  assert.equal(b.t.table("attachments").size, 1);
+  assert.equal(b.row(n).attachment_count, 1, "and the other file is still counted");
+}
+// Reconciling a note's file count while a file arrives: the new file is counted too.
+{
+  const b = await board("file-recount");
+  const n = await b.note("Files");
+  const lost = await attachToDuty(b.c(owner()), { duty_id: n, name: "never-uploaded.txt", size: 3, content_type: "text/plain" });
+  await attachToDuty(b.c(owner()), { duty_id: n, name: "kept.txt", size: 3, content_type: "text/plain" });
+  const lostRow = b.t.table("attachments").get(lost.attachment_id);
+  b.blobs.delete(lostRow.blob_id);
+  await b.t.store.putOne("attachments", lost.attachment_id, { ...lostRow, created_at: 0 });
+  const commit = b.t.store.transaction;
+  b.t.store.transaction = async (ops) => {
+    if (ops.some((op) => op.op === "delete" && op.key === lost.attachment_id)) {
+      b.t.store.transaction = commit;
+      await attachToDuty(b.c(owner()), { duty_id: n, name: "arrived.txt", size: 3, content_type: "text/plain" });
+    }
+    return commit(ops);
+  };
+  const listed = await listAttachments(b.c(owner()), { duty_id: n });
+  b.t.store.transaction = commit;
+  assert.deepEqual(listed.attachments.map((a) => a.name), ["kept.txt"]);
+  assert.ok(!b.t.table("attachments").has(lost.attachment_id), "the file that never arrived is swept");
+  assert.equal(b.row(n).attachment_count, 2, "the file that arrived meanwhile is counted with the one kept");
+}
+console.log("Files: one removed twice at once is counted out once, and a recount meets a file arriving and counts it.");
 
 // --- notes from before the record ------------------------------------------------------------------
 {
@@ -359,31 +443,153 @@ console.log("Recording at the same moment as Clear link, a removal, a suggestion
   assert.equal(b.row(pressed.result.duty_id).source_note_ids.length, 320);
   console.log(`Untouched old board: Suggest duties on 320 notes from before the record in ${pressed.calls} calls.`);
 }
-// More links than one request may read: each request stays inside the limit, records what it got to,
-// and the next goes on from there. Simulated by a datastore that answers five links a page.
+/** What a board's notes from before the record have got to: how many are recorded, and how far through its
+ *  links each one partway has got. */
+function recording(b) {
+  const notes = [...b.t.table("duties").values()].filter((d) => d.kind === "note");
+  return {
+    recorded: notes.filter((d) => Array.isArray(d.suggestion_ids)).length,
+    after: Object.fromEntries(notes.filter((d) => d.suggestion_scan).map((d) => [d.key, d.suggestion_scan.after])),
+  };
+}
+const further = (before, now) => now.recorded > before.recorded || Object.entries(now.after).some(([key, at]) => !(key in before.after) || at > before.after[key]);
+
+/** Press Suggest duties until a review is filed, each press inside the limit, and every press that is
+ *  refused having recorded more, or got further through a note, than the one before. Answers the presses. */
+async function pressUntilFiled(b, id, presses = 12) {
+  const attempts = [];
+  for (let i = 0; i < presses; i++) {
+    const before = recording(b);
+    const pressed = await withinLimit(b.t.store, () => processNote(b.c(owner()), { project_id: id }));
+    attempts.push({ calls: pressed.calls, recorded: recording(b).recorded, status: pressed.error?.status });
+    if (!pressed.error) return { attempts, review: pressed.result };
+    assert.equal(pressed.error.status, 503, `${pressed.error.message}: ${JSON.stringify(attempts)}`);
+    assert.ok(further(before, recording(b)), `a refused press got no further: ${JSON.stringify(attempts)}`);
+  }
+  assert.fail(`no review after ${presses} presses: ${JSON.stringify(attempts)}`);
+}
+
+/** List a board's notes until every one is recorded, each look inside the limit and getting further. */
+async function listUntilRecorded(b, id, looks = 20) {
+  const counts = [];
+  for (let i = 0; i < looks; i++) {
+    const before = recording(b);
+    if (!Object.keys(before.after).length && before.recorded === [...b.t.table("duties").values()].filter((d) => d.kind === "note").length) return counts;
+    let cursor;
+    let calls = 0;
+    do {
+      const look = await withinLimit(b.t.store, () => listNotes(b.c(owner()), { project_id: id, cursor }));
+      assert.ok(!look.error, look.error);
+      calls = Math.max(calls, look.calls);
+      cursor = look.result.cursor;
+    } while (cursor);
+    counts.push(calls);
+    assert.ok(further(before, recording(b)), `a look got no further: ${JSON.stringify(recording(b))}`);
+  }
+  assert.fail(`not all recorded after ${looks} looks`);
+}
+
+/** A datastore that answers at most `rows` links a page, however many are asked for. */
+function shortPages(b, rows) {
+  const query = b.t.store.query;
+  b.t.store.query = (collection, request) => query(collection, collection === "note_sources" ? { ...request, limit: Math.min(request.limit, rows) } : request);
+  return () => { b.t.store.query = query; };
+}
+
+// More links than one request may read: each press stays inside the limit, records what it got to, and
+// the next goes on from there. Simulated by a datastore that answers five links a page.
 {
   const b = await board("progress");
   for (let i = 0; i < 60; i++) await b.legacyNote(`p${String(i).padStart(2, "0")}`, i + 1);
   // The first forty notes have forty-five links each; the last twenty none.
   for (let s = 0; s < 60; s++) await b.legacySuggestion(`ps${s}`, Array.from({ length: 30 }, (_, i) => `p${String((s + i) % 40).padStart(2, "0")}`), 1000 + s);
-  const query = b.t.store.query;
-  b.t.store.query = (collection, request) => query(collection, collection === "note_sources" ? { ...request, limit: Math.min(request.limit, 5) } : request);
-  const recorded = () => [...b.t.table("duties").values()].filter((d) => d.kind === "note" && Array.isArray(d.suggestion_ids)).length;
-  const attempts = [];
-  let review = null;
-  while (!review && attempts.length < 10) {
-    const pressed = await withinLimit(b.t.store, () => processNote(b.c(owner()), { project_id: "progress" }));
-    attempts.push({ calls: pressed.calls, recorded: recorded(), status: pressed.error?.status });
-    assert.ok(pressed.calls <= SUB_REQUESTS && !/subRequests/.test(pressed.error?.message || ""), JSON.stringify(attempts));
-    if (pressed.error) assert.equal(pressed.error.status, 503, pressed.error.message);
-    else review = pressed.result;
-  }
-  b.t.store.query = query;
-  assert.ok(review, JSON.stringify(attempts));
+  const restore = shortPages(b, 5);
+  const { attempts, review } = await pressUntilFiled(b, "progress");
+  restore();
   assert.deepEqual(b.row(review.duty_id).source_note_ids, Array.from({ length: 20 }, (_, i) => `p${40 + i}`), "the review is given the notes with no link");
-  assert.ok(attempts.length > 1 && attempts[0].recorded > 0, `progress is kept between requests: ${JSON.stringify(attempts)}`);
-  for (let i = 1; i < attempts.length; i++) assert.ok(attempts[i].recorded > attempts[i - 1].recorded || !attempts[i].status);
+  assert.ok(attempts.length > 1, `more than one press: ${JSON.stringify(attempts)}`);
   console.log(`Durable progress: ${attempts.length} presses of Suggest duties, each inside the limit (${attempts.map((a) => a.calls).join(", ")} calls), recording ${attempts.map((a) => a.recorded).join(" → ")} of 60 notes before the review was filed.`);
+}
+// The same with every note cleared once, so each of a note's other sources has its duty read to judge it:
+// links from after the clear in its round are current, one from before the clear or another round is not.
+{
+  const b = await board("cleared-progress");
+  const key = (i) => `c${String(i).padStart(2, "0")}`;
+  for (let i = 0; i < 60; i++) await b.legacyNote(key(i), i + 1, { suggestion_round: "r", suggestions_cleared_at: 100 });
+  const current = new Map();
+  for (let s = 0; s < 60; s++) {
+    const sources = Array.from({ length: 30 }, (_, i) => key((s + i) % 40));
+    await b.legacySuggestion(`cs${s}`, sources, 1000 + s, { source_note_rounds: Object.fromEntries(sources.map((n) => [n, "r"])) });
+    for (const n of sources) current.set(n, [...(current.get(n) || []), `cs${s}`]);
+  }
+  // Not current: from before the clear, and from after it in the round before.
+  for (let s = 0; s < 10; s++) await b.legacySuggestion(`before-${s}`, [key(40 + s), key(0)], 50, { source_note_rounds: { [key(40 + s)]: "r", [key(0)]: "r" } });
+  for (let s = 0; s < 5; s++) await b.legacySuggestion(`stale-${s}`, [key(50 + s), key(1)], 2000, { source_note_rounds: { [key(50 + s)]: "initial", [key(1)]: "initial" } });
+  const restore = shortPages(b, 5);
+  const { attempts, review } = await pressUntilFiled(b, "cleared-progress");
+  await listUntilRecorded(b, "cleared-progress");
+  restore();
+  assert.deepEqual(b.row(review.duty_id).source_note_ids, Array.from({ length: 20 }, (_, i) => key(40 + i)));
+  for (let i = 0; i < 60; i++) assert.deepEqual([...b.record(key(i))].sort(), [...(current.get(key(i)) || [])].sort(), `${key(i)} is recorded with its current suggestions`);
+  console.log(`Cleared notes: ${attempts.length} presses (${attempts.map((a) => a.calls).join(", ")} calls), recording ${attempts.map((a) => a.recorded).join(" → ")} of 60, each note with exactly its current suggestions.`);
+}
+// QA's dense board, at the datastore's own page sizes: 100 cleared notes in two groups of fifty, each group
+// on 700 suggestions, and five notes on none. Each duty is read once a request, however many notes it links.
+{
+  const b = await board("dense-cleared");
+  const key = (i) => `d${String(i).padStart(3, "0")}`;
+  for (let i = 0; i < 105; i++) await b.legacyNote(key(i), i + 1, { suggestion_round: "r", suggestions_cleared_at: 100 });
+  for (let g = 0; g < 2; g++) {
+    const sources = Array.from({ length: 50 }, (_, i) => key(g * 50 + i));
+    const rounds = Object.fromEntries(sources.map((n) => [n, "r"]));
+    for (let s = 0; s < 700; s++) await b.legacySuggestion(`g${g}-${s}`, sources, 1000 + s, { source_note_rounds: rounds });
+  }
+  const getMany = b.t.store.getMany;
+  let read = [];
+  b.t.store.getMany = (collection, keys) => { if (collection === "duties") read.push(...keys.filter((k) => k.startsWith("g"))); return getMany(collection, keys); };
+  const presses = [];
+  for (let i = 0; i < 6 && !presses.some((p) => p.review); i++) {
+    read = [];
+    const before = recording(b);
+    const pressed = await withinLimit(b.t.store, () => processNote(b.c(owner()), { project_id: "dense-cleared" }));
+    presses.push({ calls: pressed.calls, recorded: recording(b).recorded, review: pressed.result });
+    assert.equal(new Set(read).size, read.length, "no duty is read twice in one request");
+    if (pressed.error) {
+      assert.equal(pressed.error.status, 503, pressed.error.message);
+      assert.ok(further(before, recording(b)), JSON.stringify(presses));
+    }
+  }
+  b.t.store.getMany = getMany;
+  const filed = presses.find((p) => p.review);
+  assert.ok(filed, JSON.stringify(presses));
+  assert.deepEqual(b.row(filed.review.duty_id).source_note_ids, Array.from({ length: 5 }, (_, i) => key(100 + i)));
+  await listUntilRecorded(b, "dense-cleared");
+  for (let i = 0; i < 100; i++) assert.equal(b.record(key(i)).length, 700);
+  console.log(`Dense cleared board: ${presses.length} presses (${presses.map((p) => p.calls).join(", ")} calls), recording ${presses.map((p) => p.recorded).join(" → ")} of 105, no duty read twice in a request.`);
+}
+// One note with more links than one request can read: kept partway, it is known to be linked once one
+// current suggestion of it is read, and the notes after it are looked at first next time, so Suggest
+// duties goes ahead on the next press. Each look at the Notes page gets further through it, from where
+// the last stopped, until it is recorded. A suggestion removed meanwhile starts it again.
+{
+  const b = await board("one-big");
+  await b.legacyNote("anchor", 1);
+  await b.legacyNote("big", 2, { suggestion_round: "r", suggestions_cleared_at: 100 });
+  await b.legacyNote("idle", 3);
+  for (let s = 0; s < 1600; s++) await b.legacySuggestion(`b${String(s).padStart(4, "0")}`, ["anchor", "big"], 1000 + s, { source_note_rounds: { anchor: "initial", big: "r" } });
+  const restore = shortPages(b, 5);
+  const { attempts, review } = await pressUntilFiled(b, "one-big");
+  assert.ok(attempts.length <= 2, JSON.stringify(attempts));
+  assert.deepEqual(b.row(review.duty_id).source_note_ids, ["idle"], "a note known to be linked is not offered, though not yet recorded");
+  assert.ok(b.row("big").suggestion_scan?.ids.length > 0 && !b.record("big"), "it is partway through");
+  await deleteDuty(b.c(owner()), { duty_id: "b0000" });
+  assert.equal(b.row("big").suggestion_scan, null, "a removal starts it again");
+  const looks = await listUntilRecorded(b, "one-big");
+  restore();
+  assert.ok(looks.length > 1, `more than one look: ${looks}`);
+  assert.equal(b.record("big").length, 1599);
+  assert.ok(!b.record("big").includes("b0000"));
+  console.log(`One big note: 1600 links at five a page recorded over ${looks.length} looks at the Notes page (${looks.join(", ")} calls each), going on from where each stopped.`);
 }
 // The function's clock reads the record too, and works through notes from before it a run at a time.
 {

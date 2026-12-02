@@ -21,7 +21,7 @@ import { ulid } from "./ids.js";
 import { putOp, deleteOp } from "./store.js";
 import { projectOfDuty, authorOf, checkAgentId } from "./identity.js";
 import { loadDuty, stripMeta } from "./duties.js";
-import { changeNote } from "./note-write.js";
+import { writeNotes } from "./note-write.js";
 
 const attachmentId = () => "att_" + ulid();
 
@@ -182,7 +182,7 @@ export async function attachToDuty(ctx, body) {
 
   // The count moves with the row, in one transaction, so a poll or a claim can say "this
   // duty has two screenshots" without reading the attachments collection.
-  await writeCount(ctx, duty, (current) => ({ attachment_count: (current.attachment_count || 0) + 1, updated_at: now }), [putOp("attachments", id, row)]);
+  await writeCount(ctx, duty, (current) => ({ set: { attachment_count: (current.attachment_count || 0) + 1, updated_at: now }, ops: [putOp("attachments", id, row)] }));
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: duty.status });
 
   // Inline: the bytes are already stored, so there is nothing for the caller to do next and
@@ -202,12 +202,22 @@ export async function attachToDuty(ctx, body) {
 }
 
 /**
- * Write a duty's file count with `ops`, `fields(row)` building it from the row: a note through its guard
- * (note-write.js), from the note as it is then; any other duty from the row this request read.
+ * Change a duty's file count. `change(duty)` answers `{ set, ops }` — the count, and the writes of the
+ * attachments it counts — or null when there is nothing to do. A note goes through its guard
+ * (note-write.js) and `change` is asked again on every attempt, from the note as it is then, so it reads
+ * again anything else it depends on; any other duty is written once, from the row this request read.
  */
-async function writeCount(ctx, duty, fields, ops) {
-  if (duty.kind === "note") await changeNote(ctx, duty.key, fields, ops);
-  else await ctx.store.transaction([...ops, putOp("duties", duty.key, { ...stripMeta(duty), ...fields(duty) })]);
+async function writeCount(ctx, duty, change) {
+  if (duty.kind !== "note") {
+    const out = await change(duty);
+    if (out) await ctx.store.transaction([...out.ops, putOp("duties", duty.key, { ...stripMeta(duty), ...out.set })]);
+    return;
+  }
+  await writeNotes(ctx, [duty.key], async (rows) => {
+    if (!rows.has(duty.key)) throw notFound(`note '${duty.key}' not found`);
+    const out = await change(rows.get(duty.key));
+    return out && { set: { [duty.key]: out.set }, ops: out.ops };
+  });
 }
 
 /**
@@ -261,10 +271,24 @@ export async function listAttachments(ctx, body) {
   if (!ctx.readOnly && (abandoned.length || cached !== trueCount)) {
     // Not a change anyone made: reconciliation leaves `updated_at`, so the duty is not pushed to the top
     // of a board ordered by it.
-    await writeCount(ctx, stale || duty, () => ({ attachment_count: trueCount }), abandoned.map((key) => deleteOp("attachments", key)));
+    const counted = () => ({ set: { attachment_count: trueCount }, ops: abandoned.map((key) => deleteOp("attachments", key)) });
+    await writeCount(ctx, stale || duty, duty.kind === "note" ? () => recountNote(ctx, duty.key, abandoned) : counted);
   }
 
   return { duty_id: duty.key, attachments: out };
+}
+
+/**
+ * A note's files counted again, as they are now, for a reconciliation that may be retried: a file added
+ * or removed since the listing is counted too. `abandoned` are deleted with the count.
+ */
+async function recountNote(ctx, key, abandoned) {
+  const { rows } = await ctx.store.query("attachments", { where: [{ field: "duty_id", op: "=", value: key }], limit: MAX_ATTACHMENTS, keys_only: true });
+  const gone = new Set(abandoned);
+  return {
+    set: { attachment_count: rows.filter((r) => !gone.has(r.key)).length },
+    ops: rows.filter((r) => gone.has(r.key)).map((r) => deleteOp("attachments", r.key)),
+  };
 }
 
 /**
@@ -310,7 +334,12 @@ export async function deleteAttachment(ctx, body) {
   // where an object with no row is invisible and merely costs storage. Neither is good,
   // but only one of them is confusing.
   const now = Date.now();
-  await writeCount(ctx, duty, (current) => ({ attachment_count: Math.max(0, (current.attachment_count || 0) - 1), updated_at: now }), [deleteOp("attachments", key)]);
+  // Read again on every attempt: the same file removed twice at once is counted out once.
+  await writeCount(ctx, duty, async (current) =>
+    (await ctx.store.get("attachments", key))
+      ? { set: { attachment_count: Math.max(0, (current.attachment_count || 0) - 1), updated_at: now }, ops: [deleteOp("attachments", key)] }
+      : null,
+  );
   await ctx.env.blob.delete(target, [row.blob_id]).catch(() => {});
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: duty.status });
 

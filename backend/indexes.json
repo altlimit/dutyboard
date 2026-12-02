@@ -452,9 +452,10 @@
     {
       "fields": [
         "project_id",
-        "note_id"
+        "note_id",
+        "duty_id"
       ],
-      "for": "the function: a board's secondary source links in note order, read over a range of notes to record those from before their suggestions were recorded (recordLegacyNotes)"
+      "for": "the function: a board's secondary source links by note, then duty, read over a range of notes, or from one duty on for one note, to record notes from before their suggestions were recorded (recordLegacyNotes)"
     },
     {
       "fields": [

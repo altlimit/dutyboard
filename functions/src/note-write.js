@@ -28,21 +28,22 @@ const refused = () => unavailable("notes cannot be changed right now: the datast
 
 /**
  * Write rows of `duties` together, the notes among them guarded. `change(rows)` gets every row in `keys`
- * as it is now — a Map by key, read again on every attempt, a row that is gone absent — and answers
- * `{ set, remove, ops }`: the fields to change on each note (`set`, an object by key), the notes to
- * delete (`remove`), and any other operations to commit with them; or null to write nothing. A row not
- * named in `set` or `remove` is only read, and a note that is gone is never written back. Answers the
- * notes as written, by key, or null.
+ * as it is now — a Map by key, read again on every attempt, a row that is gone absent — and answers (or
+ * resolves to) `{ set, remove, ops }`: the fields to change on each note (`set`, an object by key), the
+ * notes to delete (`remove`), and any other operations to commit with them; or null to write nothing. A
+ * row not named in `set` or `remove` is only read, and a note that is gone is never written back.
+ * Answers the notes as written, by key, or null.
  *
  * `change` runs again whenever another write of one of the notes commits first, so it must decide from
- * the rows it is given. What it throws is the caller's and is not retried; nor is a refusal by a unique
- * index of the caller's own (`api_ref`), which reaches the caller as it would from a plain transaction.
+ * the rows it is given, and read again anything else its write depends on. What it throws is the
+ * caller's and is not retried; nor is a refusal by a unique index of the caller's own (`api_ref`), which
+ * reaches the caller as it would from a plain transaction.
  */
 export async function writeNotes(ctx, keys, change) {
   if (!(await guardInPlace(ctx, NOTE))) throw refused();
   for (let attempt = 1; ; attempt++) {
     const rows = await ctx.store.getMany("duties", keys);
-    const out = change(new Map([...rows].map(([key, row]) => [key, stripMeta(row)])));
+    const out = await change(new Map([...rows].map(([key, row]) => [key, stripMeta(row)])));
     if (!out) return null;
     const now = Date.now();
     const ops = [...(out.ops || [])];
@@ -80,7 +81,7 @@ export async function writeNotes(ctx, keys, change) {
  * every attempt, and `ops` are committed with them. A 404 once the note is gone: it is not put back.
  */
 export async function changeNote(ctx, key, fields, ops = []) {
-  const written = await writeNotes(ctx, [key], (rows) => (rows.has(key) ? { set: { [key]: fields(rows.get(key)) }, ops } : null));
+  const written = await writeNotes(ctx, [key], async (rows) => (rows.has(key) ? { set: { [key]: await fields(rows.get(key)) }, ops } : null));
   if (!written || !written.has(key)) throw notFound(`note '${key}' not found`);
   return written.get(key);
 }
@@ -99,13 +100,14 @@ async function lostAnyRace(ctx, read) {
 }
 
 /**
- * Store each note's current suggestions (`ids`, by key) onto the notes as they were read before those
- * suggestions were looked up (`rows`). A note written since — a suggestion filed from it or removed, a
- * person's edit — has a later revision, so its write is refused by the lock: what was looked up may be
- * out of date, and the note is left to be looked up again. `spend()` is asked before each datastore call
- * and answers false when the request has no calls left. Answers the keys recorded.
+ * Store what was worked out about each note (`fields`, by key: its current suggestions, or how far that
+ * has got) onto the notes as they were read before it was worked out (`rows`). A note written since — a
+ * suggestion filed from it or removed, a person's edit — has a later revision, so its write is refused
+ * by the lock: what was worked out may be out of date, and the note is left to be looked at again.
+ * `spend()` is asked before each datastore call and answers false when the request has no calls left.
+ * Answers the keys written.
  */
-export async function recordNotes(ctx, rows, ids, spend) {
+export async function recordNotes(ctx, rows, fields, spend) {
   if (!rows.length) return [];
   if (!spend() || !(await guardInPlace(ctx, NOTE))) return [];
   const recorded = [];
@@ -115,7 +117,7 @@ export async function recordNotes(ctx, rows, ids, spend) {
     for (let attempt = 1; chunk.length && attempt <= 2; attempt++) {
       if (!spend()) return recorded;
       const now = Date.now();
-      const ops = chunk.flatMap((row) => guardedPut(NOTE, "duties", row.key, row, { suggestion_ids: ids.get(row.key) }, now).ops);
+      const ops = chunk.flatMap((row) => guardedPut(NOTE, "duties", row.key, row, fields.get(row.key), now).ops);
       try {
         await ctx.store.transaction(ops);
         recorded.push(...chunk.map((row) => row.key));

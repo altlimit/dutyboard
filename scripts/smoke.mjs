@@ -1899,6 +1899,9 @@ async function main() {
   check("a file on a note is counted, and the note keeps its record", withFile.attachment_count === 1 && JSON.stringify(withFile.suggestion_ids) === "[]" && withFile.rev > 0, withFile);
   await call("/duty/attachment/delete", { attachment_id: noteFile.attachment_id }, human);
   check("and removing it counts it out", (await dsGet("duties", linkNotes[1], human)).attachment_count === 0);
+  const twoFiles = await Promise.all(["a.txt", "b.txt"].map((name) => call("/duty/attach", { duty_id: linkNotes[1], name, content_type: "text/plain", content_base64: btoa(name) }, human)));
+  const removedTwice = await Promise.all([1, 2].map(() => call("/duty/attachment/delete", { attachment_id: twoFiles[0].attachment_id }, human, { expectStatus: true })));
+  check("the same file removed twice at once is counted out once", removedTwice.every((r) => r.status === 200 || r.status === 404) && (await dsGet("duties", linkNotes[1], human)).attachment_count === 1, removedTwice.map((r) => r.status));
   // Notes from before the record: written as an older server wrote them, with a suggestion that names two
   // of them, then read once and recorded.
   if (LOCAL) {
@@ -1912,6 +1915,14 @@ async function main() {
     });
     await devWrite("duties", [...olderNotes, { key: olderSuggestion, data: { project_id: linksPid, owner_uid: older.owner_uid, kind: "work", status: "done", title: "Older suggestion", brief: "From two older notes", source_note_id: olderNotes[0].key, source_note_ids: [olderNotes[0].key, olderNotes[1].key], created_at: older.created_at + 500 } }]);
     await devWrite("note_sources", [{ key: `${olderNotes[1].key}:${olderSuggestion}`, data: { project_id: linksPid, owner_uid: older.owner_uid, note_id: olderNotes[1].key, duty_id: olderSuggestion, created_at: older.created_at + 500 } }]);
+    // A note cleared once, on two suggestions in its round and one in the round before; and one partway
+    // through being worked out, its first link already judged, to go on from the next.
+    const cleared = { key: `${linksPid}-cleared`, data: { ...older, title: "Cleared", created_at: older.created_at + 200, suggestion_round: "r2", suggestions_cleared_at: older.created_at + 300 } };
+    const partway = { key: `${linksPid}-partway`, data: { ...older, title: "Partway", created_at: older.created_at + 201, suggestion_scan: { after: `${linksPid}-s1`, ids: [`${linksPid}-s1`] } } };
+    const roundOf = (round) => ({ [cleared.key]: round, [partway.key]: "initial" });
+    const linkedPair = ["s1", "s2", "s3"].map((s, i) => ({ key: `${linksPid}-${s}`, data: { project_id: linksPid, owner_uid: older.owner_uid, kind: "work", status: "done", title: s, brief: s, source_note_id: olderNotes[2].key, source_note_ids: [olderNotes[2].key, cleared.key, partway.key], source_note_rounds: { ...roundOf(i === 2 ? "initial" : "r2"), [olderNotes[2].key]: "initial" }, created_at: older.created_at + 400 + i } }));
+    await devWrite("duties", [cleared, partway, ...linkedPair]);
+    await devWrite("note_sources", linkedPair.flatMap((d) => [cleared.key, partway.key].map((note) => ({ key: `${note}:${d.key}`, data: { project_id: linksPid, owner_uid: older.owner_uid, note_id: note, duty_id: d.key, created_at: d.data.created_at } }))));
     const pages = [];
     let cursor;
     do {
@@ -1921,9 +1932,13 @@ async function main() {
     } while (cursor);
     const listed = Object.fromEntries(pages.flat().map((n) => [n.id, n.has_suggestions]));
     const olderLinked = olderNotes.filter((n) => listed[n.key]).map((n) => n.key);
-    check("notes from before the record are read from their links, both kinds", pages.flat().length === 124 && JSON.stringify(olderLinked) === JSON.stringify([olderNotes[0].key, olderNotes[1].key]), olderLinked);
-    const stamped = await Promise.all([olderNotes[0], olderNotes[1], olderNotes[2], olderNotes[119]].map((n) => recordOf(n.key)));
-    check("and recorded by that first look", JSON.stringify(stamped) === JSON.stringify([[olderSuggestion], [olderSuggestion], [], []]), stamped);
+    check("notes from before the record are read from their links, both kinds", pages.flat().length === 126 && JSON.stringify(olderLinked) === JSON.stringify([olderNotes[0].key, olderNotes[1].key, olderNotes[2].key]), olderLinked);
+    const stamped = await Promise.all([olderNotes[0], olderNotes[1], olderNotes[119]].map((n) => recordOf(n.key)));
+    check("and recorded by that first look", JSON.stringify(stamped) === JSON.stringify([[olderSuggestion], [olderSuggestion], []]), stamped);
+    const sorted = async (key) => [...((await recordOf(key)) || [])].sort();
+    const ids = (...n) => n.map((i) => `${linksPid}-s${i}`);
+    check("a cleared note keeps only the suggestions in its round", JSON.stringify(await sorted(cleared.key)) === JSON.stringify(ids(1, 2)), await sorted(cleared.key));
+    check("and one partway through goes on from where it stopped", JSON.stringify(await sorted(partway.key)) === JSON.stringify(ids(1, 2, 3)) && !(await dsGet("duties", partway.key, human)).suggestion_scan, await sorted(partway.key));
   }
   await call("/projects/delete", { project_id: linksPid, confirm: linksPid }, human);
 

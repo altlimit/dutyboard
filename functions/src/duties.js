@@ -819,8 +819,9 @@ const isCurrentSuggestion = (note, d) =>
  * filed from a review adds itself to its source notes (`enqueueDuty`), Clear link empties the record
  * (`clearNoteSuggestions`), and a suggestion removed takes itself out (`removeDuty`). Ids rather than a
  * count, so the same removal made twice cannot take a second suggestion's place. A link made or removed
- * also moves the revision of a source note that has no record yet, so a note being recorded from its
- * links while that happens is refused, and looked at again (`recordLegacyNotes`).
+ * also moves the revision of a source note that has no record yet, and starts any progress on working it
+ * out again, so a note being worked out while that happens is refused, and looked at again
+ * (`recordLegacyNotes`).
  */
 const hasSuggestionRecord = (note) => Array.isArray(note.suggestion_ids);
 
@@ -843,11 +844,15 @@ const RECORD_RESERVE = 8;
 const callBudget = (calls) => (keep = 0) => (calls > keep ? (calls--, true) : false);
 const reading = (spend) => () => spend(RECORD_RESERVE);
 
+const byKey = (a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+/** A note never cleared has only ever been in its first round, so every suggestion linked to it is current. */
+const neverCleared = (note) => !note.suggestion_round && !note.suggestions_cleared_at;
+
 /**
  * Whether each of these notes has a current suggestion, by key: from its record, or for a note from
- * before the record, from its links, which records it so the next read is free. A note there were no
- * calls left to look at is in `unknown`, and answers true, the safe way round: it is not offered for
- * suggestions until it is known.
+ * before the record, from its links, which records it so the next read is free. One whose links were not
+ * all read answers true when one read so far is current; otherwise it is in `unknown` and answers true,
+ * the safe way round: it is not offered for suggestions until it is known.
  */
 async function noteSuggestionFlags(ctx, projectKey, notes, spend) {
   const flags = new Map();
@@ -856,68 +861,181 @@ async function noteSuggestionFlags(ctx, projectKey, notes, spend) {
     if (hasSuggestionRecord(note)) flags.set(note.key, note.suggestion_ids.length > 0);
     else unrecorded.push(note);
   }
-  const found = unrecorded.length ? await recordLegacyNotes(ctx, projectKey, unrecorded, spend) : new Map();
-  const unknown = unrecorded.filter((note) => !found.has(note.key)).map((note) => note.key);
-  for (const note of unrecorded) flags.set(note.key, found.has(note.key) ? found.get(note.key).length > 0 : true);
+  const known = unrecorded.length ? await recordLegacyNotes(ctx, projectKey, unrecorded, spend) : new Map();
+  const unknown = [];
+  for (const note of unrecorded) {
+    const { ids, complete } = known.get(note.key) || { ids: note.suggestion_scan?.ids || [], complete: false };
+    if (!complete && !ids.length) unknown.push(note.key);
+    flags.set(note.key, ids.length > 0 || !complete);
+  }
   return { flags, unknown };
 }
 
 /**
  * Work out the current suggestions of notes from before the record (`notes`, rows as read, none with
- * `suggestion_ids`) from their links, and record them. The board's links over the range of these notes
- * are read as two streams in note order — suggestions by the note they name first
- * (`duties.source_note_id`), and every other source (`note_sources.note_id`) — so this costs a call per
- * hundred links or so rather than two or more per note, and a note is complete once both streams are past
- * it. Within `spend`: a note not reached keeps no record, and the next request goes on from it, since the
- * ones completed here are recorded. Answers the current suggestion ids of each note completed, by key.
+ * `suggestion_ids`) from their links, within `spend`, and record them.
+ *
+ * Notes not started are read in key order from two streams over their range: the suggestions that name
+ * a note first (`duties.source_note_id`), and every other source (`note_sources`, by note, then duty).
+ * That costs a call per hundred links or so rather than two or more per note. A note is done once both
+ * streams are past it and each of its links is judged; a cleared note's other sources need their duties
+ * read, each once a request however many notes it links (`linkedDuties`).
+ *
+ * When the calls run out partway through a note, how far it got — its first-named suggestions, its other
+ * sources up to one duty, and which of them are current — is kept on it (`suggestion_scan`), and a later
+ * request goes on from there, after any notes not started, so a note with more links than one request
+ * can read is still finished. A link made or removed meanwhile starts it again (`linkSuggestion`).
+ *
+ * Answers, by key, what is known of each note looked at: `{ ids, complete }`.
  */
 async function recordLegacyNotes(ctx, projectKey, notes, spend) {
-  const sorted = [...notes].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-  const range = [sorted[0].key, sorted.at(-1).key];
-  const named = linkStream(ctx, reading(spend), "duties", "source_note_id", projectKey, range, NAMED_PAGE);
-  const sources = linkStream(ctx, reading(spend), "note_sources", "note_id", projectKey, range, SOURCES_PAGE);
-  const links = new Map();
-  for (const note of sorted) {
-    const first = await named.take(note.key);
-    const other = first && (await sources.take(note.key));
-    if (!other) break;
-    links.set(note.key, { note, named: first.filter((d) => (d.kind || "work") === "work"), other });
-  }
-  const found = await currentFromLinks(ctx, links, reading(spend));
+  const read = reading(spend);
+  const duties = linkedDuties(ctx, read);
+  const known = new Map();
+  // Notes not started first: one note with many links, partway through, then cannot keep the rest waiting.
+  const fresh = notes.filter((n) => !n.suggestion_scan).sort(byKey);
+  if (fresh.length) await scanNotes(ctx, projectKey, fresh, read, duties, known);
+  for (const note of notes.filter((n) => n.suggestion_scan)) known.set(note.key, await resumeNote(ctx, projectKey, note, read, duties));
+  const moved = notes.filter((n) => known.get(n.key)?.moved);
+  const fields = new Map(moved.map((n) => {
+    const { ids, complete, after } = known.get(n.key);
+    return [n.key, complete ? { suggestion_ids: ids, suggestion_scan: null } : { suggestion_scan: { after, ids } }];
+  }));
   try {
-    await recordNotes(ctx, [...found.keys()].map((key) => links.get(key).note), found, spend);
+    await recordNotes(ctx, moved, fields, spend);
   } catch (err) {
-    // The answer worked out stands; these notes are looked at again next time.
+    // What was worked out stands for this answer; these notes are looked at again next time.
     console.log("notes: could not record suggestions:", err && err.message);
   }
-  return found;
+  return known;
+}
+
+/** Notes not started, from the two streams in key order, until the calls run out (see `recordLegacyNotes`). */
+async function scanNotes(ctx, projectKey, notes, read, duties, known) {
+  const range = [notes[0].key, notes.at(-1).key];
+  const named = linkStream(ctx, read, "duties", ["source_note_id"], projectKey, range, NAMED_PAGE);
+  const sources = linkStream(ctx, read, "note_sources", ["note_id", "duty_id"], projectKey, range, SOURCES_PAGE);
+  for (const note of notes) {
+    // Its first-named suggestions are read in one go: a note whose were not all read is left as it was.
+    const ids = [];
+    const keep = (rows) => {
+      ids.push(...rows.filter((d) => (d.kind || "work") === "work" && isCurrentSuggestion(note, d)).map((d) => d.key));
+      return true;
+    };
+    if (!(await named.take(note.key, keep))) return;
+    // Its other sources are judged a page at a time as they are read, so how far it got is worth keeping.
+    let after = "";
+    const complete = await sources.take(note.key, async (rows) => {
+      const judged = await judgeLinks(note, rows, duties);
+      ids.push(...judged.ids);
+      if (judged.after != null) after = judged.after;
+      return judged.all;
+    });
+    known.set(note.key, { ids: [...new Set(ids)], complete, after, moved: true });
+    if (!complete) return;
+  }
+}
+
+/** A note partway through being worked out: its other sources after the last one judged, a page at a time. */
+async function resumeNote(ctx, projectKey, note, read, duties) {
+  let { after } = note.suggestion_scan;
+  const ids = [...note.suggestion_scan.ids];
+  let moved = false;
+  while (read()) {
+    const page = await ctx.store.query("note_sources", {
+      where: [
+        { field: "project_id", op: "=", value: projectKey },
+        { field: "note_id", op: "=", value: note.key },
+        { field: "duty_id", op: ">", value: after },
+      ],
+      order: [{ field: "duty_id", dir: "asc" }],
+      limit: SOURCES_PAGE,
+    });
+    const judged = await judgeLinks(note, page.rows, duties);
+    ids.push(...judged.ids);
+    if (judged.after != null) {
+      after = judged.after;
+      moved = true;
+    }
+    if (!judged.all) break;
+    // Only the cursor says there is no more: a page shorter than asked for is not the last one.
+    if (!page.cursor || !page.rows.length) return { ids: [...new Set(ids)], complete: true, after, moved: true };
+  }
+  return { ids: [...new Set(ids)], complete: false, after, moved };
 }
 
 /**
- * A board's links in note order, a page at a time: `take(key)` answers those of note `key` — passing over
- * any of notes before it — or null when the calls ran out before the stream was past it. Keys are taken
- * in ascending order.
+ * Which of a note's other sources (`links`, `note_sources` rows in duty order) are current suggestions of
+ * it: every one, for a note never cleared; for one that was, those whose duty says so, read through
+ * `duties` as far as the calls last. Answers the current ids, the last link judged (`after`, null for
+ * none), and whether every link was (`all`).
  */
-function linkStream(ctx, spend, collection, field, projectKey, [first, last], limit) {
+async function judgeLinks(note, links, duties) {
+  if (neverCleared(note)) return { ids: links.map((l) => l.duty_id), after: links.at(-1)?.duty_id ?? null, all: true };
+  // A link made before the note's last clear is not current whatever its duty says: only later ones are read.
+  const later = (link) => !note.suggestions_cleared_at || link.created_at >= note.suggestions_cleared_at;
+  await duties.load(links.filter(later).map((l) => l.duty_id));
+  const ids = [];
+  let after = null;
+  for (const link of links) {
+    if (later(link)) {
+      if (!duties.has(link.duty_id)) return { ids, after, all: false };
+      const d = duties.get(link.duty_id);
+      if (d && d.project_id === note.project_id && isCurrentSuggestion(note, d)) ids.push(d.key);
+    }
+    after = link.duty_id;
+  }
+  return { ids, after, all: true };
+}
+
+/** The duties a request reads to judge links, each read once however many notes it links. */
+function linkedDuties(ctx, read) {
+  const rows = new Map();
+  const asked = new Set();
+  return {
+    /** Read those of `ids` not read yet, in order and a batch at a time, as far as the calls last. */
+    async load(ids) {
+      const wanted = [...new Set(ids)].filter((id) => !asked.has(id));
+      for (let i = 0; i < wanted.length; i += LINKED_READ) {
+        if (!read()) return;
+        const batch = wanted.slice(i, i + LINKED_READ);
+        for (const [key, row] of await ctx.store.getMany("duties", batch)) rows.set(key, row);
+        for (const id of batch) asked.add(id);
+      }
+    },
+    has: (id) => asked.has(id),
+    get: (id) => rows.get(id),
+  };
+}
+
+/**
+ * A board's links in note order, a page at a time, ordered by `fields` (the note first): `take(key, use)`
+ * hands the links of note `key` to `use` as each page brings them — passing over any of notes before it —
+ * and answers whether the stream got past the note. It stops early when the calls run out, or when `use`
+ * answers false. Keys are taken in ascending order.
+ */
+function linkStream(ctx, spend, collection, fields, projectKey, [first, last], limit) {
+  const [field] = fields;
   let rows = [];
   let at = 0;
   let cursor;
   let done = false;
   return {
-    async take(key) {
-      const mine = [];
+    async take(key, use) {
       for (;;) {
         while (at < rows.length && rows[at][field] < key) at++;
+        const mine = [];
         while (at < rows.length && rows[at][field] === key) mine.push(rows[at++]);
-        if (at < rows.length || done) return mine;
-        if (!spend()) return null;
+        if (mine.length && !(await use(mine))) return false;
+        if (at < rows.length || done) return true;
+        if (!spend()) return false;
         const page = await ctx.store.query(collection, {
           where: [
             { field: "project_id", op: "=", value: projectKey },
             { field, op: ">=", value: first },
             { field, op: "<=", value: last },
           ],
-          order: [{ field, dir: "asc" }],
+          order: fields.map((f) => ({ field: f, dir: "asc" })),
           limit,
           cursor,
         });
@@ -931,70 +1049,32 @@ function linkStream(ctx, spend, collection, field, projectKey, [first, last], li
   };
 }
 
-/**
- * The current suggestions of each note, from its links (`links`, by key, as `recordLegacyNotes` read
- * them). A suggestion that names the note first is a whole row, and judged as it is. Any other source
- * is a `note_sources` row, deleted before its duty is: for a note that was never cleared, every one is
- * current, since a suggestion records the round its note was in and such a note has only ever been in
- * the first. A note that was cleared has its other sources' duties read to judge them, within `spend`;
- * one there were no calls left for is left out.
- */
-async function currentFromLinks(ctx, links, spend) {
-  const neverCleared = (note) => !note.suggestion_round && !note.suggestions_cleared_at;
-  // A link made before the note's last clear is not current whatever its duty says: only later ones are read.
-  const wanted = [];
-  for (const { note, other } of links.values()) {
-    if (neverCleared(note)) continue;
-    for (const link of other) if (!note.suggestions_cleared_at || link.created_at >= note.suggestions_cleared_at) wanted.push(link.duty_id);
-  }
-  const duties = new Map();
-  const unread = new Set();
-  for (let i = 0; i < wanted.length; i += LINKED_READ) {
-    const ids = wanted.slice(i, i + LINKED_READ);
-    if (!spend()) {
-      ids.forEach((id) => unread.add(id));
-      continue;
-    }
-    for (const [key, row] of await ctx.store.getMany("duties", ids)) duties.set(key, row);
-  }
-  const found = new Map();
-  for (const [key, { note, named, other }] of links) {
-    if (!neverCleared(note) && other.some((r) => unread.has(r.duty_id))) continue;
-    const current = named.filter((d) => isCurrentSuggestion(note, d)).map((d) => d.key);
-    for (const link of other) {
-      if (neverCleared(note)) {
-        current.push(link.duty_id);
-        continue;
-      }
-      const d = duties.get(link.duty_id);
-      if (d && d.project_id === note.project_id && isCurrentSuggestion(note, d)) current.push(d.key);
-    }
-    found.set(key, [...new Set(current)]);
-  }
-  return found;
-}
-
 export const sourceNoteIDs = duty => duty.source_note_ids || (duty.source_note_id ? [duty.source_note_id] : []);
 
 /**
- * A suggestion filed from notes, with the writes that link it to each (`notes`, as they are now): added
- * to the record of a note that keeps one, and the revision of one from before the record moved on.
- * Refused when a source note has gone since the review was checked.
+ * A suggestion filed from notes, with the writes that link it to each (`rows`, its review and its notes
+ * as they are now): added to the record of a note that keeps one, and any progress on working out one
+ * from before the record started again. Refused when the review is no longer held, or a source note has
+ * gone or had its link cleared since the review was checked (its round is not the one the suggestion
+ * records): filed then, it would undo the clear.
  */
-function linkSuggestion(notes, sources, id, ops) {
-  if (sources.some((n) => !notes.has(n.key))) throw conflict("a source note no longer exists on this board");
+function linkSuggestion(rows, { review, agentId, sources, rounds, id, ops }) {
+  const held = rows.get(review.key);
+  if (!held || held.status !== "active" || held.assigned_agent_id !== agentId) throw conflict("this note review is no longer held; its session must stop");
   const set = {};
   for (const { key } of sources) {
-    const note = notes.get(key);
-    set[key] = hasSuggestionRecord(note) ? { suggestion_ids: [...new Set([...note.suggestion_ids, id])] } : {};
+    const note = rows.get(key);
+    if (!note) throw conflict("a source note no longer exists on this board");
+    if ((note.suggestion_round || "initial") !== rounds[key]) throw conflict("a source note's link was cleared since this review began, so nothing is suggested from it now");
+    set[key] = hasSuggestionRecord(note) ? { suggestion_ids: [...new Set([...note.suggestion_ids, id])] } : { suggestion_scan: null };
   }
   return { set, ops };
 }
 
 /**
  * Removing suggestion `key`, with the writes that unlink it from its notes (`rows`, as they are now):
- * taken out of the record of each that lists it, and the revision of any from before the record moved
- * on. Nothing when it has already gone.
+ * taken out of the record of each that lists it, and any progress on working out one from before the
+ * record started again. Nothing when it has already gone.
  */
 function unlinkSuggestion(rows, key, noteKeys) {
   if (!rows.has(key)) return null;
@@ -1002,7 +1082,7 @@ function unlinkSuggestion(rows, key, noteKeys) {
   for (const id of noteKeys) {
     const note = rows.get(id);
     if (!note || note.kind !== "note") continue;
-    if (!hasSuggestionRecord(note)) set[id] = {};
+    if (!hasSuggestionRecord(note)) set[id] = { suggestion_scan: null };
     else if (note.suggestion_ids.includes(key)) set[id] = { suggestion_ids: note.suggestion_ids.filter((s) => s !== key) };
   }
   return { set, ops: [deleteOp("duties", key)] };
@@ -1362,7 +1442,7 @@ export async function clearNoteSuggestions(ctx, body) {
   // so retries of a new review still deduplicate against the same predecessor.
   if (note) {
     const now = Date.now();
-    await changeNote(ctx, note.key, () => ({ review_duty_id: null, suggestion_round: dutyId(), suggestions_cleared_at: now, suggestion_ids: [], updated_at: now }));
+    await changeNote(ctx, note.key, () => ({ review_duty_id: null, suggestion_round: dutyId(), suggestions_cleared_at: now, suggestion_ids: [], suggestion_scan: null, updated_at: now }));
   } else {
     await writeBoard(ctx, project.key, () => ({ set: { notes_review_duty_id: null, notes_review_round: dutyId() } }));
   }
@@ -1558,7 +1638,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
 
   if (apiRef) await ctx.store.ensureUniqueIndex("duties", ["api_ref"]);
   try {
-    if (review) await writeNotes(ctx, sources.map((n) => n.key), (notes) => linkSuggestion(notes, sources, id, ops));
+    if (review) await writeNotes(ctx, [review.key, ...sources.map((n) => n.key)], (rows) => linkSuggestion(rows, { review, agentId, sources, rounds: duty.source_note_rounds, id, ops }));
     else if (!internal.reviewNotes) await ctx.store.transaction(ops);
     else {
       // The board's pointer to its review moves with the review.

@@ -1,6 +1,18 @@
+/** A collection's rows, counting every write to it, however it is made: a paged query knows when its rows moved. */
+class Table extends Map {
+  writes = 0;
+  set(key, row) { this.writes++; return super.set(key, row); }
+  delete(key) { this.writes++; return super.delete(key); }
+  clear() { this.writes++; super.clear(); }
+}
+
 export function testStore() {
 const collections = new Map();
-const table = (name) => { if (!collections.has(name)) collections.set(name, new Map()); return collections.get(name); };
+const table = (name) => { if (!collections.has(name)) collections.set(name, new Table()); return collections.get(name); };
+// The rows a paged query matched, kept for its later pages while nothing in the collection is written,
+// so a long paged read costs a filter and a sort once rather than once a page.
+const paged = new Map();
+let pages = 0;
 const matches = (row, where = []) => where.every(({ field, op, value }) => op === "in" ? value.includes(row[field]) : op === ">" ? row[field] > value : op === "<=" ? row[field] <= value : op === "<" ? row[field] < value : op === ">=" ? row[field] >= value : row[field] === value);
 // Single-field unique indexes, as the datastore keeps them: `api_ref` always, the rest once asked for.
 // Nulls do not collide.
@@ -12,12 +24,17 @@ const store = {
   getMany: async (c, keys) => new Map(keys.filter(k => table(c).has(k)).map(k => [k, table(c).get(k)])),
   putOne: async (c, k, data) => { table(c).set(k, { ...structuredClone(data), key: k }); return k; },
   query: async (c, { where, limit = 100, order = [], cursor } = {}) => {
-    const rows = [...table(c).values()].filter(r => matches(r, where)).sort((a, b) => {
+    const [, start = "0", id = String(++pages)] = cursor ? cursor.split(":") : [];
+    const kept = paged.get(id);
+    const rows = kept && kept.writes === table(c).writes ? kept.rows : [...table(c).values()].filter(r => matches(r, where)).sort((a, b) => {
       for (const { field, dir } of order) if (a[field] !== b[field]) return (a[field] < b[field] ? -1 : 1) * (dir === "desc" ? -1 : 1);
       return 0;
     });
-    const offset = cursor ? Number(cursor.replace("test:", "")) : 0;
-    return { rows: rows.slice(offset, offset + limit), cursor: rows.length > offset + limit ? `test:${offset + limit}` : null };
+    const offset = Number(start);
+    const more = rows.length > offset + limit;
+    if (more) paged.set(id, { writes: table(c).writes, rows });
+    else paged.delete(id);
+    return { rows: rows.slice(offset, offset + limit), cursor: more ? `test:${offset + limit}:${id}` : null };
   },
   countAtMost: async (c, where, cap) => [...table(c).values()].filter(r => matches(r, where)).slice(0, cap).length,
   ensureUniqueIndex: async (c, fields) => { if (fields.length === 1) unique.add(`${c}.${fields[0]}`); return true; },
