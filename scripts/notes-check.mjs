@@ -621,3 +621,223 @@ async function tidyBoard({ on = true } = {}) {
   assert.ok(b.exists('plain-work'), 'a source that is not a note is never deleted');
 }
 console.log('Delete when done passed: off keeps notes, on deletes the note with its thread, files and links, reviews delete nothing, siblings keep it until all end with one done, cleared links and running reviews keep it, by-hand finishes count, and a failed clean-up never fails the finish.');
+
+// --- the gaps QA found in the clock and in delete-when-done ---------------------------------------
+const { createProject } = await import('../functions/src/projects.js');
+const { sweepNoteCleanups } = await import('../functions/src/duties.js');
+const saidOn = (t, duty) => [...t.table('threads').values()].filter(e => e.duty_id === duty && e.author_id === 'DutyBoard');
+/** Run `fn` with every datastore call on `store` counted; answers the count. */
+async function countCalls(store, fn) {
+  let calls = 0;
+  const original = { ...store };
+  for (const [name, method] of Object.entries(original)) {
+    // A real store answers an empty getMany without a call (functions/src/store.js).
+    store[name] = async (...args) => { if (!(name === 'getMany' && !args[1].length)) calls++; return method(...args); };
+  }
+  try { await fn(); } finally { Object.assign(store, original); }
+  return calls;
+}
+
+// 1. A board made with automatic reviews already on is due at once, as when its owner turns them on later.
+{
+  const t = testStore();
+  const c = caller => ({ ...ctx(caller), store: t.store });
+  const before = Date.now();
+  const made = await createProject(c(human), { name: 'Made on', profile: { workspace: 'files', type: 'other', notes: { auto_suggest_hours: 6 } } });
+  const row = t.table('projects').get(made.project_id);
+  assert.ok(row.notes_auto_due_at >= before && row.notes_auto_due_at <= Date.now(), 'a board made with an interval is due now');
+  await t.store.putOne('duties', 'made-note', { project_id: made.project_id, owner_uid: 'owner', kind: 'note', status: 'note', title: 'Waiting', brief: 'Context', created_at: 5 });
+  assert.deepEqual(await runDueNoteReviews(clockCtx(t.store), { now: Date.now() + 1000 }), { filed: 1, checked: 1 });
+  const off = await createProject(c(human), { name: 'Made off', profile: { workspace: 'files', type: 'other', notes: { auto_suggest_hours: 0 } } });
+  assert.equal(t.table('projects').get(off.project_id).notes_auto_due_at, undefined, 'one made with it off is never due');
+  const plain = await createProject(c(human), { name: 'Made plain' });
+  assert.equal(t.table('projects').get(plain.project_id).notes_auto_due_at, undefined);
+}
+
+// 2. A board whose turn throws waits an hour, so two such boards cannot take every turn from the rest.
+{
+  const t = testStore();
+  for (const [key, due] of [['broken-a', 1], ['broken-b', 2], ['healthy', 3]]) {
+    await t.store.putOne('projects', key, { owner_uid: 'owner', name: key, profile: { notes: { auto_suggest_hours: 24 } }, notes_auto_due_at: due });
+    await t.store.putOne('duties', `${key}-note`, { project_id: key, owner_uid: 'owner', kind: 'note', status: 'note', title: 'Waiting', brief: 'Context', created_at: 1 });
+  }
+  const query = t.store.query;
+  t.store.query = async (c, req) => {
+    if (c === 'duties' && (req.where || []).some(w => w.field === 'project_id' && String(w.value).startsWith('broken'))) throw new Error('notes unreadable');
+    return query(c, req);
+  };
+  const logged = [];
+  const log = console.log;
+  console.log = (...args) => logged.push(args.join(' '));
+  try {
+    for (let i = 0; i < 5; i++) await runDueNoteReviews(clockCtx(t.store), { now: 100 + i });
+  } finally {
+    console.log = log;
+    t.store.query = query;
+  }
+  assert.equal(reviewsOn(t, 'healthy').length, 1, 'the healthy board gets its turn');
+  assert.equal(t.table('projects').get('broken-a').notes_auto_due_at, 100 + 3600e3, 'a failed turn is tried again an hour later');
+  assert.equal(t.table('projects').get('broken-b').notes_auto_due_at, 100 + 3600e3);
+  assert.ok(logged.some(l => /broken-a/.test(l) && /notes unreadable/.test(l)), 'and the failure is logged');
+  assert.deepEqual(await runDueNoteReviews(clockCtx(t.store), { now: 100 + 3600e3 }), { filed: 2, checked: 2 }, 'and reviewed once it works');
+}
+
+// 3. A backlog whose review is still open when the clock comes back: an hour more, not a whole interval.
+{
+  const t = testStore();
+  await t.store.putOne('projects', 'slow', { owner_uid: 'owner', name: 'Slow', profile: { notes: { auto_suggest_hours: 168 } }, notes_auto_due_at: 1000 });
+  for (let i = 0; i < 60; i++) await t.store.putOne('duties', `sn-${String(i).padStart(2, '0')}`, { project_id: 'slow', owner_uid: 'owner', kind: 'note', status: 'note', title: `Note ${i}`, brief: 'Context', created_at: 100 + i });
+  await runDueNoteReviews(clockCtx(t.store), { now: 5000 });
+  const slowRow = () => t.table('projects').get('slow');
+  let at = 5000 + 3600e3;
+  assert.equal(slowRow().notes_auto_due_at, at);
+  assert.deepEqual(await runDueNoteReviews(clockCtx(t.store), { now: at }), { filed: 0, checked: 1 });
+  assert.equal(slowRow().notes_auto_due_at, at + 3600e3, 'notes still wait behind the running review: an hour, not a week');
+  const [first] = reviewsOn(t, 'slow');
+  await t.store.putOne('duties', first.key, { ...first, status: 'done' });
+  at += 3600e3;
+  assert.deepEqual(await runDueNoteReviews(clockCtx(t.store), { now: at }), { filed: 1, checked: 1 }, 'once it ends, the rest are reviewed');
+  assert.equal(slowRow().notes_auto_due_at, at + 168 * 3600e3);
+  at += 168 * 3600e3;
+  assert.deepEqual(await runDueNoteReviews(clockCtx(t.store), { now: at }), { filed: 0, checked: 1 });
+  assert.equal(slowRow().notes_auto_due_at, at + 168 * 3600e3, 'a running review with nothing waiting behind it: the whole interval');
+}
+
+// 4. A finish judges ten notes; the clock takes the rest, ten a run, each within a run's datastore calls.
+{
+  const b = await tidyBoard();
+  const ids = [];
+  for (let i = 0; i < 50; i++) ids.push(await b.note(`Broad ${i}`));
+  const { ids: [s] } = await b.review(['From fifty notes', ids]);
+  await b.approve(s);
+  await claimDuty(b.c(b.agent), { duty_id: s });
+  const finishCalls = await countCalls(b.t.store, () => completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' }));
+  assert.equal(b.t.table('duties').get(s).status, 'done');
+  assert.ok(finishCalls < 250, `finishing a duty from 50 notes made ${finishCalls} datastore calls`);
+  assert.deepEqual(ids.filter(id => !b.exists(id)), ids.slice(0, 10), 'ten notes go with the finish');
+  assert.deepEqual(saidOn(b.t, s).map(e => e.metadata.removed_note_ids), [ids.slice(0, 10)]);
+  assert.equal(b.t.table('note_cleanups').size, 40, 'the rest wait for the clock');
+  const clockCalls = [];
+  for (let run = 0; run < 4; run++) clockCalls.push(await countCalls(b.t.store, () => sweepNoteCleanups(clockCtx(b.t.store), Date.now())));
+  assert.ok(clockCalls.every(n => n < 250), `the clock's runs made ${clockCalls.join(', ')} datastore calls`);
+  assert.deepEqual(ids.filter(b.exists), [], 'the clock removed the rest');
+  assert.equal(b.t.table('note_cleanups').size, 0);
+  assert.deepEqual(saidOn(b.t, s).flatMap(e => e.metadata.removed_note_ids).sort(), [...ids].sort(), 'each named once, on the duty that was done');
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), Date.now()), 0, 'and nothing is left to do');
+  console.log(`Fifty notes passed: the finish made ${finishCalls} datastore calls and the clock's runs ${clockCalls.join(', ')}.`);
+}
+// 4. The thread entry is written before the removals, and a note whose removal failed is tried again, once.
+{
+  const b = await tidyBoard();
+  const ids = [await b.note('First'), await b.note('Second'), await b.note('Third')];
+  const { ids: [s] } = await b.review(['From three', ids]);
+  await b.approve(s);
+  const remove = b.t.store.delete;
+  b.t.store.delete = async (collection, keys) => { if (collection === 'duties' && keys.includes(ids[1])) throw new Error('cut off'); return remove(collection, keys); };
+  assert.equal((await b.complete(s)).status, 'done');
+  b.t.store.delete = remove;
+  assert.deepEqual(saidOn(b.t, s).map(e => e.metadata.removed_note_ids), [ids], 'the entry was written before the removals began');
+  assert.deepEqual(ids.map(b.exists), [false, true, false], 'one removal failing does not stop the others');
+  const retry = b.t.table('note_cleanups').get(ids[1]);
+  assert.ok(retry.due_at > Date.now() + 3500e3, 'the clock tries it again in an hour');
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), Date.now()), 0, 'not before');
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), retry.due_at), 1);
+  assert.ok(!b.exists(ids[1]));
+  assert.equal(saidOn(b.t, s).length, 1, 'and it is not said twice');
+}
+// 4. A removal tried again still keeps a note that has open work by then.
+{
+  const b = await tidyBoard();
+  const ids = [await b.note('Goes'), await b.note('Failed, then suggested again')];
+  const { ids: [s] } = await b.review(['From two', ids]);
+  await b.approve(s);
+  const remove = b.t.store.delete;
+  b.t.store.delete = async (collection, keys) => { if (collection === 'duties' && keys.includes(ids[1])) throw new Error('cut off'); return remove(collection, keys); };
+  await b.complete(s);
+  b.t.store.delete = remove;
+  assert.equal(b.t.table('note_cleanups').get(ids[1]).removing, true);
+  // Its link went with the part that was removed, so a person's review takes it up again, and suggests more.
+  // That review's end judges the waiting note again, and keeps it.
+  const { ids: [again] } = await b.review(['Again', [ids[1]]]);
+  assert.ok(b.exists(ids[1]), 'a note with open work is never deleted, whatever was decided before');
+  assert.ok(!b.t.table('note_cleanups').has(ids[1]));
+  await b.approve(again);
+  await b.complete(again);
+  assert.ok(!b.exists(ids[1]), 'and it goes when that work is done');
+}
+// 4. Waiting notes on a board that turned the setting off stay, and so does a note deleted by hand: their rows go.
+{
+  const b = await tidyBoard();
+  const ids = [];
+  for (let i = 0; i < 12; i++) ids.push(await b.note(`Twelve ${i}`));
+  const { ids: [s] } = await b.review(['From twelve', ids]);
+  await b.approve(s);
+  await b.complete(s);
+  assert.deepEqual(ids.slice(10).map(b.exists), [true, true]);
+  await deleteDuty(b.c(human), { duty_id: ids[10] });
+  await updateProfile(b.c(human), { project_id: 'tidy', profile: { notes: { delete_when_done: false } } });
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), Date.now()), 0);
+  assert.ok(b.exists(ids[11]), 'the setting is off by the time the clock comes');
+  assert.equal(b.t.table('note_cleanups').size, 0);
+}
+
+// 5. Work done while the review that was given its note still runs: the note goes when the review ends.
+for (const end of ['complete', 'cancel', 'delete']) {
+  const b = await tidyBoard();
+  const n = await b.note(`Quick approver (${end})`);
+  const review = await processNote(b.c(human), { project_id: 'tidy' });
+  await claimDuty(b.c(b.agent), { duty_id: review.duty_id });
+  const { duty_id: s } = await suggestDuty(b.c(b.agent), { title: 'Quick', brief: 'Quick', source_note_ids: [n] });
+  await b.approve(s);
+  const builder = { kind: 'agent', projectId: 'tidy', defaultAgentId: 'builder' };
+  await claimDuty(b.c(builder), { duty_id: s });
+  await completeDuty(b.c(builder), { duty_id: s, outcome_summary: 'Done.' });
+  assert.ok(b.exists(n), 'kept while the review that was given it runs');
+  const waiting = b.t.table('note_cleanups').get(n);
+  assert.ok(waiting.due_at > Date.now() + 3500e3, 'left for an hour on, in case the review never ends');
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), waiting.due_at), 0);
+  assert.ok(b.exists(n));
+  assert.ok(b.t.table('note_cleanups').get(n).due_at >= waiting.due_at + 3600e3, 'still held: an hour more, not every minute');
+  if (end === 'complete') await completeDuty(b.c(b.agent), { duty_id: review.duty_id, outcome_summary: 'Suggested one.' });
+  if (end === 'cancel') await cancelDuty(b.c(human), { duty_id: review.duty_id, reason: 'Enough.' });
+  if (end === 'delete') await deleteDuty(b.c(human), { duty_id: review.duty_id });
+  assert.ok(!b.exists(n), `judged again when the review ends (${end})`);
+  assert.deepEqual(saidOn(b.t, s).map(e => e.metadata.removed_note_ids), [[n]]);
+  assert.equal(b.t.table('note_cleanups').size, 0);
+}
+
+// 6. A sibling suggestion deleted, not rejected, after the other was done: the note goes, as on a rejection.
+{
+  const b = await tidyBoard();
+  const n = await b.note('One done, one deleted');
+  const { ids: [first, second] } = await b.review(['Done', [n]], ['Deleted', [n]]);
+  await b.approve(first);
+  await b.complete(first);
+  assert.ok(b.exists(n), 'kept while a sibling waits for approval');
+  await deleteDuty(b.c(human), { duty_id: second });
+  assert.ok(!b.exists(n), 'deleted when the sibling is deleted after the first was done');
+  assert.deepEqual(saidOn(b.t, first).map(e => e.metadata.removed_note_ids), [[n]], 'said on the duty that was done');
+  // Deleting the only done duty from a note leaves the note: nothing done from it remains.
+  const kept = await b.note('Done, then deleted');
+  const { ids: [only] } = await b.review(['Only', [kept]]);
+  await b.approve(only);
+  await claimDuty(b.c(b.agent), { duty_id: only });
+  await deleteDuty(b.c(human), { duty_id: only });
+  assert.ok(b.exists(kept), 'deleting open work from a note never deletes the note');
+}
+// Rule 1 and 2 decide on every path alike: a duty from before a clear neither lets a note go nor, once ended, keeps it.
+{
+  const b = await tidyBoard();
+  const n = await b.note('Cleared, then done again');
+  const { ids: [old] } = await b.review(['Before the clear', [n]]);
+  await b.approve(old);
+  await clearNoteSuggestions(b.c(human), { note_id: n });
+  const { ids: [current] } = await b.review(['After the clear', [n]]);
+  await b.approve(current);
+  await b.complete(current);
+  assert.ok(b.exists(n), 'kept while the duty from before the clear is open');
+  await b.complete(old);
+  assert.ok(!b.exists(n), 'gone once that ends: the current suggestion is done and nothing is open');
+  assert.deepEqual(saidOn(b.t, current).map(e => e.metadata.removed_note_ids), [[n]]);
+}
+console.log('Delete when done, deferred passed: boards made on are due, a failing board waits an hour, a backlog behind a running review waits an hour, ten notes a finish and ten a clock run, the entry before the removals, a failed removal retried once, the setting off and deleted notes dropped, a review ending judges what it held, and a deleted sibling counts.');

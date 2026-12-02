@@ -461,6 +461,16 @@
       "for": "delete board source links"
     }
   ],
+  "note_cleanups": [
+    {
+      "fields": ["due_at"],
+      "for": "the function's clock: notes waiting to be judged once their work is done, longest waiting first"
+    },
+    {
+      "fields": ["project_id", "due_at"],
+      "for": "the function: a board's waiting notes when its note review ends, and deleting a board"
+    }
+  ],
   "finishes": [
     {
       "fields": [

@@ -1818,6 +1818,29 @@ async function main() {
     check("once the work from a note is done, the note is deleted", noteGone.status === 404, noteGone);
     const doneThread = (await call("/duty/thread", { duty_id: fromClock.duty_id }, human)).entries || [];
     check("and the finished duty says which note went", doneThread.some((e) => e.author_id === "DutyBoard" && /Print a menu card/.test(e.message)), doneThread.map((e) => e.message));
+
+    // A suggestion from many notes: its finish judges the first ten, and the function's clock the rest.
+    const items = [];
+    for (let i = 0; i < 12; i++) items.push((await call("/note/create", { project_id: notesPid, title: `Menu item ${i}`, brief: "One line." }, human)).duty_id);
+    const byHand = await call("/note/process", { project_id: notesPid }, human);
+    await call("/duty/claim", { duty_id: byHand.duty_id }, notesAgent);
+    const broad = await call("/duty/suggest", { title: "Print every menu item", brief: "All twelve.", source_note_ids: items }, notesAgent);
+    await call("/duty/complete", { duty_id: byHand.duty_id, outcome_summary: `Suggested ${broad.duty_id}.` }, notesAgent);
+    await call("/duty/resolve", { duty_id: broad.duty_id, approve: true, resolution_text: "Approved." }, human);
+    await call("/duty/claim", { duty_id: broad.duty_id }, notesAgent);
+    await call("/duty/complete", { duty_id: broad.duty_id, outcome_summary: "Printed." }, notesAgent);
+    const remaining = async () => {
+      const left = [];
+      for (const id of items) if ((await call("/duty/get", { duty_id: id }, human, { expectStatus: true })).status === 200) left.push(id);
+      return left;
+    };
+    const leftByFinish = await remaining();
+    check("a finish from twelve notes deletes ten of them at once", leftByFinish.join() === items.slice(10).join(), leftByFinish);
+    const clockTookRest = await eventually(async () => (await remaining()).length === 0, 150_000);
+    check("and the function's clock deletes the other two", clockTookRest);
+    const broadThread = (await call("/duty/thread", { duty_id: broad.duty_id }, human)).entries || [];
+    const named = broadThread.filter((e) => e.author_id === "DutyBoard").flatMap((e) => (e.metadata && e.metadata.removed_note_ids) || []);
+    check("and the finished duty names each note once", named.length === 12 && new Set(named).size === 12, named);
   }
   await call("/projects/delete", { project_id: notesPid, confirm: notesPid }, human);
 

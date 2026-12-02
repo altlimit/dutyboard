@@ -53,6 +53,12 @@ projects/<board>
   notes_auto_due_at                  ms, or null when off        (server only)
   notes_reviewed_through             ms: created_at of the newest note any board review has looked at
                                                                  (server only)
+
+note_cleanups/<note>                 a note waiting to be judged once its work is done (function only;
+                                     see "Where" under Setting 2)
+  project_id, duty_id                the board, and the duty whose ending asked
+  due_at                             ms: when the clock may judge it
+  removing                           true once it was judged done and its removal began
 ```
 
 `profile.notes` is merged like the rest of the profile: only the keys present are touched.
@@ -63,6 +69,8 @@ Indexes to declare in `backend/indexes.json` (function-only, so no owner/member 
 - `projects`: `["notes_auto_due_at"]` — the tick: boards whose automatic review is due.
 - `duties`: `["project_id", "status", "created_at"]` — notes newer than the mark, oldest first. It
   also serves `listNotes`, which has relied on auto-indexing.
+- `note_cleanups`: `["due_at"]` — the clock: notes waiting to be judged, longest waiting first; and
+  `["project_id", "due_at"]` — a board's waiting notes when its review ends, and deleting a board.
 
 ## Setting 1: automatic suggestions
 
@@ -76,7 +84,8 @@ review per interval.
 
 `updateProfile`: when `auto_suggest_hours` changes, set `notes_auto_due_at` to `now` (so turning it
 on reviews what is waiting within a minute) or to `null` when it becomes 0. A save that does not
-change the value leaves the stamp alone.
+change the value leaves the stamp alone. `createProject` stamps `now` too when the board is made with
+an interval already set (an API caller can; the console's form sends 0).
 
 Rejected:
 
@@ -127,8 +136,10 @@ by it, `limit` rows. With `project` (the machine poll already holds the row) it 
 board, in this order, with `interval = auto_suggest_hours` hours:
 
 1. Setting off (a stale stamp): write `notes_auto_due_at: null`. Stop.
-2. `notes_review_duty_id` names an unfinished duty: a review is running. Write
-   `notes_auto_due_at: now + interval`. Stop.
+2. `notes_review_duty_id` names an unfinished duty: a review is running. Read one note above the
+   mark. If there is one — the rest of a backlog, or a note added since — write
+   `notes_auto_due_at: now + 1 hour`, so it is reviewed within an hour of the running review ending;
+   otherwise `now + interval`. Stop.
 3. Read up to 51 notes: `project_id`, `status = "note"`, `created_at > notes_reviewed_through`,
    oldest first. Keep 50 (`AUTO_REVIEW_NOTES`); a 51st means truncated. When truncated, notes that
    share the 51st's `created_at` are left for the next batch with it (unless all 50 do), because the
@@ -173,6 +184,10 @@ Callers:
   `project`. No query when nothing is due. This is the same fallback recurring duties have for a
   deployment whose clock was never set.
 
+A board whose turn throws has its stamp moved to `now + 1 hour` (through the same re-read as every
+clock write, so a turn that got as far as moving it itself stands), and the error is logged. Left due,
+it would be the longest overdue on every tick, and two such boards would take every turn from the rest.
+
 Bounds: 2 boards per tick; per board at most 1 + 1 + 1 + (50 × 2) + 1 + 1 + 1 datastore calls,
 against the function's 500 per run. Boards still due go on the next tick, a minute later.
 
@@ -186,7 +201,7 @@ no compare-and-set.
 
 ### The rule
 
-When a `work` duty with `source_note_ids` reaches `done` or `failed`, and
+When a `work` duty with `source_note_ids` reaches `done` or `failed`, or is deleted, and
 `profile.notes.delete_when_done` is on, each of its source notes that still exists on this board is
 deleted when all of these hold:
 
@@ -195,45 +210,84 @@ deleted when all of these hold:
 2. No other duty linked to the note, of any round, is unfinished (`queued`, `active`,
    `needs_decision`, `blocked`). A suggestion still waiting for approval keeps the note: its
    session will need the note and its files.
-3. The finishing duty is a *current* link of the note: the note's link has not been cleared since
-   (the test `hasNoteSuggestions` applies to one duty; extract it). Someone who cleared a link
-   asked for new suggestions from that note.
-4. The note is not in a review that is still running.
+3. The note is not in a review that is still running.
+
+The first build also required the finishing duty itself to be a current link. That rule could only be
+applied where something is finishing; the clock, a deleted sibling and a review's end judge a note with
+nothing finishing, and two rules would make the answer depend on the path. Rule 1 already keeps a note
+whose only done work is from before a clear, so the extra rule only ever kept a note whose current
+suggestion was done and which had nothing open: it is dropped.
 
 So: one duty from a note, done → deleted. Two duties from a note → deleted when the second ends,
-provided one of them was done. A duty that fails, or a suggestion that is rejected, with nothing
-done from that note → the note stays, still linked, so the clock does not suggest it again; a
-person can clear the link and ask again. The rule is evaluated on `failed` as well as `done` so the
-result does not depend on which sibling ended first.
+or is deleted, provided one of them was done. A duty that fails, or a suggestion that is rejected,
+with nothing done from that note → the note stays, still linked, so the clock does not suggest it
+again; a person can clear the link and ask again. The rule is evaluated on `failed` as well as
+`done`, and when a sibling is deleted, so the result does not depend on which sibling ended first,
+or how.
 
 Rejected: **delete on the first done.** A sibling duty still waiting loses the note it is told to
 read, and the note's files.
 
 The `note_review` duty itself also carries `source_note_ids` (every note it reviewed). It is never
-`work`, so completing a review deletes nothing. This is the case most worth a test.
+`work`, so completing a review deletes none of its notes as such. This is the case most worth a
+test. But work from a note can finish while the review that was given the note still runs (a quick
+approver, a slow 50-note review): rule 3 keeps the note then, so when a review ends — completed,
+failed, cancelled or deleted — the notes waiting for it are judged again.
 
 ### Where
 
-`removeFinishedSourceNotes(ctx, project, duty, terminal)` in `functions/src/duties.js`, called:
+`removeFinishedSourceNotes(ctx, projectKey, duty, status)` in `functions/src/duties.js`, called:
 
 - from `finishDuty`, after the transaction and after `noteScheduleOutcome`, inside a `catch` that
   logs: like indexing, it must not be able to fail a finish;
-- from `updateDuty`, when a person moves a duty to `done` or `failed` by hand.
+- from `updateDuty`, when a person moves a duty to `done` or `failed` by hand;
+- from `deleteDuty`, after the duty is removed, with `status` null.
 
-It reads the project row (the finish only holds `{ key, owner_uid }`), and only for a `work` duty
-with source notes. It treats the finishing duty as `terminal` whatever a query returns for it. For
-each source note (at most 50) it pages `noteSuggestions`, stopping at the first open sibling, and at
-most 8 pages (200 linked duties, `MAX_LINK_PAGES`): a note it could not read to the end is kept.
-Running reviews are one `getMany` of the board's review and any legacy `review_duty_id`s. Deleting is
-`removeDuty(ctx, note, project.key)`.
-Afterwards, when anything was removed: one thread entry on the finished duty, authored like the
-schedule's own notes (`author_type: "agent"`, `author_id: "DutyBoard"`, `kind: "note"`), naming the
-removed notes by title, with their ids in `metadata.removed_note_ids`; a `{ t: "thread" }` event
-on the duty (not `t: "duty"`, which would send its webhook a second time); and
-`publish(project.key, null, { t: "notes" })` so an open Notes page reloads.
+It reads the project row (the finish only holds `{ key, owner_uid }`), and acts only for a `work`
+duty with source notes or a `note_review`.
+
+**A `work` duty.** Its source notes (at most 50) are read with one `getMany`, and every one of them
+is written to `note_cleanups` in one transaction *before* anything is judged: the first 10
+(`NOTES_JUDGED_PER_RUN`) due in 10 minutes (left to this request), the rest due now (the clock's).
+The first 10 are then judged: the finishing duty counts with its new status whatever a query returns
+for it; for each note it pages `noteSuggestions`, stopping at the first open sibling, and at most 8
+pages (200 linked duties, `MAX_LINK_PAGES`): a note it could not read to the end is kept. Running
+reviews are one `getMany` of the board's review and any legacy `review_duty_id`s.
+
+**A `note_review`.** The board's waiting notes in `note_cleanups` (up to 10, whatever their due
+time) are judged: what the review was holding.
+
+**Judging** (`judgeNotes`, shared with the clock):
+
+1. Every note to remove is named first: one thread entry per done duty that let notes go, written in
+   one transaction *before* any removal, so a request cut short has still said what goes. Authored
+   like the schedule's own notes (`author_type: "agent"`, `author_id: "DutyBoard"`, `kind: "note"`),
+   naming the notes by title, with their ids in `metadata.removed_note_ids`, on the finishing duty
+   when it is done, otherwise on a done current suggestion of the note; a `{ t: "thread" }` event on
+   it (not `t: "duty"`, which would send its webhook a second time).
+2. Each is removed with `removeDuty(ctx, note, board)`. One that fails does not stop the rest.
+3. One transaction settles `note_cleanups`: a note removed, kept, or no longer there loses its row;
+   one a running review holds, or whose removal failed, is due again in an hour. A failed removal is
+   marked `removing`: its entry is written, and the part that was removed may have taken the note's
+   links with it, so the retry asks only rule 2 (and rule 3) again and does not write a second entry.
+4. `publish(board, null, { t: "notes" })` when anything went, so an open Notes page reloads.
+
+**The clock.** `sweepNoteCleanups(ctx, now)` runs on the function's clock after the expiry sweep, in
+its own `catch`: one indexed query for rows with `due_at <= now`, longest waiting first, 10 per run,
+grouped by board. A board that is gone or has the setting off has its rows deleted; a row whose note
+is gone is deleted; the rest are judged. A board whose turn throws has its rows moved on an hour and
+logged, so a few failing notes cannot take every turn. The run's answer gains `notes_removed`.
+
+Bounds: judging a note reads a page of its links (3 calls, 8 pages at most) and removing it about
+ten more, so 10 notes stay within a run's 500 calls even at the most. Measured on the test store:
+finishing a duty from 50 notes, 120 calls (558 before the cap); each clock run of 10, 106. A
+deployment whose clock never runs (provisioned before the cron existed) removes only the first 10 of a
+finish, and what a review's end picks up; expiry has the same limit there.
 
 Two siblings finishing at the same moment may each still see the other open: the note then stays,
-which is the safe way round.
+which is the safe way round. Or each may see the other done: then each removes the note and each
+writes an entry on its own thread. Both are true. Saying it once would need a thread key derived from
+the note, and thread keys are ULIDs that order a thread, so it is left.
 
 ### Hard delete, not an archive
 
@@ -326,6 +380,23 @@ Delete on done
 - `removeDuty` throwing does not fail `completeDuty`.
 - A source id that no longer exists, or is not a note → skipped.
 
+Gaps found in QA (`duty_01M8TE6SBJVSS8BNA1N3CABTBK`), each failing before its fix:
+- A board made through `/projects/create` with an interval is due at once; one made with 0 is not.
+- Three due boards, two whose turn throws: the third is reviewed by the second tick; the two are
+  moved on an hour, logged, and reviewed once they work.
+- 60 notes, weekly: with the first review still queued an hour on, the stamp moves an hour, not a
+  week; with nothing above the mark, a week.
+- A duty from 50 notes: the finish removes 10 in under 250 calls (measured 120), one entry names them,
+  40 rows wait; four clock runs of under 250 calls each (measured 106) remove the rest, each named once.
+- A removal that fails: the entry was already written, the other notes still go, the clock retries in
+  an hour without a second entry; a retry keeps a note that has open work by then.
+- Waiting rows on a board that turned the setting off, or for a note deleted by hand → dropped.
+- Work done while its review runs → kept, retried hourly while the review runs, deleted when the
+  review is completed, cancelled or deleted.
+- A sibling suggestion deleted after the other is done → the note goes, the entry on the done one.
+  Deleting a note's only (open) work → kept.
+- Link cleared, the new suggestion done while the old one is open, then the old one ends → deleted.
+
 Emulator (`npm run smoke`): the owner saves `profile.notes` and reads it back; a member is refused.
 No route is added, so the outsider matrix does not change. End to end, on a board of its own: turn
 the setting on, add a note, and wait for the emulator's own one-minute clock (a test cannot send
@@ -343,7 +414,9 @@ the Notes page hint linking back to the tab.
 | Risk | How it is held | How it is checked |
 | --- | --- | --- |
 | The clock spends sessions for nothing | One review per interval, never while one runs, each note once | The loop, running-review and deleted-suggestion tests |
-| A note someone still needs is deleted | Rule 2 to 4; reviews are never `work`; off by default | The sibling, cleared-link, running-review and review-completion tests |
+| A note someone still needs is deleted | Rules 2 and 3, asked again on every retry; reviews are never `work`; off by default | The sibling, cleared-link, running-review, review-completion and retried-removal tests |
+| A finish from many notes runs out of calls, or is cut short | 10 notes per request, the rest and any failure written to `note_cleanups` first and left to the clock; the entry before the removals | The 50-note call count, the failing-removal tests |
+| A note that keeps failing, or a board whose turn keeps failing, starves the rest | Each is moved on an hour | The failing-board and failed-removal tests |
 | The tick exhausts the function's 500 calls and starves recurring duties | 2 boards and 50 notes per tick; runs after schedules, in a `catch` | The call-count test |
 | A lost update on the project row | Re-read before the write; the stamp is written once per interval | Review of step 8 |
 | Clean-up dies half way | The note stays; nothing else depends on it | The throwing-`removeDuty` test |

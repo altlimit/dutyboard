@@ -13,8 +13,9 @@ import { sweepBoardAccess } from "./board-access.js";
 import { sweepAttachments } from "./attachments.js";
 import { searchConfigured, unindexDuties } from "./searching.js";
 import { sharedBoards, sweepMembers, syncAccess } from "./members.js";
-import { isFolderBoard, mergeProfile, mergeRunner, stampProfile } from "./profile.js";
+import { autoSuggestHours, isFolderBoard, mergeProfile, mergeRunner, stampProfile } from "./profile.js";
 import { rulesDuty, runnersOf, runnersOfBoards, sweepBoardMachines } from "./machines.js";
+import { NOTE_CLEANUPS } from "./duties.js";
 import { upcomingSchedules } from "./schedules.js";
 import { presetOps, startingPreset, hasRoster, intakeOf, roleCard } from "./roster.js";
 
@@ -72,6 +73,9 @@ export async function createProjectFor(ctx, caller, body) {
     owner_uid: caller.uid,
     owner_name: caller.name,
     ...(withRunner ? { profile, runner, rules_version: 0 } : {}),
+    // The function's clock reads only boards with a due time (duties.js, `runDueNoteReviews`). Made with
+    // automatic note reviews on, the board is due now, as when its owner turns them on later (`updateProfile`).
+    ...(autoSuggestHours(profile) ? { notes_auto_due_at: now } : {}),
     created_at: now,
     updated_at: now,
   };
@@ -297,7 +301,9 @@ export async function deleteProject(ctx, body) {
     threads: await sweep(ctx, "threads", project.key),
     duties: await sweep(ctx, "duties", project.key),
     note_sources: await sweep(ctx, "note_sources", project.key),
-    agents: await sweep(ctx, "agents", project.key),
+    // Notes waiting to be judged once their work is done (duties.js, `sweepNoteCleanups`).
+    note_cleanups: await sweep(ctx, NOTE_CLEANUPS, project.key),
+    agents:await sweep(ctx, "agents", project.key),
     tokens: await sweep(ctx, "tokens", project.key),
     // Each holding the secret its token's deliveries were signed with.
     webhooks: await sweep(ctx, "webhooks", project.key),

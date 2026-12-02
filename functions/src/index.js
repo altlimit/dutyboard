@@ -52,6 +52,7 @@ import {
   reportUsage,
   sweepOldRoleEvents,
   runDueNoteReviews,
+  sweepNoteCleanups,
 } from "./duties.js";
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster } from "./roster.js";
 import { getMemory, writeMemory, memoryHistory } from "./memory.js";
@@ -374,10 +375,16 @@ export default {
           return 0;
         });
         if (expired) console.log(`duties: removed ${expired} expired`);
+        // And notes whose work is done that a finish left for later. Never able to stop the rest either.
+        const notesRemoved = await sweepNoteCleanups(ctx, at).catch((err) => {
+          console.log("removing notes whose work is done:", err && err.message);
+          return 0;
+        });
+        if (notesRemoved) console.log(`notes: removed ${notesRemoved} whose work is done`);
         // The boards page counts a fortnight of finishes; these are the ones past what it keeps.
         await sweepOldFinishes(ctx, at).catch((err) => console.log("forgetting old finishes:", err && err.message));
         await sweepOldRoleEvents(ctx, at).catch((err) => console.log("forgetting old role events:", err && err.message));
-        return json({ ok: true, ...ran, expired, note_reviews: reviews.filed, at });
+        return json({ ok: true, ...ran, expired, note_reviews: reviews.filed, notes_removed: notesRemoved, at });
       } catch (err) {
         console.log("scheduled run:", err && err.message);
         return json({ ok: false }, 500);

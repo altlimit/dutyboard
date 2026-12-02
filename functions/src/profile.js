@@ -283,7 +283,7 @@ function notesSettings(v, stored) {
   return notes;
 }
 
-const autoSuggestHours = (profile) => (profile && profile.notes && profile.notes.auto_suggest_hours) || 0;
+export const autoSuggestHours = (profile) => (profile && profile.notes && profile.notes.auto_suggest_hours) || 0;
 
 /** When the profile last changed, as `profile.updated_at`; 0 for one written before it was stamped, or none. */
 export const profileStamp = (profile) => (profile && profile.updated_at) || 0;
