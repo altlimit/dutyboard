@@ -23,6 +23,7 @@
 
 import { readFileSync } from "node:fs";
 import { ROUTE_PATHS } from "../functions/src/index.js";
+import { socketTarget } from "../app/src/lib/livesocket.js";
 
 const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
@@ -160,10 +161,9 @@ async function machineTool(key, board, name, args) {
  * before that, presence would not show the machine and a test would race it.
  */
 function openSocket(minted) {
-  const base = BASE.replace(/^http/, "ws");
-  const u = new URL(minted.ws_endpoint ? new URL(minted.ws_endpoint, base).pathname : `/v1/channel/dutyboard-live/subscribe`, base);
+  const { url, protocols } = socketTarget(minted, BASE, "/v1/channel/dutyboard-live/subscribe");
   const frames = [];
-  const ws = new WebSocket(u.toString(), minted.protocols || ["altengine.v1", `altengine.token.${minted.token}`]);
+  const ws = new WebSocket(url, protocols);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("socket did not subscribe within 5s")), 5000);
     ws.onmessage = (ev) => {
@@ -203,6 +203,18 @@ async function eventually(probe, ms = 3000) {
     if (Date.now() > until) return false;
     await new Promise((r) => setTimeout(r, 100));
   }
+}
+
+/**
+ * The emulator's tasks service, asked of the emulator rather than the deployment, so that a setup that
+ * failed to give the deployment its queue still fails here. `offered` is false before altengine 0.2.35,
+ * which answers the admin path with its web UI; `instance` is the deployment's, when setup made it.
+ */
+async function emulatorTasks() {
+  const res = await fetch(`${BASE}/admin/tasks`);
+  if (!(res.headers.get("content-type") || "").includes("application/json")) return { offered: false, instance: null };
+  const instances = (await res.json()).instances || [];
+  return { offered: true, instance: instances.find((i) => i.name === "dutyboard-tasks") || null };
 }
 
 async function main() {
@@ -1303,6 +1315,16 @@ async function main() {
   const errands = `smoke-errands-${Date.now().toString(36)}`;
   const madeErrands = await call("/projects/create", { name: "Errands", project_id: errands, profile: { workspace: "files", description: "PDFs to print." } }, human);
   check("a board of one-off tasks needs no repository, and starts with no rules to write", madeErrands.rules_duty_id === null, madeErrands);
+  // A new board inherits each machine's agents, and that gate is the newest, so it is the one a
+  // 2.15.0 hears first.
+  const oldDefaultsRunner = await call("/machine/link", { project_id: errands }, mkey, { expectStatus: true, version: "2.15.0" });
+  check(
+    "a machine too old for the machine defaults a new board uses is told to update to 2.28.0 first",
+    oldDefaultsRunner.status === 400 &&
+      /needs dutyboard 2\.28\.0 or later to use machine defaults.*alt update altlimit\/dutyboard/.test(oldDefaultsRunner.json.error?.message || ""),
+    oldDefaultsRunner.json,
+  );
+  await call("/projects/profile", { project_id: errands, runner: { use_machine_defaults: false } }, human);
   const oldRunner = await call("/machine/link", { project_id: errands }, mkey, { expectStatus: true, version: "2.15.0" });
   check(
     "a machine too old to work it is told to update itself, not to give the board a repository",
@@ -1340,6 +1362,13 @@ async function main() {
   const shopServer = { name: "shop", url: "https://shop.example/mcp", secrets: ["authorization"] };
   const madeShop = await call("/projects/create", { name: "Shop", project_id: shop, profile: { workspace: "service", description: "x".repeat(5000), mcp_servers: [shopServer] } }, human);
   check("and made with one, it has room for a long brief and starts with no rules to write", madeShop.rules_duty_id === null, madeShop);
+  const oldDefaultsShopRunner = await call("/machine/link", { project_id: shop }, mkey, { expectStatus: true, version: "2.21.0" });
+  check(
+    "a machine too old for its machine defaults is told to update to 2.28.0 first",
+    oldDefaultsShopRunner.status === 400 && /needs dutyboard 2\.28\.0 or later to use machine defaults/.test(oldDefaultsShopRunner.json.error?.message || ""),
+    oldDefaultsShopRunner.json,
+  );
+  await call("/projects/profile", { project_id: shop, runner: { use_machine_defaults: false } }, human);
   const oldShopRunner = await call("/machine/link", { project_id: shop }, mkey, { expectStatus: true, version: "2.21.0" });
   check(
     "a machine too old to work it is told to update itself",
@@ -1980,55 +2009,70 @@ async function main() {
     check("a webhook URL that is not https is refused", plain.status === 400, plain);
     const withCreds = await call("/tokens/webhook", { project_id: apiBoard, token_id: submitter.token_id, url: "https://u:p@hooks.example.com/hook" }, human, { expectStatus: true });
     check("and one carrying credentials", withCreds.status === 400, withCreds);
-    const hook = await call("/tokens/webhook", { project_id: apiBoard, token_id: submitter.token_id, url: "https://hooks.example.com/dutyboard" }, human);
-    check("a webhook on any https host is set", hook.webhook_url === "https://hooks.example.com/dutyboard", hook);
-    await call("/tokens/webhook", { project_id: apiBoard, token_id: submitter.token_id, url: "https://hooks.example.com/v2" }, human);
-    const listed = await call("/tokens/list", { project_id: apiBoard }, human);
-    const row = listed.tokens.find((t) => t.token_id === submitter.token_id);
-    check("the token list shows where it goes and its scope", row.scope === "submit" && row.webhook && row.webhook.url === "https://hooks.example.com/v2", row);
-    check("and that this deployment can deliver webhooks", listed.webhooks === true, listed.webhooks);
     const subSets = await call("/tokens/webhook", { project_id: apiBoard, token_id: submitter.token_id, url: "https://hooks.example.com/x" }, sub, { expectStatus: true });
     check("only the owner sets a webhook, not the token itself", subSets.status === 403, subSets);
+    const tasks = await emulatorTasks();
+    if (!tasks.offered) {
+      console.log("  - this emulator has no tasks service (altengine 0.2.35 has one): webhooks are checked as refused, not delivered");
+      const refused = await call("/tokens/webhook", { project_id: apiBoard, token_id: submitter.token_id, url: "https://hooks.example.com/dutyboard" }, human, { expectStatus: true });
+      check("with no task queue, a webhook is refused and the owner told why", refused.status === 403 && /no task queue for webhooks/.test(refused.json.error?.message || ""), refused);
+      const unset = await call("/tokens/list", { project_id: apiBoard }, human);
+      check(
+        "and the token list says this deployment cannot deliver webhooks",
+        unset.webhooks === false && unset.tokens.find((t) => t.token_id === submitter.token_id)?.webhook === null,
+        unset,
+      );
+      const noPing = await call("/tokens/webhook/test", { project_id: apiBoard, token_id: submitter.token_id }, human, { expectStatus: true });
+      check("nor is there a webhook to test", noPing.status === 409, noPing);
+    } else {
+      check("setup made the deployment's tasks instance", !!tasks.instance, tasks);
+      const hook = await call("/tokens/webhook", { project_id: apiBoard, token_id: submitter.token_id, url: "https://hooks.example.com/dutyboard" }, human);
+      check("a webhook on any https host is set", hook.webhook_url === "https://hooks.example.com/dutyboard", hook);
+      await call("/tokens/webhook", { project_id: apiBoard, token_id: submitter.token_id, url: "https://hooks.example.com/v2" }, human);
+      const listed = await call("/tokens/list", { project_id: apiBoard }, human);
+      const row = listed.tokens.find((t) => t.token_id === submitter.token_id);
+      check("the token list shows where it goes and its scope", row.scope === "submit" && row.webhook && row.webhook.url === "https://hooks.example.com/v2", row);
+      check("and that this deployment can deliver webhooks", listed.webhooks === true, listed.webhooks);
 
-    const watched = await call("/duty/enqueue", { title: "Watched", brief: "x", external_ref: "watched-1" }, sub);
-    const tasksInstance = ((await (await fetch(`${BASE}/admin/tasks`)).json()).instances || []).find((i) => i.name === "dutyboard-tasks");
-    const listTasks = async (name) =>
-      (await (await fetch(`${BASE}/admin/tasks/${tasksInstance.id}/queues/webhooks/tasks${name ? `?name=${encodeURIComponent(name)}` : ""}`)).json()).tasks || [];
-    const detail = async (t) => (await (await fetch(`${BASE}/admin/tasks/${tasksInstance.id}/tasks/${t.id}`)).json()).task;
-    let named = (await listTasks()).filter((t) => (t.name || "").startsWith(watched.duty_id));
-    check("filing a duty queues its webhook", named.some((t) => t.name.endsWith(".queued")), named.map((t) => t.name));
-    await call("/duty/claim", { duty_id: watched.duty_id }, worker);
-    await call("/duty/complete", { duty_id: watched.duty_id, outcome_summary: "watched and done" }, worker);
-    named = (await listTasks()).filter((t) => (t.name || "").startsWith(watched.duty_id));
-    check(
-      "and every move after it, under its own id",
-      ["queued", "active", "done"].every((st) => named.some((t) => t.name.endsWith(`.${st}`))),
-      named.map((t) => t.name),
-    );
-    const humansMoves = (await listTasks()).filter((t) => (t.name || "").startsWith(humans.duty_id));
-    check("a duty the token did not file queues nothing", humansMoves.length === 0, humansMoves);
-    const doneTask = await detail(named.find((t) => t.name.endsWith(".done")));
-    check("aimed at the token's URL", doneTask.target && doneTask.target.webhook === "https://hooks.example.com/v2", doneTask.target);
-    check(
-      "carrying the duty as it stood, with the caller's own ref",
-      doneTask.payload.type === "duty.done" && doneTask.payload.id === doneTask.name && doneTask.payload.duty.status === "done" &&
-        doneTask.payload.duty.external_ref === "watched-1" && /watched and done/.test(doneTask.payload.duty.outcome_summary),
-      doneTask.payload,
-    );
-    let attempt = null;
-    for (let i = 0; i < 40 && !attempt; i++) {
-      const [t] = await listTasks(doneTask.name);
-      attempt = t && t.lastStatus ? t : null;
-      if (!attempt) await new Promise((r) => setTimeout(r, 500));
+      const watched = await call("/duty/enqueue", { title: "Watched", brief: "x", external_ref: "watched-1" }, sub);
+      const listTasks = async (name) =>
+        (await (await fetch(`${BASE}/admin/tasks/${tasks.instance?.id}/queues/webhooks/tasks${name ? `?name=${encodeURIComponent(name)}` : ""}`)).json()).tasks || [];
+      const detail = async (t) => (await (await fetch(`${BASE}/admin/tasks/${tasks.instance?.id}/tasks/${t.id}`)).json()).task;
+      let named = (await listTasks()).filter((t) => (t.name || "").startsWith(watched.duty_id));
+      check("filing a duty queues its webhook", named.some((t) => t.name.endsWith(".queued")), named.map((t) => t.name));
+      await call("/duty/claim", { duty_id: watched.duty_id }, worker);
+      await call("/duty/complete", { duty_id: watched.duty_id, outcome_summary: "watched and done" }, worker);
+      named = (await listTasks()).filter((t) => (t.name || "").startsWith(watched.duty_id));
+      check(
+        "and every move after it, under its own id",
+        ["queued", "active", "done"].every((st) => named.some((t) => t.name.endsWith(`.${st}`))),
+        named.map((t) => t.name),
+      );
+      const humansMoves = (await listTasks()).filter((t) => (t.name || "").startsWith(humans.duty_id));
+      check("a duty the token did not file queues nothing", humansMoves.length === 0, humansMoves);
+      const doneTask = await detail(named.find((t) => t.name.endsWith(".done")));
+      check("aimed at the token's URL", doneTask.target && doneTask.target.webhook === "https://hooks.example.com/v2", doneTask.target);
+      check(
+        "carrying the duty as it stood, with the caller's own ref",
+        doneTask.payload.type === "duty.done" && doneTask.payload.id === doneTask.name && doneTask.payload.duty.status === "done" &&
+          doneTask.payload.duty.external_ref === "watched-1" && /watched and done/.test(doneTask.payload.duty.outcome_summary),
+        doneTask.payload,
+      );
+      let attempt = null;
+      for (let i = 0; i < 40 && !attempt; i++) {
+        const [t] = await listTasks(doneTask.name);
+        attempt = t && t.lastStatus ? t : null;
+        if (!attempt) await new Promise((r) => setTimeout(r, 500));
+      }
+      check(
+        "the platform tries the URL, and retries a receiver it cannot reach",
+        attempt && attempt.state === "scheduled" && attempt.attempts >= 1,
+        attempt && { state: attempt.state, lastStatus: attempt.lastStatus, lastError: attempt.lastError },
+      );
+
+      const ping = await call("/tokens/webhook/test", { project_id: apiBoard, token_id: submitter.token_id }, human);
+      check("a test ping is queued like any event", /^ping\./.test(ping.queued) && (await listTasks(ping.queued)).length === 1, ping);
     }
-    check(
-      "the platform tries the URL, and retries a receiver it cannot reach",
-      attempt && attempt.state === "scheduled" && attempt.attempts >= 1,
-      attempt && { state: attempt.state, lastStatus: attempt.lastStatus, lastError: attempt.lastError },
-    );
-
-    const ping = await call("/tokens/webhook/test", { project_id: apiBoard, token_id: submitter.token_id }, human);
-    check("a test ping is queued like any event", /^ping\./.test(ping.queued) && (await listTasks(ping.queued)).length === 1, ping);
     await call("/tokens/revoke", { project_id: apiBoard, token_id: submitter.token_id }, human);
     const afterRevoke = (await call("/tokens/list", { project_id: apiBoard }, human)).tokens.find((t) => t.token_id === submitter.token_id);
     check("revoking a token takes its webhook with it", afterRevoke.revoked && afterRevoke.webhook === null, afterRevoke);
@@ -2090,6 +2134,8 @@ async function main() {
     "/duty/poll": () => ({ project_id: projectId }),
     "/duty/claim": (d) => ({ duty_id: d }),
     "/note/create": () => ({ project_id: projectId, title: "no", brief: "no" }),
+    "/note/list": () => ({ project_id: projectId }),
+    "/note/move": (id) => ({ note_id: id, x: 0, y: 0 }),
     "/note/process": (id) => ({ note_id: id }),
     "/note/clear": (id) => ({ note_id: id }),
     "/duty/suggest": () => ({ project_id: projectId, title: "no", brief: "no" }),

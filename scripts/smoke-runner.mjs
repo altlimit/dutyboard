@@ -451,23 +451,26 @@ async function main() {
     check("the function is live on altengine", (fns.functions || []).some((f) => f.name === "hello"), fns);
 
     // --- CI that nobody can watch here -------------------------------------------
-    await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml" } } }, human);
-    await sleep(3000);
-    const viaCI = await call("/duty/enqueue", { project_id: boardId, title: "Change something CI ships", brief: "Anything." }, human);
-    await until("ci duty done", async () => (await get(viaCI.duty_id)).status === "done", 60_000);
-    const noted = await until("ci note", async () => {
-      const t = await call("/duty/thread", { duty_id: viaCI.duty_id, limit: 50 }, human);
-      return t.entries.find((e) => /not watched|CI \(deploy\.yml\)/.test(e.message));
-    }, 20_000);
-    check("a push-to-deploy board says on the duty when its CI could not be watched", !!noted, noted);
-
-    // --- a pull-request board on a machine without the GitHub CLI ---------------
+    // The daemon asks the GitHub CLI, as this does. Without it, it does not try; with it, it tries and
+    // GitHub knows nothing of a file:// remote. Either way the duty must say its CI was not seen.
     let hasGH = true;
     try {
       execFileSync("gh", ["auth", "status"], { stdio: "ignore" });
     } catch {
       hasGH = false;
     }
+    await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml" } } }, human);
+    await sleep(3000);
+    const viaCI = await call("/duty/enqueue", { project_id: boardId, title: "Change something CI ships", brief: "Anything." }, human);
+    await until("ci duty done", async () => (await get(viaCI.duty_id)).status === "done", 60_000);
+    const unwatched = hasGH ? /^Did not see deploy\.yml finish for [0-9a-f]{12}: / : /^CI \(deploy\.yml\) deploys [0-9a-f]{12}; not watched, because the GitHub CLI/;
+    const noted = await until("ci note", async () => {
+      const t = await call("/duty/thread", { duty_id: viaCI.duty_id, limit: 50 }, human);
+      return t.entries.find((e) => unwatched.test(e.message));
+    }, 20_000);
+    check(`a push-to-deploy board says on the duty when its CI could not be watched (${hasGH ? "with" : "without"} gh)`, !!noted, noted);
+
+    // --- a pull-request board on a machine without the GitHub CLI ---------------
     if (!hasGH) {
       await call("/projects/profile", { project_id: boardId, profile: { git: { mode: "pr" } } }, human);
       const flagged = await until("problem reported", async () => {
@@ -542,15 +545,19 @@ async function main() {
     check("the console sees the machine online", machines.machines[0]?.online === true, machines.machines[0]);
     // What duties need from the machine, from the daemon itself: the stand-in agents all answer that
     // they are signed in, and the board it works names the agent it needs.
+    // The board was on Cursor until a moment ago, and the checklist from then is still there: wait for
+    // the one the daemon sends for the agent the board uses now.
+    let latest = null;
     const reported = await until("readiness reported", async () => {
-      const m = (await call("/machines/list", {}, human)).machines[0];
-      return m && m.readiness && m.readiness.items.length && m;
+      latest = (await call("/machines/list", {}, human)).machines[0];
+      const it = ((latest && latest.readiness && latest.readiness.items) || []).find((i) => i.key === "claude-code");
+      return it && (it.boards || []).includes(boardId) && latest;
     }, 30_000);
-    const claude = ((reported && reported.readiness.items) || []).find((it) => it.key === "claude-code") || {};
+    const claude = (((reported || latest)?.readiness?.items) || []).find((it) => it.key === "claude-code") || {};
     check(
       "the machine reports what duties need from it, and that the agent its board uses is signed in",
       claude.state === "ok" && claude.needed === true && (claude.boards || []).includes(boardId),
-      reported && reported.readiness,
+      (reported || latest)?.readiness,
     );
 
     // Signing in from the console: the machine's agent signs out, the console sees it and asks the

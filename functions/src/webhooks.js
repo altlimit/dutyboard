@@ -113,12 +113,13 @@ export async function setWebhook(ctx, body) {
     await dropWebhook(ctx, id);
     return { ok: true, token_id: id, webhook_url: null };
   }
-  const settings = await webhookSettings(ctx);
-  if (!settings.ready) throw forbidden("this deployment has no task queue for webhooks — deploy it again with this version of dutyboard");
   const url = str(body.url, "url", { required: true, max: 2000 });
   const why = urlProblem(url);
   if (why) throw badRequest(why);
   const events = eventsFrom(body.events);
+  // After the request's own mistakes, so those are answered the same on every deployment.
+  const settings = await webhookSettings(ctx);
+  if (!settings.ready) throw forbidden("this deployment has no task queue for webhooks — deploy it again with this version of dutyboard");
   const now = Date.now();
   await ctx.store.putOne("webhooks", id, { ...(hook || { created_at: now }), project_id: project.key, url, events, updated_at: now });
   return { ok: true, token_id: id, webhook_url: url, events };
