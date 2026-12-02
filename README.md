@@ -928,10 +928,13 @@ Open **Notes** from a board to collect ideas, context and files on a separate st
 
 Open any note to see its suggestion history and duty statuses. **Clear link**, on a sticky card or inside the note, makes just that note eligible again without deleting duties or historical source links. Finish or cancel the running review before clearing links. A finished review does not block the next **Suggest duties** request: it snapshots all currently unlinked notes, including newly added notes and notes that produced no proposals. Deleting a suggested duty also removes it from eligibility tracking. The Notes page shows only a running review and hides suggestion controls when empty. Agents still read prior suggestions to avoid duplicating work.
 
+**Settings → Notes** has two settings, both off by default and the owner's to change. **Suggest duties from notes** (every hour, 6 hours, day or week; `profile.notes.auto_suggest_hours`, 0 to 720) has the board start that same review by itself when there are notes no board review has been given yet. Each note is reviewed this way once: a note a review made nothing from, or whose link you cleared, waits for you to press **Suggest duties**. What an automatic review suggests still waits in **Needs you** for approval. **Delete a note when the work from it is done** (`profile.notes.delete_when_done`) deletes a note, with its files and discussion, once a duty suggested from it is done and no other duty from it is still open. A note whose duties all failed or were rejected is kept. The finished duty keeps its `source_note_ids`, and its thread names the notes that went. The design is in `docs/design/notes-auto-suggest.md`.
+
 **Agents leave notes too.** Something an agent notices that is not the duty in hand and need not
 happen now — a missing test elsewhere, an outdated dependency, a reviewer's finding that should not
 hold the work up — goes on the Notes with `note_add`, not into the queue as work nobody asked for. A
-note runs nothing: it costs nothing until you press **Suggest duties** and approve what is worth doing.
+note runs nothing: no work starts from it until a review suggests a duty (when you press **Suggest
+duties**, or by the board itself if you turned that on) and you approve what is worth doing.
 Each says which role left it and links to the duty it came from. An agent can leave one only while
 holding a duty on the board, at most five per duty, and a note review cannot add any. Reviewers on the
 shipped teams are told to pass work that only has non-blocking findings and leave those as notes,
