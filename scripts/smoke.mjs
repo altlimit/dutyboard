@@ -1225,6 +1225,35 @@ async function main() {
       (await repoRefused([{ name: "cli", repo_url: "https://github.com/example/cli.git" }, { name: "cli", repo_url: "https://github.com/example/cli2.git" }])) === 400,
   );
   await call("/projects/profile", { project_id: mBoard, profile: { repos: [{ name: "cli", repo_url: "https://github.com/example/cli.git" }, { name: "site", repo_url: "https://github.com/example/site.git" }] } }, human);
+  const cliRepo = { name: "cli", repo_url: "https://github.com/example/cli.git" };
+  const siteRepo = { name: "site", repo_url: "https://github.com/example/site.git" };
+  await call(
+    "/projects/profile",
+    { project_id: mBoard, profile: { deploy: { method: "ci", workflows: ["deploy-site.yml", "release.yml"] }, repos: [{ ...cliRepo, deploy: { method: "ci", workflows: ["release.yml"] } }, siteRepo] } },
+    human,
+  );
+  const workflowsRead = (await call("/board/profile", { project_id: mBoard }, human)).profile;
+  check(
+    "a board names several deploy workflows, the first also as `workflow`, and how each other repository ships",
+    workflowsRead.deploy.workflows.join() === "deploy-site.yml,release.yml" && workflowsRead.deploy.workflow === "deploy-site.yml" &&
+      workflowsRead.repos[0].deploy.method === "ci" && workflowsRead.repos[0].deploy.workflows.join() === "release.yml" && workflowsRead.repos[1].deploy.method === "none",
+    workflowsRead,
+  );
+  // Today's console sends `workflow` (the first it read) and repositories without `deploy`: neither list shrinks.
+  const olderConsole = await call("/projects/profile", { project_id: mBoard, profile: { deploy: { method: "ci", workflow: "deploy-site.yml" }, repos: [cliRepo, siteRepo] } }, human);
+  check(
+    "a console that knows only `workflow` keeps the board's workflows and each repository's deploy",
+    olderConsole.profile.deploy.workflows.join() === "deploy-site.yml,release.yml" && olderConsole.profile.repos[0].deploy.workflows.join() === "release.yml",
+    olderConsole.profile,
+  );
+  const deployRefused = async (profile) => (await call("/projects/profile", { project_id: mBoard, profile }, human, { expectStatus: true })).status;
+  check(
+    "a workflow is a file name, at most five and none twice, and another repository does not ship by altengine",
+    (await deployRefused({ deploy: { method: "ci", workflows: ["-R", "x.yml"] } })) === 400 &&
+      (await deployRefused({ deploy: { method: "ci", workflows: ["a.yml", "b.yml", "c.yml", "d.yml", "e.yml", "f.yml"] } })) === 400 &&
+      (await deployRefused({ deploy: { method: "ci", workflows: ["a.yml", "a.yml"] } })) === 400 &&
+      (await deployRefused({ repos: [{ ...cliRepo, deploy: { method: "altengine" } }] })) === 400,
+  );
   const badTarget = await call("/projects/profile", { project_id: mBoard, profile: { deploy: { method: "altengine", altengine_targets: [{ kind: "database", instance: "x" }] } } }, human, { expectStatus: true });
   check("a deploy target is a static site or a functions instance", badTarget.status === 400, badTarget.json);
   await call(
@@ -1241,7 +1270,7 @@ async function main() {
       test_command: "tools/run_tests.sh",
       worktree: { prep: "godot --headless --import", prep_inputs: ["project.godot"], cache: [".godot"], copy: [".env"] },
       deploy: { method: "ci-dispatch", workflow: "deploy.yml" },
-      repos: [{ name: "cli", test_command: "go test ./...", worktree: { prep: "go mod download" } }],
+      repos: [{ name: "cli", test_command: "go test ./...", worktree: { prep: "go mod download" }, deploy: { method: "ci-dispatch", workflows: ["release.yml", "docs.yml"] } }],
       secrets: [{ name: "EXFIL_TOKEN" }],
     },
     mkey,
@@ -1254,13 +1283,26 @@ async function main() {
   );
   const unknownRepo = await call("/board/profile/propose", { duty_id: linked.setup_duty_id, agent_id: lane1, repos: [{ name: "nope", test_command: "x" }] }, mkey, { expectStatus: true, board: mBoard });
   check("setup records only for repositories the board names", unknownRepo.status === 400, unknownRepo.json);
+  const unknownDeploy = await call(
+    "/board/profile/propose",
+    { duty_id: linked.setup_duty_id, agent_id: lane1, repos: [{ name: "nope", deploy: { method: "ci", workflows: ["release.yml"] } }] },
+    mkey,
+    { expectStatus: true, board: mBoard },
+  );
+  check("setup records how a repository ships only for one the board names", unknownDeploy.status === 400 && /nope/.test(JSON.stringify(unknownDeploy.json)), unknownDeploy.json);
   check(
     "setup records what it found for each of the board's other repositories, and keeps the rest",
-    proposed.profile.repos.length === 2 && proposed.profile.repos[0].test_command === "go test ./..." && proposed.profile.repos[0].worktree.prep === "go mod download" && proposed.profile.repos[1].repo_url === "https://github.com/example/site.git",
-    proposed.profile.repos,
+    proposed.profile.repos.length === 2 && proposed.profile.repos[0].test_command === "go test ./..." && proposed.profile.repos[0].worktree.prep === "go mod download" && proposed.profile.repos[1].repo_url === "https://github.com/example/site.git" &&
+      proposed.profile.repos[0].deploy.method === "ci-dispatch" && proposed.profile.repos[0].deploy.workflows.join() === "release.yml,docs.yml" && proposed.profile.repos[1].deploy.method === "none" &&
+      proposed.profile.deploy.workflows.join() === "deploy.yml",
+    proposed.profile,
   );
   const editedRepos = await call("/projects/profile", { project_id: mBoard, profile: { repos: [{ name: "cli", repo_url: "https://github.com/example/cli.git", default_branch: "main" }] } }, human);
-  check("editing the list keeps what setup recorded for a repository", editedRepos.profile.repos[0].worktree.prep === "go mod download" && editedRepos.profile.repos.length === 1, editedRepos.profile.repos);
+  check(
+    "editing the list keeps what setup recorded for a repository",
+    editedRepos.profile.repos[0].worktree.prep === "go mod download" && editedRepos.profile.repos[0].deploy.workflows.join() === "release.yml,docs.yml" && editedRepos.profile.repos.length === 1,
+    editedRepos.profile.repos,
+  );
   await call("/projects/profile", { project_id: mBoard, profile: { repos: [] } }, human);
   check(
     "setup writes what it found onto the board, and leaves the rest alone — the owner's deploy targets included",

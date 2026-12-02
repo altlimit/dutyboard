@@ -89,7 +89,9 @@ profile.repos[i].deploy             new, for each other repository
 
 A workflow entry is a workflow **file name** (`release.yml`): required, at most 200 characters, no
 control characters, not starting with `-` (it reaches `gh workflow run` as an argument), and no two
-alike in one list. The same rule now applies to `deploy.workflow`.
+alike in one list. "Alike" is by base name, as a daemon matches runs: `deploy.yml` and
+`.github/workflows/deploy.yml` are one workflow, and listing both would report its run twice. The
+same rule now applies to `deploy.workflow`, which may also be empty.
 
 ### Rules in `mergeProfile`
 

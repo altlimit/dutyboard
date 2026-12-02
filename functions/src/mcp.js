@@ -23,7 +23,7 @@ import { getMemory, writeMemory, MAX_MEMORY_CHARS } from "./memory.js";
 import { deleteAttachment, attachToDuty, listAttachments, MAX_BYTES, MAX_INLINE_BYTES } from "./attachments.js";
 import { searchDuties } from "./searching.js";
 import { createSchedule, deleteSchedule, listSchedules, scheduleHistory, updateSchedule } from "./schedules.js";
-import { getProfile, proposeProfile, getRules, submitRules, DEPLOY_METHODS } from "./profile.js";
+import { getProfile, proposeProfile, getRules, submitRules, DEPLOY_METHODS, REPO_DEPLOY_METHODS } from "./profile.js";
 import { VERSION } from "./version.js";
 
 import { BOARD_OPERATIONS, linkedBoards, callWithBoardAccess } from "./board-access.js";
@@ -505,7 +505,12 @@ const TOOLS = [
           description: "How the project ships.",
           properties: {
             method: s("How it deploys.", { enum: DEPLOY_METHODS }),
-            workflow: s("For ci / ci-dispatch: the workflow file, e.g. 'deploy.yml'."),
+            workflows: {
+              type: "array",
+              items: { type: "string" },
+              description: "For ci / ci-dispatch: every workflow file that deploys, most important first, e.g. ['deploy.yml', 'release.yml']. At most 5. A machine on an older dutyboard follows only the first.",
+            },
+            workflow: s("The single-workflow form of 'workflows': one workflow file, e.g. 'deploy.yml'. Ignored when 'workflows' is sent."),
             branch: s("The branch a push to deploys, when it is not the default branch."),
             command: s("For command: what to run."),
             altengine_targets: {
@@ -539,6 +544,15 @@ const TOOLS = [
               name: s("The repository's name on the board."),
               test_command: s("The command that runs that repository's whole test suite, from its root."),
               worktree: { type: "object", description: "How a fresh checkout of that repository is made ready: prep, prep_inputs, cache, copy — as for the main repository." },
+              deploy: {
+                type: "object",
+                description: "How that repository ships. Sent whole: what you leave out is cleared.",
+                properties: {
+                  method: s("How it deploys (not altengine: the board's altengine targets are the main repository's).", { enum: REPO_DEPLOY_METHODS }),
+                  workflows: { type: "array", items: { type: "string" }, description: "For ci / ci-dispatch: its workflow files, most important first. At most 5." },
+                  command: s("For command: what to run."),
+                },
+              },
             },
             required: ["name"],
           },

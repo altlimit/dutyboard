@@ -43,6 +43,8 @@ const MAX_DESCRIPTION = 8000;
 
 export const PROJECT_TYPES = ["game", "website", "webapp", "mobile", "desktop", "api", "cli-lib", "other"];
 export const DEPLOY_METHODS = ["ci", "ci-dispatch", "altengine", "command", "none"];
+/** How one of a board's other repositories ships. Not altengine: the board's targets are one allowlist for all of them. */
+export const REPO_DEPLOY_METHODS = ["none", "ci", "ci-dispatch", "command"];
 export const GIT_MODES = ["push", "squash", "pr"];
 export const ALTENGINE_KINDS = ["static", "functions"];
 export const RUNNER_AGENTS = ["claude-code", "codex", "cursor", "antigravity"];
@@ -123,6 +125,63 @@ const EMAIL = /^[^\s@]+@[^\s@]+$/;
 /** Repositories a board has besides its main one. */
 export const MAX_REPOS = 8;
 const REPO_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+/** Workflows a daemon follows after a duty lands, for one repository. */
+export const MAX_WORKFLOWS = 5;
+
+/**
+ * A workflow file, like `release.yml`. A daemon compares it with the runs GitHub answers and hands it
+ * to `gh` as an argument, never through a shell: so what is refused is what `gh` would read as
+ * something else, an option (a leading `-`) or a control character.
+ */
+function workflowFile(v, field, { required = true } = {}) {
+  const w = str(v, field, { required, max: 200 });
+  if (/\p{Cc}/u.test(w)) throw badRequest(`'${field}' must be a workflow file name, without control characters`);
+  if (w.startsWith("-")) throw badRequest(`'${field}' cannot start with '-': name the workflow file, like 'deploy.yml'`);
+  return w;
+}
+
+/** Workflow files to follow, most important first: a daemon from before the list follows only the first. */
+function workflowFiles(v, field) {
+  const files = list(v, field, { max: MAX_WORKFLOWS, item: workflowFile });
+  // A daemon matches a run to an entry by file name, so `deploy.yml` and `.github/workflows/deploy.yml`
+  // are one workflow: listed twice, its run would be reported twice.
+  const names = new Set();
+  for (const file of files) {
+    const name = file.slice(file.lastIndexOf("/") + 1);
+    if (names.has(name)) throw badRequest(`'${field}' names '${name}' twice`);
+    names.add(name);
+  }
+  return files;
+}
+
+/**
+ * `deploy.workflows` and `deploy.workflow`, from what a caller sent and the deploy settings stored
+ * (docs/design/deploy-watch.md, "Rules in `mergeProfile`"). `workflow` is always the list's first, or
+ * "": it is all a daemon from before the list reads.
+ */
+function deployWorkflows(sent, stored) {
+  if (has(sent, "workflows")) {
+    const workflows = workflowFiles(sent.workflows, "profile.deploy.workflows");
+    return { workflow: workflows[0] || "", workflows };
+  }
+  const workflow = workflowFile(sent.workflow, "profile.deploy.workflow", { required: false });
+  // An older console tab, setup prompt or API caller re-sending the `workflow` it read knows nothing of
+  // the list behind it, and must not shrink it to one.
+  const kept = (stored && stored.workflows) || [];
+  if (workflow && workflow === kept[0]) return { workflow, workflows: [...kept] };
+  return { workflow, workflows: workflow ? [workflow] : [] };
+}
+
+/** How one of the board's other repositories ships: `{ method, workflows, command }`. */
+function repoDeploy(v, field) {
+  const d = obj(v, field);
+  return {
+    method: oneOf(d.method, `${field}.method`, REPO_DEPLOY_METHODS, "none"),
+    workflows: workflowFiles(d.workflows, `${field}.workflows`),
+    command: str(d.command, `${field}.command`, { max: 500 }),
+  };
+}
 
 function worktreeSettings(v, field) {
   const w = obj(v, field);
@@ -344,7 +403,7 @@ export function mergeProfile(stored, input) {
     const kept = next.deploy || {};
     next.deploy = {
       method: oneOf(d.method, "profile.deploy.method", DEPLOY_METHODS, "none"),
-      workflow: str(d.workflow, "profile.deploy.workflow", { max: 200 }),
+      ...deployWorkflows(d, next.deploy),
       branch: branch(d.branch, "profile.deploy.branch"),
       command: str(d.command, "profile.deploy.command", { max: 500 }),
       // Plain names allow either kind of deploy; boards made before targets had a kind keep them.
@@ -423,8 +482,8 @@ export function mergeProfile(stored, input) {
   if (has(p, "notes")) next.notes = notesSettings(p.notes, next.notes);
   if (has(p, "repos")) {
     // The board's other repositories, beside the main one above. Replaced as a list — the console
-    // edits it in one form — but each keeps the test command and worktree preparation a setup duty
-    // recorded for it unless the edit names them.
+    // edits it in one form — but each keeps the test command, worktree preparation and deploy settings
+    // recorded for it unless the edit names them. Kept by name: a renamed repository starts afresh.
     const before = new Map(((next.repos || [])).map((r) => [r.name, r]));
     const repos = list(p.repos, "profile.repos", {
       max: MAX_REPOS,
@@ -441,6 +500,7 @@ export function mergeProfile(stored, input) {
           default_branch: branch(o.default_branch, `${f}.default_branch`),
           test_command: has(o, "test_command") ? str(o.test_command, `${f}.test_command`, { max: 500 }) : kept.test_command || "",
           worktree: has(o, "worktree") ? worktreeSettings(o.worktree, `${f}.worktree`) : kept.worktree || worktreeSettings({}, `${f}.worktree`),
+          deploy: has(o, "deploy") ? repoDeploy(o.deploy, `${f}.deploy`) : kept.deploy || repoDeploy({}, `${f}.deploy`),
         };
       },
     });
@@ -608,11 +668,13 @@ export async function proposeProfile(ctx, body) {
     const proposed = { ...input };
     if (found) {
       // For the board's other repositories, a setup records only what it found — a test command, how a
-      // worktree is prepared — for repositories the owner already named. It adds and removes none.
+      // worktree is prepared, how it ships — for repositories the owner already named. It adds and
+      // removes none.
       const known = new Map(((board.profile && board.profile.repos) || []).map((r) => [r.name, r]));
       proposed.repos = [...known.values()].map((r) => {
         const update = found.find((u) => u.name === r.name) || {};
-        return { ...r, ...(has(update, "test_command") ? { test_command: update.test_command } : {}), ...(has(update, "worktree") ? { worktree: update.worktree } : {}) };
+        const recorded = ["test_command", "worktree", "deploy"].filter((k) => has(update, k)).map((k) => [k, update[k]]);
+        return { ...r, ...Object.fromEntries(recorded) };
       });
       for (const u of found) if (!known.has(u.name)) throw badRequest(`this board has no repository named '${u.name}'`);
     }
