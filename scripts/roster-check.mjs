@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { enqueueDuty, claimDuty, getDuty, completeDuty, failDuty, handoffDuty, reopenDuty, resolveDuty, pollDuties, checkpointDuty, reportUsage, addAgentNote, listNotes, MAX_NOTES_PER_DUTY, UNFINISHED } from "../functions/src/duties.js";
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster, rolesFrom, levelOf, levelFor, optionsForLevel, LEVELS, MAX_CHARTER_CHARS, ROSTER_MIN_RELEASE, RETRO_EVERY, SENT_BACKS_KEPT } from "../functions/src/roster.js";
-import { submitRules, updateProfile, getProfile, MAX_BOARD_SECRETS } from "../functions/src/profile.js";
+import { submitRules, getRules, updateProfile, getProfile, MAX_BOARD_SECRETS } from "../functions/src/profile.js";
 import { createSchedule, updateSchedule, runDueSchedules } from "../functions/src/schedules.js";
 import { PRESETS, presetFor } from "../functions/src/charters.js";
 import { getMemory, writeMemory, memoryHistory, MAX_MEMORY_CHARS, MEMORY_VERSIONS_KEPT } from "../functions/src/memory.js";
@@ -844,10 +844,38 @@ assert.ok(!/owns the row/.test(rosterRow().roles.find((r) => r.id === "engineer"
 await submitRules(ctx(token("r9")), { duty_id: retro.key, body: "# Rules\n- Every read checks ownership." });
 assert.equal(table("rules").get("team").draft.duty_id, retro.key);
 await completeDuty(ctx(token("r9")), { duty_id: retro.key, outcome_summary: "Proposed one charter line and one rule." });
+await rejects(() => submitRules(ctx(token("r9")), { duty_id: retro.key, body: "# Late" }), /not an active duty/, "only while the duty is in hand");
+// A person can ask for a rules change on any duty; its holder proposes it, and it is only a draft.
 const ordinary = await file("Ordinary");
 await claimDuty(ctx(token("a1")), { duty_id: ordinary.duty_id, agent_id: "a1" });
-await rejects(() => submitRules(ctx(token("a1")), { duty_id: ordinary.duty_id, body: "# Mine" }), /not an active rules or retro duty/);
+const rulesBefore = table("rules").get("team");
+const rulesVersionBefore = table("projects").get("team").rules_version;
+await rejects(() => submitRules(ctx(token("b1")), { duty_id: ordinary.duty_id, body: "# Theirs" }), /held by 'a1'/);
+await rejects(() => submitRules(ctx(), { duty_id: ordinary.duty_id, body: "# A person's" }), /only the agent holding a duty/);
+const unclaimed = await file("Not yet claimed");
+await rejects(() => submitRules(ctx(token("a1")), { duty_id: unclaimed.duty_id, body: "# Early" }), /not an active duty/);
+const proposedRules = await submitRules(ctx(token("a1")), { duty_id: ordinary.duty_id, body: "# Rules\n- Every read checks ownership.\n- Dates are stored in UTC." });
+assert.equal(proposedRules.draft_for_version, (rulesBefore.version || 0) + 1);
+const rulesAfter = table("rules").get("team");
+assert.deepEqual([rulesAfter.draft.duty_id, rulesAfter.draft.agent_id], [ordinary.duty_id, "a1"], "it replaces the retro's draft, and says whose it is");
+assert.match(rulesAfter.draft.body, /stored in UTC/);
+assert.deepEqual([rulesAfter.version, rulesAfter.body], [rulesBefore.version, rulesBefore.body], "a draft: the rules in force did not change");
+assert.equal(table("projects").get("team").rules_version, rulesVersionBefore);
+const agentSees = await getRules(ctx(token("a1")), {});
+assert.deepEqual([agentSees.has_draft, agentSees.draft], [true, undefined], "an agent is told a draft waits, not what it says");
 await rejects(() => submitRoster(ctx(token("a1")), { duty_id: ordinary.duty_id, roles: edited }), /not an active roster or retro duty/);
+// A rules duty still hands its draft in; a note review proposes none, whatever its session is told.
+await store.putOne("duties", "rules2", { project_id: "team", owner_uid: "owner", kind: "rules", status: "active", assigned_agent_id: "w2", title: "Rules", brief: "b" });
+await submitRules(ctx(token("w2")), { duty_id: "rules2", body: "# Rules\n- From the rules duty." });
+assert.equal(table("rules").get("team").draft.duty_id, "rules2");
+await store.putOne("duties", "review3", { project_id: "team", owner_uid: "owner", kind: "note_review", status: "active", assigned_agent_id: "r3", title: "Review", brief: "b" });
+await rejects(() => submitRules(ctx(token("r3")), { duty_id: "review3", body: "# From a review" }), /does not propose rules/);
+assert.equal(table("rules").get("team").draft.duty_id, "rules2", "and leaves the draft alone");
+await store.delete("duties", ["rules2", "review3"]);
+const rulesTool = (await mcp("tools/list", {})).tools.find((t) => t.name === "board_rules_submit");
+assert.match(rulesTool.description, /any duty where a person asked for a rules change \(not a note review\)/);
+assert.match(rulesTool.description, /replaces any draft already waiting/, "it says a submission replaces the draft that was waiting");
+assert.equal(rulesTool.inputSchema.properties.duty_id.description, "The duty you are holding.");
 const kept = rosterRow().sent_backs.length;
 await setRoster(ctx(), { project_id: "team", discard_draft: true });
 assert.equal(rosterRow().sent_backs.length, kept, "changing the team does not forget what was sent back");

@@ -6,8 +6,9 @@
 //            what it finds on the machine (`board_profile_propose`).
 //   runner   how agents run on it: which agent, model, effort, how many duties at once.
 //   rules    the project's own rules — security, reuse, performance, testing — in markdown. A
-//            rules duty writes a DRAFT; nothing an agent writes is in force until a person accepts
-//            it, because every later session on the board is told to follow it.
+//            rules duty, or an agent on any other duty a person asked, writes a DRAFT; nothing an
+//            agent writes is in force until a person accepts it, because every later session on
+//            the board is told to follow it.
 //
 // EDITING ANY OF IT IS THE OWNER'S. Some of these fields are commands a daemon runs on the
 // machines linked to the board — `worktree.prep`, `test_command`, a deploy command — and a member
@@ -594,12 +595,15 @@ export async function acceptRules(ctx, body) {
 }
 
 /**
- * `POST /board/rules/submit` — a rules duty hands in its draft, or a retro duty the changes it
- * proposes. The agent must be holding one, active, on this board; a second submission replaces the
- * first.
+ * `POST /board/rules/submit` — the agent holding an active duty on this board hands in proposed
+ * rules: a rules duty its draft, a retro the changes it proposes, any other duty a change a person
+ * asked it for. It is only ever a draft; the rules in force change when the owner accepts it. A
+ * board keeps one draft, so a submission replaces whatever was waiting, whichever duty handed it in.
  */
 export async function submitRules(ctx, body) {
-  const { duty, project } = await heldDutyOfKind(ctx, body, ["rules", "retro"]);
+  const { duty, project } = await heldDuty(ctx, body);
+  // The daemon keeps the tool from a note review too; this holds for any other caller.
+  if (duty.kind === "note_review") throw forbidden("a note review reads notes and suggests duties from them; it does not propose rules");
   const text = str(body.body, "body", { required: true, max: MAX_RULES_CHARS });
   const row = await ctx.store.get("rules", project.key);
   const now = Date.now();
@@ -637,14 +641,20 @@ async function writeRules(ctx, project, row, { body, draft, source }) {
 }
 
 /** The duty in `body.duty_id`, which must be an active duty of `kind` held by the calling agent. */
-export async function heldDutyOfKind(ctx, body, kind) {
-  const kinds = [].concat(kind);
-  const named = kinds.join(" or ");
-  if (ctx.caller.kind !== "agent") throw forbidden(`only the agent holding a ${named} duty can do this`);
+export function heldDutyOfKind(ctx, body, kind) {
+  return heldDuty(ctx, body, [].concat(kind));
+}
+
+/** The duty in `body.duty_id`, which must be active and held by the calling agent — and, when
+ *  `kinds` is given, of one of those kinds. */
+async function heldDuty(ctx, body, kinds = null) {
+  const named = kinds ? `${kinds.join(" or ")} duty` : "duty";
+  if (ctx.caller.kind !== "agent") throw forbidden(`only the agent holding a ${named} can do this`);
   const duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
-  if (!kinds.includes(duty.kind || "work") || duty.status !== "active") {
-    throw conflict(`duty '${duty.key}' is not an active ${named} duty`, { kind: duty.kind || "work", status: duty.status });
+  const kind = duty.kind || "work";
+  if ((kinds && !kinds.includes(kind)) || duty.status !== "active") {
+    throw conflict(`duty '${duty.key}' is not an active ${named}`, { kind, status: duty.status });
   }
   // A machine's session names its own lane; a call that names none is the machine, and any of its
   // lanes holding the duty will do. A project token is held to the id it names or defaults to.

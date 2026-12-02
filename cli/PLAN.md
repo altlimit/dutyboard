@@ -178,7 +178,7 @@ Additions to existing rows:
 | `/board/profile/propose` | agent holding a `setup` duty | `toolchain`, `test_command`, `deploy`, `worktree` |
 | `/board/rules` | human, agent | rules in force + version; people also get the draft, agents only `has_draft` |
 | `/board/rules/set`, `/board/rules/accept` | owner | edit, or accept the draft; publishes `{t:"board", what:"rules"}` |
-| `/board/rules/submit` | agent holding a `rules` duty | write the draft |
+| `/board/rules/submit` | agent holding an active duty (not `note_review`) | write the draft |
 
 ### MCP tools (hosted)
 
@@ -186,7 +186,8 @@ Additions to existing rows:
 - `board_profile_propose` — set `toolchain`, `test_command`, `deploy`, `worktree`; only while
   holding a `setup` duty. A human edit afterwards wins.
 - `board_rules` — read the accepted rules.
-- `board_rules_submit` — write the draft; only while holding a `rules` duty.
+- `board_rules_submit` — write the draft; while holding any active duty but a `note_review`, so a
+  person can ask for a rules change on ordinary work. One draft per board; a new one replaces it.
 - `duty_claim`'s response gains `rules_version`, and every duty brief carries `kind`.
 - A parked duty is kept for its machine by `duty_checkpoint` with `affinity: true` (machine keys
   only), which sets `duties.affinity`.
@@ -563,7 +564,7 @@ cli/
   without `can_run_agents` → 403, member removal sweeps links), `reserved_for`, board
   `parallel` on claim, exclusive `setup`/`rules`, `affinity` skipped while
   the machine is present,
-  `board_rules_submit` only under a `rules` duty, presence in `/machines/list`.
+  `board_rules_submit` only by the agent holding the duty, presence in `/machines/list`.
 - **Integration** (build tag `emulator`): provision against `altengine dev`, pair, link a fixture
   repo, run one duty with a stub runner that calls MCP like Claude would.
 - **By hand, once per phase**: musictheory on Windows (tooling is PowerShell and Godot), a

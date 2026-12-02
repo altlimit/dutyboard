@@ -344,6 +344,12 @@ Two kinds of duty are about the project rather than a piece of work in it:
 Both have the board to themselves while they run. A third kind, `roster`, asks you to draft the
 board's team (see *The team*); it runs alongside other work, and what it hands in is a draft too.
 
+On any other duty, when a person asks for a change to the rules, propose it the same way:
+**`board_rules_submit`** with the whole rules — those in force, with the change — not only the
+change. It is a draft a person accepts, like any other. A board keeps one draft, so yours replaces
+any draft already waiting (`board_rules` says `has_draft`); say so in your outcome if it did. A
+note review proposes no rules.
+
 ## Work that comes round again
 
 Some work is never finished, only due again: a post every Monday, a check of something that

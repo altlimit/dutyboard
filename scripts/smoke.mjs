@@ -1195,6 +1195,17 @@ async function main() {
   const saveFix = await call("/duty/enqueue", { project_id: mBoard, title: "Fix the save file", brief: "Saves vanish on reload." }, human);
   const first = await call("/duty/claim", { duty_id: pauseMenu.duty_id, agent_id: lane1 }, mkey, { board: mBoard });
   check("a claim names the rules version in force", first.rules_version === 1, first.rules_version);
+  const askedRules = { duty_id: pauseMenu.duty_id, body: "# Rules\n\n- Never commit secrets.\n- Run tools/run_tests.sh before completing.\n- Menus close on Esc." };
+  const notHolder = await machineTool(mkey, mBoard, "board_rules_submit", { ...askedRules, agent_id: lane2 });
+  check("only the lane holding a duty hands in rules from it", notHolder.isError === true && /held by/.test(JSON.stringify(notHolder.content)), notHolder);
+  const fromWork = await machineTool(mkey, mBoard, "board_rules_submit", { ...askedRules, agent_id: lane1 });
+  check("any duty a person asks for a rules change hands it in over MCP", !fromWork.isError, fromWork);
+  const workDraft = await call("/board/rules", { project_id: mBoard }, human);
+  check(
+    "as a draft from that duty, with the rules in force unchanged",
+    workDraft.version === 1 && !/Esc/.test(workDraft.body) && workDraft.draft?.duty_id === pauseMenu.duty_id && /Esc/.test(workDraft.draft.body),
+    workDraft,
+  );
   const overLimit = await call("/duty/claim", { duty_id: saveFix.duty_id, agent_id: lane2 }, mkey, { expectStatus: true, board: mBoard });
   check("a board that runs one duty at a time refuses a second", overLimit.status === 409 && overLimit.json.error.details.parallel === 1, overLimit.json);
   await call("/projects/profile", { project_id: mBoard, runner: { parallel: 2 } }, human);
