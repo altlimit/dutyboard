@@ -88,8 +88,9 @@ Each one that is not sent is kept from the stored profile, as `altengine_targets
 older console tab or setup prompt that saves `deploy` erases none of them. A `secrets` entry must
 name a secret in the merged `profile.secrets`. A save that removes a secret from `profile.secrets`
 also drops it from `deploy.secrets` in the same write, so removing a secret never fails because the
-deploy names it. Once deploy-watch piece 1 has landed, `repos[i].deploy` takes `secrets` under the
-same rule. `check_after` stays board-wide.
+deploy names it, including when a full form save repeats the removed name in `deploy.secrets`.
+Unknown names that were never declared are still refused. Once deploy-watch piece 1 has landed,
+`repos[i].deploy` takes `secrets` under the same rule. `check_after` stays board-wide.
 
 ### A duty's life with the box ticked
 
@@ -208,7 +209,9 @@ the `identify` allowlist in `index.js` and through `projectOfDuty`. Each body is
   The caller is an agent on a machine (`ctx.caller.machineId`). The duty must be `active`, kind
   `work`, and held by `agent_id`, which must belong to that machine. Effect, in one transaction:
   `status: blocked`, `waiting_on: "deploy"`, `wake_at`, `pending_outcome`, affinity to this machine,
-  holder and lane released, and the agent row freed (as `checkpointDuty` frees them). A thread entry
+  holder and lane released, and the agent row freed (as `checkpointDuty` frees them). It
+  applies the same reviewed-role and unread-human-note checks as completing the active duty, so
+  holding a complete cannot bypass them. A thread entry
   says *"Landed; waiting for its deploy (<waiting_for>) before it is done. What it did: <summary>"*.
   It publishes the usual `duty` event. It answers `{ ok, status, wake_at }`.
 - `POST /duty/deployed` — `{ duty_id, agent_id, report (required, ≤ 4000), complete (boolean) }`.
@@ -217,20 +220,27 @@ the `identify` allowlist in `index.js` and through `projectOfDuty`. Each body is
   `deploy_report: report`, a fresh affinity, and `waiting_on`/`wake_at` cleared, and adds a thread
   note. `complete: true` finishes it through `finishDuty(…, "done")`, with `pending_outcome` and the
   report as the outcome. So acceptance, schedule outcomes, note removal and webhooks behave as they do
-  for any finish.
+  for any finish. If a person left an unread note while it waited, it wakes instead, so the next
+  session receives the note. The combined outcome is capped at 4000 characters, retaining part of
+  both the earlier summary and the report when necessary.
 
-New fields on `duties`: `waiting_on`, `wake_at`, `pending_outcome`, `deploy_report`. Every other
-write that changes the status of a waiting duty sets `waiting_on` and `wake_at` to null: resolve,
+New fields on `duties`: `waiting_on`, `wake_at`, `pending_outcome`, `deploy_report`, and
+`waiting_for` (the bounded workflow/commit description, kept so the timeout report identifies the
+deploy). Every other write that changes the status of a waiting duty sets `waiting_on`, `waiting_for`
+and `wake_at` to null: resolve,
 update, a checkpoint with `set_status`, cancel and finish. `deploy_report` is cleared by any write
 that takes the duty out of `active` (park, handoff, finish), so only the session it woke is shown it.
-`pending_outcome` is cleared on finish. `briefOf`, `/duty/get` and the poll answer return all four.
+`pending_outcome` is cleared on finish. `briefOf`, `/duty/get` and the poll answer expose these
+fields; queue previews clip the summary and report to 220 characters, while claims and active polls
+carry them whole.
 
 The clock: `wakeStalledDeploys(ctx, now, limit = 20)`, called from the cron beside
 `sweepExpiredDuties`. It queries `wake_at > 0 && wake_at <= now`, soonest first, using a new
 `wake_at` index in `backend/indexes.json`. It re-reads each row and skips any that are no longer
-`blocked` and waiting. Each one it wakes gets the "did not report back" report, with affinity
-cleared. The clock's run is metered (`functions/src/budget.js`): the sweep takes at most
-`affordable(ctx, WAKE_CALLS, limit)` rows, where `WAKE_CALLS` is a true upper bound on one wake's
+`blocked` and waiting. Stale deadlines left on nonwaiting rows by older functions are cleared,
+so they cannot fill the first page forever. Each one it wakes gets the "did not report back" report,
+with affinity cleared. The clock's run is metered (`functions/src/budget.js`): the sweep takes at most
+`affordable(ctx, WAKE_CALLS, Math.min(limit, 20))` rows, where `WAKE_CALLS` is a true upper bound on one wake's
 calls, as `sweepExpiredDuties` does with `REMOVAL_CALLS`. `scripts/budget-check.mjs` gets a busy
 minute with stalled waits in it.
 

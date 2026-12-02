@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import app from "../functions/src/index.js";
 import { createSchedule } from "../functions/src/schedules.js";
-import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, REMOVAL_CALLS } from "../functions/src/duties.js";
+import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, REMOVAL_CALLS, WAKE_CALLS } from "../functions/src/duties.js";
 import { updateProfile } from "../functions/src/profile.js";
 import { RUN_CALLS, meterRun } from "../functions/src/budget.js";
 import { sha256Hex } from "../functions/src/ids.js";
@@ -125,10 +125,18 @@ const seedThread = async (t, project, id, entries) => {
   for (let n = 0; n < entries; n++) await t.store.putOne("threads", `${id}-entry-${n}`, { project_id: project, duty_id: id, owner_uid: "owner", created_at: n, message: "Progress" });
 };
 
+/** A duty its machine held for its deploy, whose report never came: due to be woken by the clock. */
+const stalledWait = (t, id, wakeAt) =>
+  t.store.putOne("duties", id, {
+    project_id: "cleanup", owner_uid: "owner", kind: "work", status: "blocked", title: "Landed", brief: "Deploying",
+    waiting_on: "deploy", waiting_for: "deploy.yml for abc123", wake_at: wakeAt, pending_outcome: "Changed it.",
+    affinity: { machine_id: "gone", machine_name: "Gone", at: 1 }, assigned_agent_id: "gone/1", filed_by_token: "hooked", created_at: 1,
+  });
+
 /**
  * Every kind of work the clock does, each at its most: 25 recurring duties due across three boards, two
- * boards due a 50-note automatic review, ten notes waiting for the clock, twenty expired duties (each with
- * `threads` entries) and history past what the boards page keeps.
+ * boards due a 50-note automatic review, ten notes waiting for the clock, 25 duties whose deploy was never
+ * reported, twenty expired duties (each with `threads` entries) and history past what the boards page keeps.
  */
 async function busyMinute(threads) {
   const t = testStore();
@@ -147,6 +155,10 @@ async function busyMinute(threads) {
     await t.store.putOne("duties", `expired-${n}`, { project_id: "cleanup", owner_uid: "owner", kind: "work", status: "done", title: "Expired", brief: "Done", expires_at: now - 1, created_at: 1 });
     await seedThread(t, "cleanup", `expired-${n}`, threads);
   }
+  // Each filed by a token with a webhook, so each wake's event costs what one can.
+  await t.store.putOne("tokens", "hooked", { project_id: "cleanup", owner_uid: "owner", name: "Hooked" });
+  await t.store.putOne("webhooks", "hooked", { url: "https://hooks.example/dutyboard" });
+  for (let n = 0; n < 25; n++) await stalledWait(t, `stalled-${n}`, now - 1000 + n);
   for (let n = 0; n < 5; n++) {
     await t.store.putOne("finishes", `old-finish-${n}`, { project_id: "cleanup", owner_uid: "owner", finished_at: OLD, hour: 1 });
     await t.store.putOne("role_events", `old-role-${n}`, { project_id: "cleanup", owner_uid: "owner", at: OLD });
@@ -169,6 +181,7 @@ async function clockThrough(threads, most) {
     expired: [...t.table("duties").keys()].filter((k) => k.startsWith("expired-")).length,
     expiring: [...t.table("threads").values()].filter((e) => e.duty_id.startsWith("expired-")).length,
     notes: [...t.table("duties").values()].filter((d) => d.project_id === "cleanup" && d.kind === "note").length,
+    waits: [...t.table("duties").values()].filter((d) => d.waiting_on === "deploy").length,
   });
   const runs = [];
   let before = left();
@@ -184,7 +197,10 @@ async function clockThrough(threads, most) {
     if (n === 1) {
       assert.equal(body.filed, 25, "the recurring duties come first, all of them");
       assert.ok(!t.table("finishes").size && !t.table("role_events").size, "and the history sweeps are reached");
+      assert.ok(body.woken > 0 && body.woken <= 20, `a run wakes some stalled deploys, at most twenty: ${body.woken}`);
     }
+    // What a run could not wake waits for the next, and the next wakes the rest.
+    if (n === 2) assert.equal(after.waits, 0, "every stalled deploy is woken by the second run");
     const sum = (o) => Object.values(o).reduce((a, b) => a + b, 0);
     assert.ok(sum(after) < sum(before), `run ${n} got further: ${JSON.stringify(before)} → ${JSON.stringify(after)}`);
     before = after;
@@ -292,6 +308,32 @@ const bound = await (async () => {
   return calls - idle;
 })();
 
+// WAKE_CALLS is the most one wake costs: a stalled deploy filed by a token with a webhook, woken by the clock
+// in a run whose deployment settings are not yet read. Measured against the same run with nothing to wake.
+const wakeBound = await (async () => {
+  const t = testStore();
+  const p = platform(t);
+  await t.store.putOne("projects", "cleanup", { owner_uid: "owner", name: "Cleanup" });
+  await t.store.putOne("tokens", "hooked", { project_id: "cleanup", owner_uid: "owner", name: "Hooked" });
+  await t.store.putOne("webhooks", "hooked", { url: "https://hooks.example/dutyboard" });
+  const idle = (await run(p, "cron")).calls;
+  await stalledWait(t, "stalled", 1);
+  // A minute on, so the webhook settings read once per isolate are read again in this run.
+  const realNow = Date.now;
+  const later = realNow() + 61_000;
+  Date.now = () => later;
+  try {
+    const { body, calls } = await run(p, "cron");
+    assert.equal(body.woken, 1);
+    assert.equal(t.table("duties").get("stalled").status, "queued");
+    assert.equal(p.count.by.tasks, 1, "its webhook was queued");
+    assert.ok(calls - idle <= WAKE_CALLS, `one wake made ${calls - idle} calls, more than WAKE_CALLS (${WAKE_CALLS})`);
+    return calls - idle;
+  } finally {
+    Date.now = realNow;
+  }
+})();
+
 // The meter on each hosted shape: every call counted, made on the binding itself, and secrets, absent
 // bindings and the checks for an optional method read as they do on `env`.
 for (const [shape, host] of Object.entries(HOSTED)) {
@@ -342,5 +384,6 @@ console.log(
     `with long threads to delete, ${long.length} runs (${long.map((r) => r.calls).join(", ")}). ` +
     `A finish from fifty notes, ten with long threads: ${fifty.finish} calls, ${fifty.started} notes started, the rest in ${fifty.runs.length} clock runs (${fifty.runs.join(", ")}). ` +
     `A person deleting a 50,000-entry thread: ${deleted.map((a) => `${a.status} in ${a.calls} calls`).join(", ")}. ` +
-    `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}.`,
+    `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}. ` +
+    `One wake of a stalled deploy at its most: ${wakeBound} calls, against WAKE_CALLS ${WAKE_CALLS}.`,
 );

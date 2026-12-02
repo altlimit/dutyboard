@@ -1780,6 +1780,129 @@ async function main() {
     check("and when its time is up, the function's clock removes it", expired);
   }
 
+  // --- a duty that waits for its deploy before it is done ---------------------------------------
+  //
+  // The machine holds a session's complete while what it landed deploys (/duty/deploying), then wakes it
+  // with the deploy's report or finishes it when nothing deployed (/duty/deployed). Both are REST routes
+  // for the machine alone. On a board of its own, with a team, so the finish's work for a split duty shows.
+  {
+    const deployPid = `smoke-deploys-${Date.now().toString(36)}`;
+    await call("/projects/create", { name: "Deploys", project_id: deployPid, profile: { type: "webapp", repo_url: "https://github.com/example/deploys.git" }, runner: { parallel: 1 }, roster: "auto" }, human);
+    await call("/machine/link", { project_id: deployPid, setup: false }, mkey);
+    await call(
+      "/projects/profile",
+      { project_id: deployPid, profile: { secrets: [{ name: "SITE_TOKEN", as: "env" }], deploy: { method: "ci", workflow: "deploy.yml", check_after: true, check_note: "The health page shows the new version.", secrets: ["SITE_TOKEN"] } } },
+      human,
+    );
+    const deploySettings = (await call("/board/profile", {}, mkey, { board: deployPid })).profile.deploy;
+    check(
+      "a board's owner asks for each deploy to be checked, and its machines read it",
+      deploySettings.check_after === true && deploySettings.check_note === "The health page shows the new version." && deploySettings.secrets[0] === "SITE_TOKEN",
+      deploySettings,
+    );
+    await call("/projects/profile", { project_id: deployPid, profile: { secrets: [] } }, human);
+    const secretGone = (await call("/board/profile", { project_id: deployPid }, human)).profile.deploy;
+    check("removing a secret takes it out of what the deploy names", secretGone.secrets.length === 0 && secretGone.check_after === true, secretGone);
+    const deployAgent = (await call("/tokens/mint", { project_id: deployPid, name: "deploy agent", default_agent_id: "tok" }, human)).token;
+    const onDeploys = { board: deployPid };
+
+    const landed = await call("/duty/enqueue", { project_id: deployPid, title: "Change the landing page", brief: "New hero." }, human);
+    await call("/duty/claim", { duty_id: landed.duty_id, agent_id: lane1 }, mkey, onDeploys);
+    const notTheMachine = await call("/duty/deploying", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "New hero." }, deployAgent, { expectStatus: true });
+    check("only a machine holds a duty for its deploy", notTheMachine.status === 403, notTheMachine);
+    const holding = await call("/duty/deploying", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "New hero.", waiting_for: "deploy.yml for 3f2a9c1b7d4e" }, mkey, onDeploys);
+    const heldRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
+    check(
+      "a machine holds a duty whose work is deploying: blocked, waiting, kept for it, not done",
+      holding.status === "blocked" && heldRow.status === "blocked" && heldRow.waiting_on === "deploy" && heldRow.pending_outcome === "New hero." &&
+        heldRow.wake_at === holding.wake_at && heldRow.affinity?.machine_id === paired.machine_id && !heldRow.outcome_summary,
+      heldRow,
+    );
+    // The board runs one duty at a time, so this claim needs both the lane and the agent the hold let go.
+    const meanwhile = await call("/duty/enqueue", { project_id: deployPid, title: "Meanwhile", brief: "Something else." }, human);
+    const meanwhileClaim = await call("/duty/claim", { duty_id: meanwhile.duty_id, agent_id: lane1 }, mkey, { ...onDeploys, expectStatus: true });
+    check("and its agent and lane are free for other work meanwhile", meanwhileClaim.status === 200, meanwhileClaim);
+    await call("/duty/complete", { duty_id: meanwhile.duty_id, agent_id: lane1, outcome_summary: "Done meanwhile." }, mkey, onDeploys);
+    const report = "deploy.yml deployed 3f2a9c1b7d4e: https://github.com/example/deploys/actions/runs/1";
+    const woke = await call("/duty/deployed", { duty_id: landed.duty_id, agent_id: lane1, report }, mkey, onDeploys);
+    const wokeAgain = await call("/duty/deployed", { duty_id: landed.duty_id, agent_id: lane1, report }, mkey, { ...onDeploys, expectStatus: true });
+    check("its machine wakes it with the deploy's report, once", woke.status === "queued" && wokeAgain.status === 409, { woke, wokeAgain });
+    const resumed = await call("/duty/claim", { duty_id: landed.duty_id, agent_id: lane1 }, mkey, onDeploys);
+    check(
+      "and the session it wakes is handed the report, and what it said it did",
+      resumed.duty.deploy_report === report && resumed.duty.pending_outcome === "New hero.",
+      resumed.duty,
+    );
+    const checkedLive = await call("/duty/complete", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "New hero; checked it on the deployed page." }, mkey, onDeploys);
+    const finishedRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
+    check("then completes it, and nothing of the wait is left", checkedLive.status === "done" && !finishedRow.deploy_report && !finishedRow.pending_outcome && !finishedRow.waiting_on, finishedRow);
+
+    // Nothing deployed: finished with no session, as /duty/complete finishes — here the last piece of a split
+    // duty, so the pieces are checked together.
+    const roleTurn = async (id, to) => {
+      await call("/duty/claim", { duty_id: id, agent_id: lane1 }, mkey, onDeploys);
+      await call("/duty/handoff", { duty_id: id, agent_id: lane1, to_role: to, note: `Over to ${to}.` }, mkey, onDeploys);
+    };
+    const billing = await call("/duty/enqueue", { project_id: deployPid, title: "Billing", brief: "Invoices." }, human);
+    await roleTurn(billing.duty_id, "architect");
+    await call("/duty/claim", { duty_id: billing.duty_id, agent_id: lane1 }, mkey, onDeploys);
+    const invoices = await call("/duty/enqueue", { title: "Invoices table", brief: "Schema.", role: "engineer", spawned_by: billing.duty_id, agent_id: lane1 }, mkey, onDeploys);
+    await call("/duty/complete", { duty_id: billing.duty_id, agent_id: lane1, outcome_summary: "Split into one piece." }, mkey, onDeploys);
+    await roleTurn(invoices.duty_id, "qa");
+    await call("/duty/claim", { duty_id: invoices.duty_id, agent_id: lane1 }, mkey, onDeploys);
+    await call("/duty/deploying", { duty_id: invoices.duty_id, agent_id: lane1, outcome_summary: "Verified and landed." }, mkey, onDeploys);
+    const noDeploy = await call("/duty/deployed", { duty_id: invoices.duty_id, agent_id: lane1, report: "Nothing deployed for 9e8d7c6b: no workflow started.", complete: true }, mkey, onDeploys);
+    const invoicesRow = (await call("/duty/get", { duty_id: invoices.duty_id }, human)).duty;
+    const billingRow = (await call("/duty/get", { duty_id: billing.duty_id }, human)).duty;
+    check(
+      "a deploy with nothing to deploy finishes the duty with no session, with what it did and the report",
+      noDeploy.status === "done" && invoicesRow.status === "done" && /Verified and landed\.[\s\S]*Nothing deployed for 9e8d7c6b/.test(invoicesRow.outcome_summary || ""),
+      invoicesRow,
+    );
+    check("and, as any finish, files the check of a split duty's pieces together", !!billingRow.acceptance_duty_id, billingRow);
+
+    // A scheduled duty finished that way tells its next run how it went, as a complete does.
+    const nightly = await call("/schedules/create", { project_id: deployPid, title: "Nightly release", brief: "Release.", cron: "0 2 * * *" }, human);
+    const dueNightly = () => call("/schedules/update", { schedule_id: nightly.schedule.schedule_id, next_due_at: Date.now() - 1000 }, human);
+    await dueNightly();
+    await call("/machine/poll", {}, mkey);
+    const nightlyRun = (await call("/duty/list", { project_id: deployPid, status: "queued" }, human)).duties.find((d) => d.title === "Nightly release");
+    await call("/duty/claim", { duty_id: nightlyRun.id, agent_id: lane1 }, mkey, onDeploys);
+    await call("/duty/deploying", { duty_id: nightlyRun.id, agent_id: lane1, outcome_summary: "Released 1.4." }, mkey, onDeploys);
+    await call("/duty/deployed", { duty_id: nightlyRun.id, agent_id: lane1, report: "Nothing deployed for 1a2b3c.", complete: true }, mkey, onDeploys);
+    await dueNightly();
+    await call("/machine/poll", {}, mkey);
+    const nextNightly = (await call("/duty/list", { project_id: deployPid, status: "queued" }, human)).duties.find((d) => d.title === "Nightly release" && d.id !== nightlyRun.id);
+    check("and a schedule's next run is told how that one went", /Released 1\.4\.[\s\S]*Nothing deployed for 1a2b3c/.test(nextNightly?.brief || ""), nextNightly);
+    await call("/schedules/delete", { schedule_id: nightly.schedule.schedule_id }, human);
+    if (nextNightly) await call("/duty/delete", { duty_id: nextNightly.id, confirm: nextNightly.id }, human);
+
+    // The machine never reports: the function's clock wakes the duty at `wake_at`, for any machine. Only on an
+    // emulator, whose admin key can write the row as it would be by then.
+    if (LOCAL) {
+      const stranded = await call("/duty/enqueue", { project_id: deployPid, title: "Stranded deploy", brief: "Deploying." }, human);
+      await call("/duty/claim", { duty_id: stranded.duty_id, agent_id: lane1 }, mkey, onDeploys);
+      await call("/duty/deploying", { duty_id: stranded.duty_id, agent_id: lane1, outcome_summary: "Landed.", waiting_for: "deploy.yml for 5d4c3b2a" }, mkey, onDeploys);
+      const { key: _strandedKey, ...strandedData } = await dsGet("duties", stranded.duty_id, human);
+      await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/duties/documents`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer dev" },
+        body: JSON.stringify({ documents: [{ key: stranded.duty_id, data: { ...strandedData, wake_at: Date.now() - 1000 } }] }),
+      });
+      const strandedWoken = await eventually(async () => (await call("/duty/get", { duty_id: stranded.duty_id }, human)).duty.status === "queued", 150_000);
+      const strandedRow = (await call("/duty/get", { duty_id: stranded.duty_id }, human)).duty;
+      check(
+        "a duty whose machine never reports its deploy is woken by the function's clock, for any machine",
+        strandedWoken && /did not report back; it was following deploy\.yml for 5d4c3b2a/.test(strandedRow.deploy_report || "") && strandedRow.affinity === null && !strandedRow.waiting_on,
+        strandedRow,
+      );
+      const lateReport = await call("/duty/deployed", { duty_id: stranded.duty_id, agent_id: lane1, report: "deployed" }, mkey, { ...onDeploys, expectStatus: true });
+      check("and the machine's late report changes nothing", lateReport.status === 409, lateReport);
+    }
+    await call("/machine/unlink", { project_id: deployPid }, mkey);
+    await call("/projects/delete", { project_id: deployPid, confirm: deployPid }, human);
+  }
+
   // --- notes the board reviews by itself, and notes that go once their work is done ---------------
   //
   // Both are the owner's settings and off until turned on. Nothing here asks for the review: the
@@ -2364,6 +2487,8 @@ async function main() {
     "/duty/changes": () => ({ project_id: projectId }),
     "/duty/cancel": (d) => ({ duty_id: d }),
     "/duty/quiet": (d) => ({ duty_id: d, agent_id: "x" }),
+    "/duty/deploying": (d) => ({ duty_id: d, agent_id: "x", outcome_summary: "no" }),
+    "/duty/deployed": (d) => ({ duty_id: d, agent_id: "x", report: "no", complete: true }),
     "/duty/notes": (d) => ({ duty_id: d, agent_id: "x" }),
     "/duty/search": () => ({ project_id: projectId, query: "anything" }),
     "/duty/attach": (d) => ({ duty_id: d, name: "x.png", size: 10, content_type: "image/png" }),

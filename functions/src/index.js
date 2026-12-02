@@ -37,12 +37,15 @@ import {
   completeDuty,
   failDuty,
   quietDuty,
+  deployingDuty,
+  deployedDuty,
   newNotes,
   resolveDuty,
   reopenDuty,
   updateDuty,
   deleteDuty,
   sweepExpiredDuties,
+  wakeStalledDeploys,
   sweepOldFinishes,
   listThread,
   getDuty,
@@ -152,6 +155,10 @@ const ROUTES = {
   "/duty/complete": completeDuty,
   "/duty/fail": failDuty,
   "/duty/quiet": quietDuty,
+  // The machine a duty waits on for its deploy, holding and waking it. REST only, never MCP tools: a
+  // session must not be able to park its own duty past its deploy.
+  "/duty/deploying": deployingDuty,
+  "/duty/deployed": deployedDuty,
   "/duty/notes": newNotes,
   "/duty/resolve": resolveDuty,
   "/duty/reopen": reopenDuty,
@@ -375,6 +382,13 @@ export default {
           return { filed: 0 };
         });
         if (reviews.filed) console.log(`notes: started ${reviews.filed} automatic reviews`);
+        // Duties waiting for a deploy whose machine never reported it. Before the removals below: this is
+        // work in flight, held up, and those are finished work that can wait another minute.
+        const woken = await wakeStalledDeploys(ctx, at).catch((err) => {
+          console.log("waking stalled deploys:", err && err.message);
+          return 0;
+        });
+        if (woken) console.log(`duties: woke ${woken} whose deploy was not reported`);
         // And finished duties whose time on the board is up. Never able to stop the schedules above.
         const expired = await sweepExpiredDuties(ctx, at).catch((err) => {
           console.log("expiring duties:", err && err.message);
@@ -391,7 +405,7 @@ export default {
           return 0;
         });
         if (notesRemoved) console.log(`notes: removed ${notesRemoved} whose work is done`);
-        return json({ ok: true, ...ran, expired, note_reviews: reviews.filed, notes_removed: notesRemoved, calls: run.budget.used(), at });
+        return json({ ok: true, ...ran, woken, expired, note_reviews: reviews.filed, notes_removed: notesRemoved, calls: run.budget.used(), at });
       } catch (err) {
         console.log("scheduled run:", err && err.message);
         return json({ ok: false }, 500);

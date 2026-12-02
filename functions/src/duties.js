@@ -197,6 +197,24 @@ const holderKey = (projectKey, agentId) => `${projectKey}:${agentId}`;
 /** Terminal and near-terminal states an agent is no longer holding. */
 const FREES_AGENT = new Set(["needs_decision", "blocked", "done", "failed", "queued"]);
 
+/**
+ * A duty whose work has landed may wait for its deploy before it is done (docs/design/post-deploy.md):
+ * `blocked`, with `waiting_on: "deploy"`, until the machine following the deploy reports it
+ * (`/duty/deployed`) or the function's clock wakes it at `wake_at`. Every other change of its status
+ * ends the wait, so a report that comes after a person has moved it is refused.
+ */
+const NOT_WAITING = Object.freeze({ waiting_on: null, waiting_for: null, wake_at: null });
+/** And a duty its session stops working: the report a wake left (`deploy_report`) was for that session. */
+const PARKED = Object.freeze({ ...NOT_WAITING, deploy_report: null });
+const waitingForDeploy = (duty) => duty.status === "blocked" && duty.waiting_on === "deploy";
+
+/** Kept for the calling machine, which has the duty's worktree and its conversation (see claimBlocker). */
+const machineAffinity = (ctx, now) => ({
+  machine_id: ctx.caller.machineId,
+  machine_name: (ctx.caller.machineRow && ctx.caller.machineRow.name) || "",
+  at: now,
+});
+
 const BRIEF_IN_POLL = 220; // characters — poll answers straight into an agent's context
 
 const agentKey = (projectId, agentId) => `${projectId}:${agentId}`;
@@ -316,6 +334,7 @@ export async function blockBehindSetup(ctx, project, setup, machineName, now = D
     ops.push(
       putOp("duties", duty.key, {
         ...stripMeta(duty),
+        ...PARKED,
         status: "blocked",
         blocked_by: setup.id,
         holder: null,
@@ -362,6 +381,7 @@ async function unblockWaiting(ctx, duty, now, ops) {
     ops.push(
       putOp("duties", waiting.key, {
         ...stripMeta(waiting),
+        ...NOT_WAITING,
         status: "queued",
         priority: "immediate_blocker",
         prio_rank: RANK.immediate_blocker,
@@ -487,6 +507,12 @@ export async function getDuty(ctx, body) {
       expire_after_days: duty.expire_after_days || 0,
       expires_at: duty.expires_at || null,
       affinity: duty.affinity || null,
+      // Waiting for its deploy, or woken with how it went (`/duty/deploying`, `/duty/deployed`).
+      waiting_on: duty.waiting_on || null,
+      waiting_for: duty.waiting_for || null,
+      wake_at: duty.wake_at || null,
+      pending_outcome: duty.pending_outcome || null,
+      deploy_report: duty.deploy_report || null,
       spawned_by: duty.spawned_by || null,
       blocked_by: duty.blocked_by || null,
       // Set when a schedule filed this duty: the console says so rather than leaving a duty that
@@ -659,6 +685,7 @@ export async function claimDuty(ctx, body) {
 
   const claimed = {
     ...stripMeta(duty),
+    ...NOT_WAITING,
     status: "active",
     assigned_agent_id: agentId,
     holder: holderKey(project.key, agentId),
@@ -1670,7 +1697,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
       const held = await ctx.store.get("duties", agent.active_duty_id);
       if (held && held.status === "active") {
         duty.parent_id = duty.parent_id || held.key;
-        ops.push(putOp("duties", held.key, { ...stripMeta(held), status: "blocked", blocked_by: id, holder: null, lane: null, updated_at: now }));
+        ops.push(putOp("duties", held.key, { ...stripMeta(held), ...PARKED, status: "blocked", blocked_by: id, holder: null, lane: null, updated_at: now }));
         ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
         blocked = held.key;
       }
@@ -1914,19 +1941,13 @@ export async function checkpointDuty(ctx, body) {
   if (setStatus && setStatus !== duty.status) {
     state = setStatus;
     // Leaving `active` releases the holder slot, in the same write that changes the status.
-    const next = { ...stripMeta(duty), status: setStatus, updated_at: now };
+    const next = { ...stripMeta(duty), ...(setStatus === "active" ? NOT_WAITING : PARKED), status: setStatus, updated_at: now };
     if (setStatus !== "active") {
       next.holder = null;
       next.lane = null;
       // A daemon parking this keeps it for the machine that has the worktree (see claimBlocker).
       // Only a machine can ask, and only for itself; everyone else's park leaves it open to all.
-      if (body.affinity === true && ctx.caller.machineId) {
-        next.affinity = {
-          machine_id: ctx.caller.machineId,
-          machine_name: (ctx.caller.machineRow && ctx.caller.machineRow.name) || "",
-          at: now,
-        };
-      }
+      if (body.affinity === true && ctx.caller.machineId) next.affinity = machineAffinity(ctx, now);
     }
     if (setStatus === "needs_decision") {
       next.last_question = options.length ? `${message} Options: ${options.join(" / ")}` : message;
@@ -2026,6 +2047,7 @@ export async function handoffDuty(ctx, body) {
 
   const next = {
     ...stripMeta(duty),
+    ...PARKED,
     status,
     role: to.id,
     handoff: { from: from.id, from_name: from.name, to: to.id, note, sent_back: sentBack, at: now, ...(workedWith ? { worked_with: workedWith } : {}), ...(checks ? { checks } : {}) },
@@ -2037,9 +2059,7 @@ export async function handoffDuty(ctx, body) {
     holder: null,
     lane: null,
     // The work is in this machine's worktree; the next role picks it up there while it is around.
-    affinity: ctx.caller.machineId
-      ? { machine_id: ctx.caller.machineId, machine_name: (ctx.caller.machineRow && ctx.caller.machineRow.name) || "", at: now }
-      : duty.affinity || null,
+    affinity: ctx.caller.machineId ? machineAffinity(ctx, now) : duty.affinity || null,
     ...(question ? { last_question: clip(question, 4000), last_resolution: null } : {}),
     updated_at: now,
   };
@@ -2185,7 +2205,7 @@ async function withinBudget(ctx, duty, board, project, now) {
   const hours = (ms) => `${Math.round(ms / 360000) / 10}h`;
   const question = `Agents have spent ${hours(used)} of session time on this duty, over this board's limit of ${hours(allowed)} for one duty. Answer to let it go on for as long again — or cancel it, or say what should change.`;
   await ctx.store.transaction([
-    putOp("duties", duty.key, { ...stripMeta(duty), status: "needs_decision", last_question: question, last_resolution: null, budget_asked_ms: minutes * 60000, holder: null, lane: null, updated_at: now }),
+    putOp("duties", duty.key, { ...stripMeta(duty), ...PARKED, status: "needs_decision", last_question: question, last_resolution: null, budget_asked_ms: minutes * 60000, holder: null, lane: null, updated_at: now }),
     putOp("threads", threadId(), { duty_id: duty.key, project_id: project.key, owner_uid: project.owner_uid, author_type: "agent", author_id: "DutyBoard", kind: "question", message: question, metadata: null, created_at: now }),
   ]);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "needs_decision" });
@@ -2259,6 +2279,22 @@ async function acceptanceOps(ctx, project, finishing, roster, now) {
   return { ops, id: seeded.id, onSelf: parent.key === finishing.key };
 }
 
+/**
+ * Refuse the role holding a duty finishing it when that role's work is verified first, while the team has
+ * someone to verify it: it hands the duty on instead.
+ */
+function refuseUnreviewed(roster, role) {
+  if (!role || !role.reviewed) return;
+  const reviewers = roster.roles.filter((r) => r.reviews);
+  if (!reviewers.length) return;
+  throw conflict(
+    `as ${role.name} you do not finish this duty yourself: its work is verified first. Hand it on with duty_handoff to ` +
+      `${reviewers.map((r) => `'${r.id}' (${r.name})`).join(" or ")}, with a note saying what changed, how you tested it and what to look at first. ` +
+      `Nothing is landed or completed until they pass it.`,
+    { role: role.id, hand_to: reviewers.map((r) => r.id) },
+  );
+}
+
 /** `POST /duty/complete` — active → done, with the summary that outlives the run. */
 export async function completeDuty(ctx, body) {
   return finishDuty(ctx, body, "done");
@@ -2321,22 +2357,14 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
   // On a board with a team, the role holding the duty decides whether it may be the one to finish it.
   const roster = duty.role && (duty.kind || "work") === "work" ? await rosterInForce(ctx, project.key) : null;
   const role = roleFor(roster, duty);
-  if (role && role.reviewed && terminal === "done" && ctx.caller.kind === "agent" && duty.status === "active") {
-    const reviewers = roster.roles.filter((r) => r.reviews);
-    if (reviewers.length) {
-      throw conflict(
-        `as ${role.name} you do not finish this duty yourself: its work is verified first. Hand it on with duty_handoff to ` +
-          `${reviewers.map((r) => `'${r.id}' (${r.name})`).join(" or ")}, with a note saying what changed, how you tested it and what to look at first. ` +
-          `Nothing is landed or completed until they pass it.`,
-        { role: role.id, hand_to: reviewers.map((r) => r.id) },
-      );
-    }
-  }
+  if (terminal === "done" && ctx.caller.kind === "agent" && duty.status === "active") refuseUnreviewed(roster, role);
   if (ctx.caller.kind === "agent" && duty.status === "active") await unreadNotes(ctx, duty, terminal);
 
   const ops = [
     putOp("duties", duty.key, {
       ...stripMeta(duty),
+      ...PARKED,
+      pending_outcome: null,
       status: terminal,
       outcome_summary: summary,
       holder: null,
@@ -2763,6 +2791,216 @@ export async function quietDuty(ctx, body) {
   return { ok: true, removed: duty.key };
 }
 
+/** How long a duty waits for its deploy before the clock wakes it, in minutes: what a machine may ask for, and the default. */
+const DEPLOY_WAIT_MINUTES = { min: 15, max: 180, fallback: 90 };
+/** A deploy's report, on the duty and its thread. */
+const MAX_DEPLOY_REPORT = 4000;
+const MAX_OUTCOME = 4000;
+
+/**
+ * `POST /duty/deploying` — `{ duty_id, agent_id, outcome_summary, waiting_for?, wait_minutes? }`. The
+ * machine running a work duty's session holds the session's `duty_complete`, on a board that checks each
+ * deploy before a duty is done, because the work it landed is deploying.
+ *
+ * Not done yet: no outcome, no finish counted, nothing a finish starts. The duty parks as `blocked` for
+ * this machine, freeing its agent and lane in the same write, with what the session said it did kept as
+ * `pending_outcome`, until this machine reports the deploy (`deployedDuty`) or the clock wakes it at
+ * `wake_at` (`wakeStalledDeploys`). Refused as a finish would be: to a role whose work is verified first,
+ * and while a person's note is unread. REST only: a session must not park its own duty past its deploy.
+ */
+export async function deployingDuty(ctx, body) {
+  const agentId = agentIdFrom(ctx, body, { required: true });
+  const duty = await loadDuty(ctx, body.duty_id);
+  const project = await projectOfDuty(ctx.caller, duty, ctx.store);
+  if (!ctx.caller.machineId) throw forbidden("only the machine running a duty's session holds it for its deploy");
+  const summary = str(body.outcome_summary, "outcome_summary", { required: true, max: MAX_OUTCOME });
+  const waitingFor = str(body.waiting_for, "waiting_for", { max: 500 });
+  const minutes = intIn(body.wait_minutes, "wait_minutes", DEPLOY_WAIT_MINUTES.min, DEPLOY_WAIT_MINUTES.max, DEPLOY_WAIT_MINUTES.fallback);
+  if ((duty.kind || "work") !== "work" || duty.status !== "active" || duty.assigned_agent_id !== agentId) {
+    throw conflict(`duty '${duty.key}' is not an active work duty that '${agentId}' holds`, { status: duty.status, kind: duty.kind || "work" });
+  }
+  const roster = duty.role ? await rosterInForce(ctx, project.key) : null;
+  refuseUnreviewed(roster, roleFor(roster, duty));
+  await unreadNotes(ctx, duty, "done");
+
+  const now = Date.now();
+  const wakeAt = now + minutes * 60_000;
+  const ops = [
+    putOp("duties", duty.key, {
+      ...stripMeta(duty),
+      ...PARKED,
+      status: "blocked",
+      waiting_on: "deploy",
+      waiting_for: waitingFor || null,
+      wake_at: wakeAt,
+      pending_outcome: summary,
+      blocked_by: null,
+      holder: null,
+      lane: null,
+      affinity: machineAffinity(ctx, now),
+      updated_at: now,
+    }),
+    putOp("threads", threadId(), {
+      duty_id: duty.key,
+      project_id: project.key,
+      owner_uid: project.owner_uid,
+      ...authorOf(ctx.caller, agentId),
+      kind: "checkpoint",
+      message: `Landed; waiting for its deploy${waitingFor ? ` (${waitingFor})` : ""} before it is done. What it did: ${summary}`,
+      metadata: { waiting_on: "deploy", wake_at: wakeAt },
+      created_at: now,
+    }),
+  ];
+  const aKey = agentKey(project.key, agentId);
+  const agent = await ctx.store.get("agents", aKey);
+  if (agent && agent.active_duty_id === duty.key) ops.push(putOp("agents", aKey, { ...stripMeta(agent), active_duty_id: null, last_seen_at: now }));
+
+  await ctx.store.transaction(ops);
+  await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "blocked", ag: agentEvent(agentId, null, now) });
+  return { ok: true, duty_id: duty.key, status: "blocked", wake_at: wakeAt };
+}
+
+/**
+ * `POST /duty/deployed` — `{ duty_id, agent_id, report, complete? }`. The machine a duty waits on says how
+ * its deploy went, once every workflow it followed has settled.
+ *
+ * The duty is woken: back at the front of the queue for this machine, with `report` as its
+ * `deploy_report`, so the session it resumes checks the deployed work before completing. With
+ * `complete: true`, because nothing deployed, it is finished as any duty is (`finishDuty`), with what its
+ * session said it did and the report as its outcome, and no session — unless a person wrote on it while
+ * it waited: then it is woken for them. A 409 unless it is still waiting on the caller's machine, so a
+ * report after a person moved it, after the clock woke it, or sent twice changes nothing.
+ */
+export async function deployedDuty(ctx, body) {
+  const agentId = agentIdFrom(ctx, body, { required: true });
+  const duty = await loadDuty(ctx, body.duty_id);
+  const project = await projectOfDuty(ctx.caller, duty, ctx.store);
+  if (!ctx.caller.machineId) throw forbidden("only the machine following a duty's deploy reports it");
+  const report = str(body.report, "report", { required: true, max: MAX_DEPLOY_REPORT });
+  if (body.complete != null && typeof body.complete !== "boolean") throw badRequest("'complete' must be true or false");
+  if (!waitingForDeploy(duty) || !duty.affinity || duty.affinity.machine_id !== ctx.caller.machineId) {
+    throw conflict(`duty '${duty.key}' is not waiting for a deploy this machine follows`, { status: duty.status, waiting_on: duty.waiting_on || null });
+  }
+  if (body.complete === true && !(await notesSince(ctx, duty)).length) {
+    // As the agent that held it, which is one of this machine's: the finish is that session's, held until now.
+    // Keep both parts when their combined size exceeds an outcome's limit. The original summary is
+    // also on the parking checkpoint; clipping only the concatenation could lose the whole report.
+    const summary = duty.pending_outcome || "";
+    const summaryLimit = MAX_OUTCOME - 2 - Math.min(report.length, MAX_OUTCOME / 2);
+    const earlier = clip(summary, summaryLimit);
+    const outcome = earlier ? `${earlier}\n\n${clip(report, MAX_OUTCOME - earlier.length - 2)}` : report;
+    const finish = { duty_id: duty.key, agent_id: duty.assigned_agent_id || agentId, outcome_summary: outcome };
+    return finishDuty(ctx, finish, "done", { duty });
+  }
+  const now = Date.now();
+  return wakeDuty(ctx, project, duty, {
+    message: body.complete === true ? `Nothing deployed, but a person wrote on it while it waited, so it is woken for them. ${report}` : `Its deploy has settled; woken to check it. ${report}`,
+    report,
+    author: authorOf(ctx.caller, agentId),
+    affinity: machineAffinity(ctx, now),
+    now,
+  });
+}
+
+/**
+ * A duty waiting for its deploy, back at the front of the queue with `report` for the session that takes
+ * it, kept for the machine `affinity` names (null: any machine), and `message` on its thread.
+ */
+async function wakeDuty(ctx, project, duty, { message, report, author, affinity, now }) {
+  const woken = {
+    ...stripMeta(duty),
+    ...NOT_WAITING,
+    status: "queued",
+    priority: "immediate_blocker",
+    prio_rank: RANK.immediate_blocker,
+    deploy_report: report,
+    affinity,
+    holder: null,
+    lane: null,
+    updated_at: now,
+  };
+  await ctx.store.transaction([
+    putOp("duties", duty.key, woken),
+    putOp("threads", threadId(), {
+      duty_id: duty.key,
+      project_id: project.key,
+      owner_uid: project.owner_uid,
+      ...author,
+      kind: "note",
+      message: clip(message, MAX_DEPLOY_REPORT + 200),
+      metadata: { deploy_report: true },
+      created_at: now,
+    }),
+  ]);
+  // With the row it wrote, so a webhook for the event does not read it again (see WAKE_CALLS).
+  await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "queued" }, { ...woken, key: duty.key });
+  return { ok: true, duty_id: duty.key, status: "queued" };
+}
+
+/** Deploy waits the clock wakes per run; the rest on the next, a minute later. */
+const WAKE_PER_TICK = 20;
+/**
+ * The most waking one duty costs, in calls to the platform: its row read again (1), its row and thread
+ * entry written (1), and its event: two channels, and a webhook with the reads behind it — the deployment's
+ * settings (2), the token's hook and the task (4). A row found to have moved costs its read and the write
+ * that clears what it left (2).
+ */
+export const WAKE_CALLS = 1 + 1 + 2 + 4;
+
+/**
+ * Wake the duties whose machine has not reported their deploy by `wake_at`, soonest first, as many as the
+ * run can afford: each costs at most `WAKE_CALLS`, so what is affordable when it starts stays affordable to
+ * the last. Each is read again before anything is written: one the machine reported, or a person moved,
+ * since the query is left as it is. Woken for any machine: the one that was following it is gone, or
+ * would have said. Answers how many were woken.
+ */
+export async function wakeStalledDeploys(ctx, now = Date.now(), limit = WAKE_PER_TICK) {
+  const take = affordable(ctx, WAKE_CALLS, Math.min(limit, WAKE_PER_TICK));
+  if (!take) return 0;
+  const { rows } = await ctx.store.query("duties", {
+    where: [
+      { field: "wake_at", op: ">", value: 0 },
+      { field: "wake_at", op: "<=", value: now },
+    ],
+    order: [{ field: "wake_at", dir: "asc" }],
+    limit: take,
+    keys_only: true,
+  });
+  let woken = 0;
+  for (const { key } of rows) {
+    try {
+      if (await wakeStalled(ctx, key, now)) woken++;
+    } catch (err) {
+      console.log(`waking ${key}:`, err && err.message);
+    }
+  }
+  return woken;
+}
+
+async function wakeStalled(ctx, key, now) {
+  const duty = await ctx.store.get("duties", key);
+  if (!duty || !(duty.wake_at > 0) || duty.wake_at > now) return false;
+  if (!waitingForDeploy(duty)) {
+    // A wait that a write left behind — a function from before waits, rolled back to while one waited —
+    // would hold its place at the front of this read on every run, and with enough of them nothing would
+    // be woken again. It is not waiting, so there is nothing to wake: what it left is cleared.
+    await ctx.store.putOne("duties", key, { ...stripMeta(duty), ...NOT_WAITING });
+    return false;
+  }
+  const machine = (duty.affinity && (duty.affinity.machine_name || duty.affinity.machine_id)) || "the runner";
+  const report =
+    `The machine following this deploy (${machine}) did not report back${duty.waiting_for ? `; it was following ${duty.waiting_for}` : ""}. ` +
+    "Check it yourself: `gh run list --commit <sha>` for the commit this duty landed, then `gh run view <run>`.";
+  await wakeDuty(ctx, { key: duty.project_id, owner_uid: duty.owner_uid }, duty, {
+    message: report,
+    report: clip(report, MAX_DEPLOY_REPORT),
+    author: { author_type: "agent", author_id: "DutyBoard" },
+    affinity: null,
+    now,
+  });
+  return true;
+}
+
 /** How many of a duty's notes a claim carries: the newest, which are the ones still likely to matter. */
 const NOTES_ON_CLAIM = 10;
 
@@ -3002,6 +3240,7 @@ export async function resolveDuty(ctx, body) {
     }),
     putOp("duties", duty.key, {
       ...stripMeta(duty),
+      ...PARKED,
       status: "queued",
       priority: duty.approval_required ? duty.priority : "immediate_blocker",
       prio_rank: duty.approval_required ? RANK[duty.priority] : RANK.immediate_blocker,
@@ -3055,7 +3294,8 @@ export async function updateDuty(ctx, body) {
       next.holder = null;
       next.lane = null;
     }
-    if (next.status === "done" || next.status === "failed") next.affinity = null;
+    if (next.status !== duty.status) Object.assign(next, next.status === "active" ? NOT_WAITING : PARKED);
+    if (next.status === "done" || next.status === "failed") Object.assign(next, { affinity: null, pending_outcome: null, deploy_report: null });
     if (next.status !== duty.status) next.finished_at = next.status === "done" || next.status === "failed" ? now : null;
   }
   if (body.expire_after_days != null) next.expire_after_days = expireDays(body.expire_after_days);
@@ -3356,6 +3596,7 @@ async function unblockParent(ctx, duty, now, ops) {
   ops.push(
     putOp("duties", parent.key, {
       ...stripMeta(parent),
+      ...NOT_WAITING,
       status: "queued",
       priority: "immediate_blocker",
       prio_rank: RANK.immediate_blocker,
@@ -3453,6 +3694,15 @@ function briefOf(duty, { full = false } = {}) {
       times: duty.reopen_count || 1,
     };
   }
+  // Waiting for its deploy, or woken with how it went: what its session said it did, and the report the
+  // session it wakes checks the deployed work against. Clipped in the queue, like the brief.
+  if (duty.waiting_on) {
+    out.waiting_on = duty.waiting_on;
+    out.waiting_for = duty.waiting_for || null;
+    out.wake_at = duty.wake_at || null;
+  }
+  if (duty.pending_outcome) out.pending_outcome = full ? duty.pending_outcome : clip(duty.pending_outcome, BRIEF_IN_POLL);
+  if (duty.deploy_report) out.deploy_report = full ? duty.deploy_report : clip(duty.deploy_report, BRIEF_IN_POLL);
   // A scheduled duty with a check: the machine that claims it runs the check before any session.
   if (duty.check) {
     out.check = duty.check;

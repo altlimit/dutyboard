@@ -513,6 +513,11 @@ const TOOLS = [
               description: "For altengine: what this project may deploy to, and as what. Usually set by the board's owner; leave it out to keep theirs.",
               items: { type: "object", properties: { kind: s("static or functions.", { enum: ["static", "functions"] }), instance: s("The instance name.") }, required: ["kind", "instance"] },
             },
+            secrets: {
+              type: "array",
+              items: { type: "string" },
+              description: "For command: the board secrets the deploy command needs, by name, e.g. 'NPM_TOKEN'. Each must be one the board declares (profile.secrets). Leave it out to keep the owner's.",
+            },
           },
         },
         worktree: {

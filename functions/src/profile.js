@@ -257,6 +257,41 @@ const obj = (v, field) => {
   return v;
 };
 
+/** Board secrets one deploy command may name. */
+export const MAX_DEPLOY_SECRETS = 10;
+/** The `deploy` settings a setup's proposal cannot change. */
+const OWNER_DEPLOY_FIELDS = ["check_after", "check_note"];
+
+function checkAfter(v) {
+  if (typeof v !== "boolean") throw badRequest("'profile.deploy.check_after' must be true or false");
+  return v;
+}
+
+/** What to check once a deploy has run. Every member and agent reads it, so it may name a secret, never hold one. */
+function checkNote(v) {
+  const note = str(v, "profile.deploy.check_note", { max: 1000 });
+  if (holdsCredential(note)) {
+    throw badRequest("'profile.deploy.check_note' looks like it holds a credential — declare it as a board secret and set its value on each machine instead");
+  }
+  return note;
+}
+
+/**
+ * `deploy.secrets` held to the secrets the board declares, once the whole save is merged. Names this save
+ * sent must each be declared. Names kept from before whose secret this save removed go with it, so
+ * removing a secret never fails because the deploy named it.
+ */
+function deploySecrets(deploy, secrets, sent, previousSecrets) {
+  const declared = new Set((secrets || []).map((s) => s.name));
+  const removed = new Set((previousSecrets || []).map((s) => s.name).filter((name) => !declared.has(name)));
+  const names = (deploy.secrets || []).filter((name) => !removed.has(name));
+  if (!sent) return { ...deploy, secrets: names.filter((n) => declared.has(n)) };
+  if (new Set(names).size !== names.length) throw badRequest("'profile.deploy.secrets' names a secret twice");
+  const missing = names.find((n) => !declared.has(n));
+  if (missing) throw badRequest(`'profile.deploy.secrets' names '${missing}', which is not one of this board's secrets — declare it first`);
+  return { ...deploy, secrets: names };
+}
+
 /** The longest an owner may have the board wait between automatic note reviews: a month. */
 const MAX_NOTES_AUTO_HOURS = 720;
 
@@ -327,6 +362,7 @@ export function mergeProfile(stored, input) {
   }
   if (has(p, "deploy")) {
     const d = obj(p.deploy, "profile.deploy");
+    const kept = next.deploy || {};
     next.deploy = {
       method: oneOf(d.method, "profile.deploy.method", DEPLOY_METHODS, "none"),
       workflow: str(d.workflow, "profile.deploy.workflow", { max: 200 }),
@@ -337,7 +373,7 @@ export function mergeProfile(stored, input) {
       // were unless it names them.
       altengine_instances: has(d, "altengine_instances")
         ? list(d.altengine_instances, "profile.deploy.altengine_instances", { max: 10, item: plain(60) })
-        : (next.deploy && next.deploy.altengine_instances) || [],
+        : kept.altengine_instances || [],
       // What a session may deploy to, and as what: a static site, or a functions instance. A name can
       // be both on altengine, and allowing one should not allow the other.
       altengine_targets: has(d, "altengine_targets")
@@ -348,7 +384,15 @@ export function mergeProfile(stored, input) {
               return { kind: oneOf(o.kind, `${f}.kind`, ALTENGINE_KINDS), instance: str(o.instance, `${f}.instance`, { required: true, max: 60 }) };
             },
           })
-        : (next.deploy && next.deploy.altengine_targets) || [],
+        : kept.altengine_targets || [],
+      // Whether a duty that lands and deploys waits for its deploy to be checked before it is done
+      // (docs/design/post-deploy.md), and what to check. Kept unless sent, like the lists above: a console
+      // tab or a setup that saves how the project deploys knows nothing of them.
+      check_after: has(d, "check_after") ? checkAfter(d.check_after) : kept.check_after === true,
+      check_note: has(d, "check_note") ? checkNote(d.check_note) : kept.check_note || "",
+      // The board secrets the deploy command needs, by name. Checked against the declared secrets once
+      // the whole profile is merged (`deploySecrets`), so one save can declare a secret and name it here.
+      secrets: has(d, "secrets") ? list(d.secrets, "profile.deploy.secrets", { max: MAX_DEPLOY_SECRETS, item: boardSecretName }) : kept.secrets || [],
     };
   }
   if (has(p, "git")) {
@@ -422,6 +466,9 @@ export function mergeProfile(stored, input) {
       names.add(r.name);
     }
     next.repos = repos;
+  }
+  if (next.deploy && (has(p, "deploy") || has(p, "secrets"))) {
+    next.deploy = deploySecrets(next.deploy, next.secrets, has(p, "deploy") && has(obj(p.deploy, "profile.deploy"), "secrets"), stored?.secrets);
   }
   if (next.workspace === "service" && !(next.mcp_servers || []).length) {
     throw badRequest("a board run through its MCP servers needs at least one — add the server for the account it runs");
@@ -565,6 +612,11 @@ export async function proposeProfile(ctx, body) {
   const input = {};
   // Never `secrets` or `mcp_servers`: which credentials a session is given is the owner's to say.
   for (const k of ["toolchain", "deploy", "worktree", "test_command"]) if (has(body, k)) input[k] = body[k];
+  // Whether each deploy is checked before a duty is done, and what to check, are the owner's too: a setup
+  // records how the project deploys, and the stored choice stays. It may name the secrets the command needs.
+  if (has(input, "deploy")) {
+    input.deploy = Object.fromEntries(Object.entries(obj(input.deploy, "deploy")).filter(([k]) => !OWNER_DEPLOY_FIELDS.includes(k)));
+  }
   const found = has(body, "repos") ? list(body.repos, "repos", { max: MAX_REPOS, item: (v, f) => obj(v, f) }) : null;
   if (!Object.keys(input).length && !found) throw badRequest("send at least one of 'toolchain', 'deploy', 'worktree', 'test_command', 'repos'");
 

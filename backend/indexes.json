@@ -177,6 +177,12 @@
     },
     {
       "fields": [
+        "wake_at"
+      ],
+      "for": "the function's clock: duties waiting for a deploy their machine has not reported in time, soonest first"
+    },
+    {
+      "fields": [
         "project_id",
         "source_note_id",
         "kind",
