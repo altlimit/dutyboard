@@ -5,8 +5,12 @@
 //
 // The MCP secrets UI: a machine's Secrets tab (all set, some missing, set, replace, offline, no key)
 // and board settings' secret rows (add, remove, the machines' dots, set from there, waiting for a
-// machine to see a name just saved). The emulator has no machines that report secrets, so
-// `/machines/list` and the machine request routes are stubbed; the board and its profile are real.
+// machine to see a name just saved). Then board secrets, on board settings' Secrets tab: add and
+// remove (owner only), set on two machines at once, a file read in the browser, replace, waiting for a
+// machine to see a name, offline, a machine too old to keep them, a refusal in the board's words, no
+// machine of yours on the board, a member's view; and the same rows on the Machines page. The emulator
+// has no machines that report secrets, so `/machines/list` and the machine request routes are stubbed;
+// the board, its profile and its members are real.
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 const { chromium } = await import(process.env.DUTYBOARD_PLAYWRIGHT_MODULE || "playwright");
@@ -28,7 +32,7 @@ async function api(path, body, token = auth.id_token) {
 const machineKey = await webcrypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
 const sealKey = Buffer.from(await webcrypto.subtle.exportKey("raw", machineKey.publicKey)).toString("base64url");
 
-/** Four machines on `board`: some missing, all set, no key, offline. */
+/** Four machines on `board`: some missing, all set, no key, offline. All but oldbox can keep board secrets. */
 function fleet(board) {
   const S = (server, name) => ({ board, server, name, header: server === "shop", note: server === "shop" ? "The shop's API" : "" });
   const all = [S("shop", "Authorization"), S("shop", "X-Team"), S("gh", "GITHUB_TOKEN")];
@@ -37,6 +41,7 @@ function fleet(board) {
     agent_options: null, auto_levels: [], seal_key: key, remote_setup: "auto", workspace_root: "", created_at: Date.now(), last_seen_at: Date.now(), online,
     links: [{ project_id: board, machine_id: id, machine_name: name, agent_prefix: `dutyboard/${name}`, path_hint: "", runs: [], problem: "", notice: "" }],
     requests: [],
+    boardCapable: name !== "oldbox",
     readiness: {
       items: [
         { key: "claude-code", label: "Claude Code", state: "ok", needed: true, boards: [], detail: "", fix: "", actions: [] },
@@ -61,14 +66,32 @@ function fleet(board) {
   return machines;
 }
 
-/** Stub the machine routes on `page` over `machines`; what was sent is pushed to `sent`. */
+/**
+ * Stub the machine routes on `page` over `machines`; what was sent is pushed to `sent`.
+ * `state.seeBoard`: a machine asked to look again reads the board's own secrets and reports them, if it
+ * can keep them. `state.refuse`: machine_id → the conflict the board answers a request for it with.
+ */
 async function stub(page, machines, sent, board) {
-  const state = { seeNew: false, retried: [] };
+  const state = { seeNew: false, seeBoard: false, refuse: {}, retried: [] };
   const item = m => m.readiness.items.find(it => it.key === "mcp_secrets");
+  const boardItem = m => m.readiness.items.find(it => it.key === "board_secrets");
   await page.route("**/board/machines/list", route => route.fulfill({ json: { machines, max_machines: 10 } }));
   await page.route("**/board/machines/retry", async route => {
     const { machine_id } = route.request().postDataJSON();
     state.retried.push(machine_id);
+    const m = machines.find(x => x.machine_id === machine_id);
+    if (state.seeBoard) {
+      // What the daemon's board_secrets item says: each declared name, set or not, and no item at all from one too old.
+      const declared = (await api("/board/open", { project_id: board })).project.profile.secrets || [];
+      if (m.boardCapable) {
+        const had = boardItem(m) ? boardItem(m).board_secrets : [];
+        const entries = declared.map(d => ({ board, name: d.name, as: d.as, set: had.some(e => e.name === d.name && e.set) }));
+        if (!boardItem(m)) m.readiness.items.push({ key: "board_secrets", label: "Board secrets", state: "todo", needed: true, boards: [board], detail: "", fix: "dutyboard --secrets", actions: [] });
+        boardItem(m).board_secrets = entries;
+        boardItem(m).state = entries.every(e => e.set) ? "ok" : "todo";
+      }
+      m.readiness.reported_at = Date.now();
+    }
     // The machine reads the board again: names it had not seen show as missing.
     if (state.seeNew) {
       const profile = (await api("/board/open", { project_id: board })).project.profile;
@@ -84,7 +107,8 @@ async function stub(page, machines, sent, board) {
   });
   await page.route("**/board/machine/request", route => {
     const body = route.request().postDataJSON();
-    const request = { request_id: `req-${sent.length}`, machine_id: body.machine_id, kind: body.kind, tool: "mcp_secrets", status: "pending", result: "", created_at: Date.now(), updated_at: Date.now() };
+    if (state.refuse[body.machine_id]) return route.fulfill({ status: 409, json: { error: { code: "conflict", message: state.refuse[body.machine_id] } } });
+    const request = { request_id: `req-${sent.length}`, machine_id: body.machine_id, kind: body.kind, tool: body.kind, status: "pending", result: "", created_at: Date.now(), updated_at: Date.now() };
     sent.push({ body, request });
     machines.find(m => m.machine_id === body.machine_id).requests.push(request);
     route.fulfill({ json: { request } });
@@ -95,9 +119,13 @@ async function stub(page, machines, sent, board) {
     const one = sent.find(s => s.request.request_id === request_id);
     const m = machines.find(x => x.machine_id === one.body.machine_id);
     const names = await opened(one.body.sealed);
-    item(m).stored.push(...item(m).secrets.filter(s => names.some(n => n.server === s.server && n.name === s.name)));
-    item(m).secrets = item(m).secrets.filter(s => !names.some(n => n.server === s.server && n.name === s.name));
-    item(m).state = item(m).secrets.length ? "todo" : "ok";
+    if (one.body.kind === "board_secrets") {
+      for (const e of boardItem(m).board_secrets) if (names.some(n => n.board === e.board && n.name === e.name)) e.set = true;
+    } else {
+      item(m).stored.push(...item(m).secrets.filter(s => names.some(n => n.server === s.server && n.name === s.name)));
+      item(m).secrets = item(m).secrets.filter(s => !names.some(n => n.server === s.server && n.name === s.name));
+      item(m).state = item(m).secrets.length ? "todo" : "ok";
+    }
     m.requests = m.requests.filter(r => r.request_id !== request_id);
     const updated = Date.now();
     m.readiness.reported_at = updated;
@@ -123,6 +151,18 @@ async function opened(envelope) {
   );
   const plain = await subtle.decrypt({ name: "AES-GCM", iv: Buffer.from(nonce, "base64url"), additionalData: context }, key, Buffer.from(sealed, "base64url"));
   return JSON.parse(new TextDecoder().decode(plain)).secrets;
+}
+
+// A second person, made a member of each board, to see what a member sees.
+const memberEmail = `secrets-member-${Date.now()}@dutyboard.test`;
+const memberPassword = "secrets-member-password";
+const signup = await fetch(`${base}/v1/auth/dutyboard-auth/signup`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email: memberEmail, name: "Secrets Member", password: memberPassword }) });
+assert.ok(signup.ok, `signup: ${signup.status}`);
+
+/** Wait for `test()` to hold, for a few seconds at most. */
+async function until(test, what) {
+  for (let i = 0; i < 50 && !test(); i++) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.ok(test(), what);
 }
 
 const browser = await chromium.launch({ headless: true });
@@ -273,7 +313,7 @@ try {
     assert.equal(sent.length, 2);
     assert.deepEqual(await opened(sent[1].body.sealed), [{ board, server: "shop", name: "Authorization", value: "Basic basic-cred" }]);
     assert.equal(await page.locator("input[type=password]").count(), 0, "nothing typed stays on the page");
-    await page.getByText("Done: stored 1 secret.").waitFor({ timeout: 15000 });
+    await page.getByText("Done on desk: stored 1 secret.").waitFor({ timeout: 15000 });
 
     // Add: checked before saving; a new name waits for a save, then for each machine to see it.
     const adder = page.getByLabel("New secret name for shop");
@@ -300,6 +340,221 @@ try {
     // Remove takes the row away; the board is not saved until Save.
     await extra.getByRole("button", { name: "Remove X-Extra" }).click();
     assert.equal(await page.locator(".mcp-secret").filter({ has: page.getByText("X-Extra", { exact: true }) }).count(), 0);
+
+    // --- Board secrets, on board settings' own Secrets tab. ---
+    await page.goto("about:blank");
+    await page.goto(`${site}/#/b/${board}/settings?tab=mcp`);
+    await page.getByRole("heading", { name: "MCP servers" }).waitFor();
+    // Linked from the MCP servers tab; arrows reach it too.
+    await page.getByRole("button", { name: "Secrets", exact: true }).click();
+    const secretsTabB = page.locator("#tab-secrets");
+    assert.equal(await secretsTabB.getAttribute("aria-selected"), "true");
+    assert.ok(await secretsTabB.evaluate(el => el === document.activeElement), "the link moves focus to the tab");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await page.locator("#tab-mcp").getAttribute("aria-selected"), "true");
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await secretsTabB.getAttribute("aria-selected"), "true");
+    const bpanel = page.locator("#panel-secrets");
+    await bpanel.getByText("This board names no secrets yet.").waitFor();
+    assert.ok(await bpanel.getByText("dutyboard with-secrets NPM_TOKEN -- npm publish").isVisible(), "the with-secrets line");
+    assert.ok(await bpanel.getByText("Masking is for accidents.").isVisible(), "what is not protected");
+    // The MCP servers' secrets: the same rows as their tab, so this one tab answers where every secret is set.
+    const mcpRow = bpanel.locator(".bsecret").filter({ has: page.getByText("GITHUB_TOKEN", { exact: true }) });
+    assert.deepEqual(await mcpRow.locator(".secretdot").allInnerTexts(), ["laptop: set", "desk: set", "oldbox: missing", "travel: missing"]);
+
+    // Add: what the board refuses is said before saving.
+    const nameField = bpanel.getByLabel("Name", { exact: true });
+    const addButton = bpanel.getByRole("button", { name: "Add", exact: true });
+    for (const [bad, said] of [["npm_token", "Capital letters, digits and _, starting with a letter, like NPM_TOKEN."], ["LD_PRELOAD", "LD_PRELOAD changes how commands run on the machines that work this board. Choose another name."]]) {
+      await nameField.fill(bad);
+      await addButton.click();
+      await bpanel.getByText(said).waitFor();
+      assert.equal(await nameField.getAttribute("aria-invalid"), "true");
+    }
+    await nameField.fill("NPM_TOKEN");
+    await bpanel.getByLabel("What it is for").fill("token ghp_abcdefgh1234");
+    await addButton.click();
+    await bpanel.getByText("The note looks like it holds a credential.", { exact: false }).waitFor();
+    await bpanel.getByLabel("What it is for").fill("Publishing the package to npm");
+    const asked = state.retried.length;
+    await nameField.press("Enter");
+    const npmRow = bpanel.locator(".bsecret").filter({ has: page.getByText("NPM_TOKEN", { exact: true }) });
+    await npmRow.getByText("Publishing the package to npm").waitFor();
+    assert.deepEqual((await api("/board/open", { project_id: board })).project.profile.secrets, [{ name: "NPM_TOKEN", as: "env", note: "Publishing the package to npm" }]);
+    assert.equal(await nameField.inputValue(), "", "the form is ready for the next");
+    // Saved, not yet seen: every machine waits, and the online ones are asked to look now.
+    assert.deepEqual(await npmRow.locator(".secretdot").allInnerTexts(), ["waiting for laptop to see it", "waiting for desk to see it", "waiting for oldbox to see it", "waiting for travel to see it"]);
+    await until(() => ["m-laptop", "m-desk", "m-old"].every(id => state.retried.slice(asked).includes(id)), "online machines asked to look after the save");
+    assert.ok(!state.retried.includes("m-travel"), "an offline one is not asked");
+    await shot("board-secrets-waiting");
+
+    // They look: laptop and desk lack it, oldbox is too old to keep one, travel is still offline.
+    state.seeBoard = true;
+    for (const name of ["laptop", "desk", "oldbox"]) await npmRow.getByRole("button", { name: `Ask it to look now (${name})` }).click();
+    await npmRow.getByText("oldbox: update dutyboard").waitFor({ timeout: 15000 });
+    await npmRow.getByText("laptop: missing").waitFor({ timeout: 15000 });
+    assert.deepEqual(await npmRow.locator(".secretdot").allInnerTexts(), ["laptop: missing", "desk: missing", "oldbox: update dutyboard", "waiting for travel to see it"]);
+    await bpanel.locator(".bsecrets__blocked").getByText("Update dutyboard on oldbox before it can keep board secrets: run alt update altlimit/dutyboard && dutyboard --service there.").waitFor();
+    await bpanel.locator(".bsecrets__blocked").getByText("travel is offline. Values can be sent once it is back.").waitFor();
+    assert.equal(await secretsTabB.locator(".tabs__alert").count(), 1, "the tab's dot while a machine lacks a value");
+    assert.equal(await npmRow.locator(".secretdot--missing").count(), 2, "red, with its word");
+
+    // A file secret too.
+    await nameField.fill("GCP_KEY");
+    await bpanel.getByLabel("Given to a command as").selectOption("file");
+    await bpanel.getByLabel("What it is for").fill("Service account for deploys");
+    await addButton.click();
+    const gcpRow = bpanel.locator(".bsecret").filter({ has: page.getByText("GCP_KEY", { exact: true }) });
+    await gcpRow.getByText("file", { exact: true }).waitFor();
+    await gcpRow.getByText("laptop: missing").waitFor({ timeout: 15000 });
+    await gcpRow.getByText("desk: missing").waitFor({ timeout: 15000 });
+
+    // Set on two machines at once, by keyboard: the online ones that can take it are ticked.
+    await npmRow.getByRole("button", { name: "Set NPM_TOKEN" }).focus();
+    await page.keyboard.press("Enter");
+    const npmField = npmRow.getByLabel("Value for NPM_TOKEN");
+    assert.ok(await npmField.evaluate(el => el === document.activeElement), "the opened field has focus");
+    assert.equal(await npmField.getAttribute("type"), "password");
+    const box = name => npmRow.getByRole("checkbox", { name: new RegExp(`^${name}`) });
+    assert.equal(await box("laptop").isChecked(), true);
+    assert.equal(await box("desk").isChecked(), true);
+    assert.equal(await box("oldbox").isDisabled(), true);
+    assert.equal(await box("travel").isDisabled(), true);
+    assert.ok(await npmRow.getByText("travel — offline").isVisible());
+    await npmField.fill("short");
+    await npmRow.getByText("At least 8 characters.").waitFor();
+    assert.equal(await npmRow.getByRole("button", { name: "Send to 2 machines" }).isDisabled(), true);
+    await npmField.fill("npm-secret-123");
+    await shot("board-secrets-set");
+    await noSideScroll("board secrets, setting one");
+    const before = sent.length;
+    await npmField.press("Enter");
+    await page.getByText(/Sent to laptop, desk, encrypted/).waitFor();
+    const npmSent = sent.slice(before);
+    assert.deepEqual(npmSent.map(x => x.body.machine_id).sort(), ["m-desk", "m-laptop"], "one request per machine");
+    for (const x of npmSent) {
+      assert.deepEqual(Object.keys(x.body).sort(), ["kind", "machine_id", "seal_key", "sealed"], "the body holds only the envelope");
+      assert.equal(x.body.kind, "board_secrets");
+      assert.ok(!JSON.stringify(x.body).includes("npm-secret-123"), "only ciphertext leaves the browser");
+      assert.deepEqual(await opened(x.body.sealed), [{ board, name: "NPM_TOKEN", value: "npm-secret-123" }]);
+    }
+    assert.equal(await page.locator("input[type=password]").count(), 0, "nothing typed stays on the page");
+    await npmRow.getByText("laptop: set").waitFor({ timeout: 15000 });
+    await npmRow.getByText("desk: set").waitFor({ timeout: 15000 });
+    await page.getByText(/Done on (laptop|desk): stored 1 secret\./).waitFor({ timeout: 15000 });
+    assert.equal(await npmRow.getByRole("button", { name: "Replace NPM_TOKEN" }).count(), 1, "Replace once every machine has it");
+
+    // A file, read in this browser: one that is not text is refused; desk refuses, in the board's words.
+    await gcpRow.getByRole("button", { name: "Set GCP_KEY" }).click();
+    const gcpField = gcpRow.getByLabel("Value for GCP_KEY");
+    assert.equal(await gcpField.evaluate(el => el.tagName), "TEXTAREA");
+    const picker = gcpRow.locator("input[type=file]");
+    await picker.setInputFiles({ name: "key.bin", mimeType: "application/octet-stream", buffer: Buffer.from([0xff, 0xfe, 0x00, 0x81, 0x41, 0x42, 0x43, 0x44, 0x45]) });
+    await gcpRow.getByText("key.bin is not text. Only text files can be kept.").waitFor();
+    const keyFile = '{\n  "type": "service_account",\n  "private_key": "-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----\\n"\n}\n';
+    await picker.setInputFiles({ name: "key.json", mimeType: "application/json", buffer: Buffer.from(keyFile) });
+    await gcpRow.getByText(`Read key.json: ${[...keyFile].length} characters.`).waitFor();
+    assert.equal(await gcpField.inputValue(), keyFile, "kept exactly as on disk");
+    assert.equal(await picker.inputValue(), "", "the page keeps no hold on the file");
+    state.refuse["m-desk"] = "desk is already storing secrets — wait for it to finish";
+    const before2 = sent.length;
+    await gcpRow.getByRole("button", { name: "Send to 2 machines" }).click();
+    await gcpRow.getByText("desk: desk is already storing secrets — wait for it to finish").waitFor();
+    assert.equal(sent.length, before2 + 1, "laptop's went");
+    assert.deepEqual(await opened(sent[before2].body.sealed), [{ board, name: "GCP_KEY", value: keyFile }]);
+    assert.equal(await gcpField.inputValue(), "", "once on its way to any machine, the value is gone from the page");
+    await shot("board-secrets-refused");
+    delete state.refuse["m-desk"];
+    await gcpRow.getByRole("button", { name: "Cancel setting GCP_KEY" }).click();
+    await gcpRow.getByText("laptop: set").waitFor({ timeout: 15000 });
+
+    // Replace: the same editor, the same sealed path.
+    await npmRow.getByRole("button", { name: "Replace NPM_TOKEN" }).click();
+    await box("desk").uncheck();
+    await npmRow.getByLabel("Value for NPM_TOKEN").fill("npm-secret-456");
+    const before3 = sent.length;
+    await npmRow.getByRole("button", { name: "Send to laptop" }).click();
+    await page.getByText(/Sent to laptop/).waitFor();
+    assert.equal(sent.length, before3 + 1, "only the machine left ticked");
+    assert.deepEqual(await opened(sent[before3].body.sealed), [{ board, name: "NPM_TOKEN", value: "npm-secret-456" }]);
+    await page.getByText(/Done on laptop/).waitFor({ timeout: 15000 });
+
+    // Remove: confirmed, saved whole, and machines are asked to look so they forget it now.
+    const dialogs = [];
+    page.once("dialog", dialog => {
+      dialogs.push(dialog.message());
+      dialog.accept();
+    });
+    await gcpRow.getByRole("button", { name: "Remove GCP_KEY" }).click();
+    await page.getByText("Removed. Machines that work this board forget its value when they next read it.").waitFor();
+    assert.match(dialogs[0], /Every machine that works this board forgets its value/);
+    assert.equal(await bpanel.locator(".bsecret").filter({ has: page.getByText("GCP_KEY", { exact: true }) }).count(), 0);
+    assert.deepEqual((await api("/board/open", { project_id: board })).project.profile.secrets, [{ name: "NPM_TOKEN", as: "env", note: "Publishing the package to npm" }]);
+    await noSideScroll("board secrets");
+    await shot("board-secrets");
+
+    // The Machines page lists the board's own secrets with the same rows; one Send makes a request per kind.
+    await page.goto("about:blank");
+    await page.goto(`${site}/#/machines`);
+    await page.getByRole("button", { name: "laptop", exact: true }).click();
+    const laptopB = page.locator("#machine-m-laptop");
+    await laptopB.getByRole("tab", { name: /Secrets/ }).click();
+    const lpanel = laptopB.getByRole("tabpanel");
+    await lpanel.getByRole("heading", { name: `${board} — board secrets` }).waitFor();
+    // NPM_TOKEN and three MCP secrets; X-Extra, saved above and removed unsaved, is still missing.
+    await lpanel.getByText("4 of 5 set on laptop").waitFor();
+    await lpanel.getByRole("button", { name: "Replace NPM_TOKEN" }).click();
+    await lpanel.getByLabel(`New value for NPM_TOKEN, ${board}`).fill("npm-secret-789");
+    await lpanel.getByRole("button", { name: "Replace GITHUB_TOKEN" }).click();
+    await lpanel.getByLabel(`New value for GITHUB_TOKEN, ${board} gh`).fill("gh-token-1");
+    const before4 = sent.length;
+    await lpanel.getByRole("button", { name: "Send 2 to laptop" }).click();
+    await page.getByText("Sent to laptop, encrypted").waitFor();
+    const both = sent.slice(before4);
+    assert.deepEqual(both.map(x => x.body.kind), ["mcp_secrets", "board_secrets"]);
+    assert.deepEqual(await opened(both[1].body.sealed), [{ board, name: "NPM_TOKEN", value: "npm-secret-789" }]);
+    assert.deepEqual(await opened(both[0].body.sealed), [{ board, server: "gh", name: "GITHUB_TOKEN", value: "gh-token-1" }]);
+    assert.equal(await page.locator("input[type=password]").count(), 0, "nothing typed stays on the page");
+    await noSideScroll("machine secrets with board secrets");
+    await shot("machines-board-secrets");
+
+    // A member: names and notes, no adding or removing; values only on machines of their own.
+    await api("/board/members/add", { project_id: board, email: memberEmail });
+    const memberContext = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
+    await memberContext.addInitScript(theme => location.protocol.startsWith("http") && localStorage.setItem("dutyboard.theme", theme), theme);
+    const memberPage = await memberContext.newPage();
+    memberPage.on("pageerror", err => errors.push(`member: ${err.message}`));
+    const memberMachines = [];
+    const memberSent = [];
+    await stub(memberPage, memberMachines, memberSent, board);
+    await memberPage.goto(`${site}/#/b/${board}/settings?tab=secrets`);
+    await memberPage.getByLabel("Email", { exact: true }).fill(memberEmail);
+    await memberPage.getByLabel("Password", { exact: true }).fill(memberPassword);
+    await memberPage.getByRole("button", { name: "Sign in", exact: true }).click();
+    const mpanel = memberPage.locator("#panel-secrets");
+    await mpanel.getByText("Publishing the package to npm").waitFor();
+    await mpanel.getByText("Only the owner names them; you set their values on machines of your own.").waitFor();
+    await mpanel.getByText("None of your machines works this board, so there is nowhere here to set a value.", { exact: false }).waitFor();
+    assert.equal(await mpanel.getByText("None of your machines works this board", { exact: false }).count(), 2, "said once for each kind, not on every row");
+    assert.equal(await mpanel.getByText("Add a board secret").count(), 0, "a member does not add");
+    assert.equal(await mpanel.getByRole("button", { name: /^Remove/ }).count(), 0, "or remove");
+    assert.equal(await mpanel.getByRole("button", { name: /^Set NPM_TOKEN|^Replace NPM_TOKEN/ }).count(), 0, "nowhere to set it");
+    await memberPage.screenshot({ path: shots ? `${shots}/board-secrets-member-${tag}.png` : "/dev/null", fullPage: true });
+    // With a machine of their own on the board, they set it there.
+    const own = fleet(board)[0];
+    Object.assign(own, { machine_id: "m-member", name: "member-pc" });
+    own.readiness.items.push({ key: "board_secrets", label: "Board secrets", state: "todo", needed: true, boards: [board], detail: "", fix: "dutyboard --secrets", actions: [], board_secrets: [{ board, name: "NPM_TOKEN", as: "env", set: false }] });
+    memberMachines.push(own);
+    await memberPage.goto("about:blank");
+    await memberPage.goto(`${site}/#/b/${board}/settings?tab=secrets`);
+    const mrow = memberPage.locator("#panel-secrets .bsecret").filter({ has: memberPage.getByText("NPM_TOKEN", { exact: true }) });
+    await mrow.getByText("member-pc: missing").waitFor();
+    await mrow.getByRole("button", { name: "Set NPM_TOKEN" }).click();
+    await mrow.getByLabel("Value for NPM_TOKEN").fill("member-secret-1");
+    await mrow.getByRole("button", { name: "Send to member-pc" }).click();
+    await mrow.getByText("member-pc: set").waitFor({ timeout: 15000 });
+    assert.deepEqual(memberSent.map(x => [x.body.machine_id, x.body.kind]), [["m-member", "board_secrets"]]);
+    await memberContext.close();
 
     assert.deepEqual(errors, [], `${tag}: page errors`);
     await context.close();

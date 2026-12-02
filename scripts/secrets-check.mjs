@@ -1,10 +1,22 @@
 #!/usr/bin/env node
-// The console's MCP secrets path (app/src/lib/secrets.js): what a machine's report says per secret,
+// The console's secrets path (app/src/lib/secrets.js): what a machine's report says per secret,
 // when a value can be sent, the Authorization scheme, the board form's name rows, and that what is
-// sent is one `mcp_secrets` request whose envelope only the machine's key opens.
+// sent is one `mcp_secrets` request whose envelope only the machine's key opens. Then board secrets:
+// the names the function refuses, the values a machine refuses, where each stands on a machine, and
+// the sealed `board_secrets` request.
 import assert from "node:assert/strict";
 import {
+  MAX_BOARD_SECRETS,
+  UPDATE_COMMAND,
+  addBoardSecret,
   addSecretName,
+  boardSecretEntries,
+  boardSecretKind,
+  boardSecretState,
+  boardSecretValue,
+  boardSecretValueError,
+  boardSendBlocker,
+  removeBoardSecret,
   isAuthHeader,
   machineSecrets,
   removeSecretName,
@@ -127,5 +139,113 @@ assert.deepEqual(JSON.parse(new TextDecoder().decode(opened)), { v: 1, secrets: 
 
 // A refusal from the board reaches the caller, which shows it.
 await assert.rejects(() => sendSecrets(async () => { throw new Error("laptop is already storing secrets"); }, machine, values), /already storing/);
+
+/** What an envelope sealed to `sealKey` opens to, with the machine's private key. */
+async function openEnvelope(envelope) {
+  const [, oneTimeText, nonceText, body] = envelope.split(".");
+  const oneTimeBytes = Buffer.from(oneTimeText, "base64url");
+  const bits = await webcrypto.deriveBits({ name: "ECDH", public: await webcrypto.importKey("raw", oneTimeBytes, curve, false, []) }, machineKey.privateKey, 256);
+  const aes = await webcrypto.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: Buffer.concat([context, raw, oneTimeBytes]) },
+    await webcrypto.importKey("raw", bits, "HKDF", false, ["deriveKey"]),
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["decrypt"],
+  );
+  const plain = await webcrypto.decrypt({ name: "AES-GCM", iv: Buffer.from(nonceText, "base64url"), additionalData: context }, aes, Buffer.from(body, "base64url"));
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+// --- board secrets ---------------------------------------------------------------------------
+
+// Names: what the function refuses is refused before saving, in words a person can act on.
+const npm = { name: "NPM_TOKEN", as: "env", note: "Publishing to npm" };
+assert.deepEqual(addBoardSecret([], { name: " NPM_TOKEN ", as: "env", note: " Publishing to npm " }), { secrets: [npm] });
+assert.deepEqual(addBoardSecret([npm], { name: "GCP_KEY", as: "file", note: "" }).secrets[1], { name: "GCP_KEY", as: "file", note: "" });
+assert.equal(addBoardSecret([], { name: "X1", as: "raw" }).secrets[0].as, "env", "an unknown kind is an environment variable");
+for (const bad of ["npm_token", "1TOKEN", "_TOKEN", "NPM-TOKEN", "", "A".repeat(65)]) {
+  assert.match(addBoardSecret([], { name: bad }).error, /Capital letters, digits and _/, bad);
+}
+assert.equal(addBoardSecret([], { name: "A".repeat(64) }).error, undefined, "64 characters is allowed");
+for (const reserved of ["PATH", "HOME", "USER", "SHELL", "PWD", "TMPDIR", "TEMP", "TMP", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH", "DUTYBOARD_TOKEN", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES"]) {
+  assert.match(addBoardSecret([], { name: reserved }).error, /changes how commands run/, reserved);
+}
+assert.equal(addBoardSecret([], { name: "PATHS" }).error, undefined, "only the names themselves are reserved");
+assert.match(addBoardSecret([npm], { name: "NPM_TOKEN" }).error, /already listed/);
+const thirty = Array.from({ length: MAX_BOARD_SECRETS }, (_, i) => ({ name: `K${i}`, as: "env", note: "" }));
+assert.match(addBoardSecret(thirty, { name: "K30" }).error, /at most 30/);
+assert.equal(addBoardSecret(thirty.slice(1), { name: "K30" }).error, undefined, "the thirtieth is allowed");
+assert.match(addBoardSecret([], { name: "K", note: "x".repeat(301) }).error, /at most 300/);
+assert.equal(addBoardSecret([], { name: "K", note: "x".repeat(300) }).error, undefined);
+assert.match(addBoardSecret([], { name: "K", note: "use sk-live4f2a9c1d here" }).error, /looks like it holds a credential/);
+assert.match(addBoardSecret([], { name: "K", note: "ghp_abcdefgh" }).error, /credential/, "a prefix and 8 characters more is a key");
+assert.equal(addBoardSecret([], { name: "K", note: "ghp_abcdefg, starts with sk-" }).error, undefined, "a mention of a prefix is a description");
+assert.deepEqual(removeBoardSecret([npm, { name: "B" }], "NPM_TOKEN"), [{ name: "B" }]);
+assert.equal(boardSecretKind("file"), "file");
+assert.equal(boardSecretKind("env"), "environment variable");
+
+// Values: what a machine refuses. Characters are counted, not bytes.
+assert.equal(boardSecretValue("env", "  tok-12345  "), "tok-12345");
+assert.equal(boardSecretValue("file", "  a\nb  \n"), "  a\nb  \n", "a file is kept exactly");
+assert.equal(boardSecretValueError("env", "1234567"), "At least 8 characters.");
+assert.equal(boardSecretValueError("env", "  1234567  "), "At least 8 characters.", "spaces around it do not count");
+assert.equal(boardSecretValueError("env", "12345678"), "");
+assert.equal(boardSecretValueError("env", "x".repeat(8192)), "");
+assert.match(boardSecretValueError("env", "x".repeat(8193)), /At most 8192 characters; this is 8193/);
+assert.match(boardSecretValueError("env", "line-one\nline-two"), /One line/);
+assert.equal(boardSecretValueError("file", "line-one\nline-two"), "");
+assert.equal(boardSecretValueError("file", "x".repeat(16384)), "");
+assert.match(boardSecretValueError("file", "x".repeat(16385)), /At most 16384/);
+assert.equal(boardSecretValueError("env", "😀".repeat(8)), "", "eight characters of four bytes each");
+assert.match(boardSecretValueError("env", "😀".repeat(8193)), /8193/, "counted as characters, not UTF-16 units");
+assert.equal(boardSecretValueError("env", "abcdefg\ud800"), "Only text can be kept.");
+
+// Where a board secret stands on a machine, from its `board_secrets` item.
+const bs = (entries, { reportedAt = 1000 } = {}) => ({
+  machine_id: "m2", name: "desk", online: true, seal_key: "k",
+  readiness: { reported_at: reportedAt, items: [{ key: "agents" }, { key: "board_secrets", board_secrets: entries }] },
+});
+const desk = bs([{ board: "shop", name: "NPM_TOKEN", as: "env", set: true }, { board: "shop", name: "GCP_KEY", as: "file", set: false }, { board: "other", name: "API_KEY", as: "env", set: true }]);
+assert.equal(boardSecretEntries(desk).length, 3);
+assert.deepEqual(boardSecretEntries({ readiness: { items: [{ key: "board_secrets" }] } }), [], "an item without entries");
+assert.equal(boardSecretEntries({ readiness: { items: [{ key: "mcp_secrets" }] } }), null, "no item");
+assert.equal(boardSecretEntries({ readiness: null }), null);
+assert.equal(boardSecretState(desk, "shop", "NPM_TOKEN"), "set");
+assert.equal(boardSecretState(desk, "shop", "GCP_KEY"), "missing");
+assert.equal(boardSecretState(desk, "shop", "API_KEY"), "unseen", "matched on the board");
+assert.equal(boardSecretState(desk, "shop", "NEW_ONE"), "unseen", "a name just saved");
+const old = { ...desk, readiness: { reported_at: 1000, items: [{ key: "agents" }] } };
+assert.equal(boardSecretState(old, "shop", "NPM_TOKEN"), "old", "no item: too old to keep them");
+assert.equal(boardSecretState(old, "shop", "NPM_TOKEN", { savedAt: 2000 }), "unseen", "unless the name was saved after its report");
+assert.equal(boardSecretState(old, "shop", "NPM_TOKEN", { savedAt: 1000 }), "old");
+assert.equal(boardSecretState({ readiness: null }, "shop", "NPM_TOKEN"), "unknown");
+
+// Whether a value can be sent there, and why not: offline first, then too old, then no key.
+assert.equal(boardSendBlocker(desk), null);
+assert.match(boardSendBlocker({ ...desk, online: false }).reason, /desk is offline/);
+assert.match(boardSendBlocker({ ...old, online: false }).reason, /offline/);
+assert.deepEqual(boardSendBlocker(old), { reason: "Update dutyboard on desk before it can keep board secrets: run", fix: UPDATE_COMMAND });
+assert.equal(UPDATE_COMMAND, "alt update altlimit/dutyboard && dutyboard --service", "the command the function's refusal gives");
+assert.equal(boardSendBlocker({ ...old, seal_key: "" }, { savedAt: 2000 }).fix, "dutyboard --secrets", "a name just saved is not a reason to update; a missing key still is");
+assert.equal(boardSendBlocker(old, { savedAt: 2000 }), null);
+assert.match(boardSendBlocker({ ...desk, seal_key: "" }).reason, /no key to encrypt to/);
+assert.equal(boardSendBlocker({ ...desk, readiness: null }), null, "never reported: nothing says it is too old");
+Object.defineProperty(globalThis, "crypto", { value: {}, configurable: true });
+assert.match(boardSendBlocker(desk).reason, /browser cannot encrypt/);
+Object.defineProperty(globalThis, "crypto", subtle);
+
+assert.equal(storingRequest({ requests: [{ kind: "board_secrets", status: "running", request_id: "r2" }] }), null, "an MCP request is asked for by default");
+assert.equal(storingRequest({ requests: [{ kind: "board_secrets", status: "running", request_id: "r2" }] }, "board_secrets").request_id, "r2");
+assert.equal(storingRequest({ requests: [{ kind: "mcp_secrets", status: "pending" }] }, "board_secrets"), null);
+
+// Sending one: a `board_secrets` request holding only the envelope, which opens to `{ v: 1, secrets }`.
+calls.length = 0;
+const fileValue = "-----BEGIN KEY-----\nabc\n-----END KEY-----\n";
+await sendSecrets(fakeApi, machine, [{ board: "shop", name: "GCP_KEY", value: fileValue }], "board_secrets");
+assert.equal(calls.length, 1);
+assert.deepEqual(Object.keys(calls[0].body).sort(), ["kind", "machine_id", "seal_key", "sealed"]);
+assert.equal(calls[0].body.kind, "board_secrets");
+assert.ok(!JSON.stringify(calls[0].body).includes("BEGIN KEY"), "no plaintext leaves the browser");
+assert.deepEqual(await openEnvelope(calls[0].body.sealed), { v: 1, secrets: [{ board: "shop", name: "GCP_KEY", value: fileValue }] });
 
 console.log("secrets-check: ok");

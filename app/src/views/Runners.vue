@@ -12,7 +12,7 @@ import PairMachine from "../components/PairMachine.vue";
 import SidePanel from "../components/SidePanel.vue";
 import { useDutyPanel } from "../lib/useDutyPanel.js";
 import { AGENTS, runnerLimited, runStateLabel, readinessStatus } from "../lib/runners.js";
-import { machineSecrets } from "../lib/secrets.js";
+import { boardSecretEntries, machineSecrets } from "../lib/secrets.js";
 import { CONSOLE_VERSION, deployLink, differs, releaseStatus, serviceVersion } from "../lib/version.js";
 
 // Your machines: the computers running `dutyboard` for you, what each is working on, and the
@@ -68,7 +68,7 @@ const machineTabs = (m) => [
   { key: "ready", label: "Checklist", count: m.readiness ? waitingOn(m).length : 0, alert: !!(m.readiness && waitingOn(m).length) },
   { key: "boards", label: "Boards", count: m.links.length, alert: m.links.some((l) => l.problem) },
   // Only once a board it works names a secret: the machine reports none before that.
-  ...(secretsOf(m) ? [{ key: "secrets", label: "Secrets", count: secretsOf(m).missing.length, alert: secretsOf(m).missing.length > 0 }] : []),
+  ...(secretsOf(m) ? [{ key: "secrets", label: "Secrets", count: secretsOf(m).lacking, alert: secretsOf(m).lacking > 0 }] : []),
   { key: "agents", label: "Agents" },
   { key: "settings", label: "Settings" },
 ];
@@ -92,11 +92,19 @@ function tabKey(m, event) {
   selectTab(m, keys[(to + keys.length) % keys.length], { focus: true });
 }
 const running = (m) => m.links.reduce((n, l) => n + l.runs.length, 0);
-/** The MCP secrets its boards name, as `{ missing, stored }`; null when none do. */
+/**
+ * The secrets its boards name, as `{ missing, stored }` for their MCP servers', `board` for their own
+ * (`[{ board, name, as, set }]`) and how many it `lacking` of both; null when none do.
+ */
 const secretsOf = (m) => {
-  const s = machineSecrets(m);
-  return s && (s.missing.length || s.stored.length) ? s : null;
+  const mcp = machineSecrets(m) || { missing: [], stored: [] };
+  const board = boardSecretEntries(m) || [];
+  if (!mcp.missing.length && !mcp.stored.length && !board.length) return null;
+  return { ...mcp, board, lacking: mcp.missing.length + board.filter((s) => !s.set).length };
 };
+/** Secrets sent to a machine are carried by requests of these kinds, followed like an install or a sign-in. */
+const SECRET_KINDS = ["mcp_secrets", "board_secrets"];
+const followed = (r) => r.kind === "install_tool" || r.kind === "sign_in" || SECRET_KINDS.includes(r.kind);
 
 // What duties need from a machine, as it last said: the items its boards wait on first, then the rest.
 const readiness = (m) => (m.readiness && m.readiness.items) || [];
@@ -114,9 +122,9 @@ const unneeded = (m) => (m.links.length ? readiness(m).filter((it) => !it.needed
 const following = ref({}); // request_id → request
 const toolRequest = (m, key) =>
   Object.values(following.value).find((r) => r.machine_id === m.machine_id && r.tool === key) ||
-  (m.requests || []).find((r) => r.tool === key && (r.kind === "install_tool" || r.kind === "sign_in" || r.kind === "mcp_secrets"));
+  (m.requests || []).find((r) => r.tool === key && followed(r));
 /** What a request under way is doing, as its checklist line says it. */
-const workLabel = (r) => ({ install_tool: "Installing", mcp_secrets: "Storing them" })[r.kind] || "Signing in";
+const workLabel = (r) => ({ install_tool: "Installing", mcp_secrets: "Storing them", board_secrets: "Storing them" })[r.kind] || "Signing in";
 /** Secrets sent from here are followed like an install or a sign-in, until the machine says they are stored. */
 function secretsRequested(m, request) {
   following.value = { ...following.value, [request.request_id]: request };
@@ -207,7 +215,7 @@ async function load({ quiet = false } = {}) {
     const add = {};
     for (const mm of machines.value) {
       for (const r of mm.requests || []) {
-        if ((r.kind === "install_tool" || r.kind === "sign_in" || r.kind === "mcp_secrets") && !following.value[r.request_id]) add[r.request_id] = r;
+        if (followed(r) && !following.value[r.request_id]) add[r.request_id] = r;
       }
     }
     if (Object.keys(add).length) following.value = { ...following.value, ...add };
@@ -428,9 +436,9 @@ onUnmounted(() => {
                       </template>
                     </template>
                   </div>
-                  <p v-else-if="it.key === 'mcp_secrets' && secretsOf(m)" class="small" style="margin: 0.2rem 0 0">
+                  <p v-else-if="SECRET_KINDS.includes(it.key) && secretsOf(m)" class="small" style="margin: 0.2rem 0 0">
                     <button type="button" class="link small" @click="selectTab(m, 'secrets', { focus: true })">
-                      {{ secretsOf(m).missing.length ? "Set them" : "See them" }} under Secrets<span class="sr-only"> for {{ m.name }}</span>
+                      {{ secretsOf(m).lacking ? "Set them" : "See them" }} under Secrets<span class="sr-only"> for {{ m.name }}</span>
                     </button>
                   </p>
                   <div v-else-if="it.actions && it.actions.length && it.state === 'todo'" class="row" style="margin-top: 0.3rem">
@@ -536,7 +544,9 @@ onUnmounted(() => {
               :machine="m"
               :secrets="secretsOf(m).missing"
               :stored="secretsOf(m).stored"
+              :board-secrets="secretsOf(m).board"
               :storing="!!toolRequest(m, 'mcp_secrets')"
+              :storing-board="!!toolRequest(m, 'board_secrets')"
               :disabled="busy"
               @requested="secretsRequested(m, $event)"
             />

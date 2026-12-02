@@ -64,18 +64,119 @@ export function sendBlocker(m) {
   return null;
 }
 
-/** An `mcp_secrets` request still under way on this machine, from its open requests. */
-export const storingRequest = (m) => (m.requests || []).find((r) => r.kind === "mcp_secrets" && (r.status === "pending" || r.status === "running")) || null;
+/** An `mcp_secrets` (or `board_secrets`) request still under way on this machine, from its open requests. */
+export const storingRequest = (m, kind = "mcp_secrets") =>
+  (m.requests || []).find((r) => r.kind === kind && (r.status === "pending" || r.status === "running")) || null;
 
 /**
- * Seal `values` (`[{ board, server, name, value }]`) to `machine`'s key and ask it to store them.
+ * Seal `values` to `machine`'s key and ask it to store them, as one request of `kind`:
+ * `mcp_secrets` takes `[{ board, server, name, value }]`, `board_secrets` `[{ board, name, value }]`.
  * `api` is the console's (`lib/altengine.js`). Returns the request, to follow until the machine says
  * they are stored.
  */
-export async function sendSecrets(api, machine, values) {
+export async function sendSecrets(api, machine, values, kind = "mcp_secrets") {
   const sealed = await sealSecrets(machine.seal_key, values);
-  const { request } = await api("/machine/request", { machine_id: machine.machine_id, kind: "mcp_secrets", sealed, seal_key: machine.seal_key });
+  const { request } = await api("/machine/request", { machine_id: machine.machine_id, kind, sealed, seal_key: machine.seal_key });
   return request;
+}
+
+// Board secrets: credentials a board names for any command its sessions run, through
+// `dutyboard with-secrets NAME -- command`. Names, kinds and notes are on the board (`profile.secrets`,
+// the owner's to edit); values are on each machine, sealed to it from here like MCP secrets. A machine
+// reports them in its `board_secrets` readiness item as `board_secrets: [{ board, name, as, set }]`, and
+// that item is also how it says it can keep them at all (docs/design/board-secrets.md).
+
+/** How a machine that cannot keep board secrets yet is brought up to date. */
+export const UPDATE_COMMAND = "alt update altlimit/dutyboard && dutyboard --service";
+
+// The function's rules (functions/src/profile.js), checked here only to say so before saving.
+export const MAX_BOARD_SECRETS = 30;
+export const MAX_SECRET_NOTE = 300;
+const BOARD_SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+// A board secret becomes a variable on every machine that works the board, so these could change how
+// commands are found and loaded on someone else's computer.
+const RESERVED_PREFIXES = ["DUTYBOARD_", "LD_", "DYLD_"];
+const RESERVED_NAMES = new Set(["PATH", "HOME", "USER", "SHELL", "PWD", "TMPDIR", "TEMP", "TMP", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH"]);
+const CREDENTIAL_PREFIXES = ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "ak_", "db_", "dbm_"];
+/** A word that starts like a credential and runs on for 8 characters more: "starts with sk-" is a description, "sk-live4f2a9c…" a key. */
+const holdsCredential = (text) =>
+  text.split(/[^A-Za-z0-9_-]+/).some((word) => {
+    const prefix = CREDENTIAL_PREFIXES.find((p) => word.startsWith(p));
+    return !!prefix && word.length - prefix.length >= 8;
+  });
+
+/** What a board secret is, as a row says it. */
+export const boardSecretKind = (as) => (as === "file" ? "file" : "environment variable");
+
+/** `secrets` with one more `{ name, as, note }`, or `{ error }` when the board would refuse it. */
+export function addBoardSecret(secrets, { name, as, note }) {
+  const n = String(name || "").trim();
+  const text = String(note || "").trim();
+  if (!BOARD_SECRET_NAME.test(n)) return { error: "Capital letters, digits and _, starting with a letter, like NPM_TOKEN." };
+  if (RESERVED_NAMES.has(n) || RESERVED_PREFIXES.some((p) => n.startsWith(p))) {
+    return { error: `${n} changes how commands run on the machines that work this board. Choose another name.` };
+  }
+  if (secrets.some((s) => s.name === n)) return { error: `${n} is already listed.` };
+  if (secrets.length >= MAX_BOARD_SECRETS) return { error: `A board takes at most ${MAX_BOARD_SECRETS} secrets.` };
+  if ([...text].length > MAX_SECRET_NOTE) return { error: `A note takes at most ${MAX_SECRET_NOTE} characters.` };
+  if (holdsCredential(text)) return { error: `The note looks like it holds a credential. Say what ${n} is for, and set its value below instead.` };
+  return { secrets: [...secrets, { name: n, as: as === "file" ? "file" : "env", note: text }] };
+}
+
+export const removeBoardSecret = (secrets, name) => secrets.filter((s) => s.name !== name);
+
+/** What a machine is sent for a board secret: an environment variable's value trimmed, a file's exactly as given. */
+export const boardSecretValue = (as, value) => (as === "file" ? String(value || "") : String(value || "").trim());
+
+/** Why a machine would refuse this value, or "" when it would take it. Characters are counted, not bytes. */
+export function boardSecretValueError(as, value) {
+  const v = boardSecretValue(as, value);
+  const max = as === "file" ? 16384 : 8192;
+  const length = [...v].length;
+  if (length < 8) return "At least 8 characters.";
+  if (length > max) return `At most ${max} characters; this is ${length}.`;
+  if (as !== "file" && /[\r\n]/.test(v)) return "One line. For a value of several lines, make the secret a file.";
+  // A lone surrogate is not text: the machine would store something other than what was typed.
+  if (typeof v.isWellFormed === "function" && !v.isWellFormed()) return "Only text can be kept.";
+  return "";
+}
+
+/** A machine's `board_secrets` readiness entries, or null when its report has no such item. */
+export function boardSecretEntries(m) {
+  const item = m && m.readiness && (m.readiness.items || []).find((it) => it.key === "board_secrets");
+  return item ? item.board_secrets || [] : null;
+}
+
+/**
+ * Where one board secret stands on one machine:
+ * - `set` / `missing`, as its last report says;
+ * - `unseen`, its report does not list it: a name just saved, which the machine has not read yet and
+ *   would refuse a value for;
+ * - `old`, its report has no `board_secrets` item at all, though the board names one: a dutyboard too
+ *   old to keep them — unless the name was saved (`savedAt`) after that report, which is `unseen`;
+ * - `unknown`, the machine has never reported.
+ */
+export function boardSecretState(m, board, name, { savedAt = 0 } = {}) {
+  if (!m || !m.readiness) return "unknown";
+  const entries = boardSecretEntries(m);
+  if (!entries) return (m.readiness.reported_at || 0) < savedAt ? "unseen" : "old";
+  const entry = entries.find((e) => e.board === board && e.name === name);
+  if (!entry) return "unseen";
+  return entry.set ? "set" : "missing";
+}
+
+/**
+ * Why board secrets cannot be sent to this machine, as `{ reason, fix }`, or null when they can.
+ * `savedAt`: when this page last saved a name, as for `boardSecretState`.
+ */
+export function boardSendBlocker(m, { savedAt = 0 } = {}) {
+  if (!canSeal()) return { reason: "This browser cannot encrypt. Use a current one, or set them on the machine with", fix: "dutyboard --secrets" };
+  if (!m.online) return { reason: `${m.name} is offline. Values can be sent once it is back.`, fix: "" };
+  if (m.readiness && !boardSecretEntries(m) && (m.readiness.reported_at || 0) >= savedAt) {
+    return { reason: `Update dutyboard on ${m.name} before it can keep board secrets: run`, fix: UPDATE_COMMAND };
+  }
+  if (!m.seal_key) return { reason: `${m.name} has no key to encrypt to yet: update dutyboard there, or set them on it with`, fix: "dutyboard --secrets" };
+  return null;
 }
 
 // A server's secret names, as the board form keeps them: one per line in the draft's `secrets`. The

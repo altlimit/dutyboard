@@ -3,7 +3,7 @@ import SaveFeedback from "../components/SaveFeedback.vue";
 import DutyLink from "../components/DutyLink.vue";
 import DutyAgentPriority from "../components/DutyAgentPriority.vue";
 import BoardNav from "../components/BoardNav.vue";
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, subscribeLive } from "../lib/altengine.js";
 import { user as me } from "../lib/session.js";
@@ -15,7 +15,8 @@ import BoardAccess from "../components/BoardAccess.vue";
 import ProfileForm from "../components/ProfileForm.vue";
 import McpServers from "../components/McpServers.vue";
 import SecretMachines from "../components/SecretMachines.vue";
-import { secretState, storingRequest } from "../lib/secrets.js";
+import BoardSecrets from "../components/BoardSecrets.vue";
+import { boardSecretState, secretState, storingRequest } from "../lib/secrets.js";
 import DeployConnect from "../components/DeployConnect.vue";
 import MachineInstall from "../components/MachineInstall.vue";
 import NewRepoFields from "../components/NewRepoFields.vue";
@@ -347,6 +348,26 @@ const boardMachines = computed(() => myMachines.value.filter((m) => m.links.some
 const savedSecrets = computed(() => savedMcp.value.flatMap((s) => (s.secrets || []).map((name) => ({ server: s.name, name }))));
 const isSavedSecret = (server, name) => savedSecrets.value.some((s) => s.server === server && s.name === name);
 
+// Board secrets: saved on their own tab, a name at a time, so this is always what the board has.
+const boardSecrets = ref([]);
+/** When this page last saved a new board secret name: a machine that reported before then has not seen it. */
+const boardSecretsSavedAt = ref(0);
+/** Whether any of this board's own secrets stands at `state` on machine `m`. */
+const boardSecretIs = (m, state) => boardSecrets.value.some((s) => boardSecretState(m, props.projectId, s.name, { savedAt: boardSecretsSavedAt.value }) === state);
+/** The Secrets tab's dot: one of your machines on this board lacks a value it could be given. */
+const secretsLacking = computed(() =>
+  boardMachines.value.some((m) => boardSecretIs(m, "missing") || savedSecrets.value.some((s) => secretState(m, props.projectId, s.server, s.name) === "missing")),
+);
+function boardSecretsSaved(secrets, { added }) {
+  boardSecrets.value = secrets;
+  if (added) {
+    boardSecretsSavedAt.value = Date.now();
+    notice.value = "Saved. Your machines on this board are asked to read it now; give it a value once each has.";
+  } else notice.value = "Removed. Machines that work this board forget its value when they next read it.";
+  // A machine reads the board every half hour; asked now, it sees a new name, or forgets a removed one, at once.
+  for (const m of boardMachines.value) if (m.online) askToCheck(m, { quiet: true });
+}
+
 /** A machine reads the board's servers again only every half hour, and refuses a value for a name it
  *  has not read. So after a save that names a new secret, your machines on the board are asked now. */
 function askToSeeNewSecrets(before) {
@@ -366,11 +387,21 @@ async function askToCheck(m, { quiet = false } = {}) {
 
 // Neither a value stored nor a name seen is announced on the board's channel, so while one is awaited
 // the page reads your machines again, for a few minutes at most.
-const sentSecrets = ref({}); // machine_id → a request sent from here, until its machine has reported since
+// A machine may be storing MCP secrets and board secrets at once, so requests are kept by their own id.
+const sentSecrets = ref({}); // request_id → a request sent from here, with its machine's name, until that machine has reported since
+/** The `mcp_secrets` ones by machine, as SecretMachines takes them. */
+const sentMcpSecrets = computed(() =>
+  Object.fromEntries(Object.values(sentSecrets.value).filter((r) => r.kind === "mcp_secrets").map((r) => [r.machine_id, r])),
+);
 const secretsAwaited = computed(
   () =>
     Object.keys(sentSecrets.value).length > 0 ||
-    boardMachines.value.some((m) => storingRequest(m) || (m.online && savedSecrets.value.some((s) => secretState(m, props.projectId, s.server, s.name) === "unseen"))),
+    boardMachines.value.some(
+      (m) =>
+        storingRequest(m) ||
+        storingRequest(m, "board_secrets") ||
+        (m.online && (boardSecretIs(m, "unseen") || savedSecrets.value.some((s) => secretState(m, props.projectId, s.server, s.name) === "unseen"))),
+    ),
 );
 let secretsTimer = null;
 let secretsTries = 0;
@@ -386,8 +417,10 @@ watch(secretsAwaited, (awaited) => awaited && followSecrets());
 onUnmounted(stopSecrets);
 
 function secretRequested(m, request) {
-  sentSecrets.value = { ...sentSecrets.value, [m.machine_id]: request };
-  notice.value = `Sent to ${m.name}, encrypted. It says here when it is stored.`;
+  sentSecrets.value = { ...sentSecrets.value, [request.request_id]: { ...request, machine_id: m.machine_id, machine_name: m.name } };
+  // One value set on several machines at once is one line naming them all.
+  const names = new Set(Object.values(sentSecrets.value).filter((r) => r.status !== "done").map((r) => r.machine_name));
+  notice.value = `Sent to ${[...names].join(", ")}, encrypted. It says here when it is stored.`;
   followSecrets();
 }
 
@@ -398,15 +431,16 @@ async function secretsTick() {
   await Promise.all(
     Object.entries(next).map(async ([id, r]) => {
       if (r.status === "done") return;
+      const mine = { machine_id: r.machine_id, machine_name: r.machine_name };
       try {
         const { request } = await api("/machine/request/get", { request_id: r.request_id });
         if (request.status === "failed") {
-          error.value = request.result || "It did not work.";
+          error.value = `${r.machine_name}: ${request.result || "It did not work."}`;
           delete next[id];
         } else if (request.status === "done") {
-          notice.value = `Done: ${request.result}.`;
-          next[id] = { ...request, ticks: 0 };
-        } else next[id] = request;
+          notice.value = `Done on ${r.machine_name}: ${request.result}.`;
+          next[id] = { ...request, ...mine, ticks: 0 };
+        } else next[id] = { ...request, ...mine };
       } catch {
         /* the next pass tries again */
       }
@@ -421,7 +455,7 @@ async function secretsTick() {
   // reports, so a few passes is as long as that is waited for.
   for (const [id, r] of Object.entries(next)) {
     if (r.status !== "done") continue;
-    const m = myMachines.value.find((x) => x.machine_id === id);
+    const m = myMachines.value.find((x) => x.machine_id === r.machine_id);
     const reported = (m && m.readiness && m.readiness.reported_at) || 0;
     if (reported >= r.updated_at || r.ticks >= 4) delete next[id];
     else next[id] = { ...r, ticks: r.ticks + 1 };
@@ -593,6 +627,7 @@ async function load() {
     savedRunner.value = board.project?.runner || null;
     profile.value = profileDraft(board.project && board.project.profile, board.project && board.project.runner);
     savedMcp.value = (board.project && board.project.profile && board.project.profile.mcp_servers) || [];
+    boardSecrets.value = (board.project && board.project.profile && board.project.profile.secrets) || [];
     runners.value = board.runners || [];
     await Promise.all([
       loadMembers(),
@@ -780,6 +815,7 @@ const tabs = computed(() => [
     : []),
   // A board run through its MCP servers needs one; any other may add tools there.
   { key: "mcp", label: "MCP servers", count: (profile.value.mcp_servers || []).length, alert: profile.value.workspace === "service" && !(profile.value.mcp_servers || []).length },
+  { key: "secrets", label: "Secrets", count: boardSecrets.value.length + savedSecrets.value.length, alert: secretsLacking.value },
   { key: "rules", label: "Rules", alert: !!rules.value.draft },
   { key: "team", label: "Team", alert: teamDraft.value },
   { key: "recurring", label: "Recurring", count: schedules.value.length },
@@ -802,12 +838,15 @@ watch(() => [props.projectId, route.query.tab], () => {
   error.value = "";
   notice.value = "";
 });
-function selectTab(key, { focus = false } = {}) {
-  router.replace({ query: { ...route.query, tab: key } });
+async function selectTab(key, { focus = false } = {}) {
   const el = document.getElementById(`tab-${key}`);
-  if (focus) el?.focus();
   // On a phone the row scrolls sideways; the chosen tab is brought into it.
   el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  await router.replace({ query: { ...route.query, tab: key } });
+  // After the navigation has settled: every route change moves focus to the page (App.vue), which
+  // would otherwise take it straight back from the tab.
+  await nextTick();
+  if (focus) el?.focus();
 }
 /** Arrow keys, Home and End move between tabs, as a tab list should — across or down, since the list
  *  is a row on a phone and a column on a wider screen. */
@@ -887,6 +926,10 @@ function tabKey(event) {
     >
       <form v-if="role" aria-labelledby="mcp-h" class="stack" @submit.prevent="saveProfile">
         <h2 id="mcp-h" style="margin: 0">MCP servers</h2>
+        <p class="small muted" style="margin: 0">
+          Every secret this board names, its own and its servers', and which of your machines has each, is under
+          <button type="button" class="link" @click="selectTab('secrets', { focus: true })">Secrets</button>.
+        </p>
         <McpServers v-model="profile" id-prefix="set" titled :disabled="!isOwner || busy">
           <template #secret="{ server, secret }">
             <SecretMachines
@@ -896,7 +939,7 @@ function tabKey(event) {
               :header="server.kind === 'url'"
               :machines="boardMachines"
               :saved="isSavedSecret(server.name, secret)"
-              :sent="sentSecrets"
+              :sent="sentMcpSecrets"
               @requested="secretRequested"
               @check="askToCheck"
             />
@@ -904,6 +947,29 @@ function tabKey(event) {
         </McpServers>
         <div v-if="isOwner"><button class="primary" type="submit" :disabled="busy">Save</button></div>
       </form>
+    </div>
+    <div
+      v-show="tab === 'secrets'"
+      id="panel-secrets"
+      role="tabpanel"
+      :aria-labelledby="`tab-secrets`"
+      tabindex="0"
+    >
+      <BoardSecrets
+        v-if="role"
+        :board="projectId"
+        :owner="isOwner"
+        :secrets="boardSecrets"
+        :mcp="savedMcp"
+        :machines="boardMachines"
+        :sent="sentSecrets"
+        :sent-mcp="sentMcpSecrets"
+        :saved-at="boardSecretsSavedAt"
+        @saved="boardSecretsSaved"
+        @requested="secretRequested"
+        @check="askToCheck"
+        @tab="(key) => selectTab(key, { focus: true })"
+      />
     </div>
     <div
       v-show="tab === 'machines'"
