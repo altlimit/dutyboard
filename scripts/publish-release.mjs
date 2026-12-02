@@ -37,7 +37,7 @@ export async function inspect(api, id) {
 // A draft has no tag until it is published, so this run's own draft is found among the newest
 // releases. One that has fallen off that page is left for pruning and a fresh draft is made.
 async function ownDraft(api, id) {
-  const drafts = (await api.recentReleases()).filter(r => r.draft && r.tag_name === id.tag);
+  const drafts = (await api.releasePage(1)).releases.filter(r => r.draft && r.tag_name === id.tag);
   if (drafts.some(r => !owns(r, id))) throw new Error('Release belongs to another run');
   return drafts[0] || null;
 }
@@ -56,15 +56,26 @@ export async function pruneDrafts(api, id, now = Date.now()) {
       origin?.product === id.product && origin.tag === release.tag_name &&
       now - Date.parse(release.created_at) > DRAFT_GRACE_MS;
   };
+  // A draft starts on the newest page, but can fall behind it before its grace ends, or be listed
+  // further down by its commit's day. So each run also reads one older page, chosen by its run
+  // number: successive runs sweep the whole list a page at a time, keeping no state and never
+  // reading more than two pages.
+  const newest = await api.releasePage(1);
+  const pages = [1];
+  const listed = [...newest.releases];
+  if (newest.pages > 1) {
+    pages.push(2 + id.run_number % (newest.pages - 1));
+    listed.push(...(await api.releasePage(pages[1])).releases);
+  }
   const pruned = [];
-  for (const draft of (await api.recentReleases()).filter(abandoned)) {
+  for (const draft of listed.filter(abandoned)) {
     if (!Number.isSafeInteger(draft.id)) throw new Error('Invalid GitHub release');
     const current = await api.optional(`/releases/${draft.id}`);
     if (!current || !abandoned(current)) continue;
     await api.api(`/releases/${draft.id}`, 'DELETE');
     pruned.push(draft.tag_name);
   }
-  return pruned;
+  return { pruned, pages, of: newest.pages };
 }
 
 export async function publish(api, id, dir) {
@@ -123,9 +134,10 @@ export async function run(command, api, id, dir = 'release') {
     return state;
   }
   if (command === 'prune-drafts') {
-    const pruned = await pruneDrafts(api, id);
-    console.log(pruned.length ? `Deleted abandoned drafts: ${pruned.join(', ')}` : 'No abandoned drafts');
-    return pruned;
+    const swept = await pruneDrafts(api, id);
+    const where = `release ${swept.pages.length > 1 ? 'pages' : 'page'} ${swept.pages.join(' and ')} of ${swept.of}`;
+    console.log(swept.pruned.length ? `Deleted abandoned drafts on ${where}: ${swept.pruned.join(', ')}` : `No abandoned drafts on ${where}`);
+    return swept;
   }
   if (command === 'checksums') {
     const names = requiredAssets(id).filter(n => n !== 'checksums.txt' && n !== 'DutyBoard-Desktop.exe.sha256');

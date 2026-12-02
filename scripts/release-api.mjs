@@ -1,5 +1,5 @@
 // Bounded GitHub reads. Mutations are reconciled by the publisher on rerun, never blindly retried.
-export async function requestBytes(url, { token, method = 'GET', body, accept = 'application/vnd.github+json', limit = 128 * 1024 * 1024, fetcher = fetch } = {}) {
+export async function requestBytes(url, { token, method = 'GET', body, accept = 'application/vnd.github+json', limit = 128 * 1024 * 1024, fetcher = fetch, onHeaders } = {}) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const res = await fetcher(url, {
@@ -13,6 +13,7 @@ export async function requestBytes(url, { token, method = 'GET', body, accept = 
         err.status = res.status;
         throw err;
       }
+      onHeaders?.(res.headers);
       // Successful asset deletion returns 204 with no stream to consume.
       if (!res.body) return Buffer.alloc(0);
       const chunks = [];
@@ -62,12 +63,21 @@ export class GitHub {
     if (!Array.isArray(refs) || refs.some(r => typeof r?.ref !== 'string' || !r.ref.startsWith('refs/tags/'))) throw new Error('Invalid GitHub ref list');
     return refs.map(r => r.ref.slice('refs/tags/'.length));
   }
-  // The newest page of releases, with drafts for a token that may write. Drafts have no tag to look
-  // up by; the list is ordered by commit day, so a draft of a recent run is on this page.
-  async recentReleases() {
-    const rows = await this.api('/releases?per_page=100');
-    if (!Array.isArray(rows)) throw new Error('Invalid GitHub list');
-    return rows;
+  // One page of releases, ordered by commit day, with drafts for a token that may write (drafts
+  // have no tag to look up by), and how many pages there are. GitHub names the last page in its
+  // Link header; without one, a full page still means there is another.
+  async releasePage(page) {
+    if (!Number.isSafeInteger(page) || page < 1) throw new Error('Invalid page');
+    let link = '';
+    const bytes = await requestBytes(`${this.base}/releases?per_page=100&page=${page}`, {
+      token: this.token, limit: 16 * 1024 * 1024, fetcher: this.fetcher, onHeaders: headers => { link = headers.get('link') || ''; },
+    });
+    const releases = JSON.parse(bytes);
+    if (!Array.isArray(releases)) throw new Error('Invalid GitHub list');
+    const last = /[?&]page=(\d+)>;\s*rel="last"/.exec(link);
+    const pages = last ? Math.max(page, Number(last[1])) : page + (releases.length === 100 ? 1 : 0);
+    if (!Number.isSafeInteger(pages)) throw new Error('Invalid GitHub list');
+    return { releases, pages };
   }
   async download(asset) {
     if (!Number.isSafeInteger(asset.id) || asset.size > 128 * 1024 * 1024) throw new Error('Invalid release asset');

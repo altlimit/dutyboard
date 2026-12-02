@@ -28,8 +28,11 @@ class Remote {
     const names = new Set([...this.tags.map(t => t.name), ...this.releases.filter(r => !r.draft).map(r => r.tag_name)]);
     return [...names].filter(name => name.startsWith(prefix));
   }
-  // The newest page, drafts included: the publish job's token may write.
-  async recentReleases() { return structuredClone(this.releases.toReversed().slice(0, 100)); }
+  // Newest first, drafts included: the publish job's token may write.
+  async releasePage(page) {
+    const listed = this.releases.toReversed();
+    return { releases: structuredClone(listed.slice((page - 1) * 100, page * 100)), pages: Math.max(1, Math.ceil(listed.length / 100)) };
+  }
   async pages(path) {
     const r = this.releases.find(r => path === `/releases/${r.id}/assets`);
     if (r) return structuredClone(r.assets);
@@ -141,7 +144,14 @@ class HTTPRemote extends Remote {
       this.onUpload?.();
       return response;
     }
-    if (method === 'GET' && path === '/releases') return Response.json(await this.recentReleases());
+    if (method === 'GET' && path === '/releases') {
+      // As GitHub does: rel="last" on every page but the last.
+      const page = Number(url.searchParams.get('page') || 1);
+      const { releases, pages } = await this.releasePage(page);
+      const at = n => `<https://api.github.com/repositories/1/releases?per_page=100&page=${n}>`;
+      const headers = page < pages ? { link: `${at(page + 1)}; rel="next", ${at(pages)}; rel="last"` } : {};
+      return Response.json(releases, { headers });
+    }
     if (method === 'GET' && path.endsWith('/assets')) return Response.json(await this.pages(path));
     return Response.json(await this.api(path, method, body));
   };
@@ -450,9 +460,10 @@ try {
   const day = 24 * 60 * 60 * 1000;
   const ago = ms => new Date(Date.now() - ms).toISOString();
   const runOf = (n, product = 'cli') => identity({ ...env, DUTYBOARD_RELEASE_TRACK: product, GITHUB_RUN_NUMBER: String(n), DUTYBOARD_BUILD_VERSION: `2.${n}.0` });
+  const draftBy = (remote, owner, flags = {}) => ({ id: remote.next++, tag_name: owner.tag, draft: true, body: provenance(owner), created_at: ago(2 * day), assets: [], ...flags });
   const pruning = new HTTPRemote();
-  const leftBy = (owner, flags = {}) => {
-    const release = { id: pruning.next++, tag_name: owner.tag, draft: true, body: provenance(owner), created_at: ago(2 * day), assets: [], ...flags };
+  const leftBy = (owner, flags) => {
+    const release = draftBy(pruning, owner, flags);
     pruning.releases.push(release);
     return release;
   };
@@ -470,11 +481,31 @@ try {
   ];
   // Published between the listing and the deletion: the re-read just before deleting sees it.
   pruning.beforeReleaseRead = () => { racing.draft = false; };
-  assert.deepEqual(await run('prune-drafts', pruning.adapter(), cli), ['v2.60.0']);
+  assert.deepEqual(await run('prune-drafts', pruning.adapter(), cli), { pruned: ['v2.60.0'], pages: [1], of: 1 });
   assert.deepEqual(pruning.deleted, ['v2.60.0']);
   assert.deepEqual(pruning.requests.filter(r => r.method === 'DELETE').map(r => r.path), [`/releases/${abandoned.id}`]);
   assert.ok([...kept, racing].every(r => pruning.releases.includes(r)), 'everything else is untouched');
-  assert.deepEqual(await pruneDrafts(new HTTPRemote().adapter(), site), []);
+  assert.deepEqual(await pruneDrafts(new HTTPRemote().adapter(), site), { pruned: [], pages: [1], of: 1 });
+
+  // Drafts behind the newest page are reached too, with published releases and drafts that must
+  // stay ahead of them. Each run reads the newest page and one older page chosen by its run number,
+  // so successive runs clear page 2, 3 and 4 in turn, reading two pages each.
+  const buried = new HTTPRemote();
+  const newestFirst = Array.from({ length: 330 }, (_, i) => ({ id: buried.next++, tag_name: `v2.${2000 - i}.0`, draft: false, assets: [] }));
+  newestFirst.splice(10, 0, draftBy(buried, runOf(70), { created_at: ago(day / 2) }), draftBy(buried, runOf(71, 'site')), draftBy(buried, runOf(72), { body: 'Drafted by hand' }));
+  const lost = [runOf(60), runOf(61), runOf(62)].map(owner => draftBy(buried, owner));
+  for (const [index, draft] of [[150, lost[0]], [250, lost[1]], [330, lost[2]], [151, draftBy(buried, runOf(73), { created_at: ago(day / 2) })]]) newestFirst.splice(index, 0, draft);
+  buried.releases = newestFirst.toReversed();
+  const keptBehind = buried.releases.filter(r => !lost.includes(r));
+  assert.equal((await buried.releasePage(1)).pages, 4);
+  for (const [n, page, tag] of [[2400, 2, 'v2.60.0'], [2401, 3, 'v2.61.0'], [2402, 4, 'v2.62.0']]) {
+    const before = buried.requests.length;
+    assert.deepEqual(await run('prune-drafts', buried.adapter(), runOf(n)), { pruned: [tag], pages: [1, page], of: 4 });
+    assert.equal(buried.requests.slice(before).filter(r => r.path === '/releases').length, 2);
+  }
+  assert.deepEqual((await run('prune-drafts', buried.adapter(), runOf(2403))).pruned, [], 'nothing eligible is left');
+  assert.deepEqual(buried.deleted, ['v2.60.0', 'v2.61.0', 'v2.62.0']);
+  assert.ok(keptBehind.every(r => buried.releases.includes(r)), 'published releases and protected drafts stay');
 
   // Over 2,000 releases and tags of each product: inspection, publication, the activation guard,
   // restore and pruning each read a fixed handful of responses, never the history or a second page.
@@ -484,15 +515,19 @@ try {
   }
   for (let n = 2295; n < 2300; n++) big.seedRelease(`site-v2.${n}.0`, bundle(`2.${n}.0`));
   big.seedRelease('v2.39.0', bundle('2.39.0'));
+  const deepDraft = draftBy(big, runOf(60, 'site'));
+  big.releases.splice(1000, 0, deepDraft);
   assert.ok((await big.tagNames('site-v')).length > 2000 && (await big.tagNames('v')).length > 2000);
   const bigRun = (n, product) => identity({ ...env, DUTYBOARD_RELEASE_TRACK: product, GITHUB_RUN_NUMBER: String(n), DUTYBOARD_BUILD_VERSION: `2.${n}.0` });
   const bigSite = bigRun(2300, 'site');
-  const counted = async (limit, action) => {
+  // Only pruning reads past the newest page, and then just one older page.
+  const counted = async (limit, action, olderPages = 0) => {
     const before = big.requests.length;
     const value = await action(big.adapter());
     const requests = big.requests.slice(before);
     assert.ok(requests.length <= limit, `${requests.length} requests, expected at most ${limit}`);
-    assert.ok(requests.every(r => r.path !== '/tags' && (new URLSearchParams(r.query).get('page') ?? '1') === '1'), 'no history listing and no second page');
+    assert.ok(requests.every(r => r.path !== '/tags'), 'no tag history listing');
+    assert.ok(requests.filter(r => (new URLSearchParams(r.query).get('page') ?? '1') !== '1').length <= olderPages, 'no page past the newest');
     return value;
   };
   assert.deepEqual(await counted(5, api => inspect(api, bigSite)), { release: null, stale: false, published: false });
@@ -508,8 +543,15 @@ try {
   assert.equal((await counted(21, api => restore(api, { out: bigOut, expectedTag: bigSite.tag }))).folder, bigSite.tag);
   assert.equal(JSON.parse(readFileSync(join(bigOut, 'latest/altengine.json'))).version, bigSite.version);
   assert.deepEqual(readdirSync(bigOut).sort(), ['latest', 'site-v2.2296.0', 'site-v2.2297.0', 'site-v2.2298.0', 'site-v2.2299.0', 'site-v2.2300.0', 'v2.39.0']);
-  assert.deepEqual(await counted(1, api => pruneDrafts(api, bigSite)), []);
-  console.log('bounded history passed: own release and retained releases by tag, newer releases from tags, a published release over a duplicate draft, draft-only pruning, and over 2,000 releases in a fixed number of requests');
+  // A draft some 3,400 releases deep is reached within one sweep of the pages, at most four
+  // requests a run: two pages, then a re-read and the deletion.
+  let sweeps = 0;
+  for (let n = 2301; big.releases.includes(deepDraft); n++) {
+    const { of } = await counted(4, api => pruneDrafts(api, bigRun(n, 'site')), 1);
+    assert.ok(++sweeps < of, `reached within ${of - 1} runs`);
+  }
+  assert.deepEqual(big.deleted, ['site-v2.60.0']);
+  console.log(`bounded history passed: own release and retained releases by tag, newer releases from tags, a published release over a duplicate draft, draft-only pruning that sweeps every page (a draft 3,400 deep in ${sweeps} runs), and over 2,000 releases in a fixed number of requests`);
   const release = n => ({ tag_name: `site-v2.${n}.0`, assets: [{ name: `dutyboard-deploy_2.${n}.0.tar.gz` }, { name: 'checksums.txt' }] });
   const history = Array.from({ length: 8 }, (_, i) => release(i + 7));
   history.push(...Array.from({ length: 8 }, (_, i) => ({ ...release(i + 31), tag_name: `v2.${i + 31}.0` })), { tag_name: 'v2.99.0', assets: [] });
@@ -575,7 +617,14 @@ try {
   for (const answer of [{ message: 'Not Found' }, [{ ref: 'refs/heads/main' }], [null]]) {
     await assert.rejects(new GitHub('test/repo', '', async () => Response.json(answer)).tagNames('v'), /Invalid GitHub ref list/);
   }
-  await assert.rejects(new GitHub('test/repo', '', async () => Response.json({})).recentReleases(), /Invalid GitHub list/);
+  const paged = (rows, link) => new GitHub('test/repo', '', async () => Response.json(rows, { headers: link ? { link } : {} }));
+  const fullPage = Array.from({ length: 100 }, (_, id) => ({ id }));
+  const at = n => `<https://api.github.com/repositories/1/releases?per_page=100&page=${n}>`;
+  assert.equal((await paged(fullPage, `${at(2)}; rel="next", ${at(7)}; rel="last"`).releasePage(1)).pages, 7);
+  assert.equal((await paged(fullPage).releasePage(1)).pages, 2, 'without a Link header a full page still has a next');
+  assert.equal((await paged([{ id: 1 }], `${at(1)}; rel="first", ${at(2)}; rel="prev"`).releasePage(3)).pages, 3, 'the last page names no last');
+  await assert.rejects(paged({}).releasePage(1), /Invalid GitHub list/);
+  await assert.rejects(paged([]).releasePage(0), /Invalid page/);
   calls = 0;
   await assert.rejects(requestBytes('https://example.com', { fetcher: async (_url, opts) => { calls++; assert.ok(opts.signal instanceof AbortSignal); throw new Error('timeout'); } }), /timeout/);
   assert.equal(calls, 3);
