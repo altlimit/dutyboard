@@ -41,10 +41,29 @@ export function machineSecrets(m) {
 }
 
 /**
+ * The first dutyboard whose report lists the MCP secrets it has as well as those it lacks (2.21.0 began
+ * reporting the missing ones). From an older one, a name its report leaves out may be set, or never
+ * read, and it will not say which however long the page waits.
+ */
+export const MCP_SECRETS_REPORTED = "2.37.0";
+
+/** Whether release `a` is older than release `b`, as the function's (functions/src/version.js): a build with no release number (`dev`) is never older. */
+function olderRelease(a, b) {
+  const parse = (v) => (/^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v || "")) || []).slice(1).map(Number);
+  const x = parse(a);
+  const y = parse(b);
+  if (x.length !== 3 || y.length !== 3) return false;
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i];
+  return false;
+}
+
+/**
  * Where one board's secret stands on one machine:
  * - `set` / `missing`, as its last report says;
  * - `unseen`, its report does not list it — a name just saved, which the machine has not read yet
  *   and would refuse a value for;
+ * - `old`, its report does not list it and its dutyboard is too old to report what it has stored
+ *   (`MCP_SECRETS_REPORTED`), so nothing it says later will tell `set` from `unseen`;
  * - `unknown`, the machine has never reported (offline since pairing, or too old to).
  */
 export function secretState(m, board, server, name) {
@@ -53,7 +72,7 @@ export function secretState(m, board, server, name) {
   const same = (s) => s.board === board && s.server === server && s.name === name;
   if (have.stored.some(same)) return "set";
   if (have.missing.some(same)) return "missing";
-  return "unseen";
+  return olderRelease(m.cli_version, MCP_SECRETS_REPORTED) ? "old" : "unseen";
 }
 
 /** Why values cannot be sent to this machine from here, as `{ reason, fix }`, or null when they can. */

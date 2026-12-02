@@ -2,8 +2,9 @@
 // Board settings → Secrets: every secret this board names and where each has a value, in one place.
 //
 // Board secrets are credentials its sessions use for any command, through `dutyboard with-secrets`.
-// The owner names them here (saved whole as `profile.secrets`); everyone on the board reads the names
-// and notes, and sets values on machines of their own, sealed in this browser to each machine's key.
+// The owner names them here (`profile.secrets`, one add or remove at a time); everyone on the board
+// reads the names and notes, and sets values on machines of their own, sealed in this browser to each
+// machine's key.
 // The MCP servers' secrets are listed below them with the rows the MCP servers tab uses.
 import { computed, ref } from "vue";
 import { api } from "../lib/altengine.js";
@@ -18,6 +19,7 @@ import {
   secretKind,
   storingRequest,
 } from "../lib/secrets.js";
+import { changedElsewhere, stampOf } from "../lib/runners.js";
 import BoardSecretSend from "./BoardSecretSend.vue";
 import SecretMachines from "./SecretMachines.vue";
 
@@ -31,7 +33,7 @@ const props = defineProps({
   sentMcp: { type: Object, default: () => ({}) }, // machine_id → an `mcp_secrets` one, as SecretMachines takes it
   reportsAtSave: { type: Object, default: () => ({}) }, // machine_id → its reported_at when this page last saved a new name
 });
-const emit = defineEmits(["saved", "requested", "check", "tab"]);
+const emit = defineEmits(["saved", "read", "requested", "check", "tab"]);
 
 /** What the page knew of `m`'s reports when it last saved a name, for telling "not seen yet" from "too old". */
 const seen = (m) => ({ reportedBefore: props.reportsAtSave[m.machine_id] });
@@ -68,21 +70,47 @@ function requested(m, request) {
   emit("requested", m, request);
 }
 
-// The owner adds and removes names; each change is saved at once, whole, as the function replaces it.
+// The owner adds and removes names, one at a time, each saved at once. The function replaces the list
+// whole, and a machine forgets the value of a name the board stops declaring, so each change is made to
+// the list as the board has it at that moment, never to this page's copy, which another tab may have
+// overtaken: the add or remove alone is applied, and every name added elsewhere stays.
 const draft = ref({ name: "", as: "env", note: "" });
 const addError = ref("");
 const saving = ref(false);
 const saveError = ref("");
 
-async function save(secrets, { added = false } = {}) {
+const sameSecret = (a, b) => a.as === b.as && (a.note || "") === (b.note || "");
+const readBoard = () => api("/board/profile", { project_id: props.board });
+
+/**
+ * Apply `change` to the board's secrets as they are now, and save that with the profile's `updated_at`,
+ * so the function refuses it if someone else saved in between. `change(list)` answers `{ secrets }`, or
+ * `{ error }` when it no longer applies — the page is then shown the board's list. Answers whether it saved.
+ */
+async function save(change, { added = false, refused = (message) => (saveError.value = message) } = {}) {
   saving.value = true;
   saveError.value = "";
   try {
-    await api("/projects/profile", { project_id: props.board, profile: { secrets } });
-    emit("saved", secrets, { added });
+    const now = await readBoard();
+    const secrets = (now.profile && now.profile.secrets) || [];
+    const out = change(secrets);
+    if (out.error) {
+      emit("read", now);
+      refused(out.error);
+      return false;
+    }
+    const behind = changedElsewhere(props.secrets, secrets, sameSecret);
+    const view = await api("/projects/profile", { project_id: props.board, profile: { secrets: out.secrets }, updated_at: stampOf(now) });
+    emit("saved", view, { added, behind });
     return true;
   } catch (err) {
-    saveError.value = err.message;
+    if (err.status !== 409) {
+      saveError.value = err.message;
+      return false;
+    }
+    saveError.value = "Someone else changed this board's secrets at the same moment, so nothing was saved. The list shows what the board has now; make your change again.";
+    const now = await readBoard().catch(() => null);
+    if (now) emit("read", now);
     return false;
   } finally {
     saving.value = false;
@@ -90,16 +118,22 @@ async function save(secrets, { added = false } = {}) {
 }
 
 async function add() {
+  // Checked against the page's list first, to say what the board would refuse without a round trip.
   const out = addBoardSecret(props.secrets, draft.value);
   addError.value = out.error || "";
   if (out.error) return;
-  if (await save(out.secrets, { added: true })) draft.value = { name: "", as: draft.value.as, note: "" };
+  const typed = { ...draft.value };
+  if (await save((secrets) => addBoardSecret(secrets, typed), { added: true, refused: (message) => (addError.value = message) })) {
+    draft.value = { name: "", as: typed.as, note: "" };
+  }
 }
 
 async function remove(s) {
   if (!confirm(`Remove ${s.name}? Every machine that works this board forgets its value, and sessions can no longer use it.`)) return;
   if (open.value === s.name) open.value = "";
-  await save(removeBoardSecret(props.secrets, s.name));
+  await save((secrets) =>
+    secrets.some((x) => x.name === s.name) ? { secrets: removeBoardSecret(secrets, s.name) } : { error: `${s.name} had already been removed elsewhere. The list shows what the board has now.` },
+  );
 }
 
 // The MCP servers' secrets, as saved: a machine knows only those.

@@ -9,8 +9,21 @@ import { api, subscribeLive } from "../lib/altengine.js";
 import { user as me } from "../lib/session.js";
 import { config } from "../config.js";
 import { deployLink } from "../lib/version.js";
-import { ago, expiryChoices, notesReviewChoices, statusLabel } from "../lib/duties.js";
-import { newRepoDraft, noRepo, profileDraft, profilePayload, requestNewRepo, runnerLimited, runStateLabel } from "../lib/runners.js";
+import { ago, expiryChoices, notesReviewChoices, notesReviewEvery, statusLabel } from "../lib/duties.js";
+import {
+  changedElsewhere,
+  mcpServersPayload,
+  mergeMcpServers,
+  newRepoDraft,
+  noRepo,
+  profileDraft,
+  profilePayload,
+  requestNewRepo,
+  runnerLimited,
+  runStateLabel,
+  sameServer,
+  stampOf,
+} from "../lib/runners.js";
 import BoardAccess from "../components/BoardAccess.vue";
 import ProfileForm from "../components/ProfileForm.vue";
 import McpServers from "../components/McpServers.vue";
@@ -35,22 +48,128 @@ const { reading, closeDuty } = useDutyPanel({ projectId: computed(() => props.pr
 const created = computed(() => route.query.created || "");
 
 // The project and how agents run on it. Owner edits; a member reads the same form, disabled.
+//
+// Each tab saves only its own part of the profile, so a save never carries another tab's unsaved edits
+// or writes defaults the board never had. The secrets and MCP servers are lists the function replaces
+// whole; their saves are made to the list as the board has it at that moment, with the profile's
+// `updated_at`, so a page that fell behind cannot undo a change made elsewhere.
 const profile = ref(profileDraft());
 const hasProfile = ref(false);
+/** The form as made from the profile this page last read: a field that differs from it has been edited here. */
+let readDraft = profileDraft();
+/** The profile's `updated_at` as last read: 0 for a board whose profile has none. */
+const profileStamp = ref(0);
+/** The board's MCP servers the form's were made from: what this page's edits are measured against (saveMcp). */
+let mcpRead = [];
 
-async function saveProfile() {
+/** Which tab saves a field of the form: the MCP servers and Notes tabs have their own, the Project tab the rest. */
+const sectionOf = (field) => (field === "mcp_servers" ? "mcp" : field.startsWith("notes_") ? "notes" : "project");
+/** Notes settings alone do not make a board one a machine works; a runner, or anything else in the profile, does. */
+const setUp = (p, runner) => !!runner || Object.keys(p || {}).some((k) => k !== "notes" && k !== "updated_at");
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Take the board's profile and runner, as `/board/open`, `/board/profile` or a save answers them. The
+ * fields of the `saved` section ("all" for every one) are taken as the board has them; any other field
+ * edited here and not saved keeps its edit, and the rest follow the board. A field that has not changed
+ * keeps its object, so an open MCP server stays open.
+ */
+function takeProfile({ profile: p, runner }, { saved = "" } = {}) {
+  // Answers can arrive out of order; a profile older than the one shown is not taken.
+  if (saved !== "all" && stampOf({ profile: p }) < profileStamp.value) return;
+  const fresh = profileDraft(p, runner);
+  const draft = profile.value;
+  const keep = (k) => same(draft[k], fresh[k]) || (saved !== "all" && sectionOf(k) !== saved && !same(draft[k], readDraft[k]));
+  profile.value = Object.fromEntries(Object.keys(fresh).map((k) => [k, keep(k) ? draft[k] : fresh[k]]));
+  // Servers being edited here stay measured against the list they were made from, not this one: what
+  // changed in between was someone else's, and is not this page's to undo.
+  if (same(profile.value.mcp_servers, fresh.mcp_servers)) mcpRead = (p && p.mcp_servers) || [];
+  readDraft = fresh;
+  profileStamp.value = stampOf({ profile: p });
+  hasProfile.value = setUp(p, runner);
+  savedRunner.value = runner || null;
+  savedMcp.value = (p && p.mcp_servers) || [];
+  boardSecrets.value = (p && p.secrets) || [];
+}
+
+/** Read the board's profile again, keeping what is typed here and not saved. */
+async function reloadProfile(options) {
+  const projectId = props.projectId;
+  const view = await api("/board/profile", { project_id: projectId });
+  if (projectId === props.projectId) takeProfile(view, options);
+}
+
+/** A refused save: one based on an older read of the profile reads it again, and says what to do. */
+async function saveFailed(err, { saved, stale }) {
+  if (err.status !== 409) {
+    error.value = err.message;
+    return;
+  }
+  error.value = stale;
+  await reloadProfile({ saved }).catch(() => {});
+}
+
+async function saveProject() {
   busy.value = true;
   error.value = "";
   notice.value = "";
   try {
-    const payload = profilePayload(profile.value);
-    await api("/projects/profile", { project_id: props.projectId, ...payload });
-    savedRunner.value = payload.runner;
-    hasProfile.value = true;
-    const before = savedMcp.value;
-    savedMcp.value = payload.profile.mcp_servers;
+    // The MCP servers and Notes settings have Saves of their own.
+    const { profile: { mcp_servers, notes, ...project }, runner } = profilePayload(profile.value);
+    const view = await api("/projects/profile", { project_id: props.projectId, profile: project, runner, updated_at: profileStamp.value });
+    takeProfile(view, { saved: "project" });
     notice.value = "Saved. Machines working this board use it from their next duty.";
-    askToSeeNewSecrets(before);
+  } catch (err) {
+    await saveFailed(err, {
+      saved: "",
+      stale: "The board's settings were changed elsewhere since this page read them. What you had not changed here now shows what the board has; check your changes and save again.",
+    });
+  } finally {
+    busy.value = false;
+  }
+}
+
+/** Made to the board's list as it is now: what this page added, removed or changed, and nothing else (lib/runners.js). */
+async function saveMcp() {
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    const now = await api("/board/profile", { project_id: props.projectId });
+    const servers = (now.profile && now.profile.mcp_servers) || [];
+    const { servers: next, conflicts } = mergeMcpServers(mcpRead, mcpServersPayload(profile.value.mcp_servers), servers);
+    if (conflicts.length) {
+      takeProfile(now, { saved: "mcp" });
+      error.value = `${conflicts.join(", ")} ${conflicts.length === 1 ? "was" : "were"} changed elsewhere since this page read the MCP servers, so nothing was saved. They show what the board has now; make your change again.`;
+      return;
+    }
+    const behind = changedElsewhere(mcpRead, servers, sameServer);
+    const view = await api("/projects/profile", { project_id: props.projectId, profile: { mcp_servers: next }, updated_at: stampOf(now) });
+    takeProfile(view, { saved: "mcp" });
+    notice.value = `Saved. Machines working this board use it from their next duty.${behind ? ` ${behind}` : ""}`;
+    askToSeeNewSecrets(servers);
+  } catch (err) {
+    await saveFailed(err, {
+      saved: "mcp",
+      stale: "The MCP servers were changed elsewhere at the same moment, so nothing was saved. They show what the board has now; make your change again.",
+    });
+  } finally {
+    busy.value = false;
+  }
+}
+
+/** Only the Notes settings, which the function merges key by key: nothing else on the board is touched. */
+async function saveNotes() {
+  busy.value = true;
+  error.value = "";
+  notice.value = "";
+  try {
+    const hours = Number(profile.value.notes_auto_hours) || 0;
+    const notes = { auto_suggest_hours: hours, delete_when_done: !!profile.value.notes_delete_done };
+    takeProfile(await api("/projects/profile", { project_id: props.projectId, profile: { notes } }), { saved: "notes" });
+    notice.value = hours
+      ? `Saved. The board suggests duties from new notes by itself, ${notesReviewEvery(hours)}.`
+      : "Saved. Duties are suggested from notes when someone asks.";
   } catch (err) {
     error.value = err.message;
   } finally {
@@ -367,12 +486,13 @@ const boardSecretIs = (m, state) =>
 const secretsLacking = computed(() =>
   boardMachines.value.some((m) => boardSecretIs(m, "missing") || savedSecrets.value.some((s) => secretState(m, props.projectId, s.server, s.name) === "missing")),
 );
-function boardSecretsSaved(secrets, { added }) {
-  boardSecrets.value = secrets;
+function boardSecretsSaved(view, { added, behind }) {
+  takeProfile(view);
   if (added) {
     reportsAtSave.value = Object.fromEntries(boardMachines.value.map((m) => [m.machine_id, (m.readiness && m.readiness.reported_at) || 0]));
     notice.value = "Saved. Your machines on this board are asked to read it now; give it a value once each has.";
   } else notice.value = "Removed. Machines that work this board forget its value when they next read it.";
+  if (behind) notice.value += ` ${behind}`;
   // A machine reads the board every half hour; asked now, it sees a new name, or forgets a removed one, at once.
   for (const m of boardMachines.value) if (m.online) askToCheck(m, { quiet: true });
 }
@@ -632,11 +752,7 @@ async function load() {
     boardName.value = board.project?.name || projectId;
     ownerName.value = (board.project && board.project.owner_name) || "";
     searchable.value = board.search === true;
-    hasProfile.value = !!(board.project && (board.project.profile || board.project.runner));
-    savedRunner.value = board.project?.runner || null;
-    profile.value = profileDraft(board.project && board.project.profile, board.project && board.project.runner);
-    savedMcp.value = (board.project && board.project.profile && board.project.profile.mcp_servers) || [];
-    boardSecrets.value = (board.project && board.project.profile && board.project.profile.secrets) || [];
+    takeProfile(board.project || {}, { saved: "all" });
     runners.value = board.runners || [];
     await Promise.all([
       loadMembers(),
@@ -785,20 +901,33 @@ async function deleteBoard() {
 }
 
 // The machines on this board change what they report as they work, so the list follows the board's
-// channel rather than showing what was true when the page opened.
+// channel rather than showing what was true when the page opened. So does the profile: another tab, a
+// setup duty or a machine that made the repository changes it, and the event says only that it changed.
 let socket = null;
 let runnersTimer = null;
+let profileTimer = null;
+function stopTimers() {
+  clearTimeout(runnersTimer);
+  clearTimeout(profileTimer);
+  runnersTimer = profileTimer = null;
+}
 watch(() => props.projectId, () => {
   if (socket) socket.close();
-  if (runnersTimer) clearTimeout(runnersTimer);
-  runnersTimer = null;
+  stopTimers();
   role.value = null;
   boardName.value = "";
   load();
   socket = subscribeLive({ projectId: props.projectId }, (frame) => {
+    const data = (frame && frame.data) || {};
     // The team or its memory changed — an agent handed in a draft, or wrote something down.
-    if (frame && frame.data && frame.data.t === "board" && (frame.data.what === "roster" || frame.data.what === "memory")) teamTick.value++;
-    if (!frame || !frame.data || frame.data.t !== "runner" || runnersTimer) return;
+    if (data.t === "board" && (data.what === "roster" || data.what === "memory")) teamTick.value++;
+    if (data.t === "board" && data.what === "profile" && !profileTimer) {
+      profileTimer = setTimeout(async () => {
+        profileTimer = null;
+        await reloadProfile().catch(() => {});
+      }, 300);
+    }
+    if (data.t !== "runner" || runnersTimer) return;
     runnersTimer = setTimeout(async () => {
       runnersTimer = null;
       await loadRunners();
@@ -807,7 +936,7 @@ watch(() => props.projectId, () => {
 }, { immediate: true });
 onUnmounted(() => {
   if (socket) socket.close();
-  if (runnersTimer) clearTimeout(runnersTimer);
+  stopTimers();
 });
 
 // The board's team and its memory live in their own component; this page only needs to know whether
@@ -915,7 +1044,7 @@ function tabKey(event) {
       class="stack"
       tabindex="0"
     >
-      <form v-if="role" aria-labelledby="profile-h" class="panel stack" @submit.prevent="saveProfile">
+      <form v-if="role" aria-labelledby="profile-h" class="panel stack" @submit.prevent="saveProject">
         <h2 id="profile-h" style="margin: 0">The project</h2>
         <p class="muted small" style="margin: 0">
           What the project is and how its work lands.
@@ -934,7 +1063,7 @@ function tabKey(event) {
       class="stack"
       tabindex="0"
     >
-      <form v-if="role" aria-labelledby="mcp-h" class="stack" @submit.prevent="saveProfile">
+      <form v-if="role" aria-labelledby="mcp-h" class="stack" @submit.prevent="saveMcp">
         <h2 id="mcp-h" style="margin: 0">MCP servers</h2>
         <p class="small muted" style="margin: 0">
           Every secret this board names, its own and its servers', and which of your machines has each, is under
@@ -976,6 +1105,7 @@ function tabKey(event) {
         :sent-mcp="sentMcpSecrets"
         :reports-at-save="reportsAtSave"
         @saved="boardSecretsSaved"
+        @read="takeProfile"
         @requested="secretRequested"
         @check="askToCheck"
         @tab="(key) => selectTab(key, { focus: true })"
@@ -1297,7 +1427,7 @@ function tabKey(event) {
       class="stack"
       tabindex="0"
     >
-      <form v-if="role" aria-labelledby="notes-h" class="panel stack" @submit.prevent="saveProfile">
+      <form v-if="role" aria-labelledby="notes-h" class="panel stack" @submit.prevent="saveNotes">
         <h2 id="notes-h" style="margin: 0">Notes</h2>
         <p class="muted small" style="margin: 0">
           How the board's <RouterLink :to="{ name: 'notes', params: { projectId } }">notes</RouterLink> become duties.

@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import {
   MAX_BOARD_SECRETS,
+  MCP_SECRETS_REPORTED,
   UPDATE_COMMAND,
   addBoardSecret,
   addSecretName,
@@ -65,6 +66,17 @@ assert.equal(secretState(laptop, "other", "api", "Authorization"), "unseen", "ma
 assert.equal(secretState(laptop, "shop", "gh", "Authorization"), "unseen", "and on the server");
 assert.equal(secretState({ readiness: { items: [] } }, "shop", "api", "Authorization"), "unseen");
 assert.equal(secretState({ readiness: null }, "shop", "api", "Authorization"), "unknown");
+// A dutyboard too old to report what it has stored never says more, so it is not waited for.
+assert.equal(MCP_SECRETS_REPORTED, "2.37.0");
+const before = (cli_version, items) => ({ cli_version, readiness: { items } });
+assert.equal(secretState(before("2.20.1", [{ key: "agents" }]), "shop", "api", "Authorization"), "old", "no item at all: from before it existed");
+assert.equal(secretState(before("v2.36.0", [{ key: "mcp_secrets", secrets: [auth] }]), "shop", "gh", "GITHUB_TOKEN"), "old", "an item with only the missing ones");
+assert.equal(secretState(before("2.36.0", [{ key: "mcp_secrets", secrets: [auth] }]), "shop", "api", "Authorization"), "missing", "what it does report still counts");
+assert.equal(secretState(before("2.37.0", [{ key: "agents" }]), "shop", "api", "Authorization"), "unseen", "a current one has just not read it yet");
+assert.equal(secretState(before("2.70.0-rc.1", [{ key: "agents" }]), "shop", "api", "Authorization"), "unseen");
+for (const version of ["", "dev", "(devel)", "smoke", undefined]) {
+  assert.equal(secretState(before(version, [{ key: "agents" }]), "shop", "api", "Authorization"), "unseen", `a build with no release number (${version}) is not called old`);
+}
 
 // Whether values can be sent, and why not.
 assert.match(sendBlocker(laptop).reason, /laptop has no key/);

@@ -70,6 +70,8 @@ const blockers = computed(() => [boardBlocker.value, blocker.value].filter((b, i
 
 function toggle(s) {
   const key = keyOf(s);
+  // An alert from the last Send is about rows as they were then.
+  error.value = "";
   if (open.value[key]) {
     // Closing a row forgets what was typed in it.
     open.value = { ...open.value, [key]: false };
@@ -81,6 +83,7 @@ function toggle(s) {
 }
 
 function closeAll() {
+  error.value = "";
   open.value = {};
   values.value = {};
   schemes.value = {};

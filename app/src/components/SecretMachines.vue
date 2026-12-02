@@ -45,6 +45,7 @@ function label(r) {
   if (r.state === "set") return `${r.m.name}: set`;
   if (r.state === "missing") return `${r.m.name}: missing`;
   if (r.state === "unseen") return `waiting for ${r.m.name} to see it`;
+  if (r.state === "old") return `${r.m.name}: too old to report secrets — update dutyboard there`;
   return `${r.m.name} has not reported yet`;
 }
 

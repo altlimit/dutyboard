@@ -193,6 +193,9 @@ token is in it too.
     characters or more, so "starts with sk-" is a description and "sk-live4f2a9c…" is a key.
   - Replaced whole, like `mcp_servers`. Owner only (`/projects/profile`). Not among the fields
     `proposeProfile` accepts, so no agent can add or remove one.
+  - The console applies one add or remove to a list it has just read, and sends the profile's
+    `updated_at` with it; a write based on an older read is refused with a 409, so a stale tab
+    cannot drop a name another tab added.
 - **On a machine**: `state.SetCredential(state.BoardSecret(board, name), value)` — the keyring, or
   `credentials.json`. Names stored are also listed in `secrets.json` (0600, names only), because a
   keyring cannot be listed and pruning needs to know what is there.

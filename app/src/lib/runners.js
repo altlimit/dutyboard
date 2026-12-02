@@ -181,6 +181,60 @@ function mcpServerPayload(d) {
   return { ...out, command: d.command.trim(), args: lines(d.args), env };
 }
 
+/** The form's MCP servers as the function takes them. */
+export const mcpServersPayload = (drafts) => (drafts || []).map(mcpServerPayload);
+
+/** One server as the form would send it, with its settings in name order: the datastore keeps no key order. */
+function serverText(s) {
+  const p = mcpServerPayload(mcpServerDraft(s));
+  return JSON.stringify(p.env ? { ...p, env: Object.fromEntries(Object.entries(p.env).sort(([a], [b]) => (a < b ? -1 : 1))) } : p);
+}
+export const sameServer = (a, b) => (a && b ? serverText(a) === serverText(b) : a === b);
+
+/** The profile's `updated_at` in a board's profile view: what a save sends back, 0 when it has none. */
+export const stampOf = (view) => (view && view.profile && view.profile.updated_at) || 0;
+
+const names = (list) => (list.length === 1 ? list[0] : `${list.slice(0, -1).join(", ")} and ${list.at(-1)}`);
+const were = (list, what) => `${names(list)} ${list.length === 1 ? "was" : "were"} ${what}`;
+
+/**
+ * What someone else did to a list of named things (board secrets, MCP servers) between this page
+ * reading it (`read`) and the board's list now, said in a sentence; "" when nothing. `same` compares two
+ * entries of one name.
+ */
+export function changedElsewhere(read, now, same) {
+  const before = new Map(read.map((s) => [s.name, s]));
+  const after = new Set(now.map((s) => s.name));
+  const added = now.filter((s) => !before.has(s.name)).map((s) => s.name);
+  const removed = read.filter((s) => !after.has(s.name)).map((s) => s.name);
+  const changed = now.filter((s) => before.has(s.name) && !same(before.get(s.name), s)).map((s) => s.name);
+  const parts = [added.length && were(added, "added"), removed.length && were(removed, "removed"), changed.length && were(changed, "changed")].filter(Boolean);
+  return parts.length ? `This page was out of date: ${parts.join(", ")} elsewhere, and the list shows that now.` : "";
+}
+
+/**
+ * This page's MCP server edits, made to the board's list as it is now rather than to the copy the page
+ * read. `base`: the list as the page read it; `mine`: the form's, as `mcpServersPayload` makes it; `fresh`:
+ * the board's now. Each server this page added, removed or changed is matched by name and applied to
+ * `fresh`; every other server is kept as `fresh` has it, so one added elsewhere meanwhile stays.
+ * `conflicts` names the servers someone else changed too — unless into exactly what this page has — and
+ * then nothing should be saved: either change would undo the other.
+ */
+export function mergeMcpServers(base, mine, fresh) {
+  const byName = (list) => new Map((list || []).map((s) => [s.name, s]));
+  const was = byName(base);
+  const want = byName(mine);
+  const now = byName(fresh);
+  const touched = [...new Set([...was.keys(), ...want.keys()])].filter((name) => !sameServer(was.get(name), want.get(name)));
+  const conflicts = touched.filter((name) => !sameServer(now.get(name), was.get(name)) && !sameServer(now.get(name), want.get(name)));
+  const ours = new Set(touched);
+  const servers = [
+    ...(fresh || []).filter((s) => !ours.has(s.name) || want.has(s.name)).map((s) => (ours.has(s.name) ? want.get(s.name) : s)),
+    ...(mine || []).filter((s) => ours.has(s.name) && !now.has(s.name)),
+  ];
+  return { servers, conflicts };
+}
+
 export function profileDraft(profile, runner) {
   const p = profile || {};
   const r = runner || {};

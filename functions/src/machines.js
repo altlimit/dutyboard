@@ -27,7 +27,7 @@ import { requireHuman, requireMachine, resolveProject, memberKey, linkKey } from
 import { liveConfigured, mintMachineLive, machinesPresent, publishMachine } from "./live.js";
 import { olderRelease } from "./version.js";
 import { runnableDuties, dutyRunnerTooOld, MAX_OPEN_DUTIES, activeDuties, seedDuty, stripMeta, blockBehindSetup, notesReviewDue, runDueNoteReviews } from "./duties.js";
-import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl, boardSecretName, SECRET_KINDS } from "./profile.js";
+import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl, boardSecretName, SECRET_KINDS, stampProfile } from "./profile.js";
 import { createProjectFor } from "./projects.js";
 import { runDueSchedules } from "./schedules.js";
 import { hasRoster, rosterInForce, roleFor, dutyOptions, levelOf, ROSTER_MIN_RELEASE } from "./roster.js";
@@ -1359,7 +1359,7 @@ export async function reportRequest(ctx, body) {
       const profile = { ...(project.profile || {}), repo_url: next.repo_url };
       // The first branch the machine pushes, in a repository that had none.
       if (!profile.default_branch) profile.default_branch = "main";
-      await ctx.store.putOne("projects", project.key, { ...stripMeta(project), profile, updated_at: now });
+      await ctx.store.putOne("projects", project.key, { ...stripMeta(project), profile: stampProfile(profile, project.profile, now), updated_at: now });
       adopted = true;
     }
   }

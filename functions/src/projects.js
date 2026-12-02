@@ -12,7 +12,7 @@ import { sweepBoardAccess } from "./board-access.js";
 import { sweepAttachments } from "./attachments.js";
 import { searchConfigured, unindexDuties } from "./searching.js";
 import { sharedBoards, sweepMembers, syncAccess } from "./members.js";
-import { isFolderBoard, mergeProfile, mergeRunner } from "./profile.js";
+import { isFolderBoard, mergeProfile, mergeRunner, stampProfile } from "./profile.js";
 import { rulesDuty, runnersOf, runnersOfBoards, sweepBoardMachines } from "./machines.js";
 import { upcomingSchedules } from "./schedules.js";
 import { presetOps, startingPreset, hasRoster, intakeOf, roleCard } from "./roster.js";
@@ -62,7 +62,7 @@ export async function createProjectFor(ctx, caller, body) {
   // A profile is what makes this a board a `dutyboard` daemon can run. Both are validated before
   // anything is written, so a bad field refuses the board rather than making half of one.
   const withRunner = body.profile != null || body.runner != null;
-  const profile = body.profile != null ? mergeProfile(null, body.profile) : null;
+  const profile = body.profile != null ? stampProfile(mergeProfile(null, body.profile), null, now) : null;
   const runner = withRunner ? mergeRunner(null, body.runner) : null;
 
   const row = {

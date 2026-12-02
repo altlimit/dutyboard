@@ -1028,6 +1028,32 @@ async function main() {
     declaredAs(secretsSaved) === "NPM_TOKEN:env:publishes the package|DEPLOY_KEY:file:",
     secretsSaved,
   );
+  // Two pages read the profile; one adds a name, then the other sends a list read before that. The
+  // second is refused, so the name the first added is not dropped — and with it every machine's value.
+  const firstRead = await call("/board/profile", { project_id: mBoard }, human);
+  check("a profile carries when it last changed", Number.isInteger(firstRead.profile.updated_at) && firstRead.profile.updated_at > 0, firstRead.profile.updated_at);
+  const secretAdded = await call(
+    "/projects/profile",
+    { project_id: mBoard, profile: { secrets: [...firstRead.profile.secrets, { name: "SENTRY_TOKEN" }] }, updated_at: firstRead.profile.updated_at },
+    human,
+  );
+  check("a list written with the stamp it was read at is saved, and stamped anew", secretAdded.profile.updated_at > firstRead.profile.updated_at, secretAdded.profile.updated_at);
+  const staleWrite = await call(
+    "/projects/profile",
+    { project_id: mBoard, profile: { secrets: firstRead.profile.secrets.filter((s) => s.name !== "DEPLOY_KEY") }, updated_at: firstRead.profile.updated_at },
+    human,
+    { expectStatus: true },
+  );
+  check("a list written from an older read is refused with a 409", staleWrite.status === 409 && staleWrite.json.error.code === "CONFLICT", staleWrite);
+  const afterStale = (await call("/board/profile", { project_id: mBoard }, human)).profile;
+  check(
+    "and stores nothing: the name added since is still there",
+    declaredAs(afterStale.secrets) === "NPM_TOKEN:env:publishes the package|DEPLOY_KEY:file:|SENTRY_TOKEN:env:" && afterStale.updated_at === secretAdded.profile.updated_at,
+    afterStale,
+  );
+  const staleServers = await call("/projects/profile", { project_id: mBoard, profile: { mcp_servers: [] }, updated_at: firstRead.profile.updated_at }, human, { expectStatus: true });
+  check("the MCP servers are refused the same way", staleServers.status === 409, staleServers);
+  await call("/projects/profile", { project_id: mBoard, profile: { secrets: afterStale.secrets.filter((s) => s.name !== "SENTRY_TOKEN") }, updated_at: afterStale.updated_at }, human);
   const badEmail = await call("/projects/profile", { project_id: mBoard, profile: { git: { author_email: "not an email" } } }, human, { expectStatus: true });
   check("and a commit author email has to be one", badEmail.status === 400, badEmail.json);
   check("a profile path that leaves the project is refused", escape.status === 400, escape.json);

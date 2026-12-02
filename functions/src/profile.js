@@ -284,6 +284,16 @@ function notesSettings(v, stored) {
 
 const autoSuggestHours = (profile) => (profile && profile.notes && profile.notes.auto_suggest_hours) || 0;
 
+/** When the profile last changed, as `profile.updated_at`; 0 for one written before it was stamped, or none. */
+export const profileStamp = (profile) => (profile && profile.updated_at) || 0;
+
+/**
+ * `profile` as it is about to be stored, stamped with when it changed. Every write of a profile stamps
+ * it, so a reader can send the stamp back and have a write based on an older read refused
+ * (`updateProfile`). Always later than the stamp it replaces, so two writes in one millisecond differ.
+ */
+export const stampProfile = (profile, before, now) => ({ ...profile, updated_at: Math.max(now, profileStamp(before) + 1) });
+
 /**
  * Merge a partial profile onto the one stored. Only the fields present are touched, so the console
  * can save one section and a setup duty can propose one part without either erasing the rest.
@@ -499,15 +509,31 @@ export async function getProfile(ctx, body) {
   return profileView(project);
 }
 
-/** `POST /projects/profile` — owner only. `{ project_id, profile?, runner? }`, each partial. */
+/**
+ * `POST /projects/profile` — owner only. `{ project_id, profile?, runner?, updated_at? }`, each partial.
+ *
+ * `updated_at` is the profile's, as the caller last read it (0 for a board whose profile has none), and
+ * works like HTTP's If-Match: when it is sent and the profile has changed since, the write is refused
+ * with a 409 and nothing is stored. A caller replacing a list — `secrets`, `mcp_servers` — should send
+ * it: a list read before someone else's change would otherwise undo it, and a board secret dropped that
+ * way is a value every machine deletes. Left out, the write is unconditional, as it always was.
+ *
+ * The board row has no compare-and-set, so the check is against the row as this request read it, a few
+ * milliseconds before the write: it catches a page or script working from an older read, not two
+ * writes racing within that window.
+ */
 export async function updateProfile(ctx, body) {
   requireHuman(ctx.caller);
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store, { ownerOnly: true });
   if (body.profile == null && body.runner == null) throw badRequest("send 'profile', 'runner', or both");
+  const seen = intIn(body.updated_at, "updated_at", 0, Number.MAX_SAFE_INTEGER, null);
+  if (seen !== null && seen !== profileStamp(project.profile)) {
+    throw conflict("the board's settings were changed since you read them — read them again, and make your change to what is there now");
+  }
   const now = Date.now();
   const next = {
     ...stripMeta(project),
-    profile: body.profile != null ? mergeProfile(project.profile, body.profile) : project.profile || null,
+    profile: body.profile != null ? stampProfile(mergeProfile(project.profile, body.profile), project.profile, now) : project.profile || null,
     runner: body.runner != null ? mergeRunner(project.runner, body.runner) : project.runner || null,
     updated_at: now,
   };
@@ -550,7 +576,7 @@ export async function proposeProfile(ctx, body) {
   const now = Date.now();
   const next = {
     ...stripMeta(board),
-    profile: { ...mergeProfile(board.profile, input), proposed_by: { duty_id: duty.key, agent_id: duty.assigned_agent_id, at: now } },
+    profile: stampProfile({ ...mergeProfile(board.profile, input), proposed_by: { duty_id: duty.key, agent_id: duty.assigned_agent_id, at: now } }, board.profile, now),
     updated_at: now,
   };
   await ctx.store.putOne("projects", project.key, next);
