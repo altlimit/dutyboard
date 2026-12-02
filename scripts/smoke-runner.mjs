@@ -19,9 +19,9 @@
 //   - deleting a duty stops its session and removes its worktree.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -91,6 +91,21 @@ async function main() {
   const bin = join(work, "dutyboard");
   sh("go", ["build", "-o", bin, "./cmd/dutyboard"], join(root, "cli"));
   check("the binary builds", existsSync(bin));
+  // The daemon is asked to sandbox its sessions (docs/design/session-sandbox.md), which it does where the
+  // kernel has Landlock. A session tries to write in a folder outside every one it may write, made here
+  // in the checkout rather than in the temporary folder, which sessions may write.
+  const sandboxed = (() => {
+    try {
+      execFileSync(bin, ["sandbox-exec", "--write", work, "--", "true"], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+  mkdirSync(join(root, "dist"), { recursive: true });
+  const outside = mkdtempSync(join(root, "dist", "smoke-sandbox-"));
+  const outsideIsOutside = !outside.startsWith(tmpdir() + sep);
+  console.log(`  (sessions ${sandboxed ? "are" : "are not"} sandboxed on this kernel)`);
 
   // A person, and a board made the way the terminal makes one.
   const email = `runner_${Date.now()}@example.test`;
@@ -131,7 +146,7 @@ async function main() {
   await call("/connect/approve", { user_code: started.user_code }, human);
   const paired = await call("/connect/poll", { device_code: started.device_code });
   execFileSync("mkdir", ["-p", home]);
-  writeFileSync(join(home, "config.json"), JSON.stringify({ server: API, altengine: BASE, machine_id: paired.machine_id, machine_name: paired.name, agent_prefix: paired.agent_prefix, projects_root: join(work, "projects") }));
+  writeFileSync(join(home, "config.json"), JSON.stringify({ server: API, altengine: BASE, machine_id: paired.machine_id, machine_name: paired.name, agent_prefix: paired.agent_prefix, projects_root: join(work, "projects"), sandbox: "on" }));
   // The emulator takes any altengine key; a stored one is what lets a session deploy through the daemon.
   // So is a secret for one of the board's MCP servers, and one for the board itself — set here as
   // `dutyboard --mcp-secrets` and `dutyboard --secrets` would.
@@ -174,7 +189,7 @@ async function main() {
   const fakeCursor = join(work, "fake-cursor");
   const fakeAntigravity = join(work, "fake-agy");
   const daemon = spawn(bin, ["--no-service"], {
-    env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: fakeCursor, DUTYBOARD_ANTIGRAVITY: fakeAntigravity, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1" },
+    env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: fakeCursor, DUTYBOARD_ANTIGRAVITY: fakeAntigravity, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), FAKE_SANDBOX_PROBE: outside, DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let daemonOut = "";
@@ -224,6 +239,23 @@ async function main() {
       { cwd: startEvent?.cwd, homeVar: startEvent?.homeVar, bridge: startEvent?.bridge },
     );
     check("with the machine's tools first on its PATH", startEvent?.path === dirname(process.execPath), startEvent?.path);
+    if (sandboxed) {
+      check(
+        "sandboxed: it cannot write outside its own folders, and is told where it can",
+        (!outsideIsOutside || (startEvent?.sandboxProbe === "EACCES" && readdirSync(outside).length === 0)) && /This machine sandboxes what you write\./.test(startEvent?.instructions || ""),
+        { probe: startEvent?.sandboxProbe, outside, left: readdirSync(outside) },
+      );
+      check(
+        "the daemon says its sessions are sandboxed, and that its home in the temporary folder is not kept from them",
+        /sessions are sandboxed: they write only in their own folders \(Landlock ABI \d+\)/.test(daemonOut) && daemonOut.includes("the sandbox cannot keep sessions out of dutyboard's own folder"),
+      );
+    } else {
+      check(
+        "on a kernel without Landlock, the session runs unsandboxed, as decided, and is not told of a sandbox",
+        startEvent?.sandboxProbe === "wrote" && !/sandboxes what you write/.test(startEvent?.instructions || "") && /sessions run without it/.test(daemonOut),
+        startEvent?.sandboxProbe,
+      );
+    }
     check("the session is not offered duty_claim, and is offered duty_integrate", startEvent && !startEvent.tools.includes("duty_claim") && startEvent.tools.includes("duty_integrate"), startEvent?.tools);
     check(
       "it is connected to the board's MCP server, with this machine's secret and the board's settings",
@@ -505,10 +537,14 @@ async function main() {
     const codexParked = await until("codex parked", async () => (await get(codexPark.duty_id)).status === "needs_decision", 60_000);
     const codexStart = events(log).find((e) => e.event === "start" && e.dutyId === codexPark.duty_id);
     check("once it is installed, Codex works the board's duties", !!codexParked && codexStart?.agent === "codex", codexStart?.agent);
+    // Its own sandbox runs commands with bwrap, which cannot start inside the machine's; where the
+    // machine sandboxes sessions, that one keeps Codex to its folders instead.
     check(
-      "sandboxed to its worktree, with the clone's git folder writable",
-      codexStart?.sandbox?.mode === "workspace-write" && codexStart.sandbox.writable?.some((p) => p.endsWith(".git")),
-      codexStart?.sandbox,
+      sandboxed ? "sandboxed by the machine, Codex's own sandbox giving way to it" : "sandboxed to its worktree, with the clone's git folder writable",
+      sandboxed
+        ? codexStart?.sandbox?.mode === "danger-full-access" && codexStart.sandboxProbe === (outsideIsOutside ? "EACCES" : "wrote")
+        : codexStart?.sandbox?.mode === "workspace-write" && codexStart.sandbox.writable?.some((p) => p.endsWith(".git")),
+      { sandbox: codexStart?.sandbox, probe: codexStart?.sandboxProbe },
     );
     check(
       "connected to DutyBoard and the board's MCP server, secrets passed through its environment",
@@ -608,6 +644,12 @@ async function main() {
       "the machine reports what duties need from it, and that the agent its board uses is signed in",
       claude.state === "ok" && claude.needed === true && (claude.boards || []).includes(boardId),
       (reported || latest)?.readiness,
+    );
+    const sandboxItem = (((reported || latest)?.readiness?.items) || []).find((it) => it.key === "sandbox");
+    check(
+      sandboxed ? "and that its sessions are sandboxed" : "and warns that its sessions run without the sandbox it asks for",
+      sandboxItem?.needed === true && sandboxItem.state === (sandboxed ? "ok" : "todo"),
+      sandboxItem,
     );
 
     // Signing in from the console: the machine's agent signs out, the console sees it and asks the
@@ -754,6 +796,7 @@ async function main() {
   } finally {
     daemon.kill("SIGTERM");
     await sleep(500);
+    rmSync(outside, { recursive: true, force: true });
   }
 
   if (failures.length) console.log("\n--- daemon output ---\n" + daemonOut.split("\n").slice(-60).join("\n"));

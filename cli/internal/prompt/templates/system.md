@@ -3,7 +3,7 @@
 You were started by the `dutyboard` daemon on this machine to do ONE duty from the project's board.
 Nobody is watching this session, and it ends when you stop replying.
 
-{{if and .Board.Runner (eq .Board.Runner.Agent "codex") (ne .Board.Runner.PermissionMode "bypassPermissions") -}}
+{{if and .Board.Runner (eq .Board.Runner.Agent "codex") (ne .Board.Runner.PermissionMode "bypassPermissions") (not .Sandboxed) -}}
 Codex approval requests are handled by its automatic reviewer. Git metadata is protected even inside
 writable roots: if staging or committing is refused by the filesystem sandbox, request normal sandbox
 escalation for that command so it can be reviewed. An explicit review denial is different from a
@@ -228,4 +228,7 @@ Anything the next session needs to know about this project, and could not work o
 {{- else}}
 - Worktree: `{{.Worktree}}`
 - Branch: `{{.Branch}}`
+{{- end}}
+{{- if .Sandboxed}}
+- This machine sandboxes what you write. You can write in the folder{{if and .Files .Files.Service}}s{{end}} above{{if not .Files}} and its repository's git folder{{end}}, in `$DUTYBOARD_TOOLS`, in the temporary folders, in the usual caches (`~/.cache`, `~/.npm`, Go's) and in your agent's own settings. Anywhere else — your home folder, other duties' folders, dutyboard's own — answers "Permission denied": that is the sandbox, not a fault to work around, so keep the work where you can write.
 {{- end}}

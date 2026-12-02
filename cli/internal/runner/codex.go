@@ -100,7 +100,16 @@ func (c Codex) Run(ctx context.Context, j Job) Outcome {
 	}
 	args, env := codexArgs(j)
 	j.Env = append(append([]string{}, j.Env...), env...)
+	j.Sandbox = j.Sandbox.with(codexState()...)
 	return runProcess(ctx, j, bin, args, stdin, &codexStream{dir: j.Dir})
+}
+
+// codexState is where Codex keeps its conversations, logs and sign-in, which it writes as it works.
+func codexState() []string {
+	if dir := os.Getenv("CODEX_HOME"); dir != "" {
+		return []string{dir}
+	}
+	return homePaths(".codex")
 }
 
 const codexSessionPrefix = "codex:"
@@ -127,10 +136,16 @@ func codexArgs(j Job) (args, env []string) {
 		// "never" rejects those requests and prevents a sandboxed duty from finishing.
 		config("approval_policy", "on-request")
 		config("approvals_reviewer", "auto_review")
-		config("sandbox_mode", "workspace-write")
-		config("sandbox_workspace_write.network_access", true)
-		if len(j.Writable) > 0 {
-			config("sandbox_workspace_write.writable_roots", j.Writable)
+		if j.Sandbox != nil {
+			// The machine's sandbox already keeps every command to the session's folders, and Codex's own
+			// cannot start inside it: it runs commands with bwrap, whose mounts Landlock refuses.
+			config("sandbox_mode", "danger-full-access")
+		} else {
+			config("sandbox_mode", "workspace-write")
+			config("sandbox_workspace_write.network_access", true)
+			if len(j.Writable) > 0 {
+				config("sandbox_workspace_write.writable_roots", j.Writable)
+			}
 		}
 	}
 	if j.Model != "" {

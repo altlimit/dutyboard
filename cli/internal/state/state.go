@@ -98,7 +98,24 @@ type Config struct {
 	// for Claude Code, the tools folder for the GitHub CLI. The daemon puts them on its PATH, and so on
 	// every session's: a service's PATH is the one it was installed with.
 	ToolPath []string `json:"tool_path,omitempty"`
+
+	// Sandbox is whether sessions are kept from writing outside their own folders: "on", "off", or ""
+	// for the default (Sandboxed). Set with `dutyboard --sandbox`; read at each session's start.
+	Sandbox string `json:"sandbox,omitempty"`
+	// SandboxWrite are more paths a sandboxed session may write, for a toolchain kept outside the usual
+	// places; "~/" is the home folder. Edited by hand.
+	SandboxWrite []string `json:"sandbox_write,omitempty"`
 }
+
+// Sandbox settings.
+const (
+	SandboxOn  = "on"
+	SandboxOff = "off"
+)
+
+// Sandboxed reports whether sessions on this machine are to be sandboxed. Off unless turned on, until
+// it has been run on real boards (docs/design/session-sandbox.md); turning the default on is here.
+func (c *Config) Sandboxed() bool { return c.Sandbox == SandboxOn }
 
 // AddToolPath records dir in ToolPath, once.
 func (c *Config) AddToolPath(dir string) bool {

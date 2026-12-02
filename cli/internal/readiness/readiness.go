@@ -8,6 +8,7 @@ package readiness
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"sort"
@@ -18,6 +19,7 @@ import (
 	"github.com/altlimit/dutyboard/cli/internal/altengine"
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
+	"github.com/altlimit/dutyboard/cli/internal/sandbox"
 	"github.com/altlimit/dutyboard/cli/internal/state"
 )
 
@@ -157,6 +159,9 @@ func Check(ctx context.Context, linked []board.BoardView, enabled []board.AgentO
 		items = append(items, it)
 	}
 	if it, ok := boardSecretsItem(linked); ok {
+		items = append(items, it)
+	}
+	if it, ok := sandboxItem(); ok {
 		items = append(items, it)
 	}
 
@@ -346,6 +351,29 @@ func mcpSecretsItem(linked []board.BoardView) (Item, bool) {
 	// Set from the console, sealed to this machine's key, or typed here.
 	it.State, it.Fix = Todo, "dutyboard --mcp-secrets"
 	it.Detail = "not set on this machine: " + strings.Join(missing, ", ")
+	return it, true
+}
+
+// probeSandbox is what the kernel says it can do; a variable, so a test can stand in another kernel.
+var probeSandbox = sandbox.Probe
+
+// sandboxItem is present when this machine asks for its sessions to be sandboxed: ready when the kernel
+// can, and a warning when it cannot and they run without it. A machine that has not asked shows
+// nothing new. A board of any age takes the item: it is one more key, with the usual fields.
+func sandboxItem() (Item, bool) {
+	cfg, err := state.LoadConfig()
+	if err != nil || !cfg.Sandboxed() {
+		return Item{}, false
+	}
+	it := Item{Key: "sandbox", Label: "Session write sandbox", Needed: true}
+	s := probeSandbox()
+	if !s.OK() {
+		it.State = Todo
+		it.Detail = "sessions run without it: " + s.Why + ". `dutyboard --sandbox off` stops asking for it."
+		return it, true
+	}
+	it.State = OK
+	it.Detail = fmt.Sprintf("sessions write only in their own folders, the tools, caches and temporary folders (Landlock ABI %d)", s.ABI)
 	return it, true
 }
 

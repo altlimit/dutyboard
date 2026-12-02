@@ -17,6 +17,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/altlimit/dutyboard/cli/internal/sandbox"
 )
 
 // Agent is a coding agent the runner can start.
@@ -83,6 +85,9 @@ type Job struct {
 	// Writable are folders outside the worktree a sandboxed agent must be able to write: the
 	// repository's git data (a worktree's commits land there), the tools folder.
 	Writable []string
+	// Sandbox, when set, keeps the agent and everything it starts from writing anywhere else than the
+	// paths it names and the agent's own state.
+	Sandbox *Sandbox
 	// Inherit is the environment the session starts from, Env added after it; nil is this process's
 	// own. The daemon gives its own without what leads to its home.
 	Inherit []string
@@ -114,6 +119,45 @@ type MCPServer struct {
 	Secrets map[string]string
 	// Tools are the server's tools the session may call without asking; empty allows them all.
 	Tools []string
+}
+
+// Sandbox is how a session is kept to writing its own folders (package sandbox): Exe, a dutyboard,
+// starts the agent restricted to writing Write.
+type Sandbox struct {
+	Exe   string
+	Write []string
+}
+
+// with is s, with paths added: an agent's own state, which it writes as it works. Nil stays nil.
+func (s *Sandbox) with(paths ...string) *Sandbox {
+	if s == nil {
+		return nil
+	}
+	return &Sandbox{Exe: s.Exe, Write: append(slices.Clone(s.Write), paths...)}
+}
+
+// command is the command line that runs bin with args in the sandbox. bin is found on this process's
+// PATH, as exec.Command would find it unsandboxed.
+func (s *Sandbox) command(bin string, args []string) (string, []string, error) {
+	path, err := exec.LookPath(bin)
+	if err != nil {
+		return "", nil, err
+	}
+	argv := sandbox.Wrap(s.Exe, s.Write, append([]string{path}, args...))
+	return argv[0], argv[1:], nil
+}
+
+// homePaths are paths in the home folder.
+func homePaths(rel ...string) []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	out := make([]string, len(rel))
+	for i, r := range rel {
+		out[i] = filepath.Join(home, r)
+	}
+	return out
 }
 
 // Access is what a session may do without asking, which headless is everything it may do at all.
@@ -164,6 +208,13 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 		defer cancel()
 	}
 
+	name := filepath.Base(bin)
+	if j.Sandbox != nil {
+		var err error
+		if bin, args, err = j.Sandbox.command(bin, args); err != nil {
+			return Outcome{Err: err}
+		}
+	}
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = j.Dir
 	cmd.Env = sessionEnv(j)
@@ -225,7 +276,7 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 	case ctx.Err() != nil:
 		out.Canceled = true
 	case err != nil && !out.Limited && !errors.Is(err, exec.ErrWaitDelay):
-		out.Err = fmt.Errorf("%s exited: %w: %s%s", filepath.Base(bin), err, strings.TrimSpace(stderr.String()), killedHint(err))
+		out.Err = fmt.Errorf("%s exited: %w: %s%s", name, err, strings.TrimSpace(stderr.String()), killedHint(err))
 	}
 	return out
 }

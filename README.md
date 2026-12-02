@@ -542,6 +542,18 @@ they cannot move: each is worked where it is until its duty ends, and the daemon
 A duty under way when you change `--root` keeps its worktree where it was made; new duties go to the
 new root.
 
+On Linux a machine can also **sandbox its sessions' writes**. It is off unless you turn it on with
+`dutyboard --sandbox on`. Each session then starts so that the kernel (Landlock, Linux 5.13 or newer)
+refuses its writes outside its own folders. It can still write its worktree, its clone's git folder,
+`<root>/_tools`, the temporary folders, the usual caches (`~/.cache`, `~/.npm`, Go's, Cargo's) and its
+agent's own settings. Its reads are not restricted. A session that deletes the wrong folder gets
+"Permission denied" instead of taking `~/.dutyboard` or another duty's work with it. This guards
+against mistakes, not against a session that sets out to get round it: sessions still run as you, and
+the board's own commands (prep, the test command, checks) run outside the sandbox. A machine whose
+kernel cannot sandbox runs its sessions without it, and its Checklist says so. Add a toolchain kept
+elsewhere to `config.json` as `"sandbox_write": ["~/.pyenv"]`. `dutyboard --sandbox off` turns it off.
+macOS and Windows have no sandbox yet (`docs/design/session-sandbox.md`).
+
 A board can also **start from nothing**: choose *A new project* as what it works on when you make
 it (or *Create the repository* on its settings, while it has no repository). One of your machines makes the repository with its GitHub
 CLI (`gh auth login` on it first — DutyBoard holds no GitHub credential), pushes a first commit, and

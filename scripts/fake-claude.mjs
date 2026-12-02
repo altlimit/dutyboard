@@ -110,6 +110,15 @@ const session = codex ? (codexResume ? args[args.length - 2] : randomUUID()) : c
 const resumed = codex ? codexResume : antigravity ? !!opt("--conversation") : !!opt("--resume");
 const record = (entry) =>
   appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({ ...entry, agent: codex ? "codex" : cursor ? "cursor" : antigravity ? "antigravity" : "claude", at: Date.now() }) + "\n");
+const writeOutside = () => {
+  if (!process.env.FAKE_SANDBOX_PROBE) return null;
+  try {
+    writeFileSync(join(process.env.FAKE_SANDBOX_PROBE, `from-${process.pid}`), "a session wrote here\n", { flag: "wx" });
+    return "wrote";
+  } catch (err) {
+    return err.code;
+  }
+};
 let antigravityStep = 0;
 const say = (event) => {
   if (codex) {
@@ -224,6 +233,8 @@ record({
   instructions,
   // What the session is told of the daemon: never its home, only where its bridge is.
   homeVar: process.env.DUTYBOARD_HOME ?? null, bridge: process.env.DUTYBOARD_BRIDGE ?? null,
+  // Whether it can write in a folder outside its own, which the smoke test made: "EACCES" when sandboxed.
+  sandboxProbe: writeOutside(),
   sandbox: codex ? { mode: config.sandbox_mode, writable: config["sandbox_workspace_write.writable_roots"] } : null,
   // What an Antigravity session was allowed, and whether its worktree's MCP config ever held the run token.
   antigravity: antigravity

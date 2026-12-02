@@ -109,6 +109,9 @@ type Daemon struct {
 	moveDue      bool
 	movedAt      time.Time
 	movesWaiting int
+	// said is what the log last said about a topic that every session would otherwise repeat, such as
+	// whether sessions are sandboxed (sayChanged).
+	said map[string]string
 
 	ctx    context.Context // Run's, for work a person starts from the control socket
 	wg     sync.WaitGroup
@@ -232,6 +235,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	removeLeftSecretFiles(d.log)
 	d.sayWhatIsHidden()
+	d.sandboxing() // says at the start whether sessions will be sandboxed, rather than at the first one
 	bridge, err := localmcp.Listen(d.opt.Version)
 	if err != nil {
 		return fmt.Errorf("opening the local MCP bridge: %w", err)

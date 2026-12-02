@@ -58,6 +58,9 @@ type Input struct {
 	// Slim is a session that only reads the duty and routes it: the sections only work needs (the
 	// rules in full, linked boards, notes, the machine's tools) are left to be looked up if wanted.
 	Slim bool
+	// Sandboxed is a session the kernel keeps from writing outside its own folders
+	// (docs/design/session-sandbox.md): it is told where it can write.
+	Sandboxed bool
 }
 
 // MustHandOff reports whether this session's role hands its work to a reviewer instead of landing

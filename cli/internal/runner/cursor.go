@@ -89,6 +89,8 @@ func (c Cursor) Run(ctx context.Context, j Job) Outcome {
 		return Outcome{Err: err}
 	}
 	defer restore()
+	// Where Cursor's CLI keeps its settings, conversations and sign-in.
+	j.Sandbox = j.Sandbox.with(homePaths(".cursor", filepath.Join(".config", "cursor"))...)
 	return runProcess(ctx, j, cursorBinary(), cursorArgs(j), nil, &cursorStream{dir: j.Dir})
 }
 

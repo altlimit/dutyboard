@@ -363,12 +363,13 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		run.setChoice(choice)
 		rulesAt, rules := d.rulesFor(dctx, run.Board)
 		run.setTeam(duty.Team)
+		sandboxed := d.sandboxing()
 		in := prompt.Input{
 			Duty: *duty, Board: v, Rules: rules, RulesAt: rulesAt, Branch: spec.Branch(), Worktree: path,
 			Mode: string(modeFor(dctx, v, spec)), Resuming: resume || switched || continuing, Moved: continuing, Attempt: rec.Attempts,
 			ProjectRoot: spec.Repo, LocalDir: spec.CopyFrom, Tools: d.tools.Describe(d.hidden), PrepFailed: prepFailed,
 			Repos: d.promptRepos(dctx, run, v), Check: rec.Check, Memory: d.memoryFor(rctx, run.Board),
-			Slim: routesOnly(duty),
+			Slim: routesOnly(duty), Sandboxed: sandboxed,
 		}
 		if run.Files {
 			in.Files = &files
@@ -416,6 +417,9 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			task += "\n\nThis duty is continuing with a different agent/model/effort. The previous session may have left unfinished changes. Read the duty thread, inspect the existing files and git diff, preserve completed work, and continue from that state. Do not assume the previous attempt finished or repeat external actions without checking their outcome."
 		}
 		job := d.job(run, v, path, system, task, rec, resume)
+		if sandboxed {
+			job.Sandbox = d.sessionSandbox(job)
+		}
 		logPath := state.Path("logs", run.Board, run.DutyID, time.Now().Format("20060102-150405.000000000")+".jsonl")
 		_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
 		logFile, _ := os.Create(logPath)

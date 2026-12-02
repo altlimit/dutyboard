@@ -59,6 +59,16 @@ func TestCodexArgs(t *testing.T) {
 		t.Errorf("resuming a Codex session: %q", args)
 	}
 
+	// On a machine that sandboxes its sessions, that sandbox keeps Codex to its folders: Codex's own,
+	// which runs commands with bwrap, cannot start inside it.
+	j.Sandbox = &Sandbox{Exe: "/bin/dutyboard", Write: []string{"/w"}}
+	args, _ = codexArgs(j)
+	line = strings.Join(args, " ")
+	if !strings.Contains(line, `-c sandbox_mode="danger-full-access"`) || strings.Contains(line, "workspace-write") || !strings.Contains(line, `-c approvals_reviewer="auto_review"`) {
+		t.Errorf("sandboxed by the machine: %s", line)
+	}
+	j.Sandbox = nil
+
 	j.Access.Mode = "bypassPermissions"
 	if args, _ := codexArgs(j); !strings.Contains(strings.Join(args, " "), "--dangerously-bypass-approvals-and-sandbox") {
 		t.Error("a board that bypasses permissions runs Codex without its sandbox")

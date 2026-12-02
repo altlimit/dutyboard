@@ -93,7 +93,19 @@ func (c Claude) Run(ctx context.Context, j Job) Outcome {
 		return Outcome{Err: err}
 	}
 	j.Env = claudeEnv(j.Env)
+	j.Sandbox = j.Sandbox.with(claudeState()...)
 	return runProcess(ctx, j, claudeBinary(), args, nil, &claudeStream{dir: j.Dir, last: time.Now()})
+}
+
+// claudeState is what Claude Code writes as it works: its conversations, settings and refreshed
+// sign-in in ~/.claude, and ~/.claude.json. That one is a file in the home folder, which a sandboxed
+// session may change but not replace: Claude Code then writes it in place.
+func claudeState() []string {
+	paths := homePaths(".claude", ".claude.json")
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		paths = append(paths, dir)
+	}
+	return paths
 }
 
 // commandCeiling is how long one command in a session may run. Claude Code's own ceiling is ten

@@ -505,3 +505,50 @@ func TestSecretsSection(t *testing.T) {
 		t.Error("a secret this machine has is called not set")
 	}
 }
+
+// A sandboxed session is told where it can write, and that "Permission denied" elsewhere is the
+// sandbox; one that is not sandboxed hears nothing of it.
+func TestASandboxedSessionIsToldWhereItCanWrite(t *testing.T) {
+	work := Input{
+		Duty:  board.Duty{ID: "duty_1", Title: "T", Brief: "B", Kind: "work"},
+		Board: board.BoardView{Profile: &board.Profile{Type: "webapp"}}, Branch: "duty/duty_1", Worktree: "/w", Mode: "push",
+	}
+	files := work
+	files.Files = &Files{Dir: "/f", In: "/f/in", Out: "/f/out"}
+	for _, c := range []struct {
+		name string
+		in   Input
+		git  bool
+	}{{"a worktree", work, true}, {"a folder", files, false}} {
+		plain, _ := System(c.in)
+		c.in.Sandboxed = true
+		sandboxed, err := System(c.in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(plain, "sandbox") {
+			t.Errorf("%s: a session without the sandbox is told of one", c.name)
+		}
+		if !strings.Contains(sandboxed, "This machine sandboxes what you write.") || !strings.Contains(sandboxed, `answers "Permission denied": that is the sandbox`) {
+			t.Errorf("%s: not told of the sandbox:\n%s", c.name, sandboxed[strings.Index(sandboxed, "# Where you are working"):])
+		}
+		if strings.Contains(sandboxed, "its repository's git folder") != c.git {
+			t.Errorf("%s: told of a git folder: %t", c.name, !c.git)
+		}
+	}
+}
+
+// A Codex session told how its own sandbox treats git is not told so on a machine whose sandbox takes
+// its place.
+func TestCodexIsToldOfItsOwnSandboxOnlyWhenItRunsIt(t *testing.T) {
+	in := Input{
+		Duty:  board.Duty{ID: "duty_1", Title: "T", Brief: "B", Kind: "work"},
+		Board: board.BoardView{Profile: &board.Profile{Type: "webapp"}, Runner: &board.Runner{Agent: "codex"}}, Branch: "duty/duty_1", Worktree: "/w", Mode: "push",
+	}
+	own, _ := System(in)
+	in.Sandboxed = true
+	machines, _ := System(in)
+	if !strings.Contains(own, "Codex approval requests") || strings.Contains(machines, "Codex approval requests") {
+		t.Errorf("told of Codex's sandbox: %t on its own, %t inside the machine's", strings.Contains(own, "Codex approval requests"), strings.Contains(machines, "Codex approval requests"))
+	}
+}

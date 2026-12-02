@@ -150,6 +150,8 @@ func (a Antigravity) Run(ctx context.Context, j Job) Outcome {
 		return Outcome{Err: err}
 	}
 	defer restore()
+	// Where Antigravity keeps its settings, conversations and sign-in.
+	j.Sandbox = j.Sandbox.with(homePaths(".gemini")...)
 	return runProcess(ctx, j, antigravityBinary(), antigravityArgs(j), antigravityInput(j), &antigravityStream{dir: j.Dir, step: -1})
 }
 

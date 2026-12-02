@@ -18,6 +18,7 @@ import (
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
 	"github.com/altlimit/dutyboard/cli/internal/provision"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
+	"github.com/altlimit/dutyboard/cli/internal/sandbox"
 	"github.com/altlimit/dutyboard/cli/internal/service"
 	"github.com/altlimit/dutyboard/cli/internal/state"
 	"github.com/altlimit/dutyboard/cli/internal/ui"
@@ -45,6 +46,9 @@ type Flags struct {
 	MCPSecrets    bool
 	Secrets       bool
 	Stop          bool
+	// Sandbox is "on" or "off": whether this machine's sessions are kept from writing outside their own
+	// folders. Empty leaves the setting as it is.
+	Sandbox string
 	// SignOut revokes the altengine key an older dutyboard kept here to provision with, and forgets it.
 	SignOut bool
 	// Open shows a page in the person's browser — the desktop app's own way of doing it. Nil is the
@@ -78,6 +82,12 @@ func Main(args []string) int {
 		return withsecrets.Main(args[1:])
 	}
 
+	// `dutyboard sandbox-exec` is how the daemon starts a session sandboxed: it restricts itself to
+	// writing the session's folders, then becomes the agent.
+	if len(args) > 0 && args[0] == sandbox.Command {
+		return sandbox.Main(args[1:])
+	}
+
 	var f Flags
 	fs := flag.NewFlagSet("dutyboard", flag.ContinueOnError)
 	fs.BoolVar(&f.ProvisionOnly, "provision-only", false, "set up or upgrade a DutyBoard: opens its deploy link (with --local, provisions the emulator), then exit")
@@ -97,6 +107,7 @@ func Main(args []string) int {
 	fs.BoolVar(&f.Secrets, "secrets", false, "set the values of the secrets your boards name on this machine (@path reads one from a file), then exit")
 	fs.BoolVar(&f.SignOut, "sign-out", false, "revoke and forget the altengine key an older dutyboard kept here to provision with")
 	fs.BoolVar(&f.Stop, "stop", false, "stop the dutyboard running on this machine; the duties it holds resume when it starts again")
+	fs.StringVar(&f.Sandbox, "sandbox", "", "on or off: keep sessions from writing outside their own folders (Linux, with Landlock), then exit")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "dutyboard — runs your DutyBoard's work on this machine.")
 		fmt.Fprintln(fs.Output(), "\nRun with no flags to connect this machine and start working. Flags:")
@@ -135,6 +146,8 @@ func Main(args []string) int {
 		}
 	case f.Stop:
 		err = stopRunning(u, true)
+	case f.Sandbox != "":
+		err = SetSandbox(u, f.Sandbox)
 	default:
 		err = Start(ctx, u, f)
 	}
