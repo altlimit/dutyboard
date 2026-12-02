@@ -14,6 +14,7 @@
 // There is no API key here, and no backend of our own.
 
 import { config } from "../config.js";
+import { socketTarget } from "./livesocket.js";
 
 const seg = (s) => encodeURIComponent(String(s));
 
@@ -396,28 +397,12 @@ export function subscribeLive({ projectId, dutyIds = [], mint = null, mintWith =
       }
     }
 
-    // Take the PATH from the mint but keep our own origin.
-    //
-    // The mint's `ws_endpoint` host is the server's idea of where it lives, which is not
-    // always where this page can reach it — an emulator hands back a placeholder host, and
-    // a deployment behind a tunnel or a port-forward has the same problem. The origin we
-    // were configured with is the one that demonstrably works, since every other call in
-    // this file just succeeded against it.
-    const wsBase = config.baseUrl.replace(/^http/, "ws");
-    let path = `/v1/channel/${seg(config.channel)}/subscribe`;
-    if (minted.ws_endpoint) {
-      try {
-        path = new URL(minted.ws_endpoint, wsBase).pathname;
-      } catch {
-        /* unparseable — fall back to the path we can build ourselves */
-      }
-    }
-    // The token rides in the subprotocol: a browser cannot set an Authorization header on a
-    // socket, and `?token=` is deprecated (it may stop working after 31 January 2027).
-    const protocols = minted.protocols || ["altengine.v1", `altengine.token.${minted.token}`];
+    // The path from the mint, the origin we were configured with, and the token in the
+    // subprotocol unless the server is too old to read it there (see livesocket.js).
+    const { url, protocols } = socketTarget(minted, config.baseUrl, `/v1/channel/${seg(config.channel)}/subscribe`);
 
     try {
-      ws = new WebSocket(new URL(path, wsBase).toString(), protocols);
+      ws = new WebSocket(url, protocols);
     } catch {
       return scheduleReconnect();
     }
