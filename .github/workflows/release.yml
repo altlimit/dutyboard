@@ -260,3 +260,8 @@ jobs:
       - run: node scripts/publish-release.mjs publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Housekeeping after publication: its failure is reported but never fails the release.
+      - run: node scripts/publish-release.mjs prune-drafts
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

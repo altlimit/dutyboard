@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { gzipSync } from 'node:zlib';
 import { GitHub, requestBytes } from './release-api.mjs';
-import { identity, provenance, requiredAssets, newerRelease } from './release-product.mjs';
-import { inspect, publish, run } from './publish-release.mjs';
+import { identity, provenance, requiredAssets } from './release-product.mjs';
+import { inspect, publish, pruneDrafts, run } from './publish-release.mjs';
 import { archiveFiles, checksums, sha256, validateDeploy } from './release-archive.mjs';
 import { selectDeploys, restore, restoreSite } from './fetch-deploys.mjs';
 
@@ -19,24 +19,38 @@ for (const override of [{ GITHUB_REF: 'refs/pull/1/merge' }, { GITHUB_EVENT_NAME
 
 // Stateful public API double: inject loss of the response AFTER every mutation. A retry must
 // reconcile the remote state, whether the last call created a draft, uploaded bytes or published.
+// As on GitHub, publication creates a release's tag, a draft has none, and a release is found by tag
+// only once published. `tags` are pushed by hand: `sha` is the commit their ref names.
 class Remote {
-  constructor() { this.releases = []; this.tags = [{ name: 'v2.39.0' }]; this.bytes = new Map(); this.next = 10; this.writes = 0; this.failAt = 0; this.latest = 'v2.39.0'; }
+  constructor() { this.releases = []; this.tags = [{ name: 'v2.39.0' }]; this.bytes = new Map(); this.next = 10; this.writes = 0; this.failAt = 0; this.latest = 'v2.39.0'; this.deleted = []; }
   mutation(value) { if (++this.writes === this.failAt) throw new Error('connection lost after write'); return structuredClone(value); }
+  async tagNames(prefix) {
+    const names = new Set([...this.tags.map(t => t.name), ...this.releases.filter(r => !r.draft).map(r => r.tag_name)]);
+    return [...names].filter(name => name.startsWith(prefix));
+  }
+  // The newest page, drafts included: the publish job's token may write.
+  async recentReleases() { return structuredClone(this.releases.toReversed().slice(0, 100)); }
   async pages(path) {
-    if (path === '/releases') return structuredClone(this.releases);
-    if (path === '/tags') return this.tags;
     const r = this.releases.find(r => path === `/releases/${r.id}/assets`);
     if (r) return structuredClone(r.assets);
     throw new Error(`Unexpected pages ${path}`);
   }
   async optional(path) {
-    const r = this.releases.find(r => path === `/git/ref/tags/${r.tag_name}` && !r.draft);
-    return r ? { object: { type: 'commit', sha: r.target_commitish } } : null;
+    if (path.startsWith('/git/ref/tags/')) {
+      const name = path.slice('/git/ref/tags/'.length);
+      const r = this.releases.find(r => r.tag_name === name && !r.draft);
+      if (r) return { object: { type: 'commit', sha: r.target_commitish } };
+      const pushed = this.tags.find(t => t.name === name);
+      return pushed ? { object: { type: 'commit', sha: pushed.sha || 'f'.repeat(40) } } : null;
+    }
+    if (!path.startsWith('/releases/')) throw new Error(`Unexpected optional ${path}`);
+    const r = this.releases.find(r => path === `/releases/${r.id}` || (path === `/releases/tags/${r.tag_name}` && !r.draft));
+    return r ? structuredClone(r) : null;
   }
   async api(path, method = 'GET', body) {
     if (path === '/releases' && method === 'POST') {
       const id = this.next++;
-      const r = { ...body, id, assets: [], upload_url: `https://uploads.github.com/repos/test/test/releases/${id}/assets{?name,label}` };
+      const r = { ...body, id, assets: [], created_at: new Date().toISOString(), upload_url: `https://uploads.github.com/repos/test/test/releases/${id}/assets{?name,label}` };
       this.releases.push(r); return this.mutation(r);
     }
     if (path.startsWith('/releases/assets/') && method === 'DELETE') {
@@ -44,9 +58,15 @@ class Remote {
       for (const r of this.releases) r.assets = r.assets.filter(a => a.id !== id);
       this.bytes.delete(id); return this.mutation(null);
     }
-    const r = this.releases.find(r => path === `/releases/${r.id}` || path === `/releases/tags/${r.tag_name}`);
-    if (!r) throw new Error(`Unexpected API ${path}`);
+    const r = this.releases.find(r => path === `/releases/${r.id}` || (path === `/releases/tags/${r.tag_name}` && !r.draft));
+    if (!r) throw Object.assign(new Error(`GitHub request failed (404) ${path}`), { status: 404 });
     if (method === 'GET') return structuredClone(r);
+    if (method === 'DELETE') {
+      assert.equal(r.draft, true, 'only a draft is ever deleted');
+      this.releases = this.releases.filter(other => other !== r);
+      this.deleted.push(r.tag_name);
+      return this.mutation(null);
+    }
     assert.equal(method, 'PATCH');
     Object.assign(r, body);
     if (body.make_latest === 'true') this.latest = r.tag_name;
@@ -85,17 +105,22 @@ class HTTPRemote extends Remote {
     const path = url.pathname.replace('/repos/test/test', '');
     const method = options.method || 'GET';
     const body = Buffer.isBuffer(options.body) ? options.body : options.body ? JSON.parse(options.body) : undefined;
-    this.requests.push({ method, path });
-    if (path.startsWith('/git/ref/')) {
-      const ref = await this.optional(path);
-      return Response.json(ref || {}, { status: ref ? 200 : 404 });
+    this.requests.push({ method, path, query: url.search });
+    if (path.startsWith('/git/matching-refs/tags/')) {
+      const names = await this.tagNames(path.slice('/git/matching-refs/tags/'.length));
+      return Response.json(names.map(name => ({ ref: `refs/tags/${name}`, object: { type: 'commit' } })));
+    }
+    if (method === 'GET' && (path.startsWith('/git/ref/') || /^\/releases\/(tags\/[^/]+|\d+)$/.test(path))) {
+      if (/^\/releases\/\d+$/.test(path)) this.beforeReleaseRead?.();
+      const found = await this.optional(path);
+      return Response.json(found || {}, { status: found ? 200 : 404 });
+    }
+    if (method === 'DELETE') {
+      await this.api(path, method);
+      return new Response(null, { status: 204 });
     }
     if (path.startsWith('/releases/assets/')) {
       const id = Number(path.split('/').pop());
-      if (method === 'DELETE') {
-        await this.api(path, method);
-        return new Response(null, { status: 204 });
-      }
       if (this.downloadStatus || !this.bytes.has(id)) return new Response(null, { status: this.downloadStatus || 404 });
       return new Response(this.bytes.get(id));
     }
@@ -116,8 +141,8 @@ class HTTPRemote extends Remote {
       this.onUpload?.();
       return response;
     }
-    if (method === 'GET' && (path === '/releases' || path === '/tags' || path.endsWith('/assets'))) return Response.json(await this.pages(path));
-    if (method === 'GET') this.beforeReleaseRead?.();
+    if (method === 'GET' && path === '/releases') return Response.json(await this.recentReleases());
+    if (method === 'GET' && path.endsWith('/assets')) return Response.json(await this.pages(path));
     return Response.json(await this.api(path, method, body));
   };
   adapter() { return new GitHub('test/test', 'fixture', this.fetch); }
@@ -243,28 +268,40 @@ try {
   writeFileSync(join(cliDir, requiredAssets(cli)[0]), 'new build bytes');
   await run('checksums', null, cli, cliDir);
   await publish(retry, cli, cliDir); // Own draft repairs only.
-  const collision = new Remote(); collision.tags.push({ name: cli.tag });
-  await assert.rejects(inspect(collision, cli), /exceed/);
-  collision.optional = async () => ({ object: { type: 'commit', sha: 'b'.repeat(40) } });
+  const collision = new Remote(); collision.tags.push({ name: cli.tag, sha: 'b'.repeat(40) });
   await assert.rejects(inspect(collision, cli), /Conflicting tag/);
-  const bare = new Remote(); bare.tags.push({ name: cli.tag });
-  bare.optional = async () => ({ object: { type: 'commit', sha: cli.sha } });
+  const bare = new Remote(); bare.tags.push({ name: cli.tag, sha: cli.sha });
   await assert.rejects(publish(bare, cli, cliDir), /Tag exists without our release provenance/);
   assert.equal(bare.writes, 0, 'our own tag without our release is never adopted');
   // The read-only inspect job cannot see this run's draft, so a superseded rerun has no release.
   const overtakenCli = new Remote();
   overtakenCli.releases.push({ id: 1, tag_name: 'v2.63.0', draft: false, assets: [] }); overtakenCli.tags.push({ name: 'v2.63.0' });
   assert.equal((await inspect(overtakenCli, cli)).stale, true, 'a superseded CLI run reports stale and is skipped');
-  for (const higher of [[], [{ id: 1, tag_name: 'v2.63.0', draft: true, assets: [] }]]) {
-    const unreleased = new Remote(); unreleased.tags.push({ name: 'v2.63.0' }); unreleased.releases.push(...higher);
-    await assert.rejects(inspect(unreleased, cli), /exceed/, 'a higher tag without a newer published release still blocks');
+  for (const tag of ['v2.63.0', 'v2.62.1', 'v3.0.0']) {
+    for (const higher of [[], [{ id: 1, tag_name: tag, draft: true, assets: [] }]]) {
+      const unreleased = new Remote(); unreleased.tags.push({ name: tag }); unreleased.releases.push(...higher);
+      await assert.rejects(inspect(unreleased, cli), /exceed/, `a higher tag ${tag} without a newer published release still blocks`);
+    }
+  }
+  // A newer prerelease, or a tag pushed by hand, does not supersede a run, but more of them above it
+  // than publication could have left means the tags cannot be trusted.
+  const prereleased = new Remote(); prereleased.releases.push({ id: 1, tag_name: 'site-v2.63.0', draft: false, prerelease: true, assets: [] });
+  assert.equal((await inspect(prereleased, site)).stale, false);
+  for (const [count, outcome] of [[10, false], [11, /no public release/]]) {
+    const gaps = new Remote();
+    for (let n = 63; n < 63 + count; n++) gaps.tags.push({ name: `site-v2.${n}.0` });
+    if (outcome) await assert.rejects(inspect(gaps, site), outcome);
+    else assert.equal((await inspect(gaps, site)).stale, false);
   }
   const alien = new Remote(); alien.releases.push({ tag_name: cli.tag, draft: true, body: provenance({ ...cli, run_id: '999' }) });
   await assert.rejects(inspect(alien, cli), /another run/);
   const stale = new Remote(); stale.releases.push({ tag_name: 'v2.63.0', draft: false });
   await assert.rejects(publish(stale, cli, cliDir), /newer/);
   assert.equal(stale.writes, 0);
-  assert.equal(newerRelease([{ tag_name: 'site-v2.999.0' }], cli), false);
+  for (const [id, other] of [[cli, 'site-v2.999.0'], [site, 'v2.999.0']]) {
+    const products = new Remote(); products.tags = []; products.releases.push({ id: 1, tag_name: other, draft: false, assets: [] });
+    assert.equal((await inspect(products, id)).stale, false, `${other} never supersedes a ${id.product} run`);
+  }
 
   const source = join(temp, 'source'); mkdirSync(join(source, 'console'), { recursive: true });
   const code = Buffer.from('export default {}'); const html = Buffer.from('<html>fixture</html>');
@@ -361,11 +398,13 @@ try {
   await refusesUntouched(out => restore(overtakenSite.adapter(), { out, expectedTag: site.tag }), /superseded/);
   const cliOnly = new HTTPRemote();
   cliOnly.seedRelease('v2.62.0', { 'dutyboard-web_2.62.0.tar.gz': Buffer.from('web') });
+  cliOnly.seedRelease('v2.39.0', { 'dutyboard-web_2.39.0.tar.gz': Buffer.from('web') });
   for (const empty of [new HTTPRemote(), cliOnly]) await refusesUntouched(out => restore(empty.adapter(), { out }), /No deploy release/);
-  for (const flags of [{ draft: true }, { prerelease: true }]) {
+  // GitHub does not find a draft by tag at all; a prerelease it finds is refused.
+  for (const [flags, refusal] of [[{ draft: true }, /404/], [{ prerelease: true }, /not public/]]) {
     const hidden = new HTTPRemote();
     hidden.seedRelease(site.tag, { [marketingName]: tar(marketing) }, flags);
-    await refusesUntouched(out => restoreSite(hidden.adapter(), site.tag, out), /not public/);
+    await refusesUntouched(out => restoreSite(hidden.adapter(), site.tag, out), refusal);
   }
   // Migration: site releases own /deploy/latest/ even when legacy numbers are higher or equal,
   // and both namespaces keep their versioned folders.
@@ -385,6 +424,92 @@ try {
   assert.deepEqual(readFileSync(join(same, 'latest/board.mjs')), code, 'the site bundle wins an equal legacy version');
   assert.deepEqual(readFileSync(join(same, 'v2.37.0/board.mjs')), legacyCode);
   console.log('HTTP recovery passed: bodyless deletion, starter/open upload retry, ownership races, immutable releases, archive validation before publication, superseded runs and deploy migration');
+
+  // A leftover draft carrying the run's tag, even another run's, never shadows its published release.
+  for (const leftover of [site, { ...site, run_id: '999' }]) {
+    const duplicated = new HTTPRemote();
+    duplicated.seedRelease(site.tag, bundle(site.version), { body: provenance(site), target_commitish: site.sha });
+    duplicated.releases.push({ id: duplicated.next++, tag_name: site.tag, draft: true, body: provenance(leftover), assets: [] });
+    assert.equal((await run('guard-site', duplicated.adapter(), site)).release.draft, false);
+    assert.equal((await publish(duplicated.adapter(), site, '/nonexistent')).unchanged, true);
+    assert.equal(duplicated.writes, 0);
+    assert.ok(!duplicated.requests.some(r => r.path === '/releases'), 'a published run never reads the release list');
+  }
+  // Two drafts of one run (a create whose answer was lost): publication completes one of them.
+  const twice = new HTTPRemote();
+  for (let i = 0; i < 2; i++) await twice.api('/releases', 'POST', { tag_name: site.tag, target_commitish: site.sha, body: provenance(site), draft: true });
+  await publish(twice.adapter(), site, siteDir);
+  assert.equal((await run('guard-site', twice.adapter(), site)).published, true);
+  assert.equal(twice.releases.filter(r => r.tag_name === site.tag && !r.draft).length, 1);
+  const misrouted = new Remote(); misrouted.releases.push({ id: 1, tag_name: 'site-v2.63.0', draft: false, assets: [] });
+  const lookup = misrouted.optional.bind(misrouted);
+  misrouted.optional = async path => path === '/releases/tags/site-v2.63.0' ? { tag_name: 'site-v2.64.0', draft: false } : lookup(path);
+  await assert.rejects(inspect(misrouted, site), /Invalid GitHub release/);
+
+  // Pruning deletes only drafts this automation made for older runs of the same product, a day on.
+  const day = 24 * 60 * 60 * 1000;
+  const ago = ms => new Date(Date.now() - ms).toISOString();
+  const runOf = (n, product = 'cli') => identity({ ...env, DUTYBOARD_RELEASE_TRACK: product, GITHUB_RUN_NUMBER: String(n), DUTYBOARD_BUILD_VERSION: `2.${n}.0` });
+  const pruning = new HTTPRemote();
+  const leftBy = (owner, flags = {}) => {
+    const release = { id: pruning.next++, tag_name: owner.tag, draft: true, body: provenance(owner), created_at: ago(2 * day), assets: [], ...flags };
+    pruning.releases.push(release);
+    return release;
+  };
+  const abandoned = leftBy(runOf(60));
+  const racing = leftBy(runOf(59));
+  const kept = [
+    leftBy(runOf(61), { created_at: ago(day / 2) }), // its run may still be retried
+    leftBy(cli), // this run's own
+    leftBy(runOf(64)), // a newer run's
+    leftBy(runOf(58), { draft: false }), // published
+    leftBy(runOf(57, 'site')), // the other product's
+    leftBy(runOf(56), { body: 'Drafted by hand' }), // a person's
+    leftBy(runOf(55), { created_at: undefined }), // of unknown age
+    leftBy(runOf(54), { tag_name: 'v2.54.1' }), // outside the product's numbering
+  ];
+  // Published between the listing and the deletion: the re-read just before deleting sees it.
+  pruning.beforeReleaseRead = () => { racing.draft = false; };
+  assert.deepEqual(await run('prune-drafts', pruning.adapter(), cli), ['v2.60.0']);
+  assert.deepEqual(pruning.deleted, ['v2.60.0']);
+  assert.deepEqual(pruning.requests.filter(r => r.method === 'DELETE').map(r => r.path), [`/releases/${abandoned.id}`]);
+  assert.ok([...kept, racing].every(r => pruning.releases.includes(r)), 'everything else is untouched');
+  assert.deepEqual(await pruneDrafts(new HTTPRemote().adapter(), site), []);
+
+  // Over 2,000 releases and tags of each product: inspection, publication, the activation guard,
+  // restore and pruning each read a fixed handful of responses, never the history or a second page.
+  const big = new HTTPRemote();
+  for (let n = 100; n < 2295; n++) {
+    for (const tag of [`v2.${n}.0`, `site-v2.${n}.0`]) big.releases.push({ id: big.next++, tag_name: tag, draft: false, prerelease: false, assets: [{ id: big.next++, name: 'checksums.txt', size: 1 }] });
+  }
+  for (let n = 2295; n < 2300; n++) big.seedRelease(`site-v2.${n}.0`, bundle(`2.${n}.0`));
+  big.seedRelease('v2.39.0', bundle('2.39.0'));
+  assert.ok((await big.tagNames('site-v')).length > 2000 && (await big.tagNames('v')).length > 2000);
+  const bigRun = (n, product) => identity({ ...env, DUTYBOARD_RELEASE_TRACK: product, GITHUB_RUN_NUMBER: String(n), DUTYBOARD_BUILD_VERSION: `2.${n}.0` });
+  const bigSite = bigRun(2300, 'site');
+  const counted = async (limit, action) => {
+    const before = big.requests.length;
+    const value = await action(big.adapter());
+    const requests = big.requests.slice(before);
+    assert.ok(requests.length <= limit, `${requests.length} requests, expected at most ${limit}`);
+    assert.ok(requests.every(r => r.path !== '/tags' && (new URLSearchParams(r.query).get('page') ?? '1') === '1'), 'no history listing and no second page');
+    return value;
+  };
+  assert.deepEqual(await counted(5, api => inspect(api, bigSite)), { release: null, stale: false, published: false });
+  assert.equal((await counted(5, api => inspect(api, bigRun(2300, 'cli')))).stale, false);
+  for (const product of ['cli', 'site']) assert.equal((await counted(5, api => inspect(api, bigRun(99, product)))).stale, true);
+  const bigDir = join(temp, 'big'); mkdirSync(bigDir);
+  writeFileSync(join(bigDir, `dutyboard-deploy_${bigSite.version}.tar.gz`), deployArchive(bigSite.version));
+  writeFileSync(join(bigDir, `dutyboard-site_${bigSite.version}.tar.gz`), tar(marketing));
+  await run('checksums', null, bigSite, bigDir);
+  await counted(20, api => publish(api, bigSite, bigDir));
+  assert.equal((await counted(4, api => run('guard-site', api, bigSite))).published, true);
+  const bigOut = join(temp, 'big-deploy');
+  assert.equal((await counted(21, api => restore(api, { out: bigOut, expectedTag: bigSite.tag }))).folder, bigSite.tag);
+  assert.equal(JSON.parse(readFileSync(join(bigOut, 'latest/altengine.json'))).version, bigSite.version);
+  assert.deepEqual(readdirSync(bigOut).sort(), ['latest', 'site-v2.2296.0', 'site-v2.2297.0', 'site-v2.2298.0', 'site-v2.2299.0', 'site-v2.2300.0', 'v2.39.0']);
+  assert.deepEqual(await counted(1, api => pruneDrafts(api, bigSite)), []);
+  console.log('bounded history passed: own release and retained releases by tag, newer releases from tags, a published release over a duplicate draft, draft-only pruning, and over 2,000 releases in a fixed number of requests');
   const release = n => ({ tag_name: `site-v2.${n}.0`, assets: [{ name: `dutyboard-deploy_2.${n}.0.tar.gz` }, { name: 'checksums.txt' }] });
   const history = Array.from({ length: 8 }, (_, i) => release(i + 7));
   history.push(...Array.from({ length: 8 }, (_, i) => ({ ...release(i + 31), tag_name: `v2.${i + 31}.0` })), { tag_name: 'v2.99.0', assets: [] });
@@ -404,8 +529,11 @@ try {
         assert.ok(options.signal instanceof AbortSignal);
         const path = String(url);
         if (path.includes('api.github.com')) {
+          const releases = [release, ...(${JSON.stringify(mode)} === 'stale' ? [{ tag_name: 'site-v2.63.0', draft: false }] : [])];
+          if (path.includes('/git/matching-refs/tags/')) return Response.json(releases.map(r => ({ ref: 'refs/tags/' + r.tag_name })));
           if (path.includes('/git/ref/')) return Response.json({ object: { type: 'commit', sha: release.sha } });
-          return Response.json([release, ...(${JSON.stringify(mode)} === 'stale' ? [{ tag_name: 'site-v2.63.0', draft: false }] : [])]);
+          const found = releases.find(r => path.endsWith('/releases/tags/' + r.tag_name));
+          return found ? Response.json(found) : new Response('{}', { status: 404 });
         }
         if (path.endsWith('/deployments')) {
           const files = JSON.parse(options.body).files;
@@ -438,6 +566,16 @@ try {
   calls = 0;
   const endless = new GitHub('test/repo', '', async () => { calls++; return Response.json(Array(100).fill({})); });
   await assert.rejects(endless.pages('/releases'), /pagination/); assert.equal(calls, 20);
+  const refs = new GitHub('test/repo', '', async url => {
+    assert.equal(new URL(url).pathname, '/repos/test/repo/git/matching-refs/tags/site-v');
+    return Response.json([{ ref: 'refs/tags/site-v2.1.0' }, { ref: 'refs/tags/site-v2.10.0' }]);
+  });
+  assert.deepEqual(await refs.tagNames('site-v'), ['site-v2.1.0', 'site-v2.10.0']);
+  await assert.rejects(refs.tagNames('../heads'), /Invalid tag prefix/);
+  for (const answer of [{ message: 'Not Found' }, [{ ref: 'refs/heads/main' }], [null]]) {
+    await assert.rejects(new GitHub('test/repo', '', async () => Response.json(answer)).tagNames('v'), /Invalid GitHub ref list/);
+  }
+  await assert.rejects(new GitHub('test/repo', '', async () => Response.json({})).recentReleases(), /Invalid GitHub list/);
   calls = 0;
   await assert.rejects(requestBytes('https://example.com', { fetcher: async (_url, opts) => { calls++; assert.ok(opts.signal instanceof AbortSignal); throw new Error('timeout'); } }), /timeout/);
   assert.equal(calls, 3);
@@ -460,7 +598,12 @@ for (const workflow of [cliWorkflow, siteWorkflow]) {
   assert.ok(workflow.includes('DUTYBOARD_BUILD_VERSION: 2.${{ github.run_number }}.0'));
   assert.equal((workflow.match(/contents: write/g) || []).length, 1);
   assert.ok(!workflow.includes('actions: write') && !workflow.includes('tags:') && !workflow.includes('--clobber'));
+  // Pruning runs only in the one job that may write, after publication, and never fails it.
+  assert.match(workflow, /run: node scripts\/publish-release\.mjs publish\n(.*\n){2}      # .*\n      - run: node scripts\/publish-release\.mjs prune-drafts\n        continue-on-error: true\n/);
+  assert.ok(!workflow.includes('schedule:') && !workflow.includes('always()'));
 }
+assert.match(siteWorkflow, /deploy:\n    needs: \[inspect, publish\]\n    if: >-\n      !cancelled\(\) && /, 'a cancelled run never activates');
+assert.ok(!readFileSync('.goreleaser.yaml', 'utf8').includes('extra_files'), 'publish-release.mjs alone publishes, and writes checksums.txt');
 assert.match(cliWorkflow, /GORELEASER_CURRENT_TAG: v\$\{\{ env.DUTYBOARD_BUILD_VERSION \}\}/);
 assert.match(cliWorkflow, /needs: \[release, desktop-sign\]/);
 assert.match(cliWorkflow, /throw 'Signing configuration is required/);

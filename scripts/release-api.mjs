@@ -54,6 +54,21 @@ export class GitHub {
     }
     throw new Error('GitHub pagination exceeded 2000 entries; refusing incomplete history');
   }
+  // Every tag name under a prefix. GitHub answers this in one unpaginated response (thousands of
+  // refs, no Link header), so it is complete or it fails: past the byte limit it refuses.
+  async tagNames(prefix) {
+    if (!/^[\w.-]+$/.test(prefix)) throw new Error('Invalid tag prefix');
+    const refs = await this.api(`/git/matching-refs/tags/${prefix}`);
+    if (!Array.isArray(refs) || refs.some(r => typeof r?.ref !== 'string' || !r.ref.startsWith('refs/tags/'))) throw new Error('Invalid GitHub ref list');
+    return refs.map(r => r.ref.slice('refs/tags/'.length));
+  }
+  // The newest page of releases, with drafts for a token that may write. Drafts have no tag to look
+  // up by; the list is ordered by commit day, so a draft of a recent run is on this page.
+  async recentReleases() {
+    const rows = await this.api('/releases?per_page=100');
+    if (!Array.isArray(rows)) throw new Error('Invalid GitHub list');
+    return rows;
+  }
   async download(asset) {
     if (!Number.isSafeInteger(asset.id) || asset.size > 128 * 1024 * 1024) throw new Error('Invalid release asset');
     return requestBytes(`${this.base}/releases/assets/${asset.id}`, { token: this.token, accept: 'application/octet-stream', fetcher: this.fetcher });

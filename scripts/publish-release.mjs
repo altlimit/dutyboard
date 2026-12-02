@@ -3,7 +3,7 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GitHub } from './release-api.mjs';
-import { identity, provenance, owns, requiredAssets, newerRelease } from './release-product.mjs';
+import { identity, provenance, provenanceOf, owns, numberOf, requiredAssets, tagPrefix, publishedReleases } from './release-product.mjs';
 import { sha256, verifyDirectory, archiveFiles, validateDeploy, validateMarketing } from './release-archive.mjs';
 
 // GitHub documents `open` (upload in progress) and, after an upload 502, an empty `starter`
@@ -12,25 +12,59 @@ import { sha256, verifyDirectory, archiveFiles, validateDeploy, validateMarketin
 const INCOMPLETE_ASSET_STATES = new Set(['starter', 'open']);
 const incomplete = asset => INCOMPLETE_ASSET_STATES.has(asset.state);
 
+// Reads this run's release and the product's tags directly, never the whole release history.
 export async function inspect(api, id) {
-  const releases = await api.pages('/releases');
-  const release = releases.find(r => r.tag_name === id.tag);
+  const tags = await api.tagNames(tagPrefix(id.product));
+  // Looked up by tag, a published release always wins over a leftover draft carrying the same tag.
+  const release = await api.optional(`/releases/tags/${id.tag}`) || await ownDraft(api, id);
   const ref = await api.optional(`/git/ref/tags/${id.tag}`);
   if (release && !owns(release, id)) throw new Error('Release belongs to another run');
   if (ref && (ref.object.type !== 'commit' || ref.object.sha !== id.sha)) throw new Error('Conflicting tag; tags are never moved');
   if (ref && !release) throw new Error('Tag exists without our release provenance');
   if (release && !release.draft && !ref) throw new Error('Published release has no tag');
-  const stale = newerRelease(releases, id);
+  // The product's highest-numbered published release decides whether this run was superseded.
+  const { value: newest } = await publishedReleases(api, tags, id.product).next();
+  const stale = Boolean(newest) && numberOf(newest.tag_name, id.product) > id.run_number;
   // A superseded run never publishes, so report it as stale and let the workflow skip it. The
   // read-only inspect job cannot see this run's own draft, so `release` is unset on its reruns.
-  if (!release && !stale && id.product === 'cli') {
-    const tags = await api.pages('/tags');
-    if (tags.some(t => {
-      const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(t.name);
-      return m && (Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= id.run_number));
-    })) throw new Error('CLI run number must exceed existing legacy/CLI tags');
-  }
+  if (!release && !stale && id.product === 'cli' && tags.some(t => {
+    const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(t);
+    return m && (Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= id.run_number));
+  })) throw new Error('CLI run number must exceed existing legacy/CLI tags');
   return { release, stale, published: Boolean(release && !release.draft) };
+}
+
+// A draft has no tag until it is published, so this run's own draft is found among the newest
+// releases. One that has fallen off that page is left for pruning and a fresh draft is made.
+async function ownDraft(api, id) {
+  const drafts = (await api.recentReleases()).filter(r => r.draft && r.tag_name === id.tag);
+  if (drafts.some(r => !owns(r, id))) throw new Error('Release belongs to another run');
+  return drafts[0] || null;
+}
+
+// A run that fails after creating its draft leaves it behind, visible only to writers. Runs of
+// one product are serialized by their workflow's concurrency group, so a lower-numbered draft of
+// this product belongs to a run that is not running; a day's grace leaves it to a prompt retry.
+// Only drafts this automation created are deleted, never a person's, and each is re-read just
+// before deletion because GitHub has no conditional delete.
+const DRAFT_GRACE_MS = 24 * 60 * 60 * 1000;
+export async function pruneDrafts(api, id, now = Date.now()) {
+  const abandoned = release => {
+    const number = numberOf(release.tag_name, id.product);
+    const origin = provenanceOf(release);
+    return release.draft === true && number !== null && number < id.run_number &&
+      origin?.product === id.product && origin.tag === release.tag_name &&
+      now - Date.parse(release.created_at) > DRAFT_GRACE_MS;
+  };
+  const pruned = [];
+  for (const draft of (await api.recentReleases()).filter(abandoned)) {
+    if (!Number.isSafeInteger(draft.id)) throw new Error('Invalid GitHub release');
+    const current = await api.optional(`/releases/${draft.id}`);
+    if (!current || !abandoned(current)) continue;
+    await api.api(`/releases/${draft.id}`, 'DELETE');
+    pruned.push(draft.tag_name);
+  }
+  return pruned;
 }
 
 export async function publish(api, id, dir) {
@@ -87,6 +121,11 @@ export async function run(command, api, id, dir = 'release') {
     const state = await inspect(api, id);
     if (!state.published || state.stale) throw new Error('Site activation refused: unpublished or superseded run');
     return state;
+  }
+  if (command === 'prune-drafts') {
+    const pruned = await pruneDrafts(api, id);
+    console.log(pruned.length ? `Deleted abandoned drafts: ${pruned.join(', ')}` : 'No abandoned drafts');
+    return pruned;
   }
   if (command === 'checksums') {
     const names = requiredAssets(id).filter(n => n !== 'checksums.txt' && n !== 'DutyBoard-Desktop.exe.sha256');

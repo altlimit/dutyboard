@@ -250,7 +250,12 @@ static job. Missing configuration explicitly fails activation after reporting th
 archive is available but the site is unpublished. Rerun that job after fixing configuration.
 
 Builds and signatures finish before a draft is created. Drafts carry product, run ID, run number and
-commit provenance; only that same run may repair its draft. Published assets and tags are immutable
+commit provenance; only that same run may repair its draft. After publishing, a run deletes its
+product's drafts that older runs of that product left more than a day ago; it never touches a
+published release or a draft it did not create. Runs never read the whole release history: they
+look up their own release and the retained ones by tag, find newer releases from the product's tags,
+and read only the newest page for drafts, so publication keeps working as releases accumulate.
+Published assets and tags are immutable
 in this automation. Completed reruns skip builds/publication; a failed site activation restores the
 same published bytes. Separate serialized workflow groups and stale-run checks prevent an old rerun
 moving either latest pointer backwards; a run superseded by a newer published release of its product

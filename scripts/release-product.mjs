@@ -14,12 +14,34 @@ export const provenance = id => `<!-- dutyboard-release ${JSON.stringify(id)} --
 export function owns(release, id) {
   return release.tag_name === id.tag && release.body?.includes(provenance(id));
 }
+// The identity a release was created with, or null for a release this automation did not create.
+export function provenanceOf(release) {
+  const m = /<!-- dutyboard-release (\{[^\n]*\}) -->/.exec(release.body || '');
+  if (!m) return null;
+  try { return JSON.parse(m[1]); } catch { return null; }
+}
 export function numberOf(tag, product) {
   const m = new RegExp(`^${product === 'site' ? 'site-' : ''}v2\\.(0|[1-9]\\d*)\\.0$`).exec(tag);
   return m && Number.isSafeInteger(Number(m[1])) ? Number(m[1]) : null;
 }
-export function newerRelease(releases, id) {
-  return releases.some(r => !r.draft && !r.prerelease && numberOf(r.tag_name, id.product) > id.run_number);
+// CLI tags share the prefix with legacy and any future major version, which inspect must also see.
+export const tagPrefix = product => product === 'site' ? 'site-v' : 'v';
+
+// Tags above a release with no public release of their own (pushed by hand, or a prerelease) that a
+// walk steps over. More than this and the tags are not what publication made, so it refuses.
+const MAX_UNPUBLISHED = 10;
+
+// Published releases of a product, highest run number first, found from its tag names: publication
+// creates the tag and drafts have none, so no release history is read, one lookup per release.
+export async function* publishedReleases(api, names, product) {
+  const tags = names.filter(n => numberOf(n, product) !== null).sort((a, b) => numberOf(b, product) - numberOf(a, product));
+  let unpublished = 0;
+  for (const tag of tags) {
+    const release = await api.optional(`/releases/tags/${tag}`);
+    if (release && release.tag_name !== tag) throw new Error('Invalid GitHub release');
+    if (release && !release.draft && !release.prerelease) yield release;
+    else if (++unpublished > MAX_UNPUBLISHED) throw new Error(`More than ${MAX_UNPUBLISHED} ${product} tags have no public release; refusing to guess the history`);
+  }
 }
 export function requiredAssets(id) {
   if (id.product === 'site') return [`dutyboard-deploy_${id.version}.tar.gz`, `dutyboard-site_${id.version}.tar.gz`, 'checksums.txt'];

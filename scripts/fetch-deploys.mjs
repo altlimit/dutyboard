@@ -1,16 +1,24 @@
 #!/usr/bin/env node
-// Restore five legacy combined releases and five independent site releases, all verified before
+// Restore up to five legacy combined releases and five independent site releases, all verified before
 // replacing deploy/. New site folders never share a namespace with legacy /deploy/v2.N.0/.
 import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GitHub } from './release-api.mjs';
-import { numberOf } from './release-product.mjs';
+import { numberOf, publishedReleases, tagPrefix } from './release-product.mjs';
 import { archiveFiles, checksums, verifyChecksum, validateDeploy, validateMarketing, extractFiles } from './release-archive.mjs';
 
-export function selectDeploys(releases, keep = 5) {
+// Combined CLI and deploy releases ended with v2.39.0, and automation never attaches a deploy
+// archive to a plain-v release, so this set is frozen: it is looked up by tag, not found in history.
+const LEGACY_DEPLOYS = ['v2.39.0', 'v2.38.0', 'v2.37.0'];
+
+function retention(keep) {
   if (!Number.isInteger(keep) || keep < 1 || keep > 5) throw new Error('Retention must be 1..5 per product');
+  return keep;
+}
+export function selectDeploys(releases, keep = 5) {
+  retention(keep);
   const groups = { legacy: [], site: [] };
   for (const r of releases) {
     if (r.draft || r.prerelease) continue;
@@ -40,9 +48,21 @@ export async function verifiedArchive(api, release, name) {
   verifyChecksum(bytes, name, sums);
   return archiveFiles(bytes);
 }
+// The newest site releases come from the site tags and one lookup each, never the release history.
+async function retainedReleases(api, keep) {
+  const releases = [];
+  for await (const release of publishedReleases(api, await api.tagNames(tagPrefix('site')), 'site')) {
+    releases.push(release);
+    if (releases.length === keep) break;
+  }
+  for (const tag of LEGACY_DEPLOYS) {
+    const release = await api.optional(`/releases/tags/${tag}`);
+    if (release) releases.push(release);
+  }
+  return releases;
+}
 export async function restore(api, { out = 'site/public/deploy', keep = 5, expectedTag } = {}) {
-  const releases = await api.pages('/releases');
-  const selected = selectDeploys(releases, keep);
+  const selected = selectDeploys(await retainedReleases(api, retention(keep)), keep);
   const newest = selected.site[0] || selected.legacy[0];
   if (!newest) throw new Error('No deploy release found; refusing empty deploy history');
   if (expectedTag && newest.folder !== expectedTag) throw new Error('Site run superseded or missing from release history');

@@ -100,10 +100,15 @@ jobs:
       - run: node scripts/publish-release.mjs publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Housekeeping after publication: its failure is reported but never holds back activation.
+      - run: node scripts/publish-release.mjs prune-drafts
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   deploy:
     needs: [inspect, publish]
     if: >-
-      always() && needs.inspect.result == 'success' && needs.inspect.outputs.stale != 'true' &&
+      !cancelled() && needs.inspect.result == 'success' && needs.inspect.outputs.stale != 'true' &&
       (needs.publish.result == 'success' || needs.inspect.outputs.published == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 20
