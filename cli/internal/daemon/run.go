@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/deploy"
 	"github.com/altlimit/dutyboard/cli/internal/hints"
+	"github.com/altlimit/dutyboard/cli/internal/localmcp"
 	"github.com/altlimit/dutyboard/cli/internal/prompt"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
 	"github.com/altlimit/dutyboard/cli/internal/state"
@@ -177,6 +180,8 @@ func (d *Daemon) endRun(run *Run) {
 	d.mu.Lock()
 	delete(d.runs, run.DutyID)
 	delete(d.tokens, run.Token)
+	// Its worktree may be one left in the daemon's home while the session worked in it.
+	d.moveDue = true
 	d.mu.Unlock()
 	d.removeSecretFiles(run)
 }
@@ -318,17 +323,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			prepFailed += fmt.Sprintf("\n\nIn repository %s (%s):\n%s", r.Name, d.wt.PathOf(d.repoSpec(dctx, run.Board, run.DutyID, r)), failed)
 		}
 	}
-	// A conversation can only be resumed where it happened: a new worktree means a new session.
-	resume := !created && rec.Session != "" && (resuming || rec.Attempts > 0)
-	if rec.Session == "" || created {
-		rec.Session, resume = newSessionID(), false
-	}
-	if created {
-		rec.Attempts = 0
-		rec.Sessions = nil // conversations about a worktree that is gone
-	}
-	var newRole bool
-	resume, newRole = prepareRole(&rec, roleID(duty), resume)
+	resume, newRole, continuing := prepareSessions(&rec, roleID(duty), path, created, resuming)
 	var limitedOn *board.AgentOption // the option the last session stopped on for its usage limit
 
 	for {
@@ -370,7 +365,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		run.setTeam(duty.Team)
 		in := prompt.Input{
 			Duty: *duty, Board: v, Rules: rules, RulesAt: rulesAt, Branch: spec.Branch(), Worktree: path,
-			Mode: string(modeFor(dctx, v, spec)), Resuming: resume || switched, Attempt: rec.Attempts,
+			Mode: string(modeFor(dctx, v, spec)), Resuming: resume || switched || continuing, Attempt: rec.Attempts,
 			ProjectRoot: spec.Repo, LocalDir: spec.CopyFrom, Tools: d.tools.Describe(), PrepFailed: prepFailed,
 			Repos: d.promptRepos(dctx, run, v), Check: rec.Check, Memory: d.memoryFor(rctx, run.Board),
 			Slim: routesOnly(duty),
@@ -558,6 +553,39 @@ func optionName(o board.AgentOption) string {
 // would otherwise get the whole state report refused.
 func fellBack(limited, next board.AgentOption) string {
 	return clip(optionName(limited)+" at its limit, now on "+optionName(next), 299)
+}
+
+// prepareSessions decides which conversation a duty's next session has, in the folder at path: created
+// now, or found there. It answers whether to resume that conversation, whether this is a role starting
+// one of its own (see prepareRole), and whether the session continues work whose conversations were
+// left behind in a folder the worktree moved from — which it is told it is resuming, in a new one.
+func prepareSessions(rec *state.RunRecord, role, path string, created, resuming bool) (resume, newRole, continuing bool) {
+	moved := !created && leftBehind(*rec, path)
+	rec.Worktree = path
+	// A conversation can only be resumed where it happened: a new worktree means a new session.
+	resume = !created && rec.Session != "" && (resuming || rec.Attempts > 0)
+	if rec.Session == "" || created {
+		rec.Session, resume = newSessionID(), false
+	}
+	if created {
+		rec.Attempts = 0
+		rec.Sessions = nil // conversations about a worktree that is gone
+	}
+	resume, newRole = prepareRole(rec, role, resume)
+	if moved {
+		// Every one of the duty's conversations was had in the folder it moved from — this role's own,
+		// which prepareRole may just have taken back, too.
+		rec.Session, rec.Sessions, resume = newSessionID(), nil, false
+	}
+	return resume, newRole, moved && !newRole
+}
+
+// leftBehind reports whether a duty's conversations were had in a folder other than path: its worktree
+// moved out of the daemon's home since, or the record is from a dutyboard that did not say where, which
+// had it there. None of them is continued. Claude Code keeps a conversation with its folder and finds
+// none from another, and every path in one leads back to the folder it was had in.
+func leftBehind(rec state.RunRecord, path string) bool {
+	return rec.Session != "" && filepath.Clean(rec.Worktree) != filepath.Clean(path)
 }
 
 // prepareRole keeps one role's conversation from being resumed by another. A different role on the
@@ -761,17 +789,22 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 		Timeout:    180 * time.Minute,
 		SessionDir: state.Path("run", "sessions", run.Token),
 		// The local bridge is the session's DutyBoard server. The run token in its environment is how
-		// the daemon knows which session a message came from.
+		// the daemon knows which session a message came from. Only this server is told the daemon's
+		// home, where it reads the bridge's secret: an MCP server is started by the agent, not by the
+		// model, and its environment is not the session's.
 		MCPServers: append([]runner.MCPServer{{
 			Name: "dutyboard", Command: d.exe, Args: []string{"mcp"},
-			Env:     map[string]string{"DUTYBOARD_HOME": state.Home()},
+			Env:     map[string]string{homeVar: state.Home()},
 			Secrets: map[string]string{"DUTYBOARD_RUN_TOKEN": run.Token},
 		}}, servers...),
 		// A worktree's commits are written to its clone's git folder, and setup installs into the tools
 		// folder: an agent that sandboxes its writes to the worktree needs both.
 		Writable: append(append([]string{tools.Dir()}, d.repoWritable(v)...), d.repoPlaceholders(context.Background(), run, v)...),
 		AddDirs:  d.repoPlaceholders(context.Background(), run, v),
-		Env:      append(d.tools.SessionEnv(), "DUTYBOARD_RUN_TOKEN="+run.Token, "DUTYBOARD_HOME="+state.Home()),
+		// The session's own commands reach the daemon at the bridge, with the run token: nothing in the
+		// session's environment says where the daemon's home is.
+		Inherit: withoutHome(os.Environ()),
+		Env:     withoutHome(append(d.tools.SessionEnv(), "DUTYBOARD_RUN_TOKEN="+run.Token, localmcp.BridgeEnv+"="+d.bridge)),
 	}
 	if r := v.Runner; r != nil {
 		j.NativeEffort = r.UseMachineDefaults || r.Options != nil
@@ -816,6 +849,43 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 		}
 	}
 	return j
+}
+
+// homeVar names the daemon's home in its environment (state.Home); a service sets it.
+const homeVar = "DUTYBOARD_HOME"
+
+// withoutHome is env without what leads to the daemon's home: homeVar, any other variable naming a
+// folder in the home, and any such folder in a list of them, like PATH. A session that knows where the
+// home is can delete it, and every worktree with it, as one did with `rm -rf "$DUTYBOARD_HOME"`.
+func withoutHome(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		name, value, _ := strings.Cut(kv, "=")
+		if sameVar(name, homeVar) {
+			continue
+		}
+		parts := filepath.SplitList(value)
+		kept := slices.DeleteFunc(slices.Clone(parts), inHome)
+		switch {
+		case len(kept) == len(parts):
+			out = append(out, kv)
+		case len(kept) > 0:
+			out = append(out, name+"="+strings.Join(kept, string(os.PathListSeparator)))
+		}
+	}
+	return out
+}
+
+// inHome reports whether p is an absolute path to the daemon's home or into it. A relative one leads
+// nowhere by itself — LANG=en_US.UTF-8 is one — and is kept.
+func inHome(p string) bool { return filepath.IsAbs(p) && state.InHome(p) }
+
+// sameVar compares the names of two environment variables, as Windows does without regard to case.
+func sameVar(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // park puts a question on the duty for a person, and keeps the duty for this machine.

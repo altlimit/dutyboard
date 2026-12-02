@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
-	"github.com/altlimit/dutyboard/cli/internal/state"
 )
 
 const (
@@ -169,24 +168,38 @@ func (d *daemon) calls() int {
 	return len(d.asked)
 }
 
-// session is a session the daemon started: its home, its bridge, its run token.
+// session is a session the daemon started, as the daemon starts one: given the bridge's address and its
+// run token, and not the daemon's home, which is somewhere else.
 func session(t *testing.T) *daemon {
 	t.Helper()
 	t.Setenv("DUTYBOARD_HOME", t.TempDir())
-	t.Setenv("DUTYBOARD_RUN_TOKEN", runToken)
 	d := &daemon{dir: filepath.Join(t.TempDir(), "secrets")}
 	if err := os.Mkdir(d.dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	b, err := localmcp.Listen("test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go func() { _ = localmcp.Serve(ctx, d, "test") }()
-	for deadline := time.Now().Add(5 * time.Second); !localmcp.Running(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the daemon's bridge never came up")
-		}
-	}
+	go func() { _ = b.Serve(ctx, d) }()
+	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	t.Setenv(localmcp.BridgeEnv, b.Addr())
+	t.Setenv("DUTYBOARD_RUN_TOKEN", runToken)
 	return d
+}
+
+// closedAddress is a loopback address nothing listens at.
+func closedAddress(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
 }
 
 type result struct {
@@ -328,7 +341,7 @@ func TestTheWrapperRefusesWithoutRunningTheCommand(t *testing.T) {
 	}
 
 	t.Setenv("DUTYBOARD_RUN_TOKEN", runToken)
-	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	t.Setenv(localmcp.BridgeEnv, closedAddress(t))
 	res = wrap("", nil, "API_KEY", "--", os.Args[0])
 	if res.code != 2 || !strings.Contains(res.stderr, "daemon is not running") {
 		t.Errorf("with no daemon: exit %d, stderr %q", res.code, res.stderr)
@@ -414,12 +427,7 @@ func hungDaemon(t *testing.T) (accepted chan struct{}) {
 			accepted <- struct{}{}
 		}
 	}()
-	if err := os.MkdirAll(state.Path("run"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := state.WriteJSON(state.Path("run", "daemon.json"), localmcp.Endpoint{Addr: ln.Addr().String(), Secret: "s"}, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv(localmcp.BridgeEnv, ln.Addr().String())
 	return accepted
 }
 

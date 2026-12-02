@@ -112,7 +112,7 @@ func parse(args []string) (names, command []string, err error) {
 }
 
 func ask(runToken string, names []string) (*localmcp.Grant, error) {
-	c, err := localmcp.Dial()
+	c, err := localmcp.DialSession()
 	if err != nil {
 		return nil, err
 	}

@@ -76,7 +76,11 @@ type RunRecord struct {
 	Board           string `json:"board"`
 	Agent           string `json:"agent"`
 	Session         string `json:"session"`
-	Attempts        int    `json:"attempts"`
+	// Worktree is the folder the duty's sessions ran in. A conversation is kept with its folder, and
+	// the paths in it lead there: one from a folder the worktree has moved from is not continued.
+	// Empty in a record an older dutyboard wrote.
+	Worktree string `json:"worktree,omitempty"`
+	Attempts int    `json:"attempts"`
 	// Repos are the board's other repositories the duty has opened a worktree of.
 	Repos []string `json:"repos,omitempty"`
 	// Check is what the schedule's check said when it woke an agent for the duty.

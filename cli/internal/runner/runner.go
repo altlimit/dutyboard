@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -81,7 +82,10 @@ type Job struct {
 	// Writable are folders outside the worktree a sandboxed agent must be able to write: the
 	// repository's git data (a worktree's commits land there), the tools folder.
 	Writable []string
-	Env      []string
+	// Inherit is the environment the session starts from, Env added after it; nil is this process's
+	// own. The daemon gives its own without what leads to its home.
+	Inherit []string
+	Env     []string
 	// Mark is an entry of Env unique to this session. Stopping the session also stops every process
 	// carrying it, wherever it has got to.
 	Mark string
@@ -161,7 +165,7 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = j.Dir
-	cmd.Env = append(os.Environ(), j.Env...)
+	cmd.Env = sessionEnv(j)
 	cmd.Stdin = stdin
 	// Something the agent left behind holding its stderr must not keep Wait from returning.
 	cmd.WaitDelay = outputGrace
@@ -223,6 +227,15 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 		out.Err = fmt.Errorf("%s exited: %w: %s%s", filepath.Base(bin), err, strings.TrimSpace(stderr.String()), killedHint(err))
 	}
 	return out
+}
+
+// sessionEnv is the environment a job's agent starts with: what it inherits, then its own.
+func sessionEnv(j Job) []string {
+	inherit := j.Inherit
+	if inherit == nil {
+		inherit = os.Environ()
+	}
+	return append(slices.Clone(inherit), j.Env...)
 }
 
 type limited struct {

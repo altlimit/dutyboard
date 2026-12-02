@@ -151,7 +151,7 @@ func TestEligibilityWakeHonorsPausedAndFullMachines(t *testing.T) {
 				polled: map[string]board.PollBoard{}, views: map[string]board.BoardView{},
 				workspaces: map[string]string{"b": t.TempDir()},
 				runs:       map[string]*Run{}, reported: map[string]string{}, reportedAt: map[string]time.Time{},
-				zoneChecked: map[string]time.Time{"b": time.Now()}, sweptAt: time.Now(),
+				zoneChecked: map[string]time.Time{"b": time.Now()}, sweptAt: time.Now(), movedAt: time.Now(),
 				readiness: readinessState{disabled: true},
 			}
 			if !paused {

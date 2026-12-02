@@ -63,7 +63,7 @@ func Start(ctx context.Context, u *ui.UI, f Flags) error {
 	api.Version = Version
 
 	if guided {
-		if err := offerLink(ctx, u, api); err != nil {
+		if err := offerLink(ctx, u, api, cfg); err != nil {
 			return err
 		}
 	}
@@ -419,7 +419,7 @@ func defaultMachineName() string {
 // offerLink offers to work the repository the program was run in: on a board that already names
 // that repository, or on a new board made from it. The folder itself is never used — the daemon
 // clones the repository into its own projects folder, so this is only a way to find the board.
-func offerLink(ctx context.Context, u *ui.UI, api *board.Client) error {
+func offerLink(ctx context.Context, u *ui.UI, api *board.Client, cfg *state.Config) error {
 	wd, err := os.Getwd()
 	if err != nil {
 		return nil
@@ -428,8 +428,12 @@ func offerLink(ctx context.Context, u *ui.UI, api *board.Client) error {
 	if err != nil {
 		return nil // not in a repository: nothing to offer
 	}
-	if strings.HasPrefix(filepath.Clean(top), filepath.Clean(state.Path())) {
-		return nil // inside the daemon's own clones and worktrees
+	// The daemon's own: its home, and the projects root with the boards' clones and duties' worktrees.
+	for _, own := range []string{state.Path(), daemon.ProjectsRoot(cfg)} {
+		own = filepath.Clean(own)
+		if top = filepath.Clean(top); top == own || strings.HasPrefix(top, own+string(filepath.Separator)) {
+			return nil
+		}
 	}
 	remote := worktree.Remote(ctx, top)
 	if remote == "" {

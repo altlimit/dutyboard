@@ -77,10 +77,16 @@ dutyboard with-secrets NAME [NAME…] -- command [args…]
 
 - Works only in a session the daemon started: it needs `DUTYBOARD_RUN_TOKEN`. Anywhere else it
   exits 2 saying so.
-- Asks the daemon over the existing loopback bridge (`localmcp.Dial`) with a new op, `secrets`:
+- Asks the daemon over the loopback bridge, at the address the session is given in
+  `DUTYBOARD_BRIDGE` (`localmcp.DialSession`), with a new op, `secrets`:
   request `{ op: "secrets", run_token, names }`, reply `{ secrets: [{ name, as, value }], mask: [{ label, value }], dir }`
   (`dir` only when a `file` secret is given). A daemon that has not answered within 30 seconds is
   given up on: exit 2, "the dutyboard daemon did not answer within 30s".
+- The run token is the request's only credential: no session is told the daemon's home, where the
+  bridge's own secret is kept, and `notes` (`dutyboard hook`) and `secrets` are the only ops the
+  bridge answers without that secret. An address that is not on the loopback is refused before
+  anything is sent. A session an older daemon started has no `DUTYBOARD_BRIDGE` and is connected
+  through `DUTYBOARD_HOME` (`localmcp.Dial`), as before.
 - The daemon (`Handler.Secrets`) resolves the run from the token and answers only when: the run is
   live; its kind is `work` or `setup` (a note review, rules, roster or retro session is refused);
   every name is declared in **that board's** `profile.secrets`; every name has a value on this

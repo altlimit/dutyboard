@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -226,5 +227,47 @@ func TestAnotherRoleStartsItsOwnSession(t *testing.T) {
 	plain := state.RunRecord{Session: "s", Attempts: 1}
 	if resume, fresh := prepareRole(&plain, "", true); !resume || fresh || plain.Session != "s" || plain.Attempts != 1 {
 		t.Fatalf("a duty with no team lost its session: %#v", plain)
+	}
+}
+
+// A conversation is continued only in the folder it was had in. A worktree moved out of the daemon's
+// home, or a record from a dutyboard that did not say where its sessions ran, starts the next session in
+// a conversation of its own, told it is resuming — and no role takes back one it had before the move.
+func TestAConversationIsContinuedOnlyWhereItWasHad(t *testing.T) {
+	here, there := filepath.Join("projects", "_worktrees", "b", "duty_1"), filepath.Join("home", "worktrees", "b", "duty_1")
+
+	fresh := state.RunRecord{}
+	if resume, _, continuing := prepareSessions(&fresh, "", here, true, false); resume || continuing || fresh.Worktree != here || fresh.Session == "" {
+		t.Fatalf("a duty's first session: resume %v continuing %v %#v", resume, continuing, fresh)
+	}
+
+	same := state.RunRecord{Session: "s1", Worktree: here}
+	if resume, _, continuing := prepareSessions(&same, "", here, false, true); !resume || continuing || same.Session != "s1" {
+		t.Fatalf("a session in the same folder did not resume: %#v", same)
+	}
+
+	for _, recorded := range []string{there, ""} {
+		rec := state.RunRecord{Session: "s1", Worktree: recorded, Role: "engineer", Sessions: map[string]state.RoleSession{"qa": {Session: "q1"}}}
+		resume, newRole, continuing := prepareSessions(&rec, "engineer", here, false, true)
+		if resume || newRole || !continuing || rec.Session == "s1" || rec.Sessions != nil || rec.Worktree != here {
+			t.Fatalf("recorded in %q: resume %v newRole %v continuing %v %#v", recorded, resume, newRole, continuing, rec)
+		}
+		// The next session, in the folder it now has, continues the new conversation.
+		next := rec.Session
+		if resume, _, continuing := prepareSessions(&rec, "engineer", here, false, true); !resume || continuing || rec.Session != next {
+			t.Fatalf("after the move: resume %v continuing %v %#v", resume, continuing, rec)
+		}
+	}
+
+	// A role the duty comes back to does not take back the conversation it had in the old folder.
+	back := state.RunRecord{Session: "q2", Worktree: there, Role: "qa", Sessions: map[string]state.RoleSession{"engineer": {Session: "e1"}}}
+	resume, newRole, continuing := prepareSessions(&back, "engineer", here, false, false)
+	if resume || newRole || !continuing || back.Session == "e1" || back.Session == "q2" || back.Sessions != nil {
+		t.Fatalf("a returning role took back its conversation from the old folder: resume %v newRole %v %#v", resume, newRole, back)
+	}
+	// A role new to the duty starts its own, as it would have anyway, and keeps nothing from there.
+	other := state.RunRecord{Session: "e1", Worktree: there, Role: "engineer"}
+	if resume, newRole, continuing := prepareSessions(&other, "qa", here, false, false); resume || !newRole || continuing || other.Sessions != nil {
+		t.Fatalf("a new role after the move: resume %v newRole %v continuing %v %#v", resume, newRole, continuing, other)
 	}
 }

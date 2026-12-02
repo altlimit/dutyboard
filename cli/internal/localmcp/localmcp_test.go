@@ -1,6 +1,7 @@
 package localmcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,14 +20,17 @@ import (
 type fakeDaemon struct {
 	notes map[string]string
 	grant func(runToken string, names []string) (*Grant, error)
+	// asked counts what reached the handler other than notes and secrets.
+	asked *atomic.Int32
 }
 
-func (fakeDaemon) MCP(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
+func (f fakeDaemon) MCP(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
+	f.count()
 	return nil, nil
 }
-func (fakeDaemon) Reload()       {}
-func (fakeDaemon) Stop()         {}
-func (fakeDaemon) Accept(string) {}
+func (f fakeDaemon) Reload()       { f.count() }
+func (f fakeDaemon) Stop()         { f.count() }
+func (f fakeDaemon) Accept(string) { f.count() }
 func (f fakeDaemon) Notes(_ context.Context, runToken string) string {
 	return f.notes[runToken]
 }
@@ -33,21 +38,41 @@ func (f fakeDaemon) Secrets(_ context.Context, runToken string, names []string) 
 	return f.grant(runToken, names)
 }
 
-func serveFake(t *testing.T, h Handler) {
-	t.Helper()
-	t.Setenv("DUTYBOARD_HOME", t.TempDir())
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = Serve(ctx, h, "test") }()
-	for deadline := time.Now().Add(5 * time.Second); !Running(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the daemon's socket never came up")
-		}
+func (f fakeDaemon) count() {
+	if f.asked != nil {
+		f.asked.Add(1)
 	}
 }
 
+// serve runs h on a bridge with its endpoint in a home of its own, and answers the bridge's address.
+// A session's bridge address, which a test run inside a session inherits, is cleared: it is the
+// daemon running that session, not this one.
+func serve(t *testing.T, h Handler) string {
+	t.Helper()
+	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	t.Setenv(BridgeEnv, "")
+	b, err := Listen("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done })
+	go func() { _ = b.Serve(ctx, h); close(done) }()
+	return b.Addr()
+}
+
+// asSession makes this process a session the daemon at addr started, as the daemon starts one: given
+// the bridge's address and its run token, and a home that is not the daemon's.
+func asSession(t *testing.T, addr, runToken string) {
+	t.Helper()
+	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	t.Setenv(BridgeEnv, addr)
+	t.Setenv("DUTYBOARD_RUN_TOKEN", runToken)
+}
+
 func TestSecretsCrossTheBridge(t *testing.T) {
-	serveFake(t, fakeDaemon{grant: func(runToken string, names []string) (*Grant, error) {
+	serve(t, fakeDaemon{grant: func(runToken string, names []string) (*Grant, error) {
 		if runToken != "tok" || len(names) != 1 || names[0] != "API_KEY" {
 			return nil, errors.New("board shop declares no secret " + strings.Join(names, ", "))
 		}
@@ -73,18 +98,22 @@ func TestSecretsCrossTheBridge(t *testing.T) {
 	}
 }
 
+// A session's hook reaches the daemon with the bridge's address and its run token: the daemon's home
+// is nowhere in its environment.
 func TestHookAsksTheDaemon(t *testing.T) {
 	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	b, err := Listen("test")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	served := make(chan struct{})
 	go func() {
-		_ = Serve(ctx, fakeDaemon{notes: map[string]string{"tok": "A person wrote on this duty"}}, "test")
+		_ = b.Serve(ctx, fakeDaemon{notes: map[string]string{"tok": "A person wrote on this duty"}})
+		close(served)
 	}()
-	for deadline := time.Now().Add(5 * time.Second); !Running(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the daemon's socket never came up")
-		}
-	}
+	asSession(t, b.Addr(), "")
 	reply := func(event, text string) []byte {
 		if text == "" {
 			return nil
@@ -107,13 +136,78 @@ func TestHookAsksTheDaemon(t *testing.T) {
 		t.Fatalf("outside a session the hook says nothing, got %q", got)
 	}
 	cancel()
-	for deadline := time.Now().Add(5 * time.Second); Running(); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the daemon's socket never went down")
-		}
-	}
+	<-served
 	if got := hook("tok"); got != "" {
 		t.Fatalf("with no daemon the hook says nothing, got %q", got)
+	}
+}
+
+// A session started by a dutyboard older than the bridge's address in its environment was given the
+// daemon's home instead, and its hook still finds the daemon there.
+func TestHookOfASessionAnOlderDaemonStarted(t *testing.T) {
+	serve(t, fakeDaemon{notes: map[string]string{"tok": "A person wrote"}})
+	t.Setenv("DUTYBOARD_RUN_TOKEN", "tok")
+	var out bytes.Buffer
+	Hook(strings.NewReader(`{"hook_event_name":"Stop"}`), &out, func(event, text string) []byte { return []byte(text) })
+	if out.String() != "A person wrote\n" {
+		t.Fatalf("hook printed %q", out.String())
+	}
+}
+
+// Without the bridge's secret, a run token asks only what a session's own commands ask. Stopping the
+// daemon, reloading it, accepting a setup or speaking MCP as an interactive session all need the secret,
+// which is in the daemon's home and not in any session's environment.
+func TestARunTokenAloneAsksOnlyWhatASessionMay(t *testing.T) {
+	asked := &atomic.Int32{}
+	addr := serve(t, fakeDaemon{asked: asked, notes: map[string]string{"tok": "note"}})
+	ask := func(req map[string]any) string {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+		b, _ := json.Marshal(req)
+		if _, err := c.Write(append(b, '\n')); err != nil {
+			t.Fatal(err)
+		}
+		line, err := bufio.NewReader(c).ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(line))
+	}
+	for _, op := range []string{"stop", "reload", "accept", "mcp", "ping"} {
+		if got := ask(map[string]any{"op": op, "run_token": "tok", "message": map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}}); got != `{"error":"refused"}` {
+			t.Errorf("%s with only a run token was answered: %s", op, got)
+		}
+		if got := ask(map[string]any{"op": op, "secret": "a guess", "run_token": "tok"}); got != `{"error":"refused"}` {
+			t.Errorf("%s with a wrong secret was answered: %s", op, got)
+		}
+	}
+	if got := ask(map[string]any{"op": "notes"}); got != `{"error":"refused"}` {
+		t.Errorf("notes with neither a secret nor a run token was answered: %s", got)
+	}
+	if n := asked.Load(); n != 0 {
+		t.Fatalf("%d refused requests reached the daemon", n)
+	}
+	if got := ask(map[string]any{"op": "notes", "run_token": "tok"}); got != `{"reply":"note"}` {
+		t.Errorf("a session's own notes were not answered: %s", got)
+	}
+}
+
+// A session's run token goes only to this machine's loopback, whatever its environment was changed to.
+func TestASessionDialsOnlyTheLoopback(t *testing.T) {
+	for _, addr := range []string{"10.0.0.1:80", "example.com:80", "localhost.example.com:1", "127.0.0.1", "[::1]"} {
+		asSession(t, addr, "tok")
+		if _, err := DialSession(); err == nil || !strings.Contains(err.Error(), "loopback") {
+			t.Errorf("%s=%s: %v", BridgeEnv, addr, err)
+		}
+	}
+	asSession(t, "127.0.0.1:1", "tok")
+	if _, err := DialSession(); !errors.Is(err, ErrNotRunning) {
+		t.Errorf("nothing listening at the session's address: %v", err)
 	}
 }
 
@@ -123,12 +217,14 @@ func TestStoppingRemovesOnlyTheEndpointThisDaemonWrote(t *testing.T) {
 	serve := func() (context.CancelFunc, string) {
 		home := t.TempDir()
 		t.Setenv("DUTYBOARD_HOME", home)
+		b, err := Listen("test")
+		if err != nil {
+			t.Fatal(err)
+		}
 		ctx, cancel := context.WithCancel(context.Background())
-		go func() { _ = Serve(ctx, fakeDaemon{}, "test") }()
-		for deadline := time.Now().Add(5 * time.Second); !Running(); time.Sleep(10 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatal("the daemon's socket never came up")
-			}
+		go func() { _ = b.Serve(ctx, fakeDaemon{}) }()
+		if !Running() {
+			t.Fatal("the daemon's bridge is not answering")
 		}
 		return cancel, filepath.Join(home, "run", "daemon.json")
 	}

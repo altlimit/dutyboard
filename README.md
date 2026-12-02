@@ -522,7 +522,12 @@ another repository and machines clone that one; duties under way finish where th
 the project needs that git does not carry (an `.env`) go in `<root>/<board>/local/`, and the setup
 duty tells you which. Tools a setup duty installs — an engine, an SDK, a browser — go in
 `<root>/_tools/` and are registered, so every later session on the machine finds them on its PATH
-and nothing is downloaded twice.
+and nothing is downloaded twice. Each duty's worktree is in `<root>/_worktrees/<board>/<duty>/`:
+outside the machine's own folder (`~/.dutyboard`, or `$DUTYBOARD_HOME`), which no session is told of
+or works in, so nothing a session deletes can take the machine's state or another duty's worktree with
+it. Worktrees an earlier version made in `~/.dutyboard/worktrees/` move there when the daemon starts,
+or once the session working in one ends; a duty whose worktree moved starts its next session in a new
+conversation, told to pick up from the files and the duty's thread.
 
 A board can also **start from nothing**: choose *A new project* as what it works on when you make
 it (or *Create the repository* on its settings, while it has no repository). One of your machines makes the repository with its GitHub
@@ -557,7 +562,7 @@ machine (`gh auth login`); without it, the machine says so on the board and take
 The loop is the program's, not the agent's. For each duty it:
 
 1. **claims** it — within seconds of it being filed, from the board's live channel;
-2. **prepares a git worktree** for it at `~/.dutyboard/worktrees/<board>/<duty>` on branch
+2. **prepares a git worktree** for it at `<root>/_worktrees/<board>/<duty>` on branch
    `duty/<id>`, so your own checkout is never touched and several duties can run at once;
 3. **starts the board's agent** (Claude Code, Codex or Cursor) there with that one duty, the board's rules
    and the project's profile, and a local MCP server that only lets the session change its own duty;

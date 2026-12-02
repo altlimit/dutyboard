@@ -86,6 +86,8 @@ async function main() {
   console.log(`DutyBoard runner smoke test → ${API}\n`);
   const work = mkdtempSync(join(tmpdir(), "dutyboard-runner-"));
   const home = join(work, "home");
+  // Duties' worktrees are made in the projects root, outside the daemon's home.
+  const worktreesRoot = join(work, "projects", "_worktrees");
   const bin = join(work, "dutyboard");
   sh("go", ["build", "-o", bin, "./cmd/dutyboard"], join(root, "cli"));
   check("the binary builds", existsSync(bin));
@@ -214,7 +216,12 @@ async function main() {
     check("a work duty is finished", !!done, done);
     const doneEvent = await until("done event", () => events(log).find((e) => e.event === "done" && e.dutyId === hello.duty_id), 10_000);
     const startEvent = events(log).find((e) => e.event === "start" && e.dutyId === hello.duty_id);
-    check("on its own branch, in its own folder", startEvent?.branch === `duty/${hello.duty_id}` && startEvent.cwd.includes(join("worktrees", boardId, hello.duty_id)), startEvent);
+    check("on its own branch, in its own folder", startEvent?.branch === `duty/${hello.duty_id}` && startEvent.cwd.endsWith(join("_worktrees", boardId, hello.duty_id)), startEvent);
+    check(
+      "outside the daemon's home, which nothing in its environment names: it reaches the daemon at the bridge",
+      !startEvent?.cwd.startsWith(home) && startEvent?.homeVar === null && /^127\.0\.0\.1:\d+$/.test(startEvent?.bridge || ""),
+      { cwd: startEvent?.cwd, homeVar: startEvent?.homeVar, bridge: startEvent?.bridge },
+    );
     check("with the machine's tools first on its PATH", startEvent?.path === dirname(process.execPath), startEvent?.path);
     check("the session is not offered duty_claim, and is offered duty_integrate", startEvent && !startEvent.tools.includes("duty_claim") && startEvent.tools.includes("duty_integrate"), startEvent?.tools);
     check(
@@ -264,7 +271,7 @@ async function main() {
     check("the daemon logs the grant by name", /gave SMOKE_TOKEN to a command of "Add a hello file"/.test(daemonOut) && !daemonOut.includes(boardSecretValue));
     check("its work landed on the remote's main branch", sh("git", ["--git-dir", remote, "show", `main:work-${hello.duty_id}.txt`]).includes(hello.duty_id));
     check("and the outcome names the commit", done && done.outcome_summary.includes(doneEvent?.integrate?.commit || "missing"), done?.outcome_summary);
-    const worktrees = () => (existsSync(join(home, "worktrees", boardId)) ? readdirSync(join(home, "worktrees", boardId)).filter((n) => !n.startsWith(".")) : []);
+    const worktrees = () => (existsSync(join(worktreesRoot, boardId)) ? readdirSync(join(worktreesRoot, boardId)).filter((n) => !n.startsWith(".")) : []);
     await until("worktree removed", () => !worktrees().includes(hello.duty_id), 10_000);
     const sessionFolderGone = await until("file secrets folder removed", () => !!filePath && !existsSync(dirname(dirname(filePath))), 10_000);
     check("and so is the session's folder for file secrets, once its duty is done", !!sessionFolderGone);
@@ -344,7 +351,7 @@ async function main() {
     });
     check("a session parks its duty on a question", !!parked, parked);
     check("and the duty is kept for this machine", parked?.affinity?.machine_id === paired.machine_id, parked?.affinity);
-    check("its worktree waits, with the uncommitted file in it", existsSync(join(home, "worktrees", boardId, park.duty_id, "half-done.txt")));
+    check("its worktree waits, with the uncommitted file in it", existsSync(join(worktreesRoot, boardId, park.duty_id, "half-done.txt")));
     const firstSession = events(log).find((e) => e.event === "start" && e.dutyId === park.duty_id)?.session;
     await call("/duty/resolve", { duty_id: park.duty_id, resolution_text: "Green." }, human);
     const resumedDone = await until("resumed and done", async () => (await get(park.duty_id)).status === "done", 60_000);
@@ -431,8 +438,8 @@ async function main() {
     const scan = files.find((f) => f.name === "scan.pdf");
     check("a file too big to send inline is uploaded too, as a PDF", scan && scan.size === 3 * 1024 * 1024 + 9 && scan.content_type === "application/pdf" && !scan.pending, scan);
     check("and the outcome names them", taskDone && /Attached: menu-printable\.txt, scan\.pdf/.test(taskDone.outcome_summary), taskDone?.outcome_summary);
-    await until("task folder removed", () => !existsSync(join(home, "worktrees", errands, task.duty_id)), 10_000);
-    check("its folder is gone once it is done", !existsSync(join(home, "worktrees", errands, task.duty_id)));
+    await until("task folder removed", () => !existsSync(join(worktreesRoot, errands, task.duty_id)), 10_000);
+    check("its folder is gone once it is done", !existsSync(join(worktreesRoot, errands, task.duty_id)));
 
     // --- deploying to altengine through the daemon -------------------------------
     await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "altengine", altengine_instances: ["runner-fns"] } } }, human);
@@ -673,13 +680,13 @@ async function main() {
       const { runners } = await call("/board/runners", { project_id: boardId }, human);
       return runners.some((r) => /All configured agent options/.test(r.notice || "") && r.runs.some((run) => run.duty_id === exhausted.duty_id && run.state === "limited"));
     }, 30_000);
-    check("all exhausted options leave the claim and worktree intact, without using a session slot", cooling && (await get(exhausted.duty_id)).status === "active" && existsSync(join(home, "worktrees", boardId, exhausted.duty_id)));
+    check("all exhausted options leave the claim and worktree intact, without using a session slot", cooling && (await get(exhausted.duty_id)).status === "active" && existsSync(join(worktreesRoot, boardId, exhausted.duty_id)));
     const unrelated = await call("/duty/enqueue", { project_id: errands, title: "Other board keeps working", brief: "Make a file with the CLI default model." }, human);
     const unrelatedDone = await until("other board continues", async () => (await get(unrelated.duty_id)).status === "done", 30_000);
     check("an unrelated available model can run even with the machine limited to one session", !!unrelatedDone);
 
     // The person repairs something on the server, then explicitly retries before the reset time.
-    writeFileSync(join(home, "worktrees", boardId, exhausted.duty_id, "quota-recovered.txt"), "account fixed on server\n");
+    writeFileSync(join(worktreesRoot, boardId, exhausted.duty_id, "quota-recovered.txt"), "account fixed on server\n");
     await call("/machines/retry", { machine_id: paired.machine_id, project_id: boardId, reset_limits: true }, human);
     const retriedQuota = await until("manual quota retry completes", async () => (await get(exhausted.duty_id)).status === "done", 30_000);
     check("Retry now clears the cooldown and resumes held work before the reset time", !!retriedQuota);

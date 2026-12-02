@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
-	"github.com/altlimit/dutyboard/cli/internal/state"
 	"github.com/altlimit/dutyboard/cli/internal/tools"
 )
 
@@ -119,7 +119,8 @@ func (d *Daemon) sessionFor(runToken, cwd string) (*session, error) {
 	}
 	clean := filepath.Clean(cwd)
 	for b, folder := range d.workspaces {
-		if within(clean, filepath.Clean(folder)) || within(clean, state.Path("worktrees", b)) {
+		dirs := append([]string{filepath.Clean(folder)}, d.wt.BoardDirs(b)...)
+		if slices.ContainsFunc(dirs, func(dir string) bool { return within(clean, dir) }) {
 			return &session{board: b, agent: d.me.Machine.AgentPrefix + "/i"}, nil
 		}
 	}

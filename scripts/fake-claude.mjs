@@ -195,6 +195,8 @@ record({
   })(), path: process.env.PATH.split(":")[0],
   mcp: mcpServers, strictMCP: args.includes("--strict-mcp-config"), allowedTools: (opt("--allowedTools") || "").split(","),
   instructions,
+  // What the session is told of the daemon: never its home, only where its bridge is.
+  homeVar: process.env.DUTYBOARD_HOME ?? null, bridge: process.env.DUTYBOARD_BRIDGE ?? null,
   sandbox: codex ? { mode: config.sandbox_mode, writable: config["sandbox_workspace_write.writable_roots"] } : null,
 });
 

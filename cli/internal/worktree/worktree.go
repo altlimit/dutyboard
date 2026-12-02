@@ -2,10 +2,14 @@
 // after the duty — and never touches the folder the project was linked from, which stays the
 // person's to work in.
 //
-//	~/.dutyboard/worktrees/<board>/<duty-id>/         the duty's checkout, on duty/<duty-id>
-//	~/.dutyboard/worktrees/<board>/<duty-id>@<repo>/  its checkout of the board's other repository <repo>
-//	~/.dutyboard/worktrees/<board>/.cache[@<repo>]/   expensive ignored folders, handed duty to duty
-//	~/.dutyboard/worktrees/<board>/.meta/<duty>[@<repo>]   what was prepared, so prep runs only when needed
+//	<root>/<board>/<duty-id>/         the duty's checkout, on duty/<duty-id>
+//	<root>/<board>/<duty-id>@<repo>/  its checkout of the board's other repository <repo>
+//	<root>/<board>/.cache[@<repo>]/   expensive ignored folders, handed duty to duty
+//	<root>/<board>/.meta/<duty>[@<repo>]   what was prepared, so prep runs only when needed
+//
+// The daemon's root is <projects root>/_worktrees, beside the boards' clones and outside its own home:
+// a session works in its worktree, and nothing there leads it to the daemon's state. Worktrees an older
+// dutyboard made in that home move out with MoveEarlier.
 //
 // A duty keeps its folder until it is finished. Parked for a decision, it waits with its edits and
 // build output exactly as they were; answered, it resumes in the same place — which is also what
@@ -56,6 +60,9 @@ func (s Spec) Branch() string { return "duty/" + s.DutyID }
 // Manager owns the worktrees folder.
 type Manager struct {
 	Root string
+	// Earlier is where worktrees were made before Root, if anywhere. One still there is worked where
+	// it is until MoveEarlier moves it; nothing new is made there.
+	Earlier string
 	// Log receives the output of git and prep commands worth keeping.
 	Log io.Writer
 	// Env is what the board's own commands (prep, the test command) add to the environment: the
@@ -73,10 +80,37 @@ func (m *Manager) env() []string {
 var safeID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // Path is where a duty's worktree of the board's main repository lives.
-func (m *Manager) Path(board, duty string) string { return filepath.Join(m.Root, board, duty) }
+func (m *Manager) Path(board, duty string) string { return m.place(board, duty) }
 
 // PathOf is where a spec's worktree lives: beside the main one, suffixed with the repository's name.
-func (m *Manager) PathOf(s Spec) string { return filepath.Join(m.Root, s.Board, s.DutyID+suffix(s)) }
+func (m *Manager) PathOf(s Spec) string { return m.place(s.Board, s.DutyID+suffix(s)) }
+
+// place is where a board's worktree called name is: under Root, or under Earlier while it is still
+// there and nothing of that name is under Root.
+func (m *Manager) place(board, name string) string {
+	p := filepath.Join(m.Root, board, name)
+	if m.Earlier == "" {
+		return p
+	}
+	if _, err := os.Lstat(p); err == nil {
+		return p
+	}
+	earlier := filepath.Join(m.Earlier, board, name)
+	if _, err := os.Lstat(earlier); err == nil {
+		return earlier
+	}
+	return p
+}
+
+// BoardDirs are the folders a board's worktrees are in: under Root, and under Earlier, which may still
+// hold some.
+func (m *Manager) BoardDirs(board string) []string {
+	dirs := []string{filepath.Join(m.Root, board)}
+	if m.Earlier != "" {
+		dirs = append(dirs, filepath.Join(m.Earlier, board))
+	}
+	return dirs
+}
 
 func suffix(s Spec) string {
 	if s.Name == "" {
@@ -86,8 +120,11 @@ func suffix(s Spec) string {
 }
 
 func (m *Manager) cacheDir(s Spec) string { return filepath.Join(m.Root, s.Board, ".cache"+suffix(s)) }
+
+// metaPath is beside the worktree, wherever that is: a worktree moved has no record of what was
+// prepared, and is prepared again, since what was built in it may name the folder it was built in.
 func (m *Manager) metaPath(s Spec) string {
-	return filepath.Join(m.Root, s.Board, ".meta", s.DutyID+suffix(s)+".json")
+	return filepath.Join(filepath.Dir(m.PathOf(s)), ".meta", s.DutyID+suffix(s)+".json")
 }
 
 type meta struct {
@@ -171,10 +208,12 @@ func (m *Manager) Ensure(ctx context.Context, s Spec) (path string, created bool
 	if !safeID.MatchString(s.Board) || !safeID.MatchString(s.DutyID) || (s.Name != "" && !safeID.MatchString(s.Name)) {
 		return "", false, fmt.Errorf("refusing a worktree for board %q duty %q", s.Board, s.DutyID)
 	}
-	path = m.PathOf(s)
 	if m.Exists(s) {
+		path = m.PathOf(s)
 		return path, false, m.prepIfNeeded(ctx, s, path, false)
 	}
+	// Under Root, whatever Earlier holds by that name: nothing new is made there.
+	path = filepath.Join(m.Root, s.Board, s.DutyID+suffix(s))
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", false, err
 	}
@@ -353,7 +392,7 @@ func (m *Manager) copyFiles(s Spec, path string) error {
 // Remove deletes a finished duty's worktree and branch, after handing its caches back. keepBranch
 // leaves the branch — for a repository with no remote, where that branch is the work.
 func (m *Manager) Remove(ctx context.Context, s Spec, keepBranch bool) error {
-	path := m.PathOf(s)
+	path, meta := m.PathOf(s), m.metaPath(s) // the meta's place follows the worktree's, which goes now
 	if m.Exists(s) {
 		m.returnCaches(s, path)
 		if _, err := git(ctx, s.Repo, "worktree", "remove", "--force", path); err != nil {
@@ -370,7 +409,7 @@ func (m *Manager) Remove(ctx context.Context, s Spec, keepBranch bool) error {
 			_, _ = git(ctx, s.Repo, "push", "--quiet", remote, ":refs/dutyboard/wip/"+s.DutyID)
 		}
 	}
-	_ = os.Remove(m.metaPath(s))
+	_ = os.Remove(meta)
 	return nil
 }
 

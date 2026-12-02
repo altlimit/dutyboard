@@ -10,12 +10,18 @@
 // secret works the same on Windows, with one code path. Anything running as this user can read the
 // secret, exactly as it could read the key itself — this guards against mistakes and other users,
 // not against this user's own processes.
+//
+// A session the daemon started is not told where the daemon's home is: one that knew deleted it, and
+// every worktree in it, with `rm -rf "$DUTYBOARD_HOME"`. Its own commands (`dutyboard hook`,
+// `dutyboard with-secrets`) are given the bridge's address instead (BridgeEnv), and ask with the
+// session's run token, which answers only what that session may ask.
 package localmcp
 
 import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -92,6 +98,23 @@ type Endpoint struct {
 
 func endpointPath() string { return state.Path("run", "daemon.json") }
 
+// BridgeEnv is the variable a session the daemon started is given the bridge's loopback address in.
+const BridgeEnv = "DUTYBOARD_BRIDGE"
+
+// sessionOps are what a session's own commands ask, which they may with its run token alone: they are
+// given the bridge's address, never its secret. Each answers only for the live session holding that
+// token, and nothing for a token no session holds.
+var sessionOps = map[string]bool{"notes": true, "secrets": true}
+
+// permitted reports whether a request may be answered: one with the bridge's secret, which this user's
+// own `dutyboard` reads from the daemon's home, or a session's own, with its run token.
+func permitted(req request, secret string) bool {
+	if subtle.ConstantTimeCompare([]byte(req.Secret), []byte(secret)) == 1 {
+		return true
+	}
+	return req.Secret == "" && req.RunToken != "" && sessionOps[req.Op]
+}
+
 type request struct {
 	Secret   string          `json:"secret"`
 	Op       string          `json:"op"`
@@ -107,39 +130,57 @@ type response struct {
 	Error string          `json:"error,omitempty"`
 }
 
-// Serve listens until ctx ends. version is the running dutyboard's, written where Dial reads it.
-func Serve(ctx context.Context, h Handler, version string) error {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
+// Bridge is the daemon's end of the bridge, listening.
+type Bridge struct {
+	ln   net.Listener
+	ep   Endpoint
+	path string
+}
+
+// Listen opens the bridge on a loopback port and writes run/daemon.json, where Dial reads it. version
+// is the running dutyboard's. The address is known from here on, before Serve answers anything, so a
+// session started at once is given it.
+func Listen(version string) (*Bridge, error) {
 	secretBytes := make([]byte, 32)
 	if _, err := rand.Read(secretBytes); err != nil {
-		return err
+		return nil, err
+	}
+	if err := os.MkdirAll(state.Path("run"), 0o700); err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
 	}
 	ep := Endpoint{Addr: ln.Addr().String(), Secret: hex.EncodeToString(secretBytes), PID: os.Getpid(), Version: version}
-	if err := os.MkdirAll(state.Path("run"), 0o700); err != nil {
-		return err
-	}
 	// The file written is the one removed, wherever DUTYBOARD_HOME points by then.
 	path := endpointPath()
 	if err := state.WriteJSON(path, ep, 0o600); err != nil {
-		return err
+		ln.Close()
+		return nil, err
 	}
+	return &Bridge{ln: ln, ep: ep, path: path}, nil
+}
+
+// Addr is the bridge's loopback address, which sessions are given in BridgeEnv.
+func (b *Bridge) Addr() string { return b.ep.Addr }
+
+// Serve answers on the bridge until ctx ends, then closes it and removes its endpoint.
+func (b *Bridge) Serve(ctx context.Context, h Handler) error {
 	go func() {
 		<-ctx.Done()
-		ln.Close()
-		removeEndpoint(path, ep.Secret)
+		b.ln.Close()
+		removeEndpoint(b.path, b.ep.Secret)
 	}()
 	for {
-		c, err := ln.Accept()
+		c, err := b.ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			continue
 		}
-		go serveConn(ctx, c, h, ep.Secret)
+		go serveConn(ctx, c, h, b.ep.Secret)
 	}
 }
 
@@ -165,7 +206,7 @@ func serveConn(ctx context.Context, c net.Conn, h Handler, secret string) {
 			return
 		}
 		var req request
-		if json.Unmarshal(line, &req) != nil || req.Secret != secret {
+		if json.Unmarshal(line, &req) != nil || !permitted(req, secret) {
 			_ = enc.Encode(response{Error: "refused"})
 			return
 		}
@@ -231,6 +272,36 @@ func Dial() (*Client, error) {
 		return nil, ErrNotRunning
 	}
 	return c, nil
+}
+
+// DialSession connects a command of a session the daemon started to that daemon, at the address the
+// session was given. A session a dutyboard older than BridgeEnv started was given the daemon's home
+// instead, and is connected the way Dial connects.
+func DialSession() (*Client, error) {
+	addr := os.Getenv(BridgeEnv)
+	if addr == "" {
+		return Dial()
+	}
+	if !loopback(addr) {
+		return nil, fmt.Errorf("%s is not an address on this machine's loopback, where the dutyboard daemon listens", BridgeEnv)
+	}
+	c := &Client{ep: Endpoint{Addr: addr}}
+	if err := c.connect(); err != nil {
+		return nil, ErrNotRunning
+	}
+	return c, nil
+}
+
+// loopback reports whether addr is a host:port on the loopback interface. The bridge listens nowhere
+// else, and a session's run token is not to be sent anywhere else, whatever its environment was
+// changed to.
+func loopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (c *Client) connect() error {
@@ -385,7 +456,7 @@ func Hook(in io.Reader, out io.Writer, reply func(event, text string) []byte) {
 	if runToken == "" {
 		return
 	}
-	c, err := Dial()
+	c, err := DialSession()
 	if err != nil {
 		return
 	}

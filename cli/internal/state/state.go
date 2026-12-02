@@ -6,7 +6,11 @@
 //	  credentials.json               only when the OS keyring is unavailable (0600)
 //	  secrets.json                   the names of the board secrets kept here, never a value (0600)
 //	  workspaces.json                linked folders
-//	  tools/  worktrees/  logs/  run/  cache/
+//	  tools/  logs/  run/  cache/
+//	  worktrees/                     where duties' worktrees were made before they moved to the
+//	                                 projects root; what is left of them moves there when it can
+//
+// No session the daemon starts is told where this folder is, nor works inside it (localmcp.BridgeEnv).
 package state
 
 import (
@@ -33,6 +37,12 @@ func IsDefaultHome() bool { return samePath(Home(), defaultHome()) }
 // samePath compares two folders as the filesystem would: cleaned, absolute, and without regard to
 // case on Windows.
 func samePath(a, b string) bool { return canonical(a) == canonical(b) }
+
+// InHome reports whether p is Home or a path inside it, compared as samePath compares.
+func InHome(p string) bool {
+	rel, err := filepath.Rel(canonical(Home()), canonical(p))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
 
 func canonical(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {

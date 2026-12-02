@@ -27,6 +27,13 @@ func ProjectsRoot(cfg *state.Config) string {
 	return "dutyboard"
 }
 
+// WorktreesRoot is where the daemon makes its duties' worktrees: in the projects root, beside the boards'
+// clones — on the disk chosen for them, and outside the daemon's own home, where nothing a session
+// works in leads it. "_worktrees" is no board's folder, as "_tools" is not.
+func WorktreesRoot(cfg *state.Config) string {
+	return filepath.Join(ProjectsRoot(cfg), "_worktrees")
+}
+
 // handleRequest works a board a person asked this machine for from the console: make its repository on
 // GitHub when asked to, link it, then clone its repository into the board's folder under the projects
 // root, where the daemon keeps it.

@@ -65,6 +65,9 @@ type Daemon struct {
 	tools *tools.Registry
 	log   *log.Logger
 	exe   string
+	// bridge is the local MCP bridge's address, which every session is given (localmcp.BridgeEnv). Set
+	// in Run before any session starts.
+	bridge string
 
 	// refreshMu keeps one refresh — reading this machine's boards, then forgetting the secrets they no
 	// longer name — from interleaving with another, or with storing secrets checked against the boards.
@@ -101,6 +104,11 @@ type Daemon struct {
 	eligibility  eligibilityWake // owned by Run/tick, never session goroutines
 	sweepDue     bool
 	sweptAt      time.Time
+	// moveDue asks for the worktrees still in the daemon's home to be moved out (moveWorktrees); movedAt
+	// is when that was last tried, and movesLeft how many it could not move then.
+	moveDue   bool
+	movedAt   time.Time
+	movesLeft int
 
 	ctx    context.Context // Run's, for work a person starts from the control socket
 	wg     sync.WaitGroup
@@ -148,7 +156,8 @@ func New(opt Options) (*Daemon, error) {
 	return &Daemon{
 		opt:         opt,
 		api:         api,
-		wt:          &worktree.Manager{Root: state.Path("worktrees"), Log: logWriter{logger}, Env: reg.SessionEnv},
+		wt:          &worktree.Manager{Root: WorktreesRoot(opt.Config), Earlier: state.Path("worktrees"), Log: logWriter{logger}, Env: reg.SessionEnv},
+		moveDue:     true,
 		tools:       reg,
 		log:         logger,
 		exe:         exe,
@@ -208,8 +217,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 
 	removeLeftSecretFiles(d.log)
+	bridge, err := localmcp.Listen(d.opt.Version)
+	if err != nil {
+		return fmt.Errorf("opening the local MCP bridge: %w", err)
+	}
+	d.bridge = bridge.Addr()
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- localmcp.Serve(ctx, d, d.opt.Version) }()
+	go func() { serveErr <- bridge.Serve(ctx, d) }()
 	interval := pollNoLive
 	if d.me.Live {
 		interval = fallbackPoll
@@ -536,6 +550,9 @@ func (d *Daemon) tick(ctx context.Context) error {
 	// Every linked board gets its clone here, before anything is claimed on it — a board linked from
 	// the console, or whose repository just changed, is ready by the time its duties are.
 	d.ensureWorkspaces(ctx)
+	// Before anything starts: a worktree with no session in it is moved out of the daemon's home now,
+	// one with a session once that ends.
+	d.moveWorktrees(ctx)
 	// The set of held duties can change while the quota notice stays the same.
 	for _, b := range p.Boards {
 		d.report(ctx, b.ProjectID)
@@ -651,6 +668,33 @@ func (d *Daemon) sweepFinished(ctx context.Context) {
 		if !gone && duty.Status == "failed" {
 			d.noteRemoved(ctx, run, false)
 		}
+	}
+}
+
+// moveWorktrees moves the worktrees an older dutyboard made in the daemon's home out to the projects
+// root (worktree.Manager.MoveEarlier): when the daemon starts, when a session ends, and hourly for what
+// would not move. Called from tick, where sessions are launched, so none starts in a worktree being
+// moved; one already running keeps its worktree where it is until it ends.
+func (d *Daemon) moveWorktrees(ctx context.Context) {
+	d.mu.Lock()
+	due := d.moveDue || time.Since(d.movedAt) >= sweepEvery
+	if due {
+		d.moveDue, d.movedAt = false, time.Now()
+	}
+	d.mu.Unlock()
+	if !due {
+		return
+	}
+	moved, left := d.wt.MoveEarlier(ctx, d.isRunning)
+	d.mu.Lock()
+	changed := left != d.movesLeft
+	d.movesLeft = left
+	d.mu.Unlock()
+	if len(moved) > 0 {
+		d.log.Printf("moved %d worktree(s) out of %s, to %s", len(moved), d.wt.Earlier, d.wt.Root)
+	}
+	if changed && left > 0 {
+		d.log.Printf("%d worktree(s) are still in %s while something works in them; they move once it stops", left, d.wt.Earlier)
 	}
 }
 
