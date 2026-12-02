@@ -4,9 +4,11 @@
 // NOTES_SHOTS names a folder for screenshots of each width and theme.
 //
 // Board settings' Notes tab: off by default, reached and worked by keyboard (the tab list, the interval,
-// the checkbox, Save), saved and kept across a reload, a refused save shown as an error, a member's
-// disabled view; and the Notes page saying the board suggests duties by itself, linking back here.
-// Everything is real on the emulator except the one refused save, which is stubbed.
+// the checkbox, Save), saved with its own notice and kept across a reload, a refused save shown as an
+// error, a member's disabled view; and the Notes page saying the board suggests duties by itself, linking
+// back here. A save sends the Notes settings alone: a board made with no profile gets those and no
+// default profile or runner, and unsaved Project-tab edits — one the board would refuse — are neither
+// sent nor in the way. Everything is real on the emulator except the one refused save, which is stubbed.
 import assert from "node:assert/strict";
 const { chromium } = await import(process.env.DUTYBOARD_PLAYWRIGHT_MODULE || "playwright");
 const base = process.env.ALTENGINE_URL || "http://127.0.0.1:9191";
@@ -50,6 +52,8 @@ try {
     page.on("pageerror", err => errors.push(err.message));
     const noSideScroll = async where => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${tag} ${where}: the page scrolls sideways`);
     const shot = async name => shots && page.screenshot({ path: `${shots}/${name}-${tag}.png`, fullPage: true });
+    const profileWrites = [];
+    page.on("request", req => req.url().endsWith("/projects/profile") && profileWrites.push(req.postDataJSON()));
 
     await page.goto(`${site}/#/b/${board}/settings?tab=notes`);
     await signIn(page, email, password);
@@ -63,6 +67,14 @@ try {
     assert.equal(await deletes.isChecked(), false, `${tag}: deleting is off by default`);
     await noSideScroll("Notes tab");
     await shot("notes-tab-off");
+
+    // Edits on the Project tab, not saved, one of them a repository URL the board would refuse.
+    const unsaved = "Typed on the Project tab and never saved";
+    await page.getByRole("tab", { name: "Project" }).click();
+    await page.locator("#set-desc").fill(unsaved);
+    await page.locator("#set-repo").fill("not a repository");
+    await page.getByRole("tab", { name: "Notes" }).click();
+    await panel.getByRole("heading", { name: "Notes" }).waitFor();
 
     // The tab list by keyboard: away and back.
     const notesTab = page.getByRole("tab", { name: "Notes" });
@@ -89,10 +101,15 @@ try {
     await page.keyboard.press("Tab");
     assert.equal(await page.evaluate(() => document.activeElement?.textContent.trim()), "Save", `${tag}: Tab reaches Save`);
     await page.keyboard.press("Enter");
-    await page.getByRole("status").filter({ hasText: "Saved." }).waitFor();
+    await page.getByRole("status").filter({ hasText: "Saved. The board suggests duties from new notes by itself, every day." }).waitFor();
     await shot("notes-tab-saved");
+    assert.deepEqual(profileWrites, [{ project_id: board, profile: { notes: { auto_suggest_hours: 24, delete_when_done: true } } }], `${tag}: the Notes tab sends its own settings and nothing else`);
     const saved = await api("/board/profile", { project_id: board });
     assert.deepEqual(saved.profile.notes, { auto_suggest_hours: 24, delete_when_done: true }, `${tag}: the board has what was saved`);
+    assert.deepEqual(Object.keys(saved.profile).sort(), ["notes", "updated_at"], `${tag}: a board with no profile gets its Notes settings, not a default profile`);
+    assert.equal(saved.runner, null, `${tag}: nor a runner`);
+    assert.equal(await page.locator("#set-desc").inputValue(), unsaved, `${tag}: the Project tab's edit is still there to save or drop`);
+    assert.equal(await page.locator("#tab-machines").count(), 0, `${tag}: Notes settings alone do not make it a board for a machine`);
 
     // A reload keeps them.
     await page.goto("about:blank");
@@ -147,4 +164,4 @@ try {
 } finally {
   await browser.close();
 }
-console.log("Notes settings browser passed: off by default, keyboard through the tabs and both controls, saved and kept across a reload, a refused save shown, a member's disabled view, and the Notes page hint linking back, at 1280 and 390 px in both themes.");
+console.log("Notes settings browser passed: off by default, keyboard through the tabs and both controls, saved alone with its own notice (no default profile or runner, unsaved and invalid Project edits not sent), kept across a reload, a refused save shown, a member's disabled view, and the Notes page hint linking back, at 1280 and 390 px in both themes.");

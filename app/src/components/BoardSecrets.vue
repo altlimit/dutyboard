@@ -108,9 +108,9 @@ async function save(change, { added = false, refused = (message) => (saveError.v
       saveError.value = err.message;
       return false;
     }
-    saveError.value = "Someone else changed this board's secrets at the same moment, so nothing was saved. The list shows what the board has now; make your change again.";
     const now = await readBoard().catch(() => null);
     if (now) emit("read", now);
+    saveError.value = "Someone else changed this board's secrets at the same moment, so nothing was saved. The list shows what the board has now; make your change again.";
     return false;
   } finally {
     saving.value = false;

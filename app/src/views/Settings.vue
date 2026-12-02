@@ -105,8 +105,9 @@ async function saveFailed(err, { saved, stale }) {
     error.value = err.message;
     return;
   }
-  error.value = stale;
+  // Read first, so the message is shown over what the board has now.
   await reloadProfile({ saved }).catch(() => {});
+  error.value = stale;
 }
 
 async function saveProject() {
@@ -495,6 +496,12 @@ function boardSecretsSaved(view, { added, behind }) {
   if (behind) notice.value += ` ${behind}`;
   // A machine reads the board every half hour; asked now, it sees a new name, or forgets a removed one, at once.
   for (const m of boardMachines.value) if (m.online) askToCheck(m, { quiet: true });
+}
+
+/** The Secrets tab read the board without saving — its change was refused, or no longer applied — and says why itself. */
+function boardSecretsRead(view) {
+  notice.value = "";
+  takeProfile(view);
 }
 
 /** A machine reads the board's servers again only every half hour, and refuses a value for a name it
@@ -1105,7 +1112,7 @@ function tabKey(event) {
         :sent-mcp="sentMcpSecrets"
         :reports-at-save="reportsAtSave"
         @saved="boardSecretsSaved"
-        @read="takeProfile"
+        @read="boardSecretsRead"
         @requested="secretRequested"
         @check="askToCheck"
         @tab="(key) => selectTab(key, { focus: true })"

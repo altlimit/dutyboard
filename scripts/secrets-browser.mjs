@@ -8,9 +8,13 @@
 // machine to see a name just saved). Then board secrets, on board settings' Secrets tab: add and
 // remove (owner only), set on two machines at once, a file read in the browser, replace, waiting for a
 // machine to see a name, offline, a machine too old to keep them, a refusal in the board's words, no
-// machine of yours on the board, a member's view; and the same rows on the Machines page. The emulator
-// has no machines that report secrets, so `/machines/list` and the machine request routes are stubbed;
-// the board, its profile and its members are real.
+// machine of yours on the board, a member's view; and the same rows on the Machines page. A refusal's
+// alert goes with Cancel. Two tabs on one board: the one following the board's channel shows another's
+// change at once; one cut off from it, behind, still keeps the names and servers added elsewhere when it
+// saves, says it was behind, refuses a server changed on both sides, and reads the board again when its
+// write loses a race (a real 409). A machine too old to report its MCP secrets says so and is not
+// polled. The emulator has no machines that report secrets, so `/machines/list` and the machine request
+// routes are stubbed; the board, its profile, its members and its live channel are real.
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
 const { chromium } = await import(process.env.DUTYBOARD_PLAYWRIGHT_MODULE || "playwright");
@@ -72,10 +76,13 @@ function fleet(board) {
  * can keep them. `state.refuse`: machine_id → the conflict the board answers a request for it with.
  */
 async function stub(page, machines, sent, board) {
-  const state = { seeNew: false, seeBoard: false, refuse: {}, retried: [] };
+  const state = { seeNew: false, seeBoard: false, refuse: {}, retried: [], listed: 0 };
   const item = m => m.readiness.items.find(it => it.key === "mcp_secrets");
   const boardItem = m => m.readiness.items.find(it => it.key === "board_secrets");
-  await page.route("**/board/machines/list", route => route.fulfill({ json: { machines, max_machines: 10 } }));
+  await page.route("**/board/machines/list", route => {
+    state.listed += 1;
+    route.fulfill({ json: { machines, max_machines: 10 } });
+  });
   await page.route("**/board/machines/retry", async route => {
     const { machine_id } = route.request().postDataJSON();
     state.retried.push(machine_id);
@@ -274,6 +281,20 @@ try {
     assert.equal(await desk.getByRole("button", { name: /^Replace / }).count(), 3);
     await shot("machines-all-set");
 
+    // A refusal stays on screen only while the rows it was about are open: Cancel, or closing the row, takes it away.
+    state.refuse["m-desk"] = "desk is already storing secrets — wait for it to finish";
+    const deskAlert = desk.getByRole("alert").filter({ hasText: "desk is already storing secrets" });
+    for (const close of [() => desk.getByRole("button", { name: "Cancel", exact: true }).click(), () => desk.getByRole("button", { name: "Cancel GITHUB_TOKEN" }).click()]) {
+      await desk.getByRole("button", { name: "Replace GITHUB_TOKEN" }).click();
+      await desk.getByLabel(`New value for GITHUB_TOKEN, ${board} gh`).fill("gh-refused-1");
+      await desk.getByRole("button", { name: "Send 1 to desk" }).click();
+      await deskAlert.waitFor();
+      await close();
+      await deskAlert.waitFor({ state: "detached" });
+    }
+    delete state.refuse["m-desk"];
+    assert.equal(sent.length, 1, "nothing was sent");
+
     // No key, and offline: one plain line each, and nothing to press.
     await page.getByRole("button", { name: "oldbox", exact: true }).click();
     const old = page.locator("#machine-m-old");
@@ -302,8 +323,20 @@ try {
     await noSideScroll("settings");
     await shot("settings-rows");
 
+    // A refusal in a row goes when the row is closed.
+    state.refuse["m-desk"] = "desk is already storing secrets — wait for it to finish";
+    await auth.getByRole("button", { name: "Replace Authorization on desk" }).click();
+    await auth.getByLabel("New value for Authorization on desk").fill("refused-cred");
+    await auth.getByLabel("New value for Authorization on desk").press("Enter");
+    const rowAlert = auth.getByRole("alert").filter({ hasText: "desk is already storing secrets" });
+    await rowAlert.waitFor();
+    await auth.getByRole("button", { name: "Cancel Authorization on desk" }).click();
+    await rowAlert.waitFor({ state: "detached" });
+    delete state.refuse["m-desk"];
+
     // Set right there; Enter sends to the machine, not the board form.
     await auth.getByRole("button", { name: "Replace Authorization on desk" }).click();
+    assert.equal(await auth.getByRole("alert").count(), 0, "opened again, the row has no old alert");
     const deskField = auth.getByLabel("New value for Authorization on desk");
     assert.ok(await deskField.evaluate(el => el === document.activeElement));
     await deskField.fill("basic-cred");
@@ -583,7 +616,7 @@ try {
     assert.equal(await mpanel.getByText("Add a board secret").count(), 0, "a member does not add");
     assert.equal(await mpanel.getByRole("button", { name: /^Remove/ }).count(), 0, "or remove");
     assert.equal(await mpanel.getByRole("button", { name: /^Set NPM_TOKEN|^Replace NPM_TOKEN/ }).count(), 0, "nowhere to set it");
-    await memberPage.screenshot({ path: shots ? `${shots}/board-secrets-member-${tag}.png` : "/dev/null", fullPage: true });
+    if (shots) await memberPage.screenshot({ path: `${shots}/board-secrets-member-${tag}.png`, fullPage: true });
     // With a machine of their own on the board, they set it there.
     const own = fleet(board)[0];
     Object.assign(own, { machine_id: "m-member", name: "member-pc" });
@@ -599,6 +632,131 @@ try {
     await mrow.getByText("member-pc: set").waitFor({ timeout: 15000 });
     assert.deepEqual(memberSent.map(x => [x.body.machine_id, x.body.kind]), [["m-member", "board_secrets"]]);
     await memberContext.close();
+
+    // --- Two tabs on one board. ---
+    // Tab "watching" follows the board's channel; tab "behind" is cut off from it, so it falls behind.
+    const openTab = async (name, { live = true } = {}) => {
+      const tab = await context.newPage();
+      tab.on("pageerror", err => errors.push(`${name}: ${err.message}`));
+      await stub(tab, machines, sent, board);
+      if (!live) await tab.route("**/live/token", route => route.abort());
+      await tab.goto(`${site}/#/b/${board}/settings?tab=secrets`);
+      await tab.locator("#panel-secrets").getByText("Publishing the package to npm").waitFor();
+      return tab;
+    };
+    const watching = await openTab("watching");
+    const behind = await openTab("behind", { live: false });
+    const rowIn = (tab, name) => tab.locator("#panel-secrets .bsecret").filter({ has: tab.getByText(name, { exact: true }) });
+    const boardNames = async () => ((await api("/board/profile", { project_id: board })).profile.secrets || []).map(x => x.name);
+    // The first tab adds DEPLOY_KEY.
+    await page.goto("about:blank");
+    await page.goto(`${site}/#/b/${board}/settings?tab=secrets`);
+    await bpanel.getByLabel("Name", { exact: true }).fill("DEPLOY_KEY");
+    await bpanel.getByLabel("What it is for").fill("");
+    await bpanel.getByRole("button", { name: "Add", exact: true }).click();
+    await rowIn(page, "DEPLOY_KEY").waitFor();
+    // The watching tab shows it without a reload; the one behind does not.
+    await rowIn(watching, "DEPLOY_KEY").waitFor({ timeout: 10000 });
+    assert.equal(await rowIn(behind, "DEPLOY_KEY").count(), 0, "the tab cut off from the channel is behind");
+    // Behind, it removes NPM_TOKEN: that is all it does, and DEPLOY_KEY stays.
+    behind.once("dialog", dialog => dialog.accept());
+    await rowIn(behind, "NPM_TOKEN").getByRole("button", { name: "Remove NPM_TOKEN" }).click();
+    await behind.getByText("This page was out of date: DEPLOY_KEY was added elsewhere, and the list shows that now.", { exact: false }).waitFor();
+    await rowIn(behind, "DEPLOY_KEY").waitFor();
+    await rowIn(behind, "NPM_TOKEN").waitFor({ state: "detached" });
+    assert.deepEqual(await boardNames(), ["DEPLOY_KEY"], "the stale tab's removal kept the other tab's name");
+    await rowIn(watching, "NPM_TOKEN").waitFor({ state: "detached", timeout: 10000 });
+    if (shots) await behind.screenshot({ path: `${shots}/two-tabs-behind-${tag}.png`, fullPage: true });
+
+    // Its next write loses a race: another lands between its read and its write. The board refuses it
+    // with a 409, nothing is stored, and the tab says so and reads the board again.
+    await behind.route("**/projects/profile", async route => {
+      const now = await api("/board/profile", { project_id: board });
+      await api("/projects/profile", { project_id: board, profile: { secrets: [...now.profile.secrets, { name: "RACE_KEY" }] }, updated_at: now.profile.updated_at });
+      await route.continue();
+    }, { times: 1 });
+    const behindPanel = behind.locator("#panel-secrets");
+    await behindPanel.getByLabel("Name", { exact: true }).fill("SLOW_KEY");
+    await behindPanel.getByRole("button", { name: "Add", exact: true }).click();
+    await behindPanel.getByRole("alert").filter({ hasText: "Someone else changed this board's secrets at the same moment, so nothing was saved." }).waitFor();
+    await rowIn(behind, "RACE_KEY").waitFor();
+    assert.deepEqual(await boardNames(), ["DEPLOY_KEY", "RACE_KEY"], "the refused write stored nothing");
+    assert.equal(await behindPanel.getByLabel("Name", { exact: true }).inputValue(), "SLOW_KEY", "what was typed is kept, to add again");
+    await noSideScroll("two tabs");
+    if (shots) await behind.screenshot({ path: `${shots}/two-tabs-race-${tag}.png`, fullPage: true });
+    await behindPanel.getByRole("button", { name: "Add", exact: true }).click();
+    await rowIn(behind, "SLOW_KEY").waitFor();
+    assert.equal(await behindPanel.getByRole("alert").count(), 0, "the alert goes with the next save");
+    assert.deepEqual(await boardNames(), ["DEPLOY_KEY", "RACE_KEY", "SLOW_KEY"]);
+
+    // MCP servers: one added elsewhere is kept when the tab behind removes another.
+    const servers = async () => (await api("/board/profile", { project_id: board })).profile.mcp_servers;
+    const addServer = async (server) => {
+      const now = await api("/board/profile", { project_id: board });
+      await api("/projects/profile", { project_id: board, profile: { mcp_servers: [...now.profile.mcp_servers, server] }, updated_at: now.profile.updated_at });
+    };
+    await addServer({ name: "docs", url: "https://docs.example.com/mcp", note: "Docs" });
+    await behind.getByRole("tab", { name: /MCP servers/ }).click();
+    const behindMcp = behind.locator("#panel-mcp");
+    assert.equal(await behindMcp.getByRole("button", { name: /^docs/ }).count(), 0, "behind: it has not seen docs");
+    await behindMcp.getByRole("button", { name: /gh\s+Command/ }).click();
+    await behindMcp.getByRole("button", { name: "Remove gh", exact: true }).click();
+    await behindMcp.getByRole("button", { name: "Save", exact: true }).click();
+    await behind.getByText("This page was out of date: docs was added elsewhere, and the list shows that now.", { exact: false }).waitFor();
+    assert.deepEqual((await servers()).map(x => x.name), ["shop", "docs"], "gh removed, docs kept");
+    await behindMcp.getByRole("button", { name: /docs\s+URL/ }).waitFor();
+
+    // A server changed here and elsewhere is not saved over either change.
+    const now = await api("/board/profile", { project_id: board });
+    await api("/projects/profile", { project_id: board, profile: { mcp_servers: now.profile.mcp_servers.map(x => (x.name === "shop" ? { ...x, note: "Changed in another tab" } : x)) }, updated_at: now.profile.updated_at });
+    await behindMcp.getByRole("button", { name: /shop\s+URL/ }).click();
+    await behindMcp.locator("#set-mcp-0-note").fill("Changed here");
+    await behindMcp.getByRole("button", { name: "Save", exact: true }).click();
+    await behind.getByRole("alert").filter({ hasText: "shop was changed elsewhere since this page read the MCP servers, so nothing was saved." }).waitFor();
+    assert.equal((await servers()).find(x => x.name === "shop").note, "Changed in another tab", "the other change stands");
+    await behindMcp.getByRole("button", { name: /shop\s+URL/ }).click();
+    assert.equal(await behindMcp.locator("#set-mcp-0-note").inputValue(), "Changed in another tab", "the tab shows the board's now");
+    await noSideScroll("MCP conflict");
+    if (shots) await behind.screenshot({ path: `${shots}/two-tabs-mcp-conflict-${tag}.png`, fullPage: true });
+
+    // The Project tab: a save based on an older read is refused, keeps what was typed, and takes the rest.
+    const before5 = await api("/board/profile", { project_id: board });
+    await api("/projects/profile", { project_id: board, profile: { description: "Described in another tab" }, updated_at: before5.profile.updated_at });
+    await behind.getByRole("tab", { name: "Project" }).click();
+    await behind.locator("#set-repo").fill("https://github.com/example/secrets.git");
+    await behind.locator("#set-test").fill("npm test");
+    await behind.locator("#panel-project").getByRole("button", { name: "Save", exact: true }).click();
+    await behind.getByRole("alert").filter({ hasText: "The board's settings were changed elsewhere since this page read them." }).waitFor();
+    assert.equal(await behind.locator("#set-test").inputValue(), "npm test", "what was typed is kept");
+    assert.equal(await behind.locator("#set-desc").inputValue(), "Described in another tab", "what was not is the board's");
+    await behind.locator("#panel-project").getByRole("button", { name: "Save", exact: true }).click();
+    await behind.getByText("Saved. Machines working this board use it from their next duty.").waitFor();
+    const project = (await api("/board/profile", { project_id: board })).profile;
+    assert.equal(project.test_command, "npm test");
+    assert.equal(project.description, "Described in another tab", "saved again, it kept the other tab's change");
+    assert.deepEqual(project.secrets.map(x => x.name), ["DEPLOY_KEY", "RACE_KEY", "SLOW_KEY"], "and a Project save leaves the secrets alone");
+    assert.deepEqual(project.mcp_servers.map(x => x.name), ["shop", "docs"], "and the MCP servers");
+    await watching.close();
+    await behind.close();
+
+    // A machine too old to report which MCP secrets it has: said so, and not waited for.
+    const ancient = fleet(board)[0];
+    Object.assign(ancient, { machine_id: "m-ancient", name: "ancient", cli_version: "2.20.0" });
+    ancient.readiness.items = ancient.readiness.items.filter(it => it.key !== "mcp_secrets");
+    const oldPage = await context.newPage();
+    oldPage.on("pageerror", err => errors.push(`old cli: ${err.message}`));
+    const oldState = await stub(oldPage, [ancient], [], board);
+    await oldPage.goto(`${site}/#/b/${board}/settings?tab=secrets`);
+    const ancientRow = oldPage.locator("#panel-secrets .bsecret").filter({ has: oldPage.getByText("Authorization", { exact: true }) });
+    await ancientRow.getByText("ancient: too old to report secrets — update dutyboard there").waitFor();
+    assert.equal(await oldPage.getByRole("button", { name: /Ask it to look now/ }).count(), 0, "nothing to ask it");
+    assert.equal(await oldPage.getByText("waiting for ancient", { exact: false }).count(), 0, "nor to wait for");
+    await noSideScroll("old machine");
+    if (shots) await oldPage.screenshot({ path: `${shots}/old-cli-${tag}.png`, fullPage: true });
+    const listed = oldState.listed;
+    await oldPage.waitForTimeout(5000);
+    assert.equal(oldState.listed, listed, "its machines are not read again every few seconds");
+    await oldPage.close();
 
     assert.deepEqual(errors, [], `${tag}: page errors`);
     await context.close();
