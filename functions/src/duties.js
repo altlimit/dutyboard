@@ -49,6 +49,7 @@ import { rosterInForce, hasRoster, roleFor, roleContext, dutyOptions, intakeOf, 
 import { memoryOf } from "./memory.js";
 import { deleteOp, isUniqueViolation, putOp, stripMeta } from "./store.js";
 import { writeBoard } from "./board-write.js";
+import { affordable } from "./budget.js";
 import { resolveProject, projectOfDuty, requireHuman, requireAgent, authorOf, checkAgentId } from "./identity.js";
 import { sweepAttachments, MAX_ATTACHMENTS } from "./attachments.js";
 import { indexFinished, unindexDuties } from "./searching.js";
@@ -963,6 +964,9 @@ const AUTO_REVIEW_BOARDS = 2;
 /** How long a board whose turn failed waits for its next. Left due, it would be the longest overdue
  *  on every run, and two such boards would take every turn from the rest. */
 const AUTO_REVIEW_RETRY_MS = HOUR_MS;
+/** The most one board's turn can cost, in calls to the platform: what `autoReviewNotes` reads and writes
+ *  for `AUTO_REVIEW_NOTES` notes (measured: 107), its two events, and a lost race on the board's row. */
+const AUTO_REVIEW_CALLS = 150;
 
 /** Whether a board's automatic note review is due: what a machine's poll checks before asking anything. */
 export const notesReviewDue = (project, now) => project.notes_auto_due_at > 0 && project.notes_auto_due_at <= now;
@@ -980,13 +984,16 @@ export async function runDueNoteReviews(ctx, { now = Date.now(), project = null,
   if (project) {
     boards = notesReviewDue(project, now) ? [project] : [];
   } else {
+    // A board the run cannot afford stays due, and is the first in line for the next.
+    const take = affordable(ctx, AUTO_REVIEW_CALLS, limit);
+    if (!take) return { filed: 0, checked: 0 };
     ({ rows: boards } = await ctx.store.query("projects", {
       where: [
         { field: "notes_auto_due_at", op: ">", value: 0 },
         { field: "notes_auto_due_at", op: "<=", value: now },
       ],
       order: [{ field: "notes_auto_due_at", dir: "asc" }],
-      limit,
+      limit: take,
     }));
   }
   let filed = 0;
@@ -2089,15 +2096,19 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
 
 /** How far through a note's linked duties a judgement reads. A note with more is kept. */
 const MAX_LINK_PAGES = 8;
-/** Notes judged at once: by the request that ended a duty, or by one run of the clock. Judging a note
- *  reads a page of its linked duties (3 calls, `MAX_LINK_PAGES` at the most) and removing it makes about
- *  ten more, so even at the most these stay inside a run's 500 calls beside the finish itself. */
+/** Notes judged at once: by the request that ended a duty, or by one run of the clock. */
 const NOTES_JUDGED_PER_RUN = 10;
+/** The most judging and removing one note can cost, in calls to the platform: `MAX_LINK_PAGES` pages of its
+ *  linked duties at 3 each, `removeDuty` with its events, and its share of its board's reads and writes. So
+ *  `NOTES_JUDGED_PER_RUN` of them stay inside a run's 500 beside the finish that asked. */
+const NOTE_CALLS = 45;
 /**
  * Notes waiting to be judged, one function-only row per note and keyed by it: `{ project_id, duty_id,
- * due_at }`, `duty_id` naming the duty whose ending asked. A finish's notes past the first
- * `NOTES_JUDGED_PER_RUN`, a note a running review holds, one whose removal failed — and, until the request
- * judging it is through, each note a finish is judging, so a request cut short leaves it to the clock.
+ * due_at, announced }`. `duty_id` names the duty whose ending asked or, once `announced`, the done duty
+ * whose thread says the note goes. Written before anything is removed, and deleted only once the note is
+ * judged to stay, or is gone: a finish's notes past the first `NOTES_JUDGED_PER_RUN`, a note a running
+ * review holds, one whose removal failed, and each note a request or a run is judging, so whatever a run
+ * cut short does not get through is still there for the clock.
  */
 export const NOTE_CLEANUPS = "note_cleanups";
 /** How long a note a request is judging is left to that request before the clock may judge it: far
@@ -2109,10 +2120,10 @@ const CLEANUP_RETRY_MS = HOUR_MS;
 
 const deletesNotesWhenDone = (board) => notesSettingsOf(board).delete_when_done === true;
 
-/** `removing`: the note was judged done and its removal began, so its thread entry is written and its
- *  links may be gone with the part that was removed. */
-const cleanupOp = (board, noteKey, askedBy, dueAt, removing = false) =>
-  putOp(NOTE_CLEANUPS, noteKey, { project_id: board.key, duty_id: askedBy, due_at: dueAt, ...(removing ? { removing: true } : {}) });
+/** `announced`: the thread of `askedBy` already says the note goes, so it is not said again. It decides
+ *  nothing else: every judgement of a note reads all its links again. */
+const cleanupOp = (board, noteKey, askedBy, dueAt, announced = false) =>
+  putOp(NOTE_CLEANUPS, noteKey, { project_id: board.key, duty_id: askedBy, due_at: dueAt, ...(announced ? { announced: true } : {}) });
 
 /**
  * Under the board's Notes setting `delete_when_done`, delete the notes a `work` duty came from once the
@@ -2131,8 +2142,10 @@ const cleanupOp = (board, noteKey, askedBy, dueAt, removing = false) =>
  *
  * Every note is written to `note_cleanups` first, in one call, and the first `NOTES_JUDGED_PER_RUN` are
  * judged here: the rest of a broad suggestion, a note a review still holds, a removal that failed and a
- * request cut short are the clock's (`sweepNoteCleanups`). After the finish's transaction and unable to
- * fail it, like indexing.
+ * request cut short are the clock's (`sweepNoteCleanups`). A note judged again is judged afresh, from all
+ * its links: `removeDuty` removes a note's links only after the note itself, so a note that is still there
+ * has every one of them, and work reopened in between keeps it. After the finish's transaction and unable
+ * to fail it, like indexing.
  *
  * Two siblings ending at the same moment may each still see the other open, and then the note stays: the
  * safe way round. Or each may see the other done, and each says on its own thread that the note went:
@@ -2163,29 +2176,29 @@ async function removeFinishedSourceNotes(ctx, projectKey, duty, status) {
 }
 
 /**
- * Judge each `{ note, asked_by }` — a note, and the duty whose ending asked — by the rules of
- * `removeFinishedSourceNotes`, and remove the notes whose work is done. Each note's row in `note_cleanups`
- * is then deleted, or moved on by `CLEANUP_RETRY_MS` when a running review holds the note or removing it
- * failed. `ending` is the duty ending now, with its new status, which a query may not show yet. Answers
- * how many notes went.
+ * Judge each `{ note, asked_by, announced }` — a note, the duty whose ending asked, and whether its going
+ * was already said — by the rules of `removeFinishedSourceNotes`, and remove the notes whose work is done.
+ * Each note's row in `note_cleanups` stays until the note is judged to stay or is gone; one a running
+ * review holds, or whose removal failed, is moved on by `CLEANUP_RETRY_MS`. `ending` is the duty ending
+ * now, with its new status, which a query may not show yet. Answers how many notes went.
  */
 async function judgeNotes(ctx, board, items, { ending = null, now }) {
   if (!items.length) return 0;
   const reviewing = await notesInRunningReviews(ctx, board, items.map((item) => item.note));
   const going = [];
-  const settled = [];
+  const kept = [];
   const later = [];
   for (const item of items) {
     if (reviewing.has(item.note.key)) {
       later.push(item);
       continue;
     }
-    const doneBy = await doneWorkFromNote(ctx, item.note, ending, item.asked_by, item.removing);
-    if (doneBy) going.push({ ...item, done_by: doneBy });
-    else settled.push(item.note.key);
+    const doneBy = await doneWorkFromNote(ctx, item.note, ending, item.asked_by);
+    if (doneBy) going.push({ ...item, asked_by: item.announced ? item.asked_by : doneBy });
+    else kept.push(item);
   }
-  // Said before anything is removed, so a request cut short has still told the duty what goes.
-  await announceRemovedNotes(ctx, board, going.filter((item) => !item.removing), now);
+  await announceRemovedNotes(ctx, board, going.filter((item) => !item.announced), now);
+  const settled = kept.map((item) => item.note.key);
   let removed = 0;
   for (const item of going) {
     try {
@@ -2194,41 +2207,73 @@ async function judgeNotes(ctx, board, items, { ending = null, now }) {
       removed++;
     } catch (err) {
       console.log(`notes: ${item.note.key} could not be removed, trying again in an hour:`, err && err.message);
-      later.push({ note: item.note, asked_by: item.done_by, removing: true });
+      later.push({ ...item, announced: true });
     }
   }
+  // Said to be going by an earlier run that was cut short, and kept now: its work was reopened meanwhile.
+  await retractRemovedNotes(ctx, board, kept.filter((item) => item.announced), now);
   const ops = [
     ...settled.map((key) => deleteOp(NOTE_CLEANUPS, key)),
-    ...later.map((item) => cleanupOp(board, item.note.key, item.asked_by, now + CLEANUP_RETRY_MS, item.removing)),
+    ...later.map((item) => cleanupOp(board, item.note.key, item.asked_by, now + CLEANUP_RETRY_MS, item.announced)),
   ];
   if (ops.length) await ctx.store.transaction(ops);
   if (removed) await ctx.publish(board.key, null, { t: "notes" });
   return removed;
 }
 
-/** One entry on each done duty that let notes go, naming them, authored like the schedule's own notes. */
+/**
+ * Say on each done duty that let notes go which they are, authored like the schedule's own notes — and,
+ * in the same write and before anything is removed, mark each note's row in `note_cleanups` as said. A
+ * run cut short has then told the duty what goes, and the run that finishes the removal does not say it
+ * again. Due again after `CLEANUP_GRACE_MS`, so a run that is cut short is followed up, not repeated.
+ */
 async function announceRemovedNotes(ctx, board, going, now) {
+  if (!going.length) return;
   const byDuty = new Map();
-  for (const { note, done_by } of going) byDuty.set(done_by, [...(byDuty.get(done_by) || []), note]);
-  if (!byDuty.size) return;
-  await ctx.store.transaction(
-    [...byDuty].map(([dutyKey, notes]) =>
-      putOp("threads", threadId(), {
-        duty_id: dutyKey,
-        project_id: board.key,
-        owner_uid: board.owner_uid,
-        author_type: "agent",
-        author_id: "DutyBoard",
-        kind: "note",
-        message: `The work from ${notes.length === 1 ? "this note" : "these notes"} is done, so ${notes.length === 1 ? "it was" : "they were"} deleted, as the board's Notes settings ask: ${notes.map((n) => `“${clip(n.title, 120)}”`).join(", ")}.`,
+  for (const { note, asked_by } of going) byDuty.set(asked_by, [...(byDuty.get(asked_by) || []), note]);
+  await ctx.store.transaction([
+    ...[...byDuty].map(([dutyKey, notes]) =>
+      noteEntryOp(board, dutyKey, notes, now, {
+        message: `The work from ${notes.length === 1 ? "this note" : "these notes"} is done, so ${notes.length === 1 ? "it was" : "they were"} deleted, as the board's Notes settings ask: ${titlesOf(notes)}.`,
         metadata: { removed_note_ids: notes.map((n) => n.key) },
-        created_at: now,
       }),
     ),
-  );
+    ...going.map(({ note, asked_by }) => cleanupOp(board, note.key, asked_by, now + CLEANUP_GRACE_MS, true)),
+  ]);
   // A thread event, not a duty one: the finish was already published, and its webhook already sent.
   for (const dutyKey of byDuty.keys()) await ctx.publish(board.key, dutyKey, { t: "thread", id: dutyKey, status: "done" });
 }
+
+/** Say on the duty that said notes were going that they stayed after all. */
+async function retractRemovedNotes(ctx, board, kept, now) {
+  if (!kept.length) return;
+  const byDuty = new Map();
+  for (const { note, asked_by } of kept) byDuty.set(asked_by, [...(byDuty.get(asked_by) || []), note]);
+  await ctx.store.transaction(
+    [...byDuty].map(([dutyKey, notes]) =>
+      noteEntryOp(board, dutyKey, notes, now, {
+        message: `${notes.length === 1 ? "This note was" : "These notes were"} kept after all: when ${notes.length === 1 ? "its" : "their"} removal was tried again, work from ${notes.length === 1 ? "it" : "them"} was no longer all done: ${titlesOf(notes)}.`,
+        metadata: { kept_note_ids: notes.map((n) => n.key) },
+      }),
+    ),
+  );
+  for (const dutyKey of byDuty.keys()) await ctx.publish(board.key, dutyKey, { t: "thread", id: dutyKey, status: "done" });
+}
+
+const titlesOf = (notes) => notes.map((n) => `“${clip(n.title, 120)}”`).join(", ");
+
+const noteEntryOp = (board, dutyKey, notes, now, { message, metadata }) =>
+  putOp("threads", threadId(), {
+    duty_id: dutyKey,
+    project_id: board.key,
+    owner_uid: board.owner_uid,
+    author_type: "agent",
+    author_id: "DutyBoard",
+    kind: "note",
+    message,
+    metadata,
+    created_at: now,
+  });
 
 /**
  * Judge the notes waiting in `note_cleanups` whose time has come, longest waiting first: the clock's share
@@ -2237,13 +2282,16 @@ async function announceRemovedNotes(ctx, board, going, now) {
  * do not take every turn from the rest. Answers how many notes went.
  */
 export async function sweepNoteCleanups(ctx, now = Date.now(), { board = null, limit = NOTES_JUDGED_PER_RUN } = {}) {
+  // Those the run cannot afford stay due, and are the first in line for the next.
+  const take = affordable(ctx, NOTE_CALLS, limit);
+  if (!take) return 0;
   const where = board
     ? [{ field: "project_id", op: "=", value: board.key }]
     : [
         { field: "due_at", op: ">", value: 0 },
         { field: "due_at", op: "<=", value: now },
       ];
-  const { rows } = await ctx.store.query(NOTE_CLEANUPS, { where, order: [{ field: "due_at", dir: "asc" }], limit });
+  const { rows } = await ctx.store.query(NOTE_CLEANUPS, { where, order: [{ field: "due_at", dir: "asc" }], limit: take });
   const byBoard = new Map();
   for (const row of rows) byBoard.set(row.project_id, [...(byBoard.get(row.project_id) || []), row]);
   let removed = 0;
@@ -2253,14 +2301,18 @@ export async function sweepNoteCleanups(ctx, now = Date.now(), { board = null, l
     } catch (err) {
       console.log(`notes: ${projectKey} could not judge its waiting notes, trying again in an hour:`, err && err.message);
       await ctx.store
-        .transaction(waiting.map((w) => cleanupOp({ key: projectKey }, w.key, w.duty_id, now + CLEANUP_RETRY_MS, w.removing)))
+        .transaction(waiting.map((w) => cleanupOp({ key: projectKey }, w.key, w.duty_id, now + CLEANUP_RETRY_MS, w.announced)))
         .catch((e) => console.log(`notes: ${projectKey} could not move its waiting notes on:`, e && e.message));
     }
   }
   return removed;
 }
 
-/** One board's waiting notes: let go when the board, its setting or the note is gone; judged otherwise. */
+/**
+ * One board's waiting notes: let go when the board, its setting or the note is gone; judged otherwise. A
+ * note that is gone may have gone half way, its row removed and its links not yet (`removeDuty`): those
+ * go first.
+ */
 async function judgeWaitingNotes(ctx, board, waiting, now) {
   if (!board || !deletesNotesWhenDone(board)) {
     await ctx.store.delete(NOTE_CLEANUPS, waiting.map((w) => w.key));
@@ -2271,9 +2323,10 @@ async function judgeWaitingNotes(ctx, board, waiting, now) {
   const gone = [];
   for (const w of waiting) {
     const note = found.get(w.key);
-    if (note && note.kind === "note" && note.project_id === board.key) items.push({ note, asked_by: w.duty_id, removing: w.removing === true });
+    if (note && note.kind === "note" && note.project_id === board.key) items.push({ note, asked_by: w.duty_id, announced: w.announced === true });
     else gone.push(w.key);
   }
+  for (const key of gone) if (!found.has(key)) await removeLinks(ctx, key);
   if (gone.length) await ctx.store.delete(NOTE_CLEANUPS, gone);
   return judgeNotes(ctx, board, items, { now });
 }
@@ -2294,12 +2347,8 @@ async function notesInRunningReviews(ctx, board, notes) {
  * go — `prefer` when that is one — or null to keep it. `ending` carries its new status, which a query may
  * not show yet.
  */
-async function doneWorkFromNote(ctx, note, ending, prefer, removing = false) {
-  let done = null;
-  // A removal that began and failed may have taken the note's links with it, so they cannot be read
-  // again: what was done then still counts, and only rule 2 is asked again.
-  if (removing) done = prefer;
-  else if (ending && ending.status === "done" && isCurrentSuggestion(note, ending)) done = ending.key;
+async function doneWorkFromNote(ctx, note, ending, prefer) {
+  let done = ending && ending.status === "done" && isCurrentSuggestion(note, ending) ? ending.key : null;
   let cursor;
   let pages = 0;
   do {
@@ -2688,14 +2737,6 @@ export async function deleteDuty(ctx, body) {
  */
 async function removeDuty(ctx, duty, projectKey) {
   const project = { key: projectKey };
-  for (const field of ["duty_id", "note_id"]) {
-    for (;;) {
-      const { rows } = await ctx.store.query("note_sources", { where: [{ field, op: "=", value: duty.key }], limit: 200, keys_only: true });
-      if (!rows.length) break;
-      await ctx.store.delete("note_sources", rows.map(r => r.key));
-      if (rows.length < 200) break;
-    }
-  }
   // Threads are keyed independently of the duty, so they have to be swept explicitly.
   // Bounded per call and repeated until empty rather than assuming one page is all there is.
   for (;;) {
@@ -2716,6 +2757,7 @@ async function removeDuty(ctx, duty, projectKey) {
   // The time its sessions took, kept in a row of its own (see reportUsage).
   await ctx.store.delete("duty_usage", [duty.key]);
   await ctx.store.delete("duties", [duty.key]);
+  await removeLinks(ctx, duty.key);
   // Deleting a setup a board was waiting on lets the board go again.
   const released = [];
   const waiting = await unblockWaiting(ctx, duty, Date.now(), released);
@@ -2733,19 +2775,40 @@ async function removeDuty(ctx, duty, projectKey) {
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "deleted" }, duty);
 }
 
+/**
+ * The `note_sources` rows linking a duty and the notes it came from, whichever side `key` is on. Removed
+ * after the row itself (`removeDuty`): while a note or a duty exists, every link between them is there,
+ * so judging whether a note's work is done (`removeFinishedSourceNotes`) cannot miss open work because a
+ * removal was cut short. A link left behind names a row that is gone, which `noteSuggestions` skips.
+ */
+async function removeLinks(ctx, key) {
+  for (const field of ["duty_id", "note_id"]) {
+    for (;;) {
+      const { rows } = await ctx.store.query("note_sources", { where: [{ field, op: "=", value: key }], limit: 200, keys_only: true });
+      if (!rows.length) break;
+      await ctx.store.delete("note_sources", rows.map((r) => r.key));
+      if (rows.length < 200) break;
+    }
+  }
+}
+
 /** Finished duties removed per run of the function's clock; the rest go on the next, a minute later.
  *  Each removal is several calls, and a run of the function may make only so many. */
 const EXPIRE_PER_TICK = 20;
+/** The most removing one duty costs, in calls to the platform: `removeDuty` with its event and webhook. */
+const EXPIRE_CALLS = 20;
 
-/** Remove the finished duties whose time on the board is up. Answers how many went. */
+/** Remove the finished duties whose time on the board is up, as many as the run can afford. Answers how many went. */
 export async function sweepExpiredDuties(ctx, now = Date.now(), limit = EXPIRE_PER_TICK) {
+  const take = affordable(ctx, EXPIRE_CALLS, limit);
+  if (!take) return 0;
   const { rows } = await ctx.store.query("duties", {
     where: [
       { field: "expires_at", op: ">", value: 0 },
       { field: "expires_at", op: "<=", value: now },
     ],
     order: [{ field: "expires_at", dir: "asc" }],
-    limit,
+    limit: take,
   });
   let removed = 0;
   for (const duty of rows) {
@@ -2799,6 +2862,8 @@ export function finishOp(project, duty, terminal, now) {
 
 /** Forget finishes older than the boards page ever shows. Answers how many went. */
 export async function sweepOldFinishes(ctx, now = Date.now(), limit = FINISHES_SWEPT_PER_TICK) {
+  // A query and a delete.
+  if (!affordable(ctx, 2, 1)) return 0;
   const { rows } = await ctx.store.query("finishes", {
     where: [{ field: "finished_at", op: "<", value: now - FINISHES_KEPT_MS }],
     keys_only: true,
@@ -2841,6 +2906,8 @@ export function roleEventOp(project, duty, role, now, counts) {
 
 /** Forget role events as old as the finishes the boards page has stopped counting. */
 export async function sweepOldRoleEvents(ctx, now = Date.now(), limit = FINISHES_SWEPT_PER_TICK) {
+  // A query and a delete.
+  if (!affordable(ctx, 2, 1)) return 0;
   const { rows } = await ctx.store.query("role_events", {
     where: [{ field: "at", op: "<", value: now - FINISHES_KEPT_MS }],
     keys_only: true,

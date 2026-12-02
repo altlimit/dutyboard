@@ -87,6 +87,7 @@ import {
   noteMachineUse,
 } from "./machines.js";
 import { createSchedule, deleteSchedule, listSchedules, scheduleHistory, syncScheduleZones, tickAllSchedules, updateSchedule } from "./schedules.js";
+import { meterRun } from "./budget.js";
 import { setBoardAccess, removeBoardAccess, listBoardAccess, linkedBoards } from "./board-access.js";
 import { VERSION } from "./version.js";
 import { releaseStatus } from "./release.js";
@@ -357,13 +358,17 @@ export default {
     if (request.headers.get("x-ae-trigger") === "cron") {
       try {
         const cfg = configure(env);
-        const ctx = { env, cfg, store: makeStore(env, cfg.datastoreInstance, cfg.datastoreNamespace) };
-        ctx.publish = withWebhooks(ctx, makePublisher(env, cfg, "cron"));
+        // Every call this run makes to the platform's services is counted (budget.js): the sweeps after
+        // the schedules take only what the run can still afford and leave the rest for the next run,
+        // rather than being stopped half way by the platform.
+        const run = meterRun(env);
+        const ctx = { env: run.env, cfg, store: makeStore(run.env, cfg.datastoreInstance, cfg.datastoreNamespace), budget: run.budget };
+        ctx.publish = withWebhooks(ctx, makePublisher(run.env, cfg, "cron"));
         const at = Date.now();
         const ran = await tickAllSchedules(ctx, at);
         if (ran.filed || ran.skipped) console.log(`schedules: filed ${ran.filed}, skipped ${ran.skipped}`);
         // Boards whose owner asked for their notes to be reviewed on a clock. After the schedules, and
-        // never able to stop them: both share this run's datastore calls.
+        // never able to stop them: both share this run's calls.
         const reviews = await runDueNoteReviews(ctx, { now: at }).catch((err) => {
           console.log("note reviews:", err && err.message);
           return { filed: 0 };
@@ -375,16 +380,17 @@ export default {
           return 0;
         });
         if (expired) console.log(`duties: removed ${expired} expired`);
-        // And notes whose work is done that a finish left for later. Never able to stop the rest either.
+        // The boards page counts a fortnight of finishes; these are the ones past what it keeps.
+        await sweepOldFinishes(ctx, at).catch((err) => console.log("forgetting old finishes:", err && err.message));
+        await sweepOldRoleEvents(ctx, at).catch((err) => console.log("forgetting old role events:", err && err.message));
+        // Last, with what the run has left: notes whose work is done that a finish left for later. Each
+        // waits in note_cleanups until a run has the calls to judge it.
         const notesRemoved = await sweepNoteCleanups(ctx, at).catch((err) => {
           console.log("removing notes whose work is done:", err && err.message);
           return 0;
         });
         if (notesRemoved) console.log(`notes: removed ${notesRemoved} whose work is done`);
-        // The boards page counts a fortnight of finishes; these are the ones past what it keeps.
-        await sweepOldFinishes(ctx, at).catch((err) => console.log("forgetting old finishes:", err && err.message));
-        await sweepOldRoleEvents(ctx, at).catch((err) => console.log("forgetting old role events:", err && err.message));
-        return json({ ok: true, ...ran, expired, note_reviews: reviews.filed, notes_removed: notesRemoved, at });
+        return json({ ok: true, ...ran, expired, note_reviews: reviews.filed, notes_removed: notesRemoved, calls: run.budget.used(), at });
       } catch (err) {
         console.log("scheduled run:", err && err.message);
         return json({ ok: false }, 500);

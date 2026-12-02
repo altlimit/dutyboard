@@ -40,7 +40,8 @@ Out of scope, and why:
 | Partial, validated, owner-only profile saves | `mergeProfile`, `updateProfile` in `functions/src/profile.js`; `profileDraft`/`profilePayload` in `app/src/lib/runners.js`; `saveProfile` in `app/src/views/Settings.vue` |
 | A missing source note shown as "Deleted or unavailable note" | `app/src/views/Duty.vue` |
 
-No new route, collection, status or daemon behaviour.
+No new route, status or daemon behaviour. One new function-only collection, `note_cleanups`, added
+when QA found the first build's clean-up unbounded (below).
 
 ## Data model
 
@@ -56,9 +57,10 @@ projects/<board>
 
 note_cleanups/<note>                 a note waiting to be judged once its work is done (function only;
                                      see "Where" under Setting 2)
-  project_id, duty_id                the board, and the duty whose ending asked
+  project_id, duty_id                the board, and the duty whose ending asked (once `announced`,
+                                     the done duty whose thread says the note goes)
   due_at                             ms: when the clock may judge it
-  removing                           true once it was judged done and its removal began
+  announced                          true once that thread says so; decides nothing else
 ```
 
 `profile.notes` is merged like the rest of the profile: only the keys present are touched.
@@ -188,8 +190,10 @@ A board whose turn throws has its stamp moved to `now + 1 hour` (through the sam
 clock write, so a turn that got as far as moving it itself stands), and the error is logged. Left due,
 it would be the longest overdue on every tick, and two such boards would take every turn from the rest.
 
-Bounds: 2 boards per tick; per board at most 1 + 1 + 1 + (50 × 2) + 1 + 1 + 1 datastore calls,
-against the function's 500 per run. Boards still due go on the next tick, a minute later.
+Bounds: 2 boards per tick; per board at most 1 + 1 + 1 + (50 × 2) + 1 + 1 + 1 datastore calls
+(measured: 107), counted as 150 with its events and a lost race (`AUTO_REVIEW_CALLS`). The tick takes
+only as many boards as the run can still afford (see "The run's calls" below); boards still due go
+on the next tick, a minute later, first in line.
 
 ### Never two reviews
 
@@ -257,32 +261,70 @@ reviews are one `getMany` of the board's review and any legacy `review_duty_id`s
 **A `note_review`.** The board's waiting notes in `note_cleanups` (up to 10, whatever their due
 time) are judged: what the review was holding.
 
-**Judging** (`judgeNotes`, shared with the clock):
+**Judging** (`judgeNotes`, shared with the clock). Every judgement reads all of a note's links
+again (rules 1 to 3), whatever an earlier run decided: nothing carried over in `note_cleanups`
+authorises a removal.
 
 1. Every note to remove is named first: one thread entry per done duty that let notes go, written in
-   one transaction *before* any removal, so a request cut short has still said what goes. Authored
-   like the schedule's own notes (`author_type: "agent"`, `author_id: "DutyBoard"`, `kind: "note"`),
-   naming the notes by title, with their ids in `metadata.removed_note_ids`, on the finishing duty
-   when it is done, otherwise on a done current suggestion of the note; a `{ t: "thread" }` event on
-   it (not `t: "duty"`, which would send its webhook a second time).
+   one transaction *before* any removal, together with each note's row in `note_cleanups` marked
+   `announced` (naming that duty, due in 10 minutes). A request cut short has then said what goes,
+   and the run that finishes the removal does not say it again. Authored like the schedule's own
+   notes (`author_type: "agent"`, `author_id: "DutyBoard"`, `kind: "note"`), naming the notes by
+   title, with their ids in `metadata.removed_note_ids`, on the finishing duty when it is done,
+   otherwise on a done current suggestion of the note; a `{ t: "thread" }` event on it (not
+   `t: "duty"`, which would send its webhook a second time).
 2. Each is removed with `removeDuty(ctx, note, board)`. One that fails does not stop the rest.
-3. One transaction settles `note_cleanups`: a note removed, kept, or no longer there loses its row;
-   one a running review holds, or whose removal failed, is due again in an hour. A failed removal is
-   marked `removing`: its entry is written, and the part that was removed may have taken the note's
-   links with it, so the retry asks only rule 2 (and rule 3) again and does not write a second entry.
-4. `publish(board, null, { t: "notes" })` when anything went, so an open Notes page reloads.
+3. A note judged to stay whose row is `announced` — an earlier run said it goes, was cut short, and
+   its work was reopened since — gets a second entry on that duty saying it was kept after all
+   (`metadata.kept_note_ids`).
+4. One transaction settles `note_cleanups`: a note removed or kept loses its row; one a running
+   review holds, or whose removal failed, is due again in an hour.
+5. `publish(board, null, { t: "notes" })` when anything went, so an open Notes page reloads.
 
-**The clock.** `sweepNoteCleanups(ctx, now)` runs on the function's clock after the expiry sweep, in
-its own `catch`: one indexed query for rows with `due_at <= now`, longest waiting first, 10 per run,
-grouped by board. A board that is gone or has the setting off has its rows deleted; a row whose note
-is gone is deleted; the rest are judged. A board whose turn throws has its rows moved on an hour and
-logged, so a few failing notes cannot take every turn. The run's answer gains `notes_removed`.
+**A note's links outlive it.** `removeDuty` deletes a duty's `note_sources` rows *after* the duty's
+own row, not before as it did. While a note exists, so does every link to the work from it, and a
+removal cut short at any point leaves a note that can be judged afresh: work reopened in between is
+found and keeps it. A row is deleted only once its note is gone (and a clock run that finds a note
+gone deletes whatever links it left behind) or the note is judged to stay. The first fix for a failed
+removal (`removing: true`, trusting the earlier "done" because the links might be gone) deleted a
+note whose work had been reopened, and, when the run was cut short before writing the marker, lost
+the retry altogether; it is replaced by the above.
+
+What a removal cut short has already deleted stays deleted: if the work is reopened before the
+retry, the note stays with its title and brief, but the part of its discussion and files that went
+before the cut is gone. The "kept after all" entry names the note on the duty that said it went.
+
+**The clock.** `sweepNoteCleanups(ctx, now)` runs last on the function's clock, after the expiry and
+history sweeps, in its own `catch`: one indexed query for rows with `due_at <= now`, longest waiting
+first, at most 10 per run and only as many as the run can still afford, grouped by board. A board
+that is gone or has the setting off has its rows deleted; a row whose note is gone has the note's
+leftover links and the row deleted; the rest are judged. A board whose turn throws has its rows moved
+on an hour and logged, so a few failing notes cannot take every turn. The run's answer gains
+`notes_removed`.
 
 Bounds: judging a note reads a page of its links (3 calls, 8 pages at most) and removing it about
-ten more, so 10 notes stay within a run's 500 calls even at the most. Measured on the test store:
-finishing a duty from 50 notes, 120 calls (558 before the cap); each clock run of 10, 106. A
-deployment whose clock never runs (provisioned before the cron existed) removes only the first 10 of a
-finish, and what a review's end picks up; expiry has the same limit there.
+ten more; it is counted as 45 calls (`NOTE_CALLS`). Measured on the test store: finishing a duty
+from 50 notes, 120 calls (558 before the cap); each clock run of 10, 106. A deployment whose clock
+never runs (provisioned before the cron existed) removes only the first 10 of a finish, and what a
+review's end picks up; expiry has the same limit there.
+
+### The run's calls
+
+The platform allows one run of the function 500 calls to its services in all — datastore, channels,
+search, blob storage, tasks, auth — and stops the run at the next one, wherever it is. The clock's
+work together could pass that: 25 recurring duties, two 50-note reviews, 20 expiries and 10 notes
+measured 528 datastore calls alone, and the run was stopped in the seventh note, before the history
+sweeps, while still answering `ok: true`.
+
+So the cron branch of `functions/src/index.js` meters its run (`meterRun` in
+`functions/src/budget.js`): every method called on a service binding in `env` is counted, and the
+sweeps after the schedules ask `affordable(ctx, each, max)` how many pieces of work at `each` calls
+the run can still take, keeping 40 back (`RUN_RESERVE`) for the writes that settle what a run started
+and for estimates that ran over. In order: recurring duties (bounded on their own, first, never
+metered down), automatic reviews (150 a board), expiry (20 a duty), the two history sweeps (2 each),
+note clean-up (45 a note). What a run cannot afford waits in its own queue and is first in line next
+time; the answer gains `calls`, what the run used. A request answering someone is not metered: its
+bounds are the caps above.
 
 Two siblings finishing at the same moment may each still see the other open: the note then stays,
 which is the safe way round. Or each may see the other done: then each removes the note and each
@@ -397,6 +439,23 @@ Gaps found in QA (`duty_01M8TE6SBJVSS8BNA1N3CABTBK`), each failing before its fi
   Deleting a note's only (open) work → kept.
 - Link cleared, the new suggestion done while the old one is open, then the old one ends → deleted.
 
+Sent back by QA on `7531497`, each failing before its fix:
+- Two notes, one suggestion from both; removing the second fails at its own row. Its link is still
+  there; the suggestion is reopened; the retry keeps the note, says so on the duty, and the note goes
+  when the work is done again.
+- The same, with every call after the failed delete failing too (a run out of calls): the row was
+  already written and marked `announced`; the next clock run removes the note, each note named once.
+- The finish's clean-up cut off at each of its calls in turn (24 points after the intent is
+  written), and a clock run of two waiting notes cut off at each of its calls (26): later clock runs
+  finish the job, no link is left behind, and each note is named exactly once. Cut before the intent
+  is written, nothing is removed.
+- `scripts/clock-budget-check.mjs`: the cron entry point of `functions/src/index.js` with every
+  service counted and refused past 500 calls; 25 due recurring duties on three boards, two due
+  50-note reviews, 20 expired duties, history past the fortnight and 10 waiting notes. Every run
+  stays within 500, the recurring duties and history sweeps are all reached in the first run,
+  everything left waits in its queue, and all of it is done within three runs (measured 418, 255,
+  67). The run's own `calls` matches the count. Before: the first run was stopped at call 501.
+
 Emulator (`npm run smoke`): the owner saves `profile.notes` and reads it back; a member is refused.
 No route is added, so the outsider matrix does not change. End to end, on a board of its own: turn
 the setting on, add a note, and wait for the emulator's own one-minute clock (a test cannot send
@@ -414,12 +473,14 @@ the Notes page hint linking back to the tab.
 | Risk | How it is held | How it is checked |
 | --- | --- | --- |
 | The clock spends sessions for nothing | One review per interval, never while one runs, each note once | The loop, running-review and deleted-suggestion tests |
-| A note someone still needs is deleted | Rules 2 and 3, asked again on every retry; reviews are never `work`; off by default | The sibling, cleared-link, running-review, review-completion and retried-removal tests |
-| A finish from many notes runs out of calls, or is cut short | 10 notes per request, the rest and any failure written to `note_cleanups` first and left to the clock; the entry before the removals | The 50-note call count, the failing-removal tests |
+| A note someone still needs is deleted | Rules 1 to 3, read afresh from all links on every judgement; a note's links are deleted after it; reviews are never `work`; off by default | The sibling, cleared-link, running-review, review-completion and reopened-after-a-failed-removal tests |
+| A finish from many notes runs out of calls, or is cut short | 10 notes per request; every note written to `note_cleanups` before anything is removed and its row kept until it is gone or kept; the entry and its `announced` mark before the removals | The 50-note call count, the failing-removal and cut-at-every-call tests |
 | A note that keeps failing, or a board whose turn keeps failing, starves the rest | Each is moved on an hour | The failing-board and failed-removal tests |
-| The tick exhausts the function's 500 calls and starves recurring duties | 2 boards and 50 notes per tick; runs after schedules, in a `catch` | The call-count test |
+| The clock's run passes the platform's 500 calls and is stopped half way | The run is metered; each sweep after the schedules takes only what it can afford, 40 kept back; what waits is first next time | `clock-budget-check.mjs` through the real entry point |
+| The clock starves recurring duties | They run first and are never metered down | `clock-budget-check.mjs` |
 | A lost update on the project row | Re-read before the write; the stamp is written once per interval | Review of step 8 |
-| Clean-up dies half way | The note stays; nothing else depends on it | The throwing-`removeDuty` test |
+| Clean-up dies half way | The note stays with its links and its row in `note_cleanups`; the clock finishes or keeps it | The cut-at-every-call tests |
+| A long expiry backlog delays note clean-up | Notes go last; they wait, durably, and are never removed without being judged | Accepted: expiry drains 20 a minute |
 
 ## Rollout
 

@@ -745,25 +745,138 @@ async function countCalls(store, fn) {
   assert.ok(!b.exists(ids[1]));
   assert.equal(saidOn(b.t, s).length, 1, 'and it is not said twice');
 }
-// 4. A removal tried again still keeps a note that has open work by then.
-{
+// QA's reproductions (sent back on 7531497): a note's links outlive any part of its removal that was cut
+// short, so every retry judges it afresh from all of them.
+/** A store whose calls start failing at the `from`-th, as when a run's calls run out; `restore()` mends it. */
+function cutOff(store, from) {
+  const original = { ...store };
+  let n = 0;
+  const log = [];
+  for (const [name, method] of Object.entries(original)) {
+    store[name] = async (...args) => {
+      n++;
+      log.push(`${name}:${typeof args[0] === 'string' ? args[0] : (args[0] || []).map((op) => op.collection).join('+')}`);
+      if (n >= from) throw new Error('the run is out of calls');
+      return method(...args);
+    };
+  }
+  return { log, restore: () => Object.assign(store, original) };
+}
+/** Two notes and one suggestion from both, approved: the second note's link is a note_sources row. */
+async function twoNoteWork() {
   const b = await tidyBoard();
-  const ids = [await b.note('Goes'), await b.note('Failed, then suggested again')];
-  const { ids: [s] } = await b.review(['From two', ids]);
+  const ids = [await b.note('Primary'), await b.note('Secondary')];
+  const { ids: [s] } = await b.review(['From both', ids]);
   await b.approve(s);
+  await claimDuty(b.c(b.agent), { duty_id: s });
+  return { b, ids, s };
+}
+/** Run the clock until nothing waits, as the next hours of runs would. */
+async function drain(b) {
+  for (let run = 0; run < 5 && b.t.table('note_cleanups').size; run++) await sweepNoteCleanups(clockCtx(b.t.store), Date.now() + 3 * 3600e3);
+}
+const linksOf = (b, id) => [...b.t.table('note_sources').values()].filter((r) => r.note_id === id || r.duty_id === id);
+const namedGone = (b) => [...b.t.table('threads').values()].filter((e) => e.author_id === 'DutyBoard').flatMap((e) => (e.metadata && e.metadata.removed_note_ids) || []);
+// Finding 1: work reopened after a removal failed half way keeps the note.
+{
+  const { b, ids, s } = await twoNoteWork();
   const remove = b.t.store.delete;
-  b.t.store.delete = async (collection, keys) => { if (collection === 'duties' && keys.includes(ids[1])) throw new Error('cut off'); return remove(collection, keys); };
-  await b.complete(s);
+  b.t.store.delete = async (collection, keys) => { if (collection === 'duties' && keys.includes(ids[1])) throw new Error('note delete failed'); return remove(collection, keys); };
+  await completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' });
   b.t.store.delete = remove;
-  assert.equal(b.t.table('note_cleanups').get(ids[1]).removing, true);
-  // Its link went with the part that was removed, so a person's review takes it up again, and suggests more.
-  // That review's end judges the waiting note again, and keeps it.
-  const { ids: [again] } = await b.review(['Again', [ids[1]]]);
-  assert.ok(b.exists(ids[1]), 'a note with open work is never deleted, whatever was decided before');
+  assert.ok(b.exists(ids[1]));
+  assert.equal(linksOf(b, ids[1]).length, 1, 'the half-removed note still has its link to the work');
+  const waiting = b.t.table('note_cleanups').get(ids[1]);
+  await updateDuty(b.c(human), { duty_id: s, status: 'queued' });
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), waiting.due_at + 1), 0);
+  assert.ok(b.exists(ids[1]), 'the retry finds the reopened work and keeps the note');
+  assert.equal(b.t.table('duties').get(s).status, 'queued');
   assert.ok(!b.t.table('note_cleanups').has(ids[1]));
-  await b.approve(again);
-  await b.complete(again);
-  assert.ok(!b.exists(ids[1]), 'and it goes when that work is done');
+  const kept = saidOn(b.t, s).find((e) => e.metadata.kept_note_ids);
+  assert.deepEqual(kept && kept.metadata.kept_note_ids, [ids[1]], 'and says on the duty that it stayed after all');
+  await b.complete(s);
+  assert.ok(!b.exists(ids[1]), 'and goes when that work is done again');
+  assert.deepEqual(linksOf(b, ids[1]), []);
+}
+// Finding 2: every call after the failed delete fails too, and the retry still finishes the job.
+{
+  const { b, ids, s } = await twoNoteWork();
+  const original = { ...b.t.store };
+  let exhausted = false;
+  for (const [name, method] of Object.entries(original)) {
+    b.t.store[name] = async (...args) => {
+      if (exhausted) throw new Error('the run is out of calls');
+      if (name === 'delete' && args[0] === 'duties' && args[1].includes(ids[1])) { exhausted = true; throw new Error('note delete failed'); }
+      return method(...args);
+    };
+  }
+  await completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' });
+  Object.assign(b.t.store, original);
+  const waiting = b.t.table('note_cleanups').get(ids[1]);
+  assert.ok(waiting && waiting.announced, 'the intent was written, and marked as said, before anything was removed');
+  assert.equal(await sweepNoteCleanups(clockCtx(b.t.store), waiting.due_at), 1);
+  assert.ok(!b.exists(ids[1]), 'the run after removes it');
+  assert.deepEqual(linksOf(b, ids[1]), []);
+  assert.deepEqual(namedGone(b).sort(), [...ids].sort(), 'each note named once');
+  assert.equal(b.t.table('note_cleanups').size, 0);
+}
+// And cut off at every call of the finish's clean-up in turn: what it got through stays done, the rest is
+// finished by the clock, no note with open work goes, and each note is named exactly once.
+{
+  const { b: probe, s: probeDuty } = await twoNoteWork();
+  const first = cutOff(probe.t.store, Infinity);
+  await completeDuty(probe.c(probe.agent), { duty_id: probeDuty, outcome_summary: 'Done.' });
+  first.restore();
+  const finishAt = first.log.findIndex((c) => c.startsWith('transaction:') && c.includes('duties')) + 1;
+  const intentAt = first.log.findIndex((c) => c === 'transaction:note_cleanups+note_cleanups') + 1;
+  assert.ok(finishAt > 0 && intentAt > finishAt, first.log.join(' '));
+  let points = 0;
+  for (let at = finishAt + 1; at <= first.log.length; at++) {
+    const { b, ids, s } = await twoNoteWork();
+    const cut = cutOff(b.t.store, at);
+    assert.equal((await completeDuty(b.c(b.agent), { duty_id: s, outcome_summary: 'Done.' })).status, 'done', `cut at ${at}`);
+    cut.restore();
+    if (at <= intentAt) {
+      // Cut before the intent was written: nothing was removed, and the notes stay.
+      assert.ok(ids.every(b.exists), `cut at ${at}, before the intent`);
+      continue;
+    }
+    await drain(b);
+    assert.ok(!ids.some(b.exists), `cut at ${at} (${cut.log[at - 1]}): the clock finished the job`);
+    assert.deepEqual(ids.flatMap((id) => linksOf(b, id)), [], `cut at ${at}: no link left behind`);
+    assert.deepEqual(namedGone(b).sort(), [...ids].sort(), `cut at ${at}: each note named exactly once`);
+    assert.equal(b.t.table('note_cleanups').size, 0);
+    points++;
+  }
+  assert.ok(points >= 15, `cut at ${points} points of the clean-up`);
+  // The same for a run of the clock: twelve notes, two left to it, the run cut off at each of its calls.
+  const twelve = async () => {
+    const b = await tidyBoard();
+    const ids = [];
+    for (let i = 0; i < 12; i++) ids.push(await b.note(`Twelve ${i}`));
+    const { ids: [s] } = await b.review(['From twelve', ids]);
+    await b.approve(s);
+    await b.complete(s);
+    assert.equal(b.t.table('note_cleanups').size, 2);
+    return { b, ids };
+  };
+  const { b: clockProbe } = await twelve();
+  const whole = cutOff(clockProbe.t.store, Infinity);
+  assert.equal(await sweepNoteCleanups(clockCtx(clockProbe.t.store), Date.now()), 2);
+  whole.restore();
+  let clockPoints = 0;
+  for (let at = 1; at <= whole.log.length; at++) {
+    const { b, ids } = await twelve();
+    const cut = cutOff(b.t.store, at);
+    await sweepNoteCleanups(clockCtx(b.t.store), Date.now()).catch(() => 0);
+    cut.restore();
+    await drain(b);
+    assert.ok(!ids.some(b.exists), `clock cut at ${at} (${cut.log[at - 1]}): a later run finished the job`);
+    assert.deepEqual(ids.flatMap((id) => linksOf(b, id)), [], `clock cut at ${at}: no link left behind`);
+    assert.deepEqual(namedGone(b).sort(), [...ids].sort(), `clock cut at ${at}: each note named exactly once`);
+    clockPoints++;
+  }
+  console.log(`Cut short passed: a finish's clean-up cut off at each of its ${points} calls after its intent is written, and a clock run cut off at each of its ${clockPoints}, are finished by the clock.`);
 }
 // 4. Waiting notes on a board that turned the setting off stay, and so does a note deleted by hand: their rows go.
 {
