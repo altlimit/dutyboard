@@ -1850,6 +1850,58 @@ async function main() {
   }
   await call("/projects/delete", { project_id: notesPid, confirm: notesPid }, human);
 
+  // --- a note's record of its suggestions -----------------------------------------------------------
+  //
+  // Whether a note has a suggestion is kept on its row (`suggestion_ids`), so the Notes page and
+  // Suggest duties read it rather than querying each note's links.
+  const linksPid = `smoke-links-${Date.now()}`;
+  await call("/projects/create", { name: "Note links", project_id: linksPid }, human);
+  const linksAgent = (await call("/tokens/mint", { project_id: linksPid, name: "links agent", default_agent_id: "reader" }, human)).token;
+  const linkNotes = [];
+  for (const title of ["Export", "Import", "Later"]) linkNotes.push((await call("/note/create", { project_id: linksPid, title, brief: title }, human)).duty_id);
+  const linkFlags = async () => Object.fromEntries((await call("/note/list", { project_id: linksPid }, human)).notes.map((n) => [n.id, n.has_suggestions]));
+  const recordOf = async (id) => (await dsGet("duties", id, human)).suggestion_ids;
+  check("a new note records that nothing is suggested from it", JSON.stringify(await recordOf(linkNotes[0])) === "[]");
+  const linksReview = await call("/note/process", { project_id: linksPid }, human);
+  await call("/duty/claim", { duty_id: linksReview.duty_id }, linksAgent);
+  const fromOne = await call("/duty/suggest", { title: "CSV export", brief: "Export as CSV.", source_note_ids: [linkNotes[0]] }, linksAgent);
+  const fromTwo = await call("/duty/suggest", { title: "Round trip", brief: "Export and import.", source_note_ids: [linkNotes[0], linkNotes[1]] }, linksAgent);
+  await call("/duty/complete", { duty_id: linksReview.duty_id, outcome_summary: "Two suggestions." }, linksAgent);
+  let flags = await linkFlags();
+  check("suggesting from notes marks each source, and only them", flags[linkNotes[0]] && flags[linkNotes[1]] && !flags[linkNotes[2]], flags);
+  check("both suggestions from one note are on its row", (await recordOf(linkNotes[0]) || []).length === 2);
+  await call("/duty/delete", { duty_id: fromOne.duty_id }, human);
+  check("removing one of two suggestions keeps the note linked", (await call("/duty/get", { duty_id: linkNotes[0] }, human)).duty.has_suggestions === true);
+  check("and its row keeps only the other", JSON.stringify(await recordOf(linkNotes[0])) === JSON.stringify([fromTwo.duty_id]));
+  await call("/note/clear", { note_id: linkNotes[0] }, human);
+  flags = await linkFlags();
+  check("Clear link unlinks that note alone", !flags[linkNotes[0]] && flags[linkNotes[1]], flags);
+  await call("/duty/delete", { duty_id: fromTwo.duty_id }, human);
+  flags = await linkFlags();
+  check("removing the last suggestion unlinks its other source", !flags[linkNotes[1]], flags);
+  check("in the same write that removes it", JSON.stringify(await recordOf(linkNotes[1])) === "[]");
+  // Notes from before the record: written as an older server wrote them, then read once and stamped.
+  if (LOCAL) {
+    const { key: _key, suggestion_ids: _ids, ...older } = await dsGet("duties", linkNotes[2], human);
+    const olderNotes = Array.from({ length: 120 }, (_, i) => ({ key: `${linksPid}-older-${String(i).padStart(3, "0")}`, data: { ...older, title: `Older ${i}`, created_at: older.created_at + 1 + i } }));
+    await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/duties/documents`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer dev" },
+      body: JSON.stringify({ documents: olderNotes }),
+    });
+    const pages = [];
+    let cursor;
+    do {
+      const page = await call("/note/list", { project_id: linksPid, cursor }, human);
+      pages.push(page.notes);
+      cursor = page.cursor;
+    } while (cursor);
+    check("notes from before the record are listed as unlinked", pages.flat().length === 123 && pages.flat().every((n) => n.has_suggestions === false), pages.map((p) => p.length));
+    const stamped = await Promise.all([olderNotes[0], olderNotes[99], olderNotes[119]].map((n) => recordOf(n.key)));
+    check("and stamped by that first look, a page at a time", stamped.every((r) => JSON.stringify(r) === "[]"), stamped);
+  }
+  await call("/projects/delete", { project_id: linksPid, confirm: linksPid }, human);
+
   const mRemoved = await call("/projects/delete", { project_id: mBoard, confirm: mBoard }, human);
   check("deleting a board unlinks every machine on it", mRemoved.removed.machine_links === 1, mRemoved.removed);
   check("and takes its recurring duties with it", mRemoved.removed.schedules === 9, mRemoved.removed);
