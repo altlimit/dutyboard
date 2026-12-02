@@ -94,15 +94,18 @@ export function makeStore(env, instance, namespace) {
     },
 
     /**
-     * Make sure a UNIQUE index exists, once per isolate.
+     * Make sure a UNIQUE index exists. Once it does, the isolate does not ask again.
      *
      * Auto-indexing creates what a query needs, and what a query needs is never unique — so
      * an index that exists to REFUSE writes has to be asked for. Doing it here rather than
      * at provisioning time means an install that predates the constraint gains it on its
      * next claim, and the runbook does not grow a step whose omission is invisible.
      *
-     * Returns whether the index is in place, so /health can report it: a constraint that is
-     * silently absent is worse than one that was never claimed to exist.
+     * Returns whether the index is in place, so /health can report it and a write that depends
+     * on it can refuse to go ahead: a constraint that is silently absent is worse than one that was
+     * never claimed to exist. Only success is remembered — a failure is asked again next time, so a
+     * datastore that was briefly unreachable does not leave an isolate without the constraint for
+     * the rest of its life.
      */
     async ensureUniqueIndex(collection, fields) {
       const memo = `${collection}:${fields.join(",")}`;
@@ -117,7 +120,7 @@ export function makeStore(env, instance, namespace) {
           console.log(`could not create unique index ${memo}:`, err && err.message);
           return false;
         });
-      ensured.set(memo, ok);
+      if (ok) ensured.set(memo, true);
       return ok;
     },
   };

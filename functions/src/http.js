@@ -21,6 +21,8 @@ export const notFound = (msg) => new HttpError(404, "NOT_FOUND", msg || "not fou
 /** The single-active-duty invariant and every other "the board moved under you" case. */
 export const conflict = (msg, details) => new HttpError(409, "CONFLICT", msg, details);
 export const tooLarge = (msg) => new HttpError(413, "PAYLOAD_TOO_LARGE", msg);
+/** Something this write depends on is not in place, so it is refused rather than made unsafely. */
+export const unavailable = (msg) => new HttpError(503, "UNAVAILABLE", msg);
 
 /**
  * The biggest body any endpoint here legitimately needs.

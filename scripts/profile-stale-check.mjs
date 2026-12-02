@@ -7,14 +7,17 @@
 // still the owner's alone. Writes that overlap (functions/src/board-write.js): of two sent with one
 // stamp, exactly one is stored and the other is refused; partial writes, and every other write of the
 // board row, keep each other's changes; stamps only move forward; a lock left by a write that was undone
-// does not lock the board; old locks are deleted; a row nobody can win is a 409. Then the console's side
+// holds the board only until it is old; old locks are deleted; a row nobody can win is a 409; a write
+// refused by an index of its caller's own never deletes another write's lock; and without the unique
+// index nothing is written at all. Then the console's side
 // (app/src/lib/runners.js): MCP servers merged by name onto the board's list as it is now, a server
 // changed on both sides refused, two servers of one name refused, and the sentence saying what was
 // changed elsewhere.
 import assert from "node:assert/strict";
 import { createProject, renameProject } from "../functions/src/projects.js";
 import { acceptRules, profileStamp, proposeProfile, submitRules, updateProfile } from "../functions/src/profile.js";
-import { BOARD_LOCKS } from "../functions/src/board-write.js";
+import { BOARD_LOCKS, writeBoard } from "../functions/src/board-write.js";
+import { makeStore, putOp } from "../functions/src/store.js";
 import { changedElsewhere, duplicateNames, mcpServersPayload, mergeMcpServers, mcpServerDraft, sameServer, stampOf } from "../app/src/lib/runners.js";
 import { testStore } from "./test-store.mjs";
 
@@ -158,13 +161,22 @@ if (both.refused.length) {
 } else assert.deepEqual(names(), ["OLD_TOKEN", "NPM_TOKEN", "SENTRY_TOKEN"]);
 
 // A lock whose write was undone by one that did not come through writeBoard (a function deployed before
-// it, still answering during an upgrade) does not lock the board: it is cleared and the write goes on.
+// it, still answering during an upgrade) holds the board until it is older than any write could still be
+// counting on: until then writes are refused with a 409 and none is stored; after, it is deleted and the
+// write goes on.
 const undone = structuredClone(row());
 await updateProfile(ctx(owner), { project_id: "board", profile: { description: "Then undone" } });
 await store.putOne("projects", "board", undone);
+const held = await refusal({ profile: { description: "Written again" }, updated_at: undone.profile.updated_at });
+assert.equal(held.status, 409);
+assert.match(held.message, /several requests at once/);
+assert.equal(row().rev, undone.rev, "nothing was stored");
+const orphan = [...table(BOARD_LOCKS).values()].find((l) => l.replaces === `board:${undone.rev}`);
+table(BOARD_LOCKS).set(orphan.key, { ...orphan, at: orphan.at - 11 * 60_000 });
 const afterUndo = await updateProfile(ctx(owner), { project_id: "board", profile: { description: "Written again" }, updated_at: undone.profile.updated_at });
 assert.equal(afterUndo.profile.description, "Written again");
 assert.equal(row().rev, undone.rev + 1);
+assert.ok(!table(BOARD_LOCKS).has(orphan.key), "the aged lock is deleted");
 
 // Locks are kept long enough to refuse a slow write, then deleted with a later write.
 const kept = table(BOARD_LOCKS).size;
@@ -189,7 +201,71 @@ busy.store.transaction = async (ops) => {
 await busy.store.ensureUniqueIndex(BOARD_LOCKS, ["replaces"]);
 await assert.rejects(() => updateProfile(busyCtx, { project_id: "busy", profile: { description: "Never" } }), (err) => err.status === 409 && /several requests at once/.test(err.message));
 assert.equal(busy.table("projects").get("busy").profile, undefined, "and stores nothing");
-console.log("Overlapping writes passed: one of two writes from one read stored and the other refused either way round, partial and other board writes all kept, stamps only forward, an undone write's lock cleared, old locks deleted, and a row nobody wins refused with a 409.");
+// A write refused by an index of its caller's own (`api_ref`) is handed that refusal, and deletes no
+// lock — not even one a write that has just won took while this one was looking. The interleaving, held
+// with barriers: a stale save has built its write from rev 0 and waits to commit; a write with a duplicate
+// `api_ref` is refused; while it looks at the locks, a real save commits DEPLOY_KEY at rev 1. The stale
+// save then meets that save's lock and is refused, and DEPLOY_KEY stays.
+{
+  const race = testStore();
+  await race.store.putOne("projects", "race", { owner_uid: "owner", name: "Race", profile: { updated_at: 1, secrets: [{ name: "OLD_TOKEN", as: "env", note: "" }] } });
+  await race.store.putOne("duties", "existing", { api_ref: "duplicate" });
+  const raceCtx = (over = {}) => ({ caller: owner, store: { ...race.store, ...over }, cfg: {}, env: {}, publish: async () => {} });
+  const saveSecrets = (c, list) => updateProfile(c, { project_id: "race", updated_at: 1, profile: { secrets: list.map((name) => ({ name })) } });
+  let reached, resume;
+  const atCommit = new Promise((r) => (reached = r));
+  const released = new Promise((r) => (resume = r));
+  const stale = saveSecrets(raceCtx({ transaction: async (ops) => { reached(); await released; return race.store.transaction(ops); } }), []);
+  await atCommit;
+  let winner = null;
+  const looking = raceCtx({
+    query: async (collection, q) => {
+      if (collection === BOARD_LOCKS && !winner) winner = await saveSecrets(raceCtx(), ["OLD_TOKEN", "DEPLOY_KEY"]);
+      return race.store.query(collection, q);
+    },
+  });
+  await assert.rejects(
+    () => writeBoard(looking, "race", () => ({ set: { name: "never stored" }, ops: [putOp("duties", "new", { api_ref: "duplicate" })] })),
+    /unique constraint/,
+    "the caller's own unique index reaches the caller",
+  );
+  assert.ok(winner, "a save committed while it looked");
+  assert.equal(race.table(BOARD_LOCKS).size, 1, "and that save's lock is kept");
+  resume();
+  await assert.rejects(stale, (err) => err.status === 409, "the stale save meets it and is refused");
+  assert.deepEqual(race.table("projects").get("race").profile.secrets.map((x) => x.name), ["OLD_TOKEN", "DEPLOY_KEY"]);
+  assert.equal(race.table("projects").get("race").name, "Race");
+}
+
+// Without the unique index nothing keeps two writes apart, so none is made: whether creating it answers
+// false or fails outright, both saves are refused before anything is read, stored or announced.
+for (const missing of [async () => false, async () => { throw new Error("datastore unreachable"); }]) {
+  const bare = testStore();
+  await bare.store.putOne("projects", "bare", { owner_uid: "owner", name: "Bare", profile: { updated_at: 1, secrets: [{ name: "OLD_TOKEN", as: "env", note: "" }] } });
+  bare.store.ensureUniqueIndex = missing;
+  const announced = [];
+  const bareCtx = { caller: owner, store: bare.store, cfg: {}, env: {}, publish: async (...e) => announced.push(e) };
+  const out = await Promise.allSettled([
+    updateProfile(bareCtx, { project_id: "bare", updated_at: 1, profile: { secrets: [{ name: "OLD_TOKEN" }, { name: "DEPLOY_KEY" }] } }),
+    updateProfile(bareCtx, { project_id: "bare", updated_at: 1, profile: { secrets: [] } }),
+  ]);
+  assert.deepEqual(out.map((r) => r.status === "rejected" && r.reason.status), [503, 503], "refused, not written unprotected");
+  assert.match(out[0].reason.message, /not in place/);
+  assert.deepEqual(bare.table("projects").get("bare").profile.secrets.map((x) => x.name), ["OLD_TOKEN"]);
+  assert.equal(bare.table(BOARD_LOCKS).size, 0);
+  assert.deepEqual(announced, []);
+}
+// And the store asks again after a failure, so a datastore that was briefly unreachable does not leave the
+// isolate refusing for good; once the index is there it is not asked again.
+let asked = 0;
+const flaky = makeStore({ datastore: { createIndex: async () => { asked += 1; if (asked === 1) throw new Error("UNAVAILABLE: try again"); } } }, "check");
+const probe = `probe_${Date.now()}`;
+assert.equal(await flaky.ensureUniqueIndex(probe, ["slot"]), false);
+assert.equal(await flaky.ensureUniqueIndex(probe, ["slot"]), true);
+assert.equal(await flaky.ensureUniqueIndex(probe, ["slot"]), true);
+assert.equal(asked, 2, "a failure is asked again; a success is remembered");
+
+console.log("Overlapping writes passed: one of two writes from one read stored and the other refused either way round, partial and other board writes all kept, stamps only forward, an undone write's lock holding the board only until it is old, old locks deleted, a row nobody wins refused with a 409, a caller's own unique refusal deleting no lock, and no write at all without the unique index.");
 
 // --- the console: MCP servers merged onto the board's list as it is now ------------------------------
 const shop = { name: "shop", url: "https://mcp.example.com/mcp", env: {}, secrets: ["Authorization"], tools: [], note: "The shop" };
