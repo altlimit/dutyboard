@@ -60,15 +60,29 @@ func (e *DeliveryDrift) Error() string {
 	return fmt.Sprintf("child repository %s is at %s, but the receipt is fixed at %s; keep the newer commits, settle the recorded receipt with RecoverDelivery, then reopen the child to contribute the newer commits", e.Repo, e.ChildHead, e.Candidate)
 }
 
+// DeliveryWorktreeIssue reports an applied repository whose current checkout is not ready.
+type DeliveryWorktreeIssue struct {
+	Repo   string
+	Path   string
+	Reason error
+}
+
+func (e *DeliveryWorktreeIssue) Error() string {
+	return fmt.Sprintf("applied delivery repository %s at %q: %v", e.Repo, e.Path, e.Reason)
+}
+
+func (e *DeliveryWorktreeIssue) Unwrap() error { return e.Reason }
+
 // DeliveryRecovery describes the local reservation that needs settlement. Receipt is nil until
-// every repository was applied. Drift distinguishes the frozen receipt from the child's current
-// work. Aborting requests a replay of the same server abort.
+// every repository was applied. Drift and WorktreeIssues describe current child work separately
+// from a frozen receipt. Aborting requests a replay of the same server abort.
 type DeliveryRecovery struct {
-	Attempt  DeliveryAttempt
-	Receipt  *ContributionReceipt
-	Aborting bool
-	Steps    map[string]state.DeliveryGitStep
-	Drift    []DeliveryDrift
+	Attempt        DeliveryAttempt
+	Receipt        *ContributionReceipt
+	Aborting       bool
+	Steps          map[string]state.DeliveryGitStep
+	Drift          []DeliveryDrift
+	WorktreeIssues []DeliveryWorktreeIssue
 }
 
 // Contribute verifies the opened repositories of a reserved child, and only moves local group
@@ -103,6 +117,9 @@ func (m *Manager) Contribute(ctx context.Context, group DeliveryGroup, attempt D
 		if err := d.reconcile(ctx, attempt.OperationID, op); err != nil {
 			return err
 		}
+		if err := m.requireCleanAppliedWorktrees(ctx, d, op); err != nil {
+			return err
+		}
 		var unfinished []string
 		for _, name := range d.names {
 			if step := op.Repos[name]; step != nil && !step.Applied {
@@ -132,6 +149,9 @@ func (m *Manager) Contribute(ctx context.Context, group DeliveryGroup, attempt D
 			}
 		}
 		if err := d.reconcile(ctx, attempt.OperationID, op); err != nil {
+			return err
+		}
+		if err := m.requireCleanAppliedWorktrees(ctx, d, op); err != nil {
 			return err
 		}
 		drift, err = d.appliedDrift(ctx, op)
@@ -438,6 +458,52 @@ func (d *localDelivery) appliedDrift(ctx context.Context, op *state.DeliveryOper
 	return drift, nil
 }
 
+func (m *Manager) appliedWorktreeIssues(ctx context.Context, d *localDelivery, op *state.DeliveryOperation) ([]DeliveryWorktreeIssue, error) {
+	var issues []DeliveryWorktreeIssue
+	for _, name := range d.names {
+		step := op.Repos[name]
+		if step == nil || !step.Applied {
+			continue
+		}
+		s := d.childSpec(name, op.Child)
+		path := m.PathOf(s)
+		if !m.Exists(s) {
+			// Git can still have the branch checked out at a moved path. An absent checkout
+			// is otherwise fine because the private ref retains the applied commit.
+			var err error
+			path, err = deliveryBranchWorktree(ctx, s)
+			if err != nil {
+				return nil, err
+			}
+			if path == "" {
+				continue
+			}
+		}
+		issue := validateDeliveryWorktree(ctx, path, s, d.journal.Repos[name])
+		if issue == nil {
+			_, issue = deliveryHeadClean(ctx, path)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if issue != nil {
+			issues = append(issues, DeliveryWorktreeIssue{Repo: name, Path: path, Reason: issue})
+		}
+	}
+	return issues, nil
+}
+
+func (m *Manager) requireCleanAppliedWorktrees(ctx context.Context, d *localDelivery, op *state.DeliveryOperation) error {
+	issues, err := m.appliedWorktreeIssues(ctx, d, op)
+	if err != nil {
+		return err
+	}
+	if len(issues) > 0 {
+		return &issues[0]
+	}
+	return nil
+}
+
 // RecoverDelivery reconciles the outstanding intent without reopening a child or running tests.
 // A nil result means no reservation was written locally. A non-nil result keeps its ID and
 // generation across process restarts, regardless of whether the server reply was received.
@@ -474,6 +540,10 @@ func (m *Manager) RecoverDelivery(ctx context.Context, group DeliveryGroup) (*De
 		}
 		var err error
 		recovery.Drift, err = d.appliedDrift(ctx, op)
+		if err != nil {
+			return err
+		}
+		recovery.WorktreeIssues, err = m.appliedWorktreeIssues(ctx, d, op)
 		return err
 	})
 	if err != nil {
@@ -515,8 +585,9 @@ func (m *Manager) AbortDelivery(ctx context.Context, group DeliveryGroup, a Deli
 	})
 }
 
-// AcknowledgeDelivery records an authoritative ack or abort response. Call only after verifying
-// the response's parent, child, protocol and operation ID. Generation is the server reply's value.
+// AcknowledgeDelivery records an authoritative ack or abort response for the saved snapshot.
+// The response does not attest to the current checkout. Call only after verifying the
+// response's parent, child, protocol and operation ID. Generation is the server reply's value.
 func (m *Manager) AcknowledgeDelivery(ctx context.Context, group DeliveryGroup, a DeliveryAttempt, generation int64, aborted bool) error {
 	if err := a.validate(group); err != nil {
 		return err

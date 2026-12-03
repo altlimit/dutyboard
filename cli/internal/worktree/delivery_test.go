@@ -274,6 +274,14 @@ func TestDeliveryPartialAndLazyRepos(t *testing.T) {
 	a := DeliveryAttempt{"duty_A", "multi", 0}
 	pa := openDeliveryChild(t, m, g, a.Child, mainDelivery)
 	pt := openDeliveryChild(t, m, g, a.Child, "tools")
+	if err := state.WithDeliveryJournal(ctx, g.Board, g.Parent, func(j *state.DeliveryJournal, _ func() error) error {
+		if baseline := j.Repos["tools"].HistoryBase; baseline != toolsSeed {
+			t.Fatalf("lazy seed history baseline = %q, want %s", baseline, toolsSeed)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	heads, err := m.DeliveryHeads(ctx, g)
 	if err != nil || len(heads) != 1 {
 		t.Fatalf("unannounced lazy seed leaked into seal: %+v %v", heads, err)
@@ -301,6 +309,8 @@ func TestDeliveryPartialAndLazyRepos(t *testing.T) {
 	if err != nil || !state.Steps[mainDelivery].Applied || state.Steps["tools"].Applied || state.Receipt != nil {
 		t.Fatalf("recovered progress %+v: %v", state, err)
 	}
+	// An applied checkout can disappear after testing. The accumulator still retains its commit.
+	must(t, ctx, main, "worktree", "remove", "--", pa)
 	checks[mainDelivery] = ContributionCheck{TestCommand: "false"} // a completed repo must not run again
 	checks["tools"] = ContributionCheck{TestCommand: "test -f tool.txt"}
 	r := contributeDelivery(t, restarted, g, a, checks)

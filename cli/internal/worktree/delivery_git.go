@@ -88,19 +88,49 @@ func (m *Manager) deliveryWorktree(ctx context.Context, s Spec, repo *state.Deli
 	if !m.Exists(s) {
 		return "", fmt.Errorf("duty %s has no worktree for %s; restore its worktree before retrying", s.DutyID, deliveryRepoName(s.Name))
 	}
+	if err := validateDeliveryWorktree(ctx, path, s, repo); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func validateDeliveryWorktree(ctx context.Context, path string, s Spec, repo *state.DeliveryRepo) error {
 	out, err := deliveryGit(ctx, path, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
 	if err != nil {
-		return "", err
+		return err
 	}
 	parts := strings.Split(out, "\n")
 	if len(parts) != 3 || !deliverySameFile(parts[1], repo.GitDir) || deliverySameFile(parts[0], parts[1]) || !deliverySameFile(parts[2], path) {
-		return "", errors.New("delivery requires the duty's isolated worktree in the pinned clone")
+		return errors.New("delivery requires the duty's isolated worktree in the pinned clone")
 	}
 	branch, err := deliveryGit(ctx, path, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil || branch != "refs/heads/"+s.Branch() {
-		return "", fmt.Errorf("delivery requires the worktree on %s", s.Branch())
+		return fmt.Errorf("delivery requires the worktree on %s", s.Branch())
 	}
-	return path, nil
+	return nil
+}
+
+func deliveryBranchWorktree(ctx context.Context, s Spec) (string, error) {
+	return deliveryGit(ctx, s.Repo, "for-each-ref", "--format=%(worktreepath)", "--", "refs/heads/"+s.Branch())
+}
+
+// Use a published ancestor that the seed keeps reachable even if the base branch later moves.
+func deliveryHistoryBase(ctx context.Context, path, baseRef, seed string) (string, error) {
+	base, err := deliveryRefHead(ctx, path, baseRef)
+	if err != nil || base == "" {
+		return "", err
+	}
+	ancestor, err := deliveryGit(ctx, path, "merge-base", base, seed)
+	if deliveryExit(err, 1) {
+		return "", nil // no common history to exclude
+	}
+	if err != nil {
+		return "", err
+	}
+	if !objectID(ancestor) {
+		return "", errors.New("Git returned an invalid delivery history baseline")
+	}
+	return ancestor, nil
 }
 
 func deliveryCommit(ctx context.Context, path, ref string) (string, error) {
@@ -125,14 +155,21 @@ func deliveryConnected(ctx context.Context, path, base, head string) error {
 	return verifyDeliveryObjects(ctx, path, head, head, "^"+base)
 }
 
-// A settled snapshot needs both the kept delivery history and the full tip tree. The history
-// walk excludes the original seed, so it alone would miss a missing blob shared with the seed.
-func deliverySnapshotConnected(ctx context.Context, path, seed, head string) error {
+// Use the initial published baseline, which excludes only history predating any unpublished
+// parent commits. Walk all reachable history if a safe baseline was unavailable or unrecorded.
+func deliverySnapshotConnected(ctx context.Context, path, base, head string) error {
 	ctx, cancel := context.WithTimeout(ctx, secretCheckTimeout)
 	defer cancel()
-	if err := deliveryConnected(ctx, path, seed, head); err != nil {
+	if base == "" {
+		return verifyDeliveryObjects(ctx, path, head, head)
+	}
+	if !objectID(base) {
+		return errors.New("invalid delivery history baseline; recover the journal before retrying")
+	}
+	if err := deliveryConnected(ctx, path, base, head); err != nil {
 		return err
 	}
+	// The tip tree may still use objects excluded with the published history.
 	return verifyDeliveryObjects(ctx, path, head, head+"^{tree}")
 }
 

@@ -232,6 +232,12 @@ func (m *Manager) PrepareDelivery(ctx context.Context, group DeliveryGroup) ([]D
 					}
 				}
 				if head != old {
+					if old == "" {
+						repo.HistoryBase, err = deliveryHistoryBase(ctx, s.Repo, repo.BaseRef, head)
+						if err != nil {
+							return fmt.Errorf("pinning the delivery history baseline for %s: %w", name, err)
+						}
+					}
 					repo.SeedIntent = head
 				}
 				repo.Announced = true
@@ -296,6 +302,7 @@ func (m *Manager) EnsureDeliveryChild(ctx context.Context, group DeliveryGroup, 
 			if err != nil {
 				return fmt.Errorf("cannot read the pinned base of %s: %w", name, err)
 			}
+			repo.HistoryBase = repo.SeedIntent
 			if err := d.save(); err != nil {
 				return err
 			}
@@ -330,7 +337,7 @@ func (d *localDelivery) sealableHeads(ctx context.Context) ([]DeliveryHead, erro
 			return nil, err
 		}
 		if head != "" {
-			if err := deliverySnapshotConnected(ctx, d.specs[name].Repo, d.journal.Repos[name].Seed, head); err != nil {
+			if err := deliverySnapshotConnected(ctx, d.specs[name].Repo, d.journal.Repos[name].HistoryBase, head); err != nil {
 				return nil, fmt.Errorf("delivery repository %s at %s: %w", name, d.ref(name), err)
 			}
 		}
@@ -435,7 +442,7 @@ func (m *Manager) CleanupDeliveryWorktree(ctx context.Context, group DeliveryGro
 			}
 		}
 		if !keepBranch && tip != "" {
-			checkedOut, err := deliveryGit(ctx, s.Repo, "for-each-ref", "--format=%(worktreepath)", "--", branch)
+			checkedOut, err := deliveryBranchWorktree(ctx, s)
 			if err != nil {
 				return err
 			}

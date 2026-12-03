@@ -360,10 +360,13 @@ generation. A reservation with any ref movement must finish with an acknowledgme
 On a partial retry, keep each applied head and its receipt base. If the child's
 branch moved in an applied repository, retest the new candidate against the current
 accumulator before processing the unfinished repositories. Replace the applied head
-with CAS after verification. Once every step has applied, the receipt is fixed for
-replay. `RecoverDelivery.Drift` reports newer child commits alongside that receipt.
-Settle the original receipt, retain the newer commits, and reopen the child with a new
-reservation to contribute them. A replayed receipt describes its recorded snapshot.
+with CAS after verification. Check applied checkouts for drafts before and after
+finishing the remaining repositories, including checkouts Git knows have moved.
+Once every step has applied, the receipt is fixed for replay. `RecoverDelivery`
+reports newer commits in `Drift` and checkout problems in `WorktreeIssues` alongside
+that receipt. An acknowledgment records the frozen snapshot. Resolve the reported
+checkout problems before treating the child's current work as ready. Keep later
+commits and reopen the child with a new reservation to contribute them.
 An absent checkout with a retained child branch requires restoring that checkout
 before it can contribute. `EnsureDeliveryChild` can reopen a retained branch in an
 existing reservation. Recover a missing branch before reopening its worktree.
@@ -371,10 +374,14 @@ existing reservation. Recover a missing branch before reopening its worktree.
 `DeliveryHeads` and `ImportDelivery` require all operations settled. Compare the
 sorted seal inputs with the server's authoritative heads. Import returns the names of
 all included worktrees, including repositories opened only by children. Root merge
-conflicts and dirty worktrees stay on disk for resolution. Settled recovery, seal inputs,
-and import verify connectivity of the full tip tree and delivery history since the seed,
-with a deadline for each repository. This covers a parent that already has the commit
-checked out. The caller owns the server prepare/seal/publication transitions and their
+conflicts and dirty worktrees stay on disk for resolution. Before the first seed CAS,
+record its common ancestor with the configured base tip as the history baseline. A
+lazy seed uses its own base commit. Later movement of the delivery branch leaves this
+baseline fixed. Settled recovery, seal inputs, and import verify the full tip tree and
+the history since that baseline, including unpublished parent commits in the first seed.
+Without a recorded baseline, check all reachable history. Both paths have a deadline
+per repository and cover a parent that already has the commit checked out.
+The caller owns the server prepare/seal/publication transitions and their
 retry IDs. `CleanupDeliveryWorktree` is local and refuses to discard unmerged commits
 or a branch checked out at a moved worktree path. Record the current path before retrying.
 Use its retained-branch option for failed or cancelled work. Worktree cleanup never

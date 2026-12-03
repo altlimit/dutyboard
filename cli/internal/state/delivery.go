@@ -22,13 +22,14 @@ type DeliveryJournal struct {
 }
 
 type DeliveryRepo struct {
-	GitDir     string `json:"git_dir"`
-	BaseRef    string `json:"base_ref"`
-	RemoteHash string `json:"remote_hash"`
-	Seed       string `json:"seed,omitempty"`
-	Head       string `json:"head,omitempty"`
-	SeedIntent string `json:"seed_intent,omitempty"`
-	Announced  bool   `json:"announced,omitempty"` // false for a lazy seed until acknowledged
+	GitDir      string `json:"git_dir"`
+	BaseRef     string `json:"base_ref"`
+	RemoteHash  string `json:"remote_hash"`
+	HistoryBase string `json:"history_base,omitempty"` // published ancestor pinned before the first seed CAS
+	Seed        string `json:"seed,omitempty"`
+	Head        string `json:"head,omitempty"`
+	SeedIntent  string `json:"seed_intent,omitempty"`
+	Announced   bool   `json:"announced,omitempty"` // false for a lazy seed until acknowledged
 }
 
 type DeliveryOperation struct {
