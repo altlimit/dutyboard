@@ -304,12 +304,46 @@ export function mergeMcpServers(base, mine, fresh) {
   return { servers, conflicts };
 }
 
+function deployDraft(deploy) {
+  const { method, workflows, workflow, command } = deploy || {};
+  const files = workflows ?? (workflow ? [workflow] : []);
+  return {
+    deploy_method: method || "none",
+    deploy_workflows: files.join(", "),
+    deploy_original_workflows: [...files],
+    deploy_command: command || "",
+  };
+}
+
+export function repoDraft(repo = {}) {
+  return {
+    name: repo.name || "",
+    repo_url: repo.repo_url || "",
+    default_branch: repo.default_branch || "",
+    test_command: repo.test_command || "",
+    ...deployDraft(repo.deploy),
+  };
+}
+
+export function repoNameFromUrl(url, taken) {
+  const path = url.trim().replace(/^(?:[a-z]+:\/\/[^/]*|git@(?:\[[^\]]+\]|[^/:]+):)/i, "");
+  const segment = path.split(/[?#]/, 1)[0].replace(/\/+$/, "").split("/").at(-1);
+  if (!segment) return "";
+  const base = segment.replace(/\.git$/i, "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "repo";
+  let name = base.slice(0, 32);
+  for (let i = 2; taken.has(name); i++) {
+    const suffix = `-${i}`;
+    name = base.slice(0, 32 - suffix.length) + suffix;
+  }
+  return name;
+}
+
 export function profileDraft(profile, runner) {
   const p = profile || {};
   const r = runner || {};
   return {
     mcp_servers: (p.mcp_servers || []).map(mcpServerDraft),
-    repos: (p.repos || []).map((r) => ({ name: r.name, repo_url: r.repo_url, default_branch: r.default_branch || "", test_command: r.test_command || "" })),
+    repos: (p.repos || []).map(repoDraft),
     workspace: p.workspace || "repo",
     type: p.type || "webapp",
     type_other: p.type_other || "",
@@ -323,9 +357,7 @@ export function profileDraft(profile, runner) {
     // whether a note goes once the work from it is done.
     notes_auto_hours: (p.notes && p.notes.auto_suggest_hours) || 0,
     notes_delete_done: !!(p.notes && p.notes.delete_when_done),
-    deploy_method: (p.deploy && p.deploy.method) || "none",
-    deploy_workflow: (p.deploy && p.deploy.workflow) || "",
-    deploy_command: (p.deploy && p.deploy.command) || "",
+    ...deployDraft(p.deploy),
     // One list in the form: targets with a kind, then plain names from before targets had one ("any").
     deploy_targets: [
       ...((p.deploy && p.deploy.altengine_targets) || []).map((t) => ({ kind: t.kind, instance: t.instance })),
@@ -365,11 +397,23 @@ export function requestNewRepo(api, projectId, d) {
   });
 }
 
+function deployPayload(d) {
+  const method = d.deploy_method;
+  let workflows = [];
+  if (method === "ci" || method === "ci-dispatch") {
+    // A stored filename can contain a comma. Keep the original boundaries until the text is edited.
+    const original = d.deploy_original_workflows;
+    workflows = d.deploy_workflows === original.join(", ")
+      ? [...original]
+      : d.deploy_workflows.split(",").map((file) => file.trim()).filter(Boolean);
+  }
+  return { method, workflows, command: method === "command" ? d.deploy_command.trim() : "" };
+}
+
 /** What the function takes back. Only fields the form edits — setup's discoveries are left alone. */
 export function profilePayload(d) {
-  const deploy = { method: d.deploy_method };
-  if (d.deploy_method === "ci" || d.deploy_method === "ci-dispatch") deploy.workflow = d.deploy_workflow.trim();
-  if (d.deploy_method === "command") deploy.command = d.deploy_command.trim();
+  const deploy = deployPayload(d);
+  deploy.workflow = deploy.workflows[0] || "";
   // Sent whatever the method, because the function replaces `deploy` whole: leaving a field out
   // would erase what setup recorded there.
   const targets = (d.deploy_targets || []).map((t) => ({ kind: t.kind, instance: String(t.instance || "").trim() })).filter((t) => t.instance);
@@ -395,8 +439,14 @@ export function profilePayload(d) {
       mcp_servers: (d.mcp_servers || []).map(mcpServerPayload),
       // Also replaced whole; each keeps the worktree preparation setup recorded for it, by name.
       repos: (d.repos || [])
-        .map((r) => ({ name: r.name.trim(), repo_url: r.repo_url.trim(), default_branch: r.default_branch.trim(), test_command: r.test_command.trim() }))
-        .filter((r) => r.name || r.repo_url),
+        .filter((r) => !r.pending || !noRepo(d.workspace))
+        .map((r) => ({
+          name: r.name.trim(),
+          repo_url: r.repo_url.trim(),
+          default_branch: r.default_branch.trim(),
+          test_command: r.test_command.trim(),
+          deploy: deployPayload(r),
+        })),
       git: {
         mode: d.git_mode,
         author_name: d.git_author_name.trim(),

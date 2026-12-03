@@ -64,6 +64,7 @@ const nameInput = ref(null);
 // hand with a token needs none. On by default, because the runner is how most boards are worked.
 const forRunner = ref(true);
 const profile = ref(profileDraft());
+const profileForm = ref(null);
 // A board can start from nothing: one of your machines makes its repository on GitHub, and its first
 // duty builds the project's first version there.
 const creatingRepo = ref(false);
@@ -78,8 +79,9 @@ watch([name, slug], () => {
 });
 
 async function create() {
-  creating.value = true;
   error.value = "";
+  if (forRunner.value && !profileForm.value.validateRepos()) return;
+  creating.value = true;
   try {
     const makeRepo = forRunner.value && creatingRepo.value && !noRepo(profile.value.workspace);
     const payload = forRunner.value ? profilePayload(profile.value) : {};
@@ -177,7 +179,7 @@ watch(
           </span>
         </span>
       </label>
-      <ProfileForm v-if="forRunner" v-model="profile" :machines="machines" v-model:creating="creatingRepo" id-prefix="new" offer-new-repo :disabled="creating">
+      <ProfileForm v-if="forRunner" ref="profileForm" v-model="profile" :machines="machines" v-model:creating="creatingRepo" id-prefix="new" offer-new-repo :disabled="creating">
         <template #new-repo>
           <NewRepoFields v-model="newRepo" id-prefix="new-repo" :machines="machines" :disabled="creating" />
         </template>

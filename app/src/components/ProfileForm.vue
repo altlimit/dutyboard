@@ -1,9 +1,10 @@
 <script setup>
-import { computed } from "vue";
+import { computed, nextTick, ref } from "vue";
 import AgentPriority from "./AgentPriority.vue";
 import McpServers from "./McpServers.vue";
+import RepoFields from "./RepoFields.vue";
 import { expiryChoices } from "../lib/duties.js";
-import { DEPLOY_METHODS, GIT_MODES, PROJECT_TYPES, noRepo, availableOptions, permissionEffects, permissionModes } from "../lib/runners.js";
+import { GIT_MODES, PROJECT_TYPES, noRepo, availableOptions, permissionEffects, permissionModes, repoDraft, repoNameFromUrl } from "../lib/runners.js";
 
 // The questions a board is created with, and edited with later: what the project is, how its work
 // lands, and how agents run on it. The model is a draft from lib/runners.js `profileDraft`; the
@@ -15,7 +16,16 @@ const draft = defineModel({ type: Object, required: true });
 // `offerNewRepo`, on a board being made: its repository can be a new one, made on GitHub by one of your
 // machines, instead of a URL. The parent fills the `new-repo` slot with what to make and binds `creating`.
 const creating = defineModel("creating", { type: Boolean, default: false });
-const props = defineProps({ machines: { type: Array, default: () => [] }, idPrefix: { type: String, default: "pf" }, disabled: { type: Boolean, default: false }, offerNewRepo: { type: Boolean, default: false }, mcp: { type: Boolean, default: true } });
+const props = defineProps({
+  machines: { type: Array, default: () => [] },
+  idPrefix: { type: String, default: "pf" },
+  disabled: { type: Boolean, default: false },
+  readOnly: { type: Boolean, default: false },
+  mainSaved: { type: Boolean, default: false },
+  offerNewRepo: { type: Boolean, default: false },
+  mcp: { type: Boolean, default: true },
+});
+const disabled = computed(() => props.disabled || props.readOnly);
 
 // The agents that may work the board — the machines' defaults, or its own priority list — each take
 // the one permission choice in their own terms, so what it means for each is said where it is chosen.
@@ -35,12 +45,66 @@ const start = computed({
   },
 });
 
-const addRepo = () => {
-  draft.value.repos = [...(draft.value.repos || []), { name: "", repo_url: "", default_branch: "", test_command: "" }];
-};
-const removeRepo = (i) => {
-  draft.value.repos = draft.value.repos.filter((_, j) => j !== i);
-};
+const makingRepo = computed(() => props.offerNewRepo && creating.value);
+const mainRepo = ref(null);
+const addButton = ref(null);
+const repoRows = new Map();
+const triedSave = ref(false);
+const repoKey = (repo) => repo.key ?? repo.name;
+
+async function addRepo() {
+  const key = Symbol();
+  draft.value.repos.push({ ...repoDraft(), key, pending: true });
+  await nextTick();
+  repoRows.get(key)?.focusField();
+}
+
+async function removeRepo(repo) {
+  if (!repo.pending && !window.confirm(`Remove ${repo.name} from this board? Machines stop cloning it, and its test command, preparation and deploy settings are forgotten.`)) return;
+  draft.value.repos = draft.value.repos.filter((r) => r !== repo);
+  await nextTick();
+  addButton.value?.focus();
+}
+
+function changeRepoUrl(repo, url) {
+  repo.repo_url = url;
+  if (repo.pending && !repo.nameEdited) {
+    const taken = new Set(draft.value.repos.filter((r) => r !== repo).map((r) => r.name.trim()));
+    repo.name = repoNameFromUrl(url, taken);
+  }
+}
+
+const urlError = (repo) => repo.repo_url.trim() ? "" : "Enter a repository URL.";
+function nameError(repo) {
+  if (!repo.pending) return "";
+  const name = repo.name.trim();
+  if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(name)) return "Use 1 to 32 lowercase letters, digits or dashes, starting with a letter or digit.";
+  if (draft.value.repos.find((r) => r.name.trim() === name) !== repo) return "This folder name is already in use.";
+  return "";
+}
+
+const mainErrors = computed(() => triedSave.value && !makingRepo.value ? { url: urlError(draft.value) } : {});
+const repoErrors = (repo) => triedSave.value ? { url: urlError(repo), name: nameError(repo) } : {};
+
+function validateRepos() {
+  if (files.value) return true;
+  triedSave.value = true;
+  if (mainErrors.value.url) {
+    mainRepo.value?.focusField();
+    return false;
+  }
+  for (const repo of draft.value.repos) {
+    const { url, name } = repoErrors(repo);
+    if (url || name) {
+      repoRows.get(repoKey(repo))?.focusField(url ? "url" : "name");
+      return false;
+    }
+  }
+  triedSave.value = false;
+  return true;
+}
+
+defineExpose({ validateRepos });
 
 const addTarget = () => {
   draft.value.deploy_targets = [...(draft.value.deploy_targets || []), { kind: "static", instance: "" }];
@@ -126,64 +190,62 @@ const removeTarget = (i) => {
     </div>
   </fieldset>
 
-  <fieldset v-if="!files" class="stack" :disabled="disabled">
-    <legend class="label">{{ offerNewRepo && creating ? "Its new repository" : "Where the code is" }}</legend>
-    <slot v-if="offerNewRepo && creating" name="new-repo" />
-    <div v-else class="field">
-      <label :for="`${idPrefix}-repo`">Repository URL</label>
-      <input :id="`${idPrefix}-repo`" v-model="draft.repo_url" required maxlength="500" placeholder="git@github.com:you/project.git" />
-      <p class="hint">
-        Each machine working the board keeps its own clone of this, in its projects folder — your own checkout
-        is never touched. Change it and machines clone the new one; duties already under way finish where they
-        started.
-      </p>
-    </div>
-    <div v-if="!(offerNewRepo && creating)" class="field">
-      <label :for="`${idPrefix}-branch`">Main branch <span class="muted">(optional)</span></label>
-      <input :id="`${idPrefix}-branch`" v-model="draft.default_branch" maxlength="100" placeholder="the repository's default" />
-    </div>
-    <div class="field">
-      <label :for="`${idPrefix}-stack`">Stack <span class="muted">(optional, comma-separated)</span></label>
-      <input :id="`${idPrefix}-stack`" v-model="draft.stack" placeholder="Godot 4, GDScript, Playwright" />
-      <p v-if="offerNewRepo && creating" class="hint">The new project is built on this. Left empty, its first duty chooses.</p>
-    </div>
-    <div class="field">
-      <label :for="`${idPrefix}-test`">Test command <span class="muted">(optional)</span></label>
-      <input :id="`${idPrefix}-test`" v-model="draft.test_command" maxlength="500" class="mono" placeholder="npm test" />
-      <p class="hint">Run before any work lands. Setup fills this in when it finds one.</p>
-    </div>
-    <fieldset class="stack">
-      <legend class="label">More repositories <span class="muted">(optional)</span></legend>
-      <p class="hint" style="margin: 0">
-        For a project spread over several repositories — an app, its CLI, its site. The one above is the main repository,
-        where every duty starts; a duty opens any of these when it needs to, on the same branch, and its work in all of
-        them lands together, in this order. Machines clone every one.
-      </p>
-      <div v-for="(r, i) in draft.repos" :key="i" class="stack mcp-server">
-        <div class="row">
-          <div class="field" style="flex: 1; min-width: 8rem; margin: 0">
-            <label :for="`${idPrefix}-repo-${i}-name`">Name</label>
-            <input :id="`${idPrefix}-repo-${i}-name`" v-model="r.name" required maxlength="32" class="mono" placeholder="cli" pattern="[a-z0-9][a-z0-9\-]*" />
+  <fieldset v-if="!files" class="stack">
+    <legend class="label">Repositories</legend>
+    <RepoFields
+      ref="mainRepo"
+      :repo="draft"
+      :id-prefix="idPrefix"
+      :saved="mainSaved"
+      :creating="makingRepo"
+      :errors="mainErrors"
+      :disabled="props.disabled"
+      :read-only="readOnly"
+      main
+      @repo-url="draft.repo_url = $event"
+    >
+      <template #new-repo><slot name="new-repo" /></template>
+      <template #deploy-targets>
+        <fieldset class="stack">
+          <legend class="label">What it may deploy to</legend>
+          <p class="hint" style="margin: 0">
+            Each altengine instance a session may deploy to, and as what: a <strong>static site</strong> (a built folder) or
+            a <strong>functions</strong> instance (a bundled function). Nothing else can be deployed to. Once saved, connect
+            each machine to altengine below: it signs in for exactly these, with write on each site and full on each
+            functions instance.
+          </p>
+          <div v-for="(t, i) in draft.deploy_targets" :key="i" class="row">
+            <label class="sr-only" :for="`${idPrefix}-target-${i}-kind`">Kind of target {{ i + 1 }}</label>
+            <select :id="`${idPrefix}-target-${i}-kind`" v-model="t.kind" style="width: auto">
+              <option value="static">Static site</option>
+              <option value="functions">Functions</option>
+              <option v-if="t.kind === 'any'" value="any">Either (set a kind)</option>
+            </select>
+            <label class="sr-only" :for="`${idPrefix}-target-${i}-name`">Instance name of target {{ i + 1 }}</label>
+            <input :id="`${idPrefix}-target-${i}-name`" v-model="t.instance" class="mono" maxlength="60" placeholder="instance name" style="flex: 1; min-width: 8rem" />
+            <button type="button" class="link small" @click="removeTarget(i)">Remove</button>
           </div>
-          <div class="field" style="flex: 3; min-width: 12rem; margin: 0">
-            <label :for="`${idPrefix}-repo-${i}-url`">Repository URL</label>
-            <input :id="`${idPrefix}-repo-${i}-url`" v-model="r.repo_url" required maxlength="500" class="mono" placeholder="git@github.com:you/project-cli.git" />
-          </div>
-        </div>
-        <div class="row">
-          <div class="field" style="flex: 1; min-width: 8rem; margin: 0">
-            <label :for="`${idPrefix}-repo-${i}-branch`">Main branch <span class="muted">(optional)</span></label>
-            <input :id="`${idPrefix}-repo-${i}-branch`" v-model="r.default_branch" maxlength="100" placeholder="its default" />
-          </div>
-          <div class="field" style="flex: 3; min-width: 12rem; margin: 0">
-            <label :for="`${idPrefix}-repo-${i}-test`">Test command <span class="muted">(optional)</span></label>
-            <input :id="`${idPrefix}-repo-${i}-test`" v-model="r.test_command" maxlength="500" class="mono" placeholder="run from that repository's root" />
-          </div>
-        </div>
-        <div><button type="button" class="link small" @click="removeRepo(i)">Remove {{ r.name || "this repository" }}</button></div>
-      </div>
-      <div><button type="button" :disabled="(draft.repos || []).length >= 8" @click="addRepo">Add a repository</button></div>
-    </fieldset>
+          <div><button type="button" :disabled="(draft.deploy_targets || []).length >= 10" @click="addTarget">Add a target</button></div>
+        </fieldset>
+      </template>
+    </RepoFields>
+    <RepoFields
+      v-for="(repo, i) in draft.repos"
+      :key="repoKey(repo)"
+      :ref="(row) => row ? repoRows.set(repoKey(repo), row) : repoRows.delete(repoKey(repo))"
+      :repo="repo"
+      :id-prefix="`${idPrefix}-repo-${i}`"
+      :saved="!repo.pending"
+      :errors="repoErrors(repo)"
+      :disabled="props.disabled"
+      :read-only="readOnly"
+      @repo-url="changeRepoUrl(repo, $event)"
+      @remove="removeRepo(repo)"
+    />
+    <div v-if="!readOnly">
+      <button ref="addButton" type="button" :disabled="disabled || draft.repos.length >= 8" @click="addRepo">Add a repository</button>
+      <p class="hint">Each duty starts in the main repository. Machines clone every repository and land changes in this order.</p>
+    </div>
   </fieldset>
 
   <fieldset v-if="!files" class="stack" :disabled="disabled">
@@ -192,37 +254,6 @@ const removeTarget = (i) => {
       <input v-model="draft.git_mode" type="radio" :name="`${idPrefix}-git`" :value="g.key" />
       <span>{{ g.label }} <span class="hint" style="display: block; margin: 0">{{ g.hint }}</span></span>
     </label>
-    <div class="field">
-      <label :for="`${idPrefix}-deploy`">And it ships by</label>
-      <select :id="`${idPrefix}-deploy`" v-model="draft.deploy_method">
-        <option v-for="d in DEPLOY_METHODS" :key="d.key" :value="d.key">{{ d.label }}</option>
-      </select>
-    </div>
-    <div v-if="draft.deploy_method === 'ci' || draft.deploy_method === 'ci-dispatch'" class="field">
-      <label :for="`${idPrefix}-wf`">Workflow file</label>
-      <input :id="`${idPrefix}-wf`" v-model="draft.deploy_workflow" class="mono" placeholder="deploy.yml" />
-    </div>
-    <fieldset v-if="draft.deploy_method === 'altengine'" class="stack">
-      <legend class="label">What it may deploy to</legend>
-      <p class="hint" style="margin: 0">
-        Each altengine instance a session may deploy to, and as what: a <strong>static site</strong> (a built folder) or
-        a <strong>functions</strong> instance (a bundled function). Nothing else can be deployed to. Once saved, connect
-        each machine to altengine below: it signs in for exactly these, with write on each site and full on each
-        functions instance.
-      </p>
-      <div v-for="(t, i) in draft.deploy_targets" :key="i" class="row">
-        <label class="sr-only" :for="`${idPrefix}-target-${i}-kind`">Kind of target {{ i + 1 }}</label>
-        <select :id="`${idPrefix}-target-${i}-kind`" v-model="t.kind" style="width: auto">
-          <option value="static">Static site</option>
-          <option value="functions">Functions</option>
-          <option v-if="t.kind === 'any'" value="any">Either (set a kind)</option>
-        </select>
-        <label class="sr-only" :for="`${idPrefix}-target-${i}-name`">Instance name of target {{ i + 1 }}</label>
-        <input :id="`${idPrefix}-target-${i}-name`" v-model="t.instance" class="mono" maxlength="60" placeholder="instance name" style="flex: 1; min-width: 8rem" />
-        <button type="button" class="link small" @click="removeTarget(i)">Remove</button>
-      </div>
-      <div><button type="button" :disabled="(draft.deploy_targets || []).length >= 10" @click="addTarget">Add a target</button></div>
-    </fieldset>
     <details class="stack">
       <summary>Commit author and SSH key <span class="muted small">(optional)</span></summary>
       <p class="hint">
@@ -247,10 +278,6 @@ const removeTarget = (i) => {
       Opening pull requests needs the GitHub CLI signed in on each machine (<code class="mono">gh auth login</code>).
       A machine without it says so here and takes no duties from this board.
     </p>
-    <div v-if="draft.deploy_method === 'command'" class="field">
-      <label :for="`${idPrefix}-cmd`">Deploy command</label>
-      <input :id="`${idPrefix}-cmd`" v-model="draft.deploy_command" class="mono" placeholder="npm run deploy" />
-    </div>
   </fieldset>
 
   <fieldset class="stack" :disabled="disabled">

@@ -55,6 +55,8 @@ const created = computed(() => route.query.created || "");
 // whole; their saves are made to the list as the board has it at that moment, with the profile's
 // `updated_at`, so a page that fell behind cannot undo a change made elsewhere.
 const profile = ref(profileDraft());
+const profileForm = ref(null);
+const mainRepoSaved = ref(false);
 const hasProfile = ref(false);
 /** The form as made from the profile this page last read: a field that differs from it has been edited here. */
 let readDraft = profileDraft();
@@ -62,6 +64,8 @@ let readDraft = profileDraft();
 const profileStamp = ref(0);
 /** The board's MCP servers the form's were made from: what this page's edits are measured against (saveMcp). */
 let mcpRead = [];
+/** The saved repository list the current Project draft is based on. */
+let reposRead = readDraft.repos;
 
 /** Which tab saves a field of the form: the MCP servers and Notes tabs have their own, the Project tab the rest. */
 const sectionOf = (field) => (field === "mcp_servers" ? "mcp" : field.startsWith("notes_") ? "notes" : "project");
@@ -85,7 +89,10 @@ function takeProfile({ profile: p, runner }, { saved = "" } = {}) {
   // Servers being edited here stay measured against the list they were made from, not this one: what
   // changed in between was someone else's, and is not this page's to undo.
   if (same(profile.value.mcp_servers, fresh.mcp_servers)) mcpRead = (p && p.mcp_servers) || [];
-  readDraft = fresh;
+  // The repository editor mutates fields in place. Keep the snapshot separate from its rows.
+  readDraft = { ...fresh, repos: fresh.repos.map((repo) => ({ ...repo })) };
+  if (same(profile.value.repos, readDraft.repos)) reposRead = readDraft.repos;
+  mainRepoSaved.value = !!fresh.repo_url;
   profileStamp.value = stampOf({ profile: p });
   hasProfile.value = setUp(p, runner);
   savedRunner.value = runner || null;
@@ -112,9 +119,14 @@ async function saveFailed(err, { saved, stale }) {
 }
 
 async function saveProject() {
-  busy.value = true;
   error.value = "";
   notice.value = "";
+  if (!profileForm.value.validateRepos()) return;
+  if (!same(reposRead, readDraft.repos)) {
+    error.value = "Repositories changed elsewhere while you were editing them. Review the latest repositories after reloading Settings.";
+    return;
+  }
+  busy.value = true;
   try {
     // The MCP servers and Notes settings have Saves of their own.
     const { profile: { mcp_servers, notes, ...project }, runner } = profilePayload(profile.value);
@@ -1066,7 +1078,16 @@ function tabKey(event) {
           What the project is and how its work lands.
           <template v-if="!isOwner">Only the owner can change it: some of these are commands a machine runs.</template>
         </p>
-        <ProfileForm v-model="profile" :machines="runners" id-prefix="set" :mcp="false" :disabled="!isOwner || busy" />
+        <ProfileForm
+          ref="profileForm"
+          v-model="profile"
+          :machines="runners"
+          id-prefix="set"
+          :mcp="false"
+          :disabled="busy"
+          :read-only="!isOwner"
+          :main-saved="mainRepoSaved"
+        />
         <div v-if="isOwner"><button class="primary" type="submit" :disabled="busy">Save</button></div>
       </form>
       <DeployConnect v-if="role && profile.deploy_method === 'altengine'" :project-id="projectId" />
