@@ -45,7 +45,7 @@ const emit = defineEmits(["clear", "reindex"]);
           <strong>{{ h.title }}</strong>
           <span class="chips">
             <span class="badge" :class="h.status === 'failed' ? 'badge--immediate_blocker' : ''">{{ h.status }}</span>
-            <span v-if="h.agent_id" class="nowrap">{{ h.agent_id }}</span>
+            <span v-if="h.agent_id" :class="inPanel ? 'hit-agent' : 'nowrap'">{{ h.agent_id }}</span>
             <span v-if="h.finished_at" class="nowrap">{{ ago(h.finished_at) }}</span>
           </span>
           <span v-if="h.outcome_summary" class="duty__ask" style="border-left-color: var(--ok)">
@@ -59,7 +59,8 @@ const emit = defineEmits(["clear", "reindex"]);
 
 <style scoped>
 .finished-hits--panel .panel__head h2 { min-width: 0; overflow-wrap: anywhere; }
-.finished-hits--panel .boardcard > strong { overflow-wrap: anywhere; }
+.finished-hits--panel .boardcard > strong,
+.hit-agent { overflow-wrap: anywhere; }
 
 /* Search results are not board cards, even though they look like them. A card on the board
    is a glance — three lines of question and stop, because a tall card pushes a column off

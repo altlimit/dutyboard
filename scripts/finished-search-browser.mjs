@@ -17,16 +17,16 @@ const auth = await fetch(`${base}/v1/auth/dutyboard-auth/signin`, {
 }).then((r) => r.json());
 assert.ok(auth.id_token, "seed the demo account first");
 
-function request(path, body) {
+function request(path, body, token = auth.id_token) {
   return fetch(`${base}/fn/dutyboard/board${path}`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${auth.id_token}` },
+    headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(10_000),
   });
 }
-async function api(path, body) {
-  const res = await request(path, body);
+async function api(path, body, token) {
+  const res = await request(path, body, token);
   assert.ok(res.ok, `${path}: ${res.status} ${res.ok ? "" : await res.text()}`);
   return res.json();
 }
@@ -128,9 +128,12 @@ try {
         await page.keyboard.type(query);
         await page.keyboard.press("Enter");
       };
+      const enqueue = async (title) => (
+        await api("/duty/enqueue", { project_id: board, title, brief: "Finished search fixture" })
+      ).duty_id;
       const finish = async (title) => {
-        const { duty_id } = await api("/duty/enqueue", { project_id: board, title, brief: "Finished search fixture" });
-        await api("/duty/update", { duty_id, status: "done" });
+        const dutyId = await enqueue(title);
+        await api("/duty/update", { duty_id: dutyId, status: "done" });
       };
 
       await go(officePath);
@@ -265,12 +268,19 @@ try {
         await results.waitFor({ state: "detached" });
 
         const longTitle = "uniquewidthterm " + "mobilewidth".repeat(16);
-        await finish(longTitle);
+        const agentId = "release-engineering/europe-west-production-nightly-deploy-agent";
+        const dutyId = await enqueue(longTitle);
+        const { token } = await api("/tokens/mint", { project_id: board, name: "Search layout fixture", default_agent_id: agentId });
+        await api("/duty/claim", { duty_id: dutyId }, token);
+        await api("/duty/complete", { duty_id: dutyId, outcome_summary: "Published the checklist." }, token);
+        await api("/board/reindex", { project_id: board });
+
         await run("uniquewidthterm");
-        await enter(page, results.getByRole("button", { name: indexName, exact: true }));
-        await results.locator(".hits").getByText(longTitle, { exact: true }).waitFor();
+        const hit = results.locator(".hits").getByRole("link", { name: new RegExp(longTitle) });
+        await hit.getByText(longTitle, { exact: true }).waitFor();
+        await hit.getByText(agentId, { exact: true }).waitFor();
         const panelSize = await results.evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
-        assert.equal(panelSize.scroll, panelSize.client, "the long result title fits within the Office panel");
+        assert.equal(panelSize.scroll, panelSize.client, "the long title and agent ID fit within the Office panel");
         await page.keyboard.press("Escape");
         await results.waitFor({ state: "detached" });
       }
