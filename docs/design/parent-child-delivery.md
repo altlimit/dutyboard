@@ -357,17 +357,30 @@ An ambiguous advance or missing contribution object requires recovery on the bou
 machine. Use `AbortDelivery` before sending an abort, then `AcknowledgeDelivery`
 only after verifying the server reply for the original operation, including its
 generation. A reservation with any ref movement must finish with an acknowledgment.
-Applied repositories remain pinned to their tested result during partial recovery.
+On a partial retry, keep each applied head and its receipt base. If the child's
+branch moved in an applied repository, retest the new candidate against the current
+accumulator before processing the unfinished repositories. Replace the applied head
+with CAS after verification. Once every step has applied, the receipt is fixed for
+replay. `RecoverDelivery.Drift` reports newer child commits alongside that receipt.
+Settle the original receipt, retain the newer commits, and reopen the child with a new
+reservation to contribute them. A replayed receipt describes its recorded snapshot.
+An absent checkout with a retained child branch requires restoring that checkout
+before it can contribute. `EnsureDeliveryChild` can reopen a retained branch in an
+existing reservation. Recover a missing branch before reopening its worktree.
 
 `DeliveryHeads` and `ImportDelivery` require all operations settled. Compare the
 sorted seal inputs with the server's authoritative heads. Import returns the names of
 all included worktrees, including repositories opened only by children. Root merge
-conflicts and dirty worktrees stay on disk for resolution. The caller owns the server
-prepare/seal/publication transitions and their retry IDs. `CleanupDeliveryWorktree`
-is local and refuses to discard unmerged commits. Use its retained-branch option for
-failed or cancelled work. Worktree cleanup never removes group refs or journals. Keep
-the group's recovery evidence through publication and post-deploy checks. Any eventual
-purge needs the root's acknowledged terminal disposition and no pending publication.
+conflicts and dirty worktrees stay on disk for resolution. Settled recovery, seal inputs,
+and import verify connectivity of the full tip tree and delivery history since the seed,
+with a deadline for each repository. This covers a parent that already has the commit
+checked out. The caller owns the server prepare/seal/publication transitions and their
+retry IDs. `CleanupDeliveryWorktree` is local and refuses to discard unmerged commits
+or a branch checked out at a moved worktree path. Record the current path before retrying.
+Use its retained-branch option for failed or cancelled work. Worktree cleanup never
+removes group refs or journals. Keep the group's recovery evidence through publication
+and post-deploy checks. Any eventual purge needs the root's acknowledged terminal
+disposition and no pending publication.
 
 Slice 3 must preserve the reviewed tree when integrating the sealed parent against
 the live base. The ordinary push path's plain `git rebase` can discard the resolution

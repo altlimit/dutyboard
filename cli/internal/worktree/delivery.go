@@ -270,12 +270,19 @@ func (m *Manager) EnsureDeliveryChild(ctx context.Context, group DeliveryGroup, 
 			return fmt.Errorf("unknown delivery repository %q", name)
 		}
 		s, repo := d.childSpec(name, child), d.journal.Repos[name]
-		if id := d.journal.Pending; id != "" && d.journal.Operations[id].Child == child && m.Exists(s) {
+		if id := d.journal.Pending; id != "" && d.journal.Operations[id].Child == child {
 			// Resume the worktree even if the reservation is partial or it holds a merge conflict.
 			// Contribute reconciles and prepares the next candidate before retesting it.
-			var err error
-			path, err = m.deliveryWorktree(ctx, s, repo)
-			return err
+			if m.Exists(s) {
+				var err error
+				path, err = m.deliveryWorktree(ctx, s, repo)
+				return err
+			}
+			if d.journal.Operations[id].Repos[name] != nil {
+				var err error
+				path, err = m.ensureDeliveryWorktree(ctx, s, repo, "")
+				return err
+			}
 		}
 		if err := d.requireSettled(); err != nil {
 			return err
@@ -318,8 +325,14 @@ func (d *localDelivery) sealableHeads(ctx context.Context) ([]DeliveryHead, erro
 		return nil, err
 	}
 	for _, name := range d.names {
-		if _, err := d.stableHead(ctx, name); err != nil {
+		head, err := d.stableHead(ctx, name)
+		if err != nil {
 			return nil, err
+		}
+		if head != "" {
+			if err := deliverySnapshotConnected(ctx, d.specs[name].Repo, d.journal.Repos[name].Seed, head); err != nil {
+				return nil, fmt.Errorf("delivery repository %s at %s: %w", name, d.ref(name), err)
+			}
 		}
 	}
 	return d.heads(false), nil
@@ -422,8 +435,16 @@ func (m *Manager) CleanupDeliveryWorktree(ctx context.Context, group DeliveryGro
 			}
 		}
 		if !keepBranch && tip != "" {
+			checkedOut, err := deliveryGit(ctx, s.Repo, "for-each-ref", "--format=%(worktreepath)", "--", branch)
+			if err != nil {
+				return err
+			}
+			if checkedOut != "" {
+				return fmt.Errorf("keep the duty branch %s; it is still checked out at %q. Record that worktree's current location before cleanup", s.Branch(), checkedOut)
+			}
 			_, err = deliveryGit(ctx, s.Repo, "update-ref", "--no-deref", "-d", branch, tip)
+			return err
 		}
-		return err
+		return nil
 	})
 }

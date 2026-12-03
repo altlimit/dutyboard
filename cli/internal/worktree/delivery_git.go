@@ -86,7 +86,7 @@ func deliverySameFile(a, b string) bool {
 func (m *Manager) deliveryWorktree(ctx context.Context, s Spec, repo *state.DeliveryRepo) (string, error) {
 	path := m.PathOf(s)
 	if !m.Exists(s) {
-		return "", fmt.Errorf("duty %s has no worktree for %s", s.DutyID, deliveryRepoName(s.Name))
+		return "", fmt.Errorf("duty %s has no worktree for %s; restore its worktree before retrying", s.DutyID, deliveryRepoName(s.Name))
 	}
 	out, err := deliveryGit(ctx, path, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
 	if err != nil {
@@ -122,10 +122,29 @@ func deliveryObject(ctx context.Context, path, id string) error {
 // Check new objects without materializing their paths or requiring the whole repository history.
 // A recovery can have a readable commit object but be missing a tree or blob below it.
 func deliveryConnected(ctx context.Context, path, base, head string) error {
+	return verifyDeliveryObjects(ctx, path, head, head, "^"+base)
+}
+
+// A settled snapshot needs both the kept delivery history and the full tip tree. The history
+// walk excludes the original seed, so it alone would miss a missing blob shared with the seed.
+func deliverySnapshotConnected(ctx context.Context, path, seed, head string) error {
 	ctx, cancel := context.WithTimeout(ctx, secretCheckTimeout)
 	defer cancel()
-	if _, err := deliveryGit(ctx, path, "rev-list", "--objects", "--quiet", "--missing=error", head, "^"+base, "--"); err != nil {
-		return fmt.Errorf("cannot verify retained delivery objects for %s: %w", head, err)
+	if err := deliveryConnected(ctx, path, seed, head); err != nil {
+		return err
+	}
+	return verifyDeliveryObjects(ctx, path, head, head+"^{tree}")
+}
+
+func verifyDeliveryObjects(ctx context.Context, path, head string, revisions ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, secretCheckTimeout)
+	defer cancel()
+	args := append([]string{"rev-list", "--objects", "--quiet", "--missing=error"}, revisions...)
+	if _, err := deliveryGit(ctx, path, append(args, "--")...); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("verification of delivery objects for %s was interrupted: %w", head, ctx.Err())
+		}
+		return fmt.Errorf("cannot verify retained delivery objects for %s; restore the missing objects in the linked clone on the bound machine before retrying: %w", head, err)
 	}
 	return nil
 }
@@ -263,6 +282,7 @@ func deliveryMerge(ctx context.Context, path string, s Spec, head string) error 
 	return err
 }
 
+// With no starting head, reopen only the retained branch of an existing reservation.
 func (m *Manager) ensureDeliveryWorktree(ctx context.Context, s Spec, repo *state.DeliveryRepo, head string) (string, error) {
 	if m.Exists(s) {
 		path, err := m.deliveryWorktree(ctx, s, repo)
@@ -292,8 +312,11 @@ func (m *Manager) ensureDeliveryWorktree(ctx context.Context, s Spec, repo *stat
 	if err != nil {
 		return "", err
 	}
-	args := []string{"worktree", "add", "--", path, s.Branch()}
+	args := []string{"worktree", "add", "--no-guess-remote", "--", path, s.Branch()}
 	if existing == "" {
+		if head == "" {
+			return "", fmt.Errorf("restore the retained branch %s in delivery repository %s before reopening its worktree", s.Branch(), deliveryRepoName(s.Name))
+		}
 		args = []string{"worktree", "add", "-b", s.Branch(), "--", path, head}
 	} else if contains, err := deliveryAncestor(ctx, s.Repo, repo.Seed, existing); err != nil || !contains {
 		return "", errors.Join(errors.New("retained duty branch does not contain its original delivery seed"), err)

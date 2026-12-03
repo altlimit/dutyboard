@@ -49,18 +49,31 @@ type ContributionReceipt struct {
 	Repos     []ContributionHead `json:"repos"`
 }
 
+// DeliveryDrift reports a child branch that moved after its candidate was applied.
+type DeliveryDrift struct {
+	Repo      string
+	Candidate string
+	ChildHead string
+}
+
+func (e *DeliveryDrift) Error() string {
+	return fmt.Sprintf("child repository %s is at %s, but the receipt is fixed at %s; keep the newer commits, settle the recorded receipt with RecoverDelivery, then reopen the child to contribute the newer commits", e.Repo, e.ChildHead, e.Candidate)
+}
+
 // DeliveryRecovery describes the local reservation that needs settlement. Receipt is nil until
-// every repository was applied. Aborting requests a replay of the same server abort.
+// every repository was applied. Drift distinguishes the frozen receipt from the child's current
+// work. Aborting requests a replay of the same server abort.
 type DeliveryRecovery struct {
 	Attempt  DeliveryAttempt
 	Receipt  *ContributionReceipt
 	Aborting bool
 	Steps    map[string]state.DeliveryGitStep
+	Drift    []DeliveryDrift
 }
 
 // Contribute verifies the opened repositories of a reserved child, and only moves local group
 // refs. A failure can leave earlier repositories applied. Retry the same attempt to finish them,
-// or request an abort if no refs moved. Keep the reservation through server acknowledgment.
+// or request an abort if no refs moved. An acknowledged attempt returns its historical receipt.
 func (m *Manager) Contribute(ctx context.Context, group DeliveryGroup, attempt DeliveryAttempt, checks map[string]ContributionCheck) (*ContributionReceipt, error) {
 	if err := attempt.validate(group); err != nil {
 		return nil, err
@@ -90,19 +103,43 @@ func (m *Manager) Contribute(ctx context.Context, group DeliveryGroup, attempt D
 		if err := d.reconcile(ctx, attempt.OperationID, op); err != nil {
 			return err
 		}
+		var unfinished []string
 		for _, name := range d.names {
 			if step := op.Repos[name]; step != nil && !step.Applied {
-				check, ok := checks[name]
-				if !ok {
-					return fmt.Errorf("missing configured checks for delivery repository %s", name)
-				}
-				if err := m.contributeRepo(ctx, d, attempt, name, step, check); err != nil {
-					return fmt.Errorf("private contribution to %s: %w", name, err)
-				}
+				unfinished = append(unfinished, name)
+			}
+		}
+		drift, err := d.appliedDrift(ctx, op)
+		if err != nil {
+			return err
+		}
+		if len(unfinished) == 0 && len(drift) > 0 {
+			return &drift[0]
+		}
+		// Retest changed applied repositories first. Once the last step applies, a restart
+		// could return the receipt, so the candidates and original bases must stay fixed.
+		var toCheck []string
+		for _, change := range drift {
+			toCheck = append(toCheck, change.Repo)
+		}
+		for _, name := range append(toCheck, unfinished...) {
+			check, ok := checks[name]
+			if !ok {
+				return fmt.Errorf("missing configured checks for delivery repository %s", name)
+			}
+			if err := m.contributeRepo(ctx, d, attempt, name, op.Repos[name], check); err != nil {
+				return fmt.Errorf("private contribution to %s: %w", name, err)
 			}
 		}
 		if err := d.reconcile(ctx, attempt.OperationID, op); err != nil {
 			return err
+		}
+		drift, err = d.appliedDrift(ctx, op)
+		if err != nil {
+			return err
+		}
+		if len(drift) > 0 {
+			return &drift[0]
 		}
 		receipt, err = d.receipt(op)
 		return err
@@ -136,6 +173,13 @@ func (m *Manager) startContribution(ctx context.Context, d *localDelivery, a Del
 		}
 		s := d.childSpec(name, a.Child)
 		if !m.Exists(s) {
+			tip, err := deliveryRefHead(ctx, s.Repo, "refs/heads/"+s.Branch())
+			if err != nil {
+				return nil, err
+			}
+			if tip != "" {
+				return nil, fmt.Errorf("delivery repository %s has retained branch %s; restore its worktree before contributing", name, s.Branch())
+			}
 			continue
 		}
 		if head == "" {
@@ -186,7 +230,9 @@ func (m *Manager) contributeRepo(ctx context.Context, d *localDelivery, a Delive
 		if err != nil {
 			return err
 		}
-		step.Old, step.Child, step.Candidate = old, child, candidate
+		// On a partial retry, old still pins the previously applied candidate until the CAS.
+		// A failed test leaves the previous journal entry intact.
+		step.Old, step.Child, step.Candidate, step.Applied = old, child, candidate, false
 		if err := d.save(); err != nil {
 			return err
 		}
@@ -373,6 +419,25 @@ func (d *localDelivery) verifyRetainedReceipt(ctx context.Context, op *state.Del
 	return nil
 }
 
+func (d *localDelivery) appliedDrift(ctx context.Context, op *state.DeliveryOperation) ([]DeliveryDrift, error) {
+	var drift []DeliveryDrift
+	for _, name := range d.names {
+		step := op.Repos[name]
+		if step == nil || !step.Applied {
+			continue
+		}
+		s := d.childSpec(name, op.Child)
+		tip, err := deliveryRefHead(ctx, s.Repo, "refs/heads/"+s.Branch())
+		if err != nil {
+			return nil, err
+		}
+		if tip != "" && tip != step.Candidate {
+			drift = append(drift, DeliveryDrift{Repo: name, Candidate: step.Candidate, ChildHead: tip})
+		}
+	}
+	return drift, nil
+}
+
 // RecoverDelivery reconciles the outstanding intent without reopening a child or running tests.
 // A nil result means no reservation was written locally. A non-nil result keeps its ID and
 // generation across process restarts, regardless of whether the server reply was received.
@@ -403,9 +468,13 @@ func (m *Manager) RecoverDelivery(ctx context.Context, group DeliveryGroup) (*De
 		if complete && !recovery.Aborting {
 			var err error
 			recovery.Receipt, err = d.receipt(op)
-			return err
+			if err != nil {
+				return err
+			}
 		}
-		return nil
+		var err error
+		recovery.Drift, err = d.appliedDrift(ctx, op)
+		return err
 	})
 	if err != nil {
 		return nil, err
