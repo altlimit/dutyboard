@@ -1013,6 +1013,22 @@ async function main() {
       (await secretsRefused([{ name: "NODE_OPTIONS" }])) === 400,
   );
   check(
+    "new declarations cannot change Git config, proxies or agent endpoints",
+    (await secretsRefused([{ name: "GIT_CONFIG_COUNT" }])) === 400 &&
+      (await secretsRefused([{ name: "HTTPS_PROXY" }])) === 400 &&
+      (await secretsRefused([{ name: "ANTHROPIC_BASE_URL" }])) === 400,
+  );
+  const secretNoteName = "DB_PASSWORD";
+  const secretNote = "Password for the db_readonly_user and ak_reporting_user roles";
+  const savedSecretNote = await call("/projects/profile", { project_id: mBoard, profile: { secrets: [{ name: secretNoteName, note: secretNote }] } }, human);
+  check(
+    "secret notes can name ordinary db_ and ak_ identifiers and still refuse token-shaped text",
+    savedSecretNote.profile.secrets[0]?.note === secretNote &&
+      (await secretsRefused([{ name: secretNoteName, note: "db_AbcdefghIjklmnopQrstuvwxYzAbcdef" }])) === 400 &&
+      (await secretsRefused([{ name: secretNoteName, note: "ak_abcd1234" }])) === 400 &&
+      (await call("/board/profile", { project_id: mBoard }, human)).profile.secrets[0]?.note === secretNote,
+  );
+  check(
     "names are unique, at most thirty, and a note cannot hold a credential",
     (await secretsRefused([{ name: "NPM_TOKEN" }, { name: "NPM_TOKEN" }])) === 400 &&
       (await secretsRefused(Array.from({ length: 31 }, (_, i) => ({ name: `KEY_${i}` })))) === 400 &&
@@ -1524,6 +1540,29 @@ async function main() {
   const keepsView = ((((await call("/machines/list", {}, human)).machines.find((m) => m.machine_id === paired.machine_id) || {}).readiness || {}).items || []).find((it) => it.key === "board_secrets") || {};
   const keptAs = (entries) => (entries || []).map((s) => `${s.board}:${s.name}:${s.as}:${s.set}`).join("|");
   check("the owner sees which board secrets the machine has, by name", keptAs(keepsView.board_secrets) === `${mBoard}:NPM_TOKEN:env:false`, keepsView);
+  if (LOCAL) {
+    // Seed a profile saved before HTTPS_PROXY became reserved. Only the emulator's admin path may do this.
+    const { key, ...row } = await dsGet("projects", mBoard, human);
+    const legacy = { name: "HTTPS_PROXY", as: "env", note: "Older declaration" };
+    const secrets = [...row.profile.secrets, legacy];
+    const seeded = await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/projects/documents`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer dev" },
+      body: JSON.stringify({ documents: [{ key, data: { ...row, profile: { ...row.profile, secrets } } }] }),
+    });
+    if (!seeded.ok) throw new Error(`Could not seed the old profile: ${seeded.status}`);
+    const saved = await call("/projects/profile", { project_id: mBoard, profile: { secrets }, updated_at: row.profile.updated_at }, human);
+    check("the owner can save an existing proxy declaration", saved.profile.secrets.some((s) => s.name === legacy.name));
+    const reported = { ...keeps, board_secrets: [...keeps.board_secrets, { board: mBoard, name: legacy.name, as: legacy.as, set: true }] };
+    await call("/machine/readiness", { items: [claudeReady, reported], seal_key: smokeSealKey }, mkey);
+    const { machines } = await call("/machines/list", {}, human);
+    const items = machines.find((m) => m.machine_id === paired.machine_id)?.readiness?.items || [];
+    const entries = items.find((it) => it.key === "board_secrets")?.board_secrets || [];
+    check("machine readiness still reports an existing proxy declaration", entries.some((s) => s.name === legacy.name && s.set === true));
+    await call("/projects/profile", { project_id: mBoard, profile: { secrets: row.profile.secrets }, updated_at: saved.profile.updated_at }, human);
+    check("the removed proxy name cannot be added again", (await secretsRefused(secrets)) === 400);
+    await call("/machine/readiness", { items: [claudeReady, keeps], seal_key: smokeSealKey }, mkey);
+  }
   const notTheirs = await askBoardSecrets({}, bystanderToken);
   check("nobody but the machine's owner sends it board secrets", notTheirs.status === 404, notTheirs.json);
   const staleKey = await askBoardSecrets({ seal_key: "B" + "C".repeat(86) });

@@ -33,29 +33,52 @@ type BoardSecret struct {
 
 var secretName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
-// A board secret becomes a variable in a command's environment on every machine that works the board,
-// members' machines included. These decide how a command is found, loaded and run, or are DutyBoard's
-// own. The board refuses them too; they are refused here as well, so a board that let one through
-// still cannot change what runs on this machine.
+type secretNameUse int
+
+const (
+	secretNameForbidden secretNameUse = iota
+	secretNameExisting
+	secretNameUnrestricted
+)
+
+// Secret names can affect how a command loads or where it connects. Keep both reservation tiers
+// in step with functions/src/secret-rules.js. The function enforces the new-declaration tier against
+// its saved profile. This machine consumes declarations that the board has already accepted.
 var (
 	reservedSecretNames = map[string]bool{
 		"PATH": true, "HOME": true, "USER": true, "SHELL": true, "PWD": true, "TMPDIR": true, "TEMP": true,
 		"TMP": true, "IFS": true, "ENV": true, "BASH_ENV": true, "NODE_OPTIONS": true, "PYTHONPATH": true,
 	}
 	reservedSecretPrefixes = []string{"DUTYBOARD_", "LD_", "DYLD_"}
+	newReservedSecretNames = map[string]bool{
+		"PERL5OPT": true, "RUBYOPT": true, "JAVA_TOOL_OPTIONS": true, "NODE_PATH": true,
+		"PYTHONSTARTUP": true, "PYTHONHOME": true, "GCONV_PATH": true, "PROMPT_COMMAND": true,
+		"GIT_SSH_COMMAND": true, "GIT_ASKPASS": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
+		"ANTHROPIC_BASE_URL": true, "ANTHROPIC_BEDROCK_BASE_URL": true, "ANTHROPIC_BEDROCK_MANTLE_BASE_URL": true,
+		"ANTHROPIC_VERTEX_BASE_URL": true, "ANTHROPIC_FOUNDRY_BASE_URL": true,
+		"OPENAI_BASE_URL": true, "AZURE_OPENAI_ENDPOINT": true, "GOOGLE_GEMINI_BASE_URL": true, "GOOGLE_VERTEX_BASE_URL": true,
+	}
 )
 
-// ValidSecretName reports whether name is one a board may give a secret.
-func ValidSecretName(name string) bool {
+func allowedSecretNameUse(name string) secretNameUse {
 	if !secretName.MatchString(name) || reservedSecretNames[name] {
-		return false
+		return secretNameForbidden
 	}
 	for _, p := range reservedSecretPrefixes {
 		if strings.HasPrefix(name, p) {
-			return false
+			return secretNameForbidden
 		}
 	}
-	return true
+	if newReservedSecretNames[name] || strings.HasPrefix(name, "GIT_CONFIG_") {
+		return secretNameExisting
+	}
+	return secretNameUnrestricted
+}
+
+// ValidSecretName reports whether a saved board secret name can be used on this machine.
+func ValidSecretName(name string) bool {
+	return allowedSecretNameUse(name) != secretNameForbidden
 }
 
 // DeclaredSecrets are the secrets the board names that this machine will keep a value for: each name

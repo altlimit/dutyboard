@@ -198,8 +198,8 @@ func signalled(sig os.Signal) int {
 func environment(secrets []localmcp.Secret, files *secretFiles) ([]string, error) {
 	env := os.Environ()
 	for _, s := range secrets {
-		// A name becomes a variable and a file name: what the daemon answers is held to what a board can
-		// declare, so it can be neither a path nor a variable that changes how the command loads.
+		// A name becomes a variable and a file name. Hold the daemon's reply to the rules for saved
+		// declarations, which still exclude paths and names like PATH and LD_PRELOAD.
 		if !board.ValidSecretName(s.Name) {
 			return nil, errors.New("the daemon answered a name no secret can have")
 		}

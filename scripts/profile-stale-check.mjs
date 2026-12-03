@@ -237,6 +237,35 @@ assert.equal(busy.table("projects").get("busy").profile, undefined, "and stores 
   assert.equal(race.table("projects").get("race").name, "Race");
 }
 
+// A save that started while a legacy name was declared cannot put it back after a competing removal.
+{
+  const race = testStore();
+  const legacy = { name: "HTTPS_PROXY", as: "env", note: "Older declaration" };
+  const keep = { name: "NPM_TOKEN", as: "env", note: "Keep this" };
+  await race.store.putOne("projects", "race", { owner_uid: "owner", profile: { secrets: [legacy, keep] } });
+  const raceCtx = { ...ctx(owner), store: race.store };
+  const save = (c, secrets) => updateProfile(c, { project_id: "race", profile: { secrets } });
+  let pause, release;
+  const paused = new Promise((resolve) => (pause = resolve));
+  const released = new Promise((resolve) => (release = resolve));
+  const staleCtx = { ...raceCtx, store: { ...race.store, transaction: async (ops) => {
+    pause();
+    await released;
+    return race.store.transaction(ops);
+  } } };
+  const stale = save(staleCtx, [{ ...legacy, note: "Update the note" }, keep]);
+  const refused = assert.rejects(stale, /HTTPS_PROXY.*changes how commands run/);
+  await paused;
+  try {
+    await save(raceCtx, [keep]);
+  } finally {
+    release();
+  }
+  await refused;
+  await assert.rejects(() => save(raceCtx, [legacy, keep]), /HTTPS_PROXY.*changes how commands run/);
+  assert.deepEqual(race.table("projects").get("race").profile.secrets, [keep], "the winning removal survives a stale save and a retry");
+}
+
 // Without the unique index nothing keeps two writes apart, so none is made: whether creating it answers
 // false or fails outright, both saves are refused before anything is read, stored or announced.
 for (const missing of [async () => false, async () => { throw new Error("datastore unreachable"); }]) {

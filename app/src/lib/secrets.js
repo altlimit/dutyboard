@@ -6,6 +6,7 @@
 // a key only that machine holds and sent as one `mcp_secrets` request, so the board that carries it
 // cannot read it. The Machines page and board settings both set values, through this one path.
 import { canSeal, sealSecrets } from "./seal.js";
+import { BOARD_SECRET_NAME, holdsCredential, isReservedBoardSecretName } from "../../../functions/src/secret-rules.js";
 
 /** One secret's identity across boards: `board/server/name`. */
 export const secretKey = (s) => `${s.board}/${s.server}/${s.name}`;
@@ -111,18 +112,6 @@ export const UPDATE_COMMAND = "alt update altlimit/dutyboard && dutyboard --serv
 // The function's rules (functions/src/profile.js), checked here only to say so before saving.
 export const MAX_BOARD_SECRETS = 30;
 export const MAX_SECRET_NOTE = 300;
-const BOARD_SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
-// A board secret becomes a variable on every machine that works the board, so these could change how
-// commands are found and loaded on someone else's computer.
-const RESERVED_PREFIXES = ["DUTYBOARD_", "LD_", "DYLD_"];
-const RESERVED_NAMES = new Set(["PATH", "HOME", "USER", "SHELL", "PWD", "TMPDIR", "TEMP", "TMP", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH"]);
-const CREDENTIAL_PREFIXES = ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "ak_", "db_", "dbm_"];
-/** A word that starts like a credential and runs on for 8 characters more: "starts with sk-" is a description, "sk-live4f2a9c…" a key. */
-const holdsCredential = (text) =>
-  text.split(/[^A-Za-z0-9_-]+/).some((word) => {
-    const prefix = CREDENTIAL_PREFIXES.find((p) => word.startsWith(p));
-    return !!prefix && word.length - prefix.length >= 8;
-  });
 
 /** What a board secret is, as a row says it. */
 export const boardSecretKind = (as) => (as === "file" ? "file" : "environment variable");
@@ -132,7 +121,7 @@ export function addBoardSecret(secrets, { name, as, note }) {
   const n = String(name || "").trim();
   const text = String(note || "").trim();
   if (!BOARD_SECRET_NAME.test(n)) return { error: "Capital letters, digits and _, starting with a letter, like NPM_TOKEN." };
-  if (RESERVED_NAMES.has(n) || RESERVED_PREFIXES.some((p) => n.startsWith(p))) {
+  if (isReservedBoardSecretName(n, false)) {
     return { error: `${n} changes how commands run on the machines that work this board. Choose another name.` };
   }
   if (secrets.some((s) => s.name === n)) return { error: `${n} is already listed.` };

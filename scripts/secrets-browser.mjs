@@ -422,22 +422,32 @@ try {
     // Add: what the board refuses is said before saving.
     const nameField = bpanel.getByLabel("Name", { exact: true });
     const addButton = bpanel.getByRole("button", { name: "Add", exact: true });
-    for (const [bad, said] of [["npm_token", "Capital letters, digits and _, starting with a letter, like NPM_TOKEN."], ["LD_PRELOAD", "LD_PRELOAD changes how commands run on the machines that work this board. Choose another name."]]) {
+    for (const [bad, said] of [
+      ["npm_token", "Capital letters, digits and _, starting with a letter, like NPM_TOKEN."],
+      ...["LD_PRELOAD", "HTTPS_PROXY", "GIT_CONFIG_COUNT"].map((name) => [name, `${name} changes how commands run on the machines that work this board. Choose another name.`]),
+    ]) {
       await nameField.fill(bad);
       await addButton.click();
       await bpanel.getByText(said).waitFor();
       assert.equal(await nameField.getAttribute("aria-invalid"), "true");
+      assert.equal(await nameField.inputValue(), bad);
     }
     await nameField.fill("NPM_TOKEN");
-    await bpanel.getByLabel("What it is for").fill("token ghp_abcdefgh1234");
-    await addButton.click();
-    await bpanel.getByText("The note looks like it holds a credential.", { exact: false }).waitFor();
-    await bpanel.getByLabel("What it is for").fill("Publishing the package to npm");
+    const noteField = bpanel.getByLabel("What it is for");
+    for (const bad of ["token ghp_abcdefgh1234", "token db_AbcdefghIjklmnopQrstuvwxYzAbcdef", "token ak_abcd1234"]) {
+      await noteField.fill(bad);
+      await addButton.click();
+      await bpanel.getByText("The note looks like it holds a credential.", { exact: false }).waitFor();
+      assert.equal(await noteField.inputValue(), bad);
+    }
+    assert.equal((await api("/board/open", { project_id: board })).project.profile.secrets?.length || 0, 0, "refusals save no declaration");
+    const npmNote = "Publishing to npm after checking the db_readonly_user and ak_reporting_user roles";
+    await noteField.fill(npmNote);
     const asked = state.retried.length;
     await nameField.press("Enter");
     const npmRow = bpanel.locator(".bsecret").filter({ has: page.getByText("NPM_TOKEN", { exact: true }) });
-    await npmRow.getByText("Publishing the package to npm").waitFor();
-    assert.deepEqual((await api("/board/open", { project_id: board })).project.profile.secrets, [{ name: "NPM_TOKEN", as: "env", note: "Publishing the package to npm" }]);
+    await npmRow.getByText(npmNote).waitFor();
+    assert.deepEqual((await api("/board/open", { project_id: board })).project.profile.secrets, [{ name: "NPM_TOKEN", as: "env", note: npmNote }]);
     assert.equal(await nameField.inputValue(), "", "the form is ready for the next");
     // Saved, not yet seen: every machine waits, and the online ones are asked to look now.
     assert.deepEqual(await npmRow.locator(".secretdot").allInnerTexts(), ["waiting for laptop to see it", "waiting for desk to see it", "waiting for oldbox to see it", "waiting for travel to see it"]);
@@ -606,7 +616,7 @@ try {
     await page.getByText("Removed. Machines that work this board forget its value when they next read it.").waitFor();
     assert.match(dialogs[0], /Every machine that works this board forgets its value/);
     assert.equal(await bpanel.locator(".bsecret").filter({ has: page.getByText("GCP_KEY", { exact: true }) }).count(), 0);
-    assert.deepEqual((await api("/board/open", { project_id: board })).project.profile.secrets, [{ name: "NPM_TOKEN", as: "env", note: "Publishing the package to npm" }]);
+    assert.deepEqual((await api("/board/open", { project_id: board })).project.profile.secrets, [{ name: "NPM_TOKEN", as: "env", note: npmNote }]);
     await noSideScroll("board secrets");
     await shot("board-secrets");
 
@@ -655,7 +665,7 @@ try {
     await memberPage.getByLabel("Password", { exact: true }).fill(memberPassword);
     await memberPage.getByRole("button", { name: "Sign in", exact: true }).click();
     const mpanel = memberPage.locator("#panel-secrets");
-    await mpanel.getByText("Publishing the package to npm").waitFor();
+    await mpanel.getByText(npmNote).waitFor();
     await mpanel.getByText("Only the owner names them; you set their values on machines of your own.").waitFor();
     await mpanel.getByText("None of your machines works this board, so there is nowhere here to set a value.", { exact: false }).waitFor();
     assert.equal(await mpanel.getByText("None of your machines works this board", { exact: false }).count(), 2, "said once for each kind, not on every row");
@@ -687,7 +697,7 @@ try {
       await stub(tab, machines, sent, board);
       if (!live) await tab.route("**/live/token", route => route.abort());
       await tab.goto(`${site}/#/b/${board}/settings?tab=secrets`);
-      await tab.locator("#panel-secrets").getByText("Publishing the package to npm").waitFor();
+      await tab.locator("#panel-secrets").getByText(npmNote).waitFor();
       return tab;
     };
     const watching = await openTab("watching");

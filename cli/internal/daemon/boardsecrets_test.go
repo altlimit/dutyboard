@@ -196,6 +196,30 @@ func TestBoardSecretsSealedInTheConsoleAreStoredAndReplaced(t *testing.T) {
 	}
 }
 
+func TestAnExistingProxySecretCanBeStoredAndGranted(t *testing.T) {
+	f := &secretsBoardServer{}
+	d, _ := secretsDaemon(t, f)
+	ctx := context.Background()
+	const name, value = "HTTPS_PROXY", "http://proxy.example.invalid:8080"
+	shop := declaring("shop", board.BoardSecret{Name: name})
+	f.set([]board.BoardView{shop}, board.Request{
+		RequestID: "req_proxy", Kind: "board_secrets", Status: "running",
+		Input: sealFor(t, boardSecretValue{"shop", name, value}),
+	})
+	d.workSecrets(ctx, board.Request{RequestID: "req_proxy", Kind: "board_secrets"})
+	if rep := f.lastReport(); rep == nil || rep["status"] != "done" {
+		t.Fatalf("store report = %v", rep)
+	}
+	d.tokens = map[string]*Run{"proxy-run": {Board: "shop", Kind: "work", Token: "proxy-run"}}
+	grant, err := d.Secrets(ctx, "proxy-run", []string{name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(grant.Secrets) != 1 || grant.Secrets[0].Name != name || grant.Secrets[0].Value != value {
+		t.Fatal("the legacy secret was not granted")
+	}
+}
+
 func TestABoardSecretsRequestIsRefusedWholeForOneBadEntry(t *testing.T) {
 	f := &secretsBoardServer{}
 	d, logs := secretsDaemon(t, f)

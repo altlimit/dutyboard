@@ -372,8 +372,18 @@ func TestAPathThatDoesNotExistExits127(t *testing.T) {
 	}
 }
 
-// What the daemon answers is checked too: a name that is a path, or a variable that changes how the
-// command loads, is not used.
+func TestAnExistingProxySecretIsExported(t *testing.T) {
+	const name, value = "HTTPS_PROXY", "http://proxy.example.invalid:8080"
+	env, err := environment([]localmcp.Secret{{Name: name, Value: value}}, &secretFiles{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env[len(env)-1] != name+"="+value {
+		t.Fatal("the proxy secret was not added to the command environment")
+	}
+}
+
+// What the daemon answers is checked too: paths and names reserved even for saved secrets are refused.
 func TestANameNoSecretCanHaveIsNotUsed(t *testing.T) {
 	d := session(t)
 	reportPath := filepath.Join(t.TempDir(), "report.json")

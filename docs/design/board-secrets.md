@@ -194,13 +194,31 @@ prefix or tail for display. This keeps a diagnostic limit from exposing part of 
 - **On the board**: `profile.secrets`, a list of at most 30 `{ name, as, note }`.
   - `name`: `^[A-Z][A-Z0-9_]{0,63}$`, unique, not starting `DUTYBOARD_`, and not one of `PATH`,
     `HOME`, `USER`, `SHELL`, `PWD`, `TMPDIR`, `TEMP`, `TMP`, `IFS`, `ENV`, `BASH_ENV`,
-    `NODE_OPTIONS`, `PYTHONPATH`, or anything starting `LD_` or `DYLD_`. A board owner must not be
-    able to change how commands load on a member's machine by naming a secret.
+    `NODE_OPTIONS`, `PYTHONPATH`, or anything starting `LD_` or `DYLD_`.
+  - New declarations also reserve names that change how commands load or where they connect.
+
+    - `PERL5OPT`, `RUBYOPT`, `JAVA_TOOL_OPTIONS`, `NODE_PATH`, `PYTHONSTARTUP`, `PYTHONHOME`,
+      `GCONV_PATH`, `PROMPT_COMMAND`.
+    - `GIT_SSH_COMMAND`, `GIT_ASKPASS`, and anything starting `GIT_CONFIG_`.
+    - `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`.
+    - `ANTHROPIC_BASE_URL`, `ANTHROPIC_BEDROCK_BASE_URL`, `ANTHROPIC_BEDROCK_MANTLE_BASE_URL`,
+      `ANTHROPIC_VERTEX_BASE_URL`, `ANTHROPIC_FOUNDRY_BASE_URL`, `OPENAI_BASE_URL`,
+      `AZURE_OPENAI_ENDPOINT`, `GOOGLE_GEMINI_BASE_URL`, `GOOGLE_VERTEX_BASE_URL`.
+      [Claude Code environment variables](https://code.claude.com/docs/en/env-vars),
+      [OpenAI CLI configuration](https://developers.openai.com/api/docs/libraries/openai-cli),
+      [Azure OpenAI client configuration](https://github.com/openai/openai-python#use-the-microsoft-azure-openai-service),
+      [Gemini CLI configuration](https://github.com/google-gemini/gemini-cli/blob/main/docs/reference/configuration.md).
+
+    A board that already declares one of these names can keep it in a profile save. Machines still
+    report its status, manage its value and export it. Adding the name after removing it counts as
+    a new declaration.
   - `as`: `"env"` (default) or `"file"`.
   - `note`: up to 300 characters, what it is and when to use it. Refused when a word in it looks
     like a credential: it starts with one of the prefixes `mcpServer` already refuses in `env`
     (`sk-`, `ghp_`, `github_pat_`, `xoxb-`, `xoxp-`, `ak_`, `db_`, `dbm_`) and runs on for 8
-    characters or more, so "starts with sk-" is a description and "sk-live4f2a9c…" is a key.
+    characters or more. For `db_` and `ak_`, the suffix must also contain a digit or be at least 32
+    characters in the token alphabet (letters, digits, underscores and hyphens). This allows names
+    such as `db_readonly_user`. The same heuristic applies to deploy check notes.
   - Replaced whole, like `mcp_servers`. Owner only (`/projects/profile`). Not among the fields
     `proposeProfile` accepts, so no agent can add or remove one.
   - The console applies one add or remove to a list it has just read, and sends the profile's
@@ -215,8 +233,8 @@ prefix or tail for display. This keeps a diagnostic limit from exposing part of 
     given. The daemon treats an older value that fails validation as missing when reporting readiness
     or granting secrets. The owner can replace it on the machine.
   - The daemon reads a profile's secrets through `BoardView.DeclaredSecrets`: each name once, `as`
-    empty read as `env`, and a name that breaks the rules above or an `as` it does not know skipped —
-    the same rules as the function, so a board that let one through still cannot set `PATH` here.
+    empty read as `env`, skipping names forbidden for existing declarations and unknown kinds.
+    A board that let `PATH` through still cannot set it here.
   - Fix while there: `SetCredential` falling back to the file (keyring refused, e.g. too large)
     must delete the keyring's copy first, or `Credential` goes on answering the old value. If the
     keyring will not let go of it either, the store fails rather than leave two answers.

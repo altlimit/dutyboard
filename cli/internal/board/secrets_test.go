@@ -1,10 +1,97 @@
 package board
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
+
+const secretPolicyFixture = "testdata/secret-policy.json"
+
+func TestSecretNamePolicy(t *testing.T) {
+	var fixture struct {
+		Names map[string][]string
+	}
+	raw, err := os.ReadFile(secretPolicyFixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	for label, want := range map[string]secretNameUse{
+		"unrestricted":  secretNameUnrestricted,
+		"existing_only": secretNameExisting,
+		"forbidden":     secretNameForbidden,
+	} {
+		if len(fixture.Names[label]) == 0 {
+			t.Fatalf("missing %s cases", label)
+		}
+		for _, name := range fixture.Names[label] {
+			t.Run(name, func(t *testing.T) {
+				if got := allowedSecretNameUse(name); got != want {
+					t.Errorf("name policy = %v, want %v", got, want)
+				}
+				v := BoardView{Profile: &Profile{Secrets: []BoardSecret{{Name: name}}}}
+				if got := len(v.DeclaredSecrets()) > 0; got != (want != secretNameForbidden) {
+					t.Errorf("kept a saved declaration = %v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestSecretNotesFromProfile(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node is needed to run the function's profile validator")
+	}
+	// Go receives saved profiles. Run the function's validator to get the accepted profiles
+	// and exercise what the daemon reads, without duplicating the note heuristic in Go.
+	const script = `
+import { readFileSync } from "node:fs";
+import { mergeProfile } from "../../../functions/src/profile.js";
+const { notes } = JSON.parse(readFileSync(process.argv[1], "utf8"));
+const results = notes.map(({ text, accept }) => {
+  try {
+    return { text, accept, profile: mergeProfile(null, { secrets: [{ name: "DB_PASSWORD", note: text }] }) };
+  } catch (err) {
+    if (err.status !== 400 || !err.message.includes("looks like it holds a credential")) throw err;
+    return { text, accept };
+  }
+});
+process.stdout.write(JSON.stringify(results));
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, node, "--input-type=module", "-e", script, secretPolicyFixture).CombinedOutput()
+	if err != nil {
+		t.Fatalf("function profile validator: %v\n%s", err, out)
+	}
+	var results []struct {
+		BoardView
+		Text   string
+		Accept bool
+	}
+	if err := json.Unmarshal(out, &results); err != nil {
+		t.Fatal(err)
+	}
+	if len(results) == 0 {
+		t.Fatal("missing note cases")
+	}
+	for _, result := range results {
+		secrets := result.DeclaredSecrets()
+		if (len(secrets) == 1) != result.Accept {
+			t.Errorf("accepted %q = %v, want %v", result.Text, len(secrets) == 1, result.Accept)
+		} else if result.Accept && secrets[0].Note != result.Text {
+			t.Errorf("saved note = %q, want %q", secrets[0].Note, result.Text)
+		}
+	}
+}
 
 func TestDeclaredSecretsKeepsOnlyWhatAMachineMayHold(t *testing.T) {
 	v := BoardView{ProjectID: "shop", Profile: &Profile{Secrets: []BoardSecret{

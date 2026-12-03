@@ -5,6 +5,8 @@
 // the names the function refuses, the values a machine refuses, where each stands on a machine, and
 // the sealed `board_secrets` request.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { mergeProfile } from "../functions/src/profile.js";
 import {
   MAX_BOARD_SECRETS,
   MCP_SECRETS_REPORTED,
@@ -169,6 +171,49 @@ async function openEnvelope(envelope) {
 }
 
 // --- board secrets ---------------------------------------------------------------------------
+
+const policy = JSON.parse(readFileSync(new URL("../cli/internal/board/testdata/secret-policy.json", import.meta.url), "utf8"));
+for (const [use, names] of Object.entries(policy.names)) {
+  for (const name of names) {
+    const secret = { name, as: "env", note: "" };
+    const payload = { secrets: [secret] };
+    const added = addBoardSecret([], secret);
+    if (use === "unrestricted") {
+      assert.deepEqual(added.secrets, payload.secrets, name);
+      assert.deepEqual(mergeProfile(null, payload).secrets, payload.secrets, name);
+    } else {
+      assert.match(added.error, /changes how commands run|Capital letters/, name);
+      assert.throws(() => mergeProfile(null, payload), /changes how commands run|capital letters/, name);
+    }
+    if (use === "forbidden") {
+      assert.throws(() => mergeProfile(payload, payload), /changes how commands run|capital letters/, name);
+    } else {
+      const changed = { secrets: [{ ...secret, as: "file", note: "For release commands" }], deploy: { secrets: [name] } };
+      assert.deepEqual(mergeProfile(payload, changed).secrets, changed.secrets, name);
+      assert.deepEqual(mergeProfile(payload, changed).deploy.secrets, [name], name);
+    }
+  }
+}
+for (const { text, accept } of policy.notes) {
+  const secret = { name: "DB_PASSWORD", as: "env", note: text };
+  const added = addBoardSecret([], secret);
+  if (accept) {
+    assert.deepEqual(added.secrets, [secret], text);
+    assert.deepEqual(mergeProfile(null, { secrets: [secret] }).secrets, [secret], text);
+    assert.equal(mergeProfile(null, { deploy: { check_note: text } }).deploy.check_note, text);
+  } else {
+    assert.match(added.error, /note looks like it holds a credential/, text);
+    assert.throws(() => mergeProfile(null, { secrets: [secret] }), /note.*looks like it holds a credential/, text);
+    assert.throws(() => mergeProfile(null, { deploy: { check_note: text } }), /check_note.*looks like it holds a credential/, text);
+  }
+}
+for (const value of ["db_readonly_user", "ak_reporting_user"]) {
+  assert.throws(
+    () => mergeProfile(null, { mcp_servers: [{ name: "db", command: "db-mcp", env: { ROLE: value } }] }),
+    /env\.ROLE.*looks like a credential/,
+    "the MCP env guard still refuses by prefix",
+  );
+}
 
 // Names: what the function refuses is refused before saving, in words a person can act on.
 const npm = { name: "NPM_TOKEN", as: "env", note: "Publishing to npm" };

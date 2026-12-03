@@ -23,6 +23,7 @@ import { resolveProject, projectOfDuty, requireHuman, checkAgentId } from "./ide
 import { expireDays, loadDuty, stripMeta } from "./duties.js";
 import { putOp } from "./store.js";
 import { writeBoard } from "./board-write.js";
+import { BOARD_SECRET_NAME, holdsCredential, isReservedBoardSecretName, startsLikeCredential } from "./secret-rules.js";
 
 /**
  * Where a board's duties are worked. `repo`: in a worktree of the board's repository, landed with git.
@@ -140,40 +141,18 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/;
 const TOOL_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 
-/** How the credentials boards use begin: OpenAI, GitHub, Slack, altengine and DutyBoard's own keys. */
-const CREDENTIAL_PREFIXES = ["sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "ak_", "db_", "dbm_"];
-const startsLikeCredential = (s) => CREDENTIAL_PREFIXES.some((p) => s.startsWith(p));
-
-/**
- * Whether free text holds a credential rather than a mention of one: a word that starts like one and
- * runs on for 8 characters more. "Starts with sk-" describes a key; "sk-live4f2a9c…" is one.
- */
-function holdsCredential(text) {
-  return text.split(/[^A-Za-z0-9_-]+/).some((word) => {
-    const prefix = CREDENTIAL_PREFIXES.find((p) => word.startsWith(p));
-    return !!prefix && word.length - prefix.length >= 8;
-  });
-}
-
 /** Credentials an owner names on a board; each machine that works it keeps the values itself. */
 export const MAX_BOARD_SECRETS = 30;
 /** `env`: the value in a variable. `file`: the path of a private file holding it. */
 export const SECRET_KINDS = ["env", "file"];
-const BOARD_SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
-// A board secret becomes a variable in a command's environment on every machine that works the
-// board, members' machines included. These names decide how a command is found, loaded and run, or
-// are DutyBoard's own, so an owner naming a secret after one could change what runs on someone
-// else's computer.
-const RESERVED_SECRET_PREFIXES = ["DUTYBOARD_", "LD_", "DYLD_"];
-const RESERVED_SECRET_NAMES = new Set(["PATH", "HOME", "USER", "SHELL", "PWD", "TMPDIR", "TEMP", "TMP", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH"]);
 
-/** A board secret's name, as the profile declares it and a machine reports it. */
-export function boardSecretName(v, field) {
+/** Validate a reference to a saved name, or a declaration against the previous set of names. */
+export function boardSecretName(v, field, previousNames = null) {
   const name = str(v, field, { required: true, max: 64 });
   if (!BOARD_SECRET_NAME.test(name)) {
     throw badRequest(`'${field}' must be capital letters, digits and underscores, starting with a letter, like 'NPM_TOKEN'`);
   }
-  if (RESERVED_SECRET_NAMES.has(name) || RESERVED_SECRET_PREFIXES.some((p) => name.startsWith(p))) {
+  if (isReservedBoardSecretName(name, previousNames === null || previousNames.has(name))) {
     throw badRequest(`'${field}' cannot be '${name}' — that name changes how commands run on the machines that work this board`);
   }
   return name;
@@ -183,9 +162,9 @@ export function boardSecretName(v, field) {
  * One board secret: `{ name, as, note }`. NEVER A VALUE: every member and agent reads the profile.
  * The values are set on each machine, or sealed to it from the console (docs/design/board-secrets.md).
  */
-function boardSecret(v, f) {
+function boardSecret(v, f, previousNames) {
   const o = obj(v, f);
-  const name = boardSecretName(o.name, `${f}.name`);
+  const name = boardSecretName(o.name, `${f}.name`, previousNames);
   const note = str(o.note, `${f}.note`, { max: 300 });
   if (holdsCredential(note)) {
     throw badRequest(`'${f}.note' looks like it holds a credential — say what '${name}' is for, and set its value on each machine instead`);
@@ -427,7 +406,12 @@ export function mergeProfile(stored, input) {
   if (has(p, "secrets")) {
     // Replaced whole, like the MCP servers, and only when sent: a machine forgets the value of a name
     // the board stops declaring, so a save that dropped them by accident would erase credentials.
-    const secrets = list(p.secrets, "profile.secrets", { max: MAX_BOARD_SECRETS, item: boardSecret });
+    // Only the persisted list can grandfather a reservation, including after a write races and retries.
+    const previousNames = new Set((stored?.secrets || []).map((s) => s.name));
+    const secrets = list(p.secrets, "profile.secrets", {
+      max: MAX_BOARD_SECRETS,
+      item: (v, f) => boardSecret(v, f, previousNames),
+    });
     const names = new Set();
     for (const s of secrets) {
       if (names.has(s.name)) throw badRequest(`two board secrets are named '${s.name}'`);
