@@ -47,7 +47,7 @@ func (d *Daemon) check(dctx, rctx context.Context, run *Run, v board.BoardView, 
 	if rctx.Err() != nil {
 		return true // a person moved it, or the daemon is stopping: not this run's to carry on
 	}
-	out = strings.TrimSpace(out)
+	out = strings.TrimSpace(run.mask(out))
 
 	var said string
 	var exit *exec.ExitError
@@ -78,7 +78,7 @@ func (d *Daemon) check(dctx, rctx context.Context, run *Run, v board.BoardView, 
 	d.log.Printf("%s: %q — its check woke an agent", run.Board, run.Title)
 	records, _ := state.RunRecords()
 	rec := records[run.DutyID]
-	rec.Board, rec.Agent, rec.Check = run.Board, run.Agent, said
+	rec.Board, rec.Agent, rec.Check = run.Board, run.Agent, run.mask(said)
 	_ = state.SaveRunRecord(run.DutyID, &rec)
 	return false
 }

@@ -54,7 +54,7 @@ func (d *Daemon) beforeHandoff(ctx context.Context, run *Run, args map[string]an
 		return ""
 	}
 	if h.Dirty != "" {
-		return "not handed on: the worktree has changes that are not committed, and the reviewer reviews what is committed. Commit what belongs to this duty (and discard what does not), then hand it on again:\n" + clip(h.Dirty, 1500)
+		return "not handed on: the worktree has changes that are not committed, and the reviewer reviews what is committed. Commit what belongs to this duty (and discard what does not), then hand it on again:\n" + clip(run.mask(h.Dirty), 1500)
 	}
 	command := ""
 	if p := d.view(run.Board).Profile; p != nil {
@@ -73,7 +73,7 @@ func (d *Daemon) beforeHandoff(ctx context.Context, run *Run, args map[string]an
 		return "this session is being stopped: stop now"
 	}
 	if err != nil {
-		return fmt.Sprintf("not handed on: the project's tests (`%s`) fail on what you committed, and %s reviews only work that passes them. Fix it, commit, and hand it on again. The end of the output:\n\n```\n%s\n```", command, target.Name, strings.TrimSpace(out))
+		return fmt.Sprintf("not handed on: the project's tests (`%s`) fail on what you committed, and %s reviews only work that passes them. Fix it, commit, and hand it on again. The end of the output:\n\n```\n%s\n```", run.mask(command), target.Name, strings.TrimSpace(out))
 	}
 	args["checks"] = map[string]any{"passed": true, "command": command, "commit": h.Commit}
 	return ""

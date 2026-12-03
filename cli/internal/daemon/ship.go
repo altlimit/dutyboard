@@ -60,13 +60,13 @@ func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, s
 			base = worktree.DefaultBranch(ctx, spec.Repo, worktree.Remote(ctx, spec.Repo))
 		}
 		if method == "ci-dispatch" {
-			if err := deploy.Dispatch(ctx, spec.Repo, workflow, base); err != nil {
+			if err := deploy.Dispatch(ctx, spec.Repo, workflow, base, run.masker); err != nil {
 				note(fmt.Sprintf("Could not start %s for %s: %v", workflow, short, err))
 				return
 			}
 			time.Sleep(5 * time.Second) // a dispatched run takes a moment to be listed
 		}
-		result, err := deploy.Watch(ctx, spec.Repo, workflow, commit, method == "ci-dispatch", 60*time.Minute)
+		result, err := deploy.Watch(ctx, spec.Repo, workflow, commit, method == "ci-dispatch", 60*time.Minute, run.masker)
 		if ctx.Err() != nil {
 			return
 		}
@@ -78,7 +78,7 @@ func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, s
 			note(fmt.Sprintf("Deployed: %s passed for %s — %s", workflow, short, result.URL))
 			return
 		}
-		logTail := deploy.FailedLog(ctx, spec.Repo, result.ID, 2400)
+		logTail := deploy.FailedLog(ctx, spec.Repo, result.ID, 2400, run.masker)
 		brief := fmt.Sprintf("%s finished %s for %s, which %q landed. Run: %s\n\nFix what broke so the deploy passes, then integrate as usual.\n\nFailing steps (tail):\n```\n%s\n```",
 			workflow, orDefault(result.Conclusion, result.Status), short, run.Title, result.URL, logTail)
 		id, err := d.api.Enqueue(ctx, run.Board, map[string]any{

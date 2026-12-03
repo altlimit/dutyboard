@@ -56,10 +56,19 @@ type Spec struct {
 	// PrepLater makes the worktree without running prep: for a session that only reads the duty and
 	// passes it on. Prep runs when a session that builds takes the worktree, or before anything lands.
 	PrepLater bool
+	// MaskOutput protects command diagnostics before their tails go to a session.
+	MaskOutput func(string) string
 }
 
 // Branch is the duty's branch.
 func (s Spec) Branch() string { return "duty/" + s.DutyID }
+
+func (s Spec) maskOutput(text string) string {
+	if s.MaskOutput == nil {
+		return text
+	}
+	return s.MaskOutput(text)
+}
 
 // Manager owns the worktrees folder.
 type Manager struct {
@@ -317,7 +326,7 @@ func (m *Manager) prepIfNeeded(ctx context.Context, s Spec, path string, fresh b
 	out, err := Shell(ctx, path, s.Prep, m.environ())
 	m.logf("%s", out)
 	if err != nil {
-		return &PrepError{Command: s.Prep, Output: tail(out, 2000), Err: err}
+		return &PrepError{Command: s.maskOutput(s.Prep), Output: tail(s.maskOutput(out), 2000), Err: err}
 	}
 	return m.writeMeta(s, meta{PrepHash: want})
 }
@@ -551,5 +560,5 @@ func (m *Manager) Handing(ctx context.Context, s Spec) (Handing, error) {
 // answering the tail of its output.
 func (m *Manager) Test(ctx context.Context, s Spec, command string) (string, error) {
 	out, err := Shell(ctx, m.PathOf(s), command, m.environ())
-	return tail(out, 4000), err
+	return tail(s.maskOutput(out), 4000), err
 }

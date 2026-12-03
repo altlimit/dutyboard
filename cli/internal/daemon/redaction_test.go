@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +107,83 @@ func TestStatusFallbackOutcomeAndParkMaskBeforeClipping(t *testing.T) {
 	got := boardServer.everythingSent()
 	if strings.Contains(got, runTestSecret[:12]) || strings.Count(got, runTestMarker) != 3 {
 		t.Fatal("live status or park note was not masked on the board")
+	}
+}
+
+func TestRunnerMasksStderrBeforeTheLimitAndBeforeReportingFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake Claude executable is a POSIX shell script")
+	}
+	boardServer := &secretsBoardServer{}
+	srv := httptest.NewServer(boardServer)
+	t.Cleanup(srv.Close)
+	var logs syncBuffer
+	d, run := redactionDaemon(t, srv.URL, &logs)
+	// At EOF the shorter value is complete, so the writer must flush it masked even though it
+	// could also have been the beginning of this longer one.
+	d.extendRunMask(run, secretValue{Label: "LONGER_TOKEN", Value: runTestSecret + "-more"})
+
+	const fragment = 12
+	bin := filepath.Join(t.TempDir(), "fake-claude")
+	// The first write would exactly fill the old stderr buffer with the start of the value.
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s' '%s%s' >&2\nprintf '%%s' '%s' >&2\nexit 1\n",
+		strings.Repeat(" ", 8000-fragment), runTestSecret[:fragment], runTestSecret[fragment:])
+	writeFile(t, bin, []byte(script))
+	if err := os.Chmod(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DUTYBOARD_CLAUDE", bin)
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-auth-only")
+	runner.ForgetChecks()
+	t.Cleanup(runner.ForgetChecks)
+
+	v := declaring(run.Board)
+	job := d.job(run, v, t.TempDir(), "", "", state.RunRecord{}, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out := (runner.Claude{}).Run(ctx, job)
+	var exit *exec.ExitError
+	if !errors.As(out.Err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("fake Claude did not run and exit 1: %v", out.Err)
+	}
+
+	why := run.describe(out)
+	d.log.Printf("session failed: %s", why)
+	d.park(ctx, run, v, why)
+	for _, surface := range []struct{ name, text string }{
+		{"runner outcome", out.Err.Error()},
+		{"daemon log", logs.String()},
+		{"park request", boardServer.everythingSent()},
+	} {
+		if strings.Contains(surface.text, runTestSecret[:fragment]) ||
+			!strings.Contains(surface.text, runTestMarker[:fragment]) {
+			t.Errorf("%s did not retain the redacted diagnostic", surface.name)
+		}
+	}
+}
+
+func TestScheduledCheckMasksBeforeKeepingItsTail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture uses a POSIX check command")
+	}
+	srv := httptest.NewServer(&secretsBoardServer{})
+	t.Cleanup(srv.Close)
+	d, run := redactionDaemon(t, srv.URL, io.Discard)
+	const fragment = 12
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	duty := &board.Duty{Check: fmt.Sprintf("printf '%%s' '%s%s'", runTestSecret, strings.Repeat("x", checkOutput-fragment))}
+	if d.check(ctx, ctx, run, declaring(run.Board), duty) {
+		t.Fatal("a check that printed output should wake the session")
+	}
+	records, err := state.RunRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := records[run.DutyID].Check
+	if strings.Contains(check, runTestSecret[len(runTestSecret)-fragment:]) ||
+		!strings.Contains(check, runTestMarker[len(runTestMarker)-fragment:]) {
+		t.Fatal("the scheduled check retained a credential fragment in the session's run record")
 	}
 }
 
@@ -256,6 +334,28 @@ func TestOutputRefusesSameSizeReplacementAndUploadsOnlyCheckedBytes(t *testing.T
 	reply, err = redactionCall(d, run, "duty_complete", map[string]any{"duty_id": run.DutyID, "outcome_summary": "Done"})
 	if err != nil || len(reply) == 0 || !strings.Contains(calls.String(), "/duty/attach\n/upload\n/mcp\n") || uploaded.String() != string(payload) {
 		t.Fatalf("clean completion did not upload the expected signed body: %s, %v", reply, err)
+	}
+}
+
+func TestCompletionRefusesASecretInAnOutputFilename(t *testing.T) {
+	boardServer := &secretsBoardServer{}
+	srv := httptest.NewServer(boardServer)
+	t.Cleanup(srv.Close)
+	d, run := redactionDaemon(t, srv.URL, io.Discard)
+	run.Files = true
+	_, _, out := d.filesFolder(run)
+	writeFile(t, filepath.Join(out, "result-"+runTestSecret+".txt"), []byte("ordinary report contents"))
+
+	reply, err := redactionCall(d, run, "duty_complete", map[string]any{
+		"duty_id": run.DutyID, "outcome_summary": "The report is ready.",
+	})
+	if err != nil || !strings.Contains(string(reply), `"isError":true`) ||
+		!strings.Contains(string(reply), "result-"+runTestMarker+".txt") || strings.Contains(string(reply), runTestSecret) {
+		t.Fatal("completion did not refuse the filename with a safe diagnostic")
+	}
+	sent := boardServer.everythingSent()
+	if strings.Contains(sent, runTestSecret) || strings.Contains(sent, "/duty/attach ") || strings.Contains(sent, "/mcp ") {
+		t.Fatal("the filename reached an upload or completion request")
 	}
 }
 

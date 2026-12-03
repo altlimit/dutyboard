@@ -103,7 +103,7 @@ func (c Codex) Run(ctx context.Context, j Job) Outcome {
 	args, env := codexArgs(j)
 	j.Env = append(append([]string{}, j.Env...), env...)
 	j.Sandbox = j.Sandbox.with(codexState(j)...)
-	return runProcess(ctx, j, bin, args, stdin, &codexStream{dir: j.Dir, mask: j.MaskActivity})
+	return runProcess(ctx, j, bin, args, stdin, &codexStream{dir: j.Dir, mask: j.maskText})
 }
 
 // codexState is where Codex keeps its conversations, logs and sign-in, which it writes as it works.

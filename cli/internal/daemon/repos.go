@@ -88,6 +88,7 @@ func (d *Daemon) openRepo(ctx context.Context, run *Run, v board.BoardView, name
 		return "", "", fmt.Errorf("this board has no repository named %q (it has: %v)", name, names)
 	}
 	spec := d.repoSpec(ctx, run.Board, run.DutyID, r)
+	spec.MaskOutput = run.mask
 	if spec.Repo == "" {
 		return "", "", fmt.Errorf("repository %q is not cloned on this machine yet", name)
 	}
@@ -215,6 +216,7 @@ func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView) 
 		}
 		spec := d.repoSpec(ctx, run.Board, run.DutyID, r)
 		o := opts
+		spec.MaskOutput = run.mask
 		o.Mode, o.TestCommand = modeFor(ctx, v, spec), r.TestCommand
 		repos = append(repos, integration{spec: spec, opts: o})
 	}

@@ -3,6 +3,7 @@ package worktree
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -63,6 +64,96 @@ func TestCheckSecretsIncludesCommitMessageAndMasksPath(t *testing.T) {
 		commitIn(t, path, gitTestSecret+".txt", "clean bytes", "add a file")
 		_, err := m.CheckSecrets(ctx, spec, mask)
 		requireGitHit(t, err, must(t, ctx, path, "rev-parse", "HEAD"), "[secret:API_KEY].txt", 1)
+	})
+}
+
+func TestIntegrationRefusesSecretsInCommitIdentity(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		key  string
+		line int
+	}{
+		{"author", "GIT_AUTHOR_NAME", 3},
+		{"committer", "GIT_COMMITTER_NAME", 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, m, spec, path, remote, mask := secretRepo(t)
+			base := must(t, ctx, remote, "rev-parse", "main")
+			write(t, filepath.Join(path, "report.txt"), "ordinary report contents")
+			must(t, ctx, path, "add", "report.txt")
+			if _, err := gitEnv(ctx, path, []string{test.key + "=" + gitTestSecret}, "commit", "--quiet", "-m", "Publish the report"); err != nil {
+				t.Fatal("could not create the identity fixture")
+			}
+			head := must(t, ctx, path, "rev-parse", "HEAD")
+			_, err := m.Integrate(ctx, spec, &Lock{}, IntegrateOptions{
+				Mode: ModePush, CheckedHead: head, Mask: func() *redact.Masker { return mask },
+			})
+			requireGitHit(t, err, head, "(commit header)", test.line)
+			if got := must(t, ctx, remote, "rev-parse", "main"); got != base {
+				t.Fatal("remote main changed despite the refusal")
+			}
+		})
+	}
+}
+
+func TestProjectDiagnosticsMaskBeforeShortening(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture uses POSIX project commands")
+	}
+	ctx, m, spec, path, _, mask := secretRepo(t)
+	spec.MaskOutput = mask.String
+	const fragment = 12
+	const marker = "[secret:API_KEY]"
+	command := func(limit int) string {
+		return fmt.Sprintf("printf '%%s' '%s%s'; exit 1", gitTestSecret, strings.Repeat("x", limit-fragment))
+	}
+	checkTail := func(t *testing.T, output string) {
+		t.Helper()
+		if strings.Contains(output, gitTestSecret[len(gitTestSecret)-fragment:]) ||
+			!strings.HasPrefix(output, "…"+marker[len(marker)-fragment:]) {
+			t.Fatal("the command's output was shortened before masking")
+		}
+	}
+	t.Run("prep", func(t *testing.T) {
+		prep := spec
+		prep.Prep = command(2000)
+		_, _, err := m.Ensure(ctx, prep)
+		var failure *PrepError
+		if !errors.As(err, &failure) {
+			t.Fatal("expected the prep command to fail")
+		}
+		checkTail(t, failure.Output)
+		if strings.Contains(failure.Command, gitTestSecret) {
+			t.Fatal("the diagnostic exposed the command's value")
+		}
+	})
+	t.Run("handoff test command", func(t *testing.T) {
+		out, err := m.Test(ctx, spec, command(4000))
+		if err == nil {
+			t.Fatal("expected the test command to fail")
+		}
+		checkTail(t, out)
+	})
+	t.Run("integration test command", func(t *testing.T) {
+		commitIn(t, path, "report.txt", "ordinary report contents", "Publish a report")
+		res, err := m.Integrate(ctx, spec, &Lock{}, IntegrateOptions{
+			Mode: ModePush, TestCommand: command(4000),
+		})
+		if err != nil || res == nil || res.OK {
+			t.Fatalf("expected a test failure, got %+v, %v", res, err)
+		}
+		checkTail(t, res.TestOutput)
+	})
+	t.Run("git status", func(t *testing.T) {
+		for _, index := range "1234567" {
+			write(t, filepath.Join(path, fmt.Sprintf("%c-%s", index, strings.Repeat("x", 210))), "untracked")
+		}
+		write(t, filepath.Join(path, gitTestSecret+".txt"), "untracked")
+		res, err := m.Integrate(ctx, spec, &Lock{}, IntegrateOptions{Mode: ModePush})
+		if err != nil || res == nil || res.OK || !strings.Contains(res.Message, marker+".txt") ||
+			strings.Contains(res.Message, gitTestSecret) {
+			t.Fatal("the dirty worktree diagnostic did not mask the filename")
+		}
 	})
 }
 

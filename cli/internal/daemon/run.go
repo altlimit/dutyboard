@@ -254,6 +254,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		}
 	}
 	spec := d.specFor(dctx, run.Board, run.DutyID, v)
+	spec.MaskOutput = run.mask
 	// The role that reads duties first mostly reads and passes on: it does not wait for the project to
 	// install. Whoever builds gets a prepared worktree, and nothing lands unprepared (see prepared).
 	spec.PrepLater = routesOnly(duty)
@@ -531,7 +532,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			duty, resume = fresh, true
 		default: // needs_decision, blocked, queued: the session parked it or handed it on, or a person moved it
 			if fresh.Role != "" && fresh.Role != rec.Role {
-				d.log.Printf("%s: %q was handed from %s to %s", run.Board, clip(run.Title, 60), rec.Role, fresh.Role)
+				d.log.Printf("%s: %q was handed from %s to %s", run.Board, clip(run.mask(run.Title), 60), rec.Role, fresh.Role)
 			}
 			d.afterPark(dctx, run, rec)
 			return
@@ -828,7 +829,7 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 		// session's environment says where the daemon's home is.
 		Inherit:      d.withoutHome(os.Environ()),
 		Env:          d.withoutHome(append(d.tools.SessionEnv(d.hidden), "DUTYBOARD_RUN_TOKEN="+run.Token, localmcp.BridgeEnv+"="+d.bridge)),
-		MaskActivity: run.mask,
+		SecretMasker: run.masker,
 	}
 	if r := v.Runner; r != nil {
 		j.NativeEffort = r.UseMachineDefaults || r.Options != nil

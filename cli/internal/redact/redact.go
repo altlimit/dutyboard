@@ -359,22 +359,32 @@ func replace(b []byte, matches []match, upTo int) []byte {
 //
 // A Writer is not safe for concurrent use; give each stream its own.
 type Writer struct {
-	m       *Masker
+	mask    func() *Masker
 	w       io.Writer
 	pending []byte
 }
 
 // Writer returns a Writer that masks what is written to w.
 func (m *Masker) Writer(w io.Writer) *Writer {
-	return &Writer{m: m, w: w}
+	return NewWriter(w, func() *Masker { return m })
+}
+
+// NewWriter reads the current matcher on each write. The provider must retain all values from
+// earlier matchers so a rotation cannot unmask a value split across writes.
+func NewWriter(w io.Writer, mask func() *Masker) *Writer {
+	return &Writer{mask: mask, w: w}
 }
 
 // Write masks p and passes on all of it that cannot be the start of a value. It reports p as written
 // in full unless the writer below fails.
 func (w *Writer) Write(p []byte) (int, error) {
+	m := w.mask()
+	if m.Empty() {
+		return w.w.Write(p)
+	}
 	buf := append(w.pending, p...)
-	matches := w.m.find(buf)
-	cut := w.safeCut(buf, matches)
+	matches := m.find(buf)
+	cut := m.safeCut(buf, matches)
 	out := replace(buf, matches, cut)
 	w.pending = append([]byte(nil), buf[cut:]...)
 	if len(out) == 0 {
@@ -389,10 +399,10 @@ func (w *Writer) Write(p []byte) (int, error) {
 // safeCut is how much of buf can be passed on now: everything before the longest end of it that could
 // be the start of a value, and before a value found that reaches into that end — the bytes still to
 // come may make it part of a longer one.
-func (w *Writer) safeCut(buf []byte, matches []match) int {
+func (m *Masker) safeCut(buf []byte, matches []match) int {
 	cut := len(buf)
-	for i := max(0, len(buf)-w.m.longest+1); i < len(buf); i++ {
-		if w.m.couldStart(buf[i:]) {
+	for i := max(0, len(buf)-m.longest+1); i < len(buf); i++ {
+		if m.couldStart(buf[i:]) {
 			cut = i
 			break
 		}
@@ -410,7 +420,7 @@ func (w *Writer) Close() error {
 	if len(w.pending) == 0 {
 		return nil
 	}
-	out := w.m.Bytes(w.pending)
+	out := w.mask().Bytes(w.pending)
 	w.pending = nil
 	_, err := w.w.Write(out)
 	return err

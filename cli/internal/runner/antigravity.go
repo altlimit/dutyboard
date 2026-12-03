@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/altlimit/dutyboard/cli/internal/streamio"
 	"io"
 	"os"
 	"os/exec"
@@ -91,8 +92,8 @@ func antigravityCatalog(ctx context.Context, bin string) (string, error) {
 	cmd.Env = append(os.Environ(), "NO_COLOR=1", "TERM=dumb")
 	cmd.WaitDelay = time.Second
 	var stdout, stderr strings.Builder
-	cmd.Stdout = &limited{w: &stdout, n: 256 << 10}
-	cmd.Stderr = &limited{w: &stderr, n: 8 << 10}
+	cmd.Stdout = streamio.Prefix(&stdout, 256<<10)
+	cmd.Stderr = streamio.Prefix(&stderr, 8<<10)
 	if err := cmd.Run(); err != nil {
 		if why := lastLine(ansiEscape.ReplaceAllString(stderr.String(), "")); why != "" {
 			return "", fmt.Errorf("%s", oneLine(why, 200))
@@ -152,7 +153,7 @@ func (a Antigravity) Run(ctx context.Context, j Job) Outcome {
 	defer restore()
 	// Where Antigravity keeps its settings, conversations and sign-in.
 	j.Sandbox = j.Sandbox.with(j.homePaths(".gemini")...)
-	return runProcess(ctx, j, antigravityBinary(), antigravityArgs(j), antigravityInput(j), &antigravityStream{dir: j.Dir, step: -1, mask: j.MaskActivity})
+	return runProcess(ctx, j, antigravityBinary(), antigravityArgs(j), antigravityInput(j), &antigravityStream{dir: j.Dir, step: -1, mask: j.maskText})
 }
 
 const antigravitySessionPrefix = "antigravity:"

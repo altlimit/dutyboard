@@ -251,6 +251,30 @@ func TestAValueWrittenAByteAtATimeIsMasked(t *testing.T) {
 	}
 }
 
+func TestWriterKeepsASplitValueAndMasksNewValuesAcrossRotation(t *testing.T) {
+	old := Entry{Label: "TOKEN", Value: "previous-test-token"}
+	current := New([]Entry{old})
+	var out bytes.Buffer
+	w := NewWriter(&out, func() *Masker { return current })
+	if _, err := io.WriteString(w, "before "+old.Value[:9]); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "before " {
+		t.Fatal("a possible secret prefix left the stream")
+	}
+	rotated := Entry{Label: "TOKEN", Value: "rotated-test-token"}
+	current = New([]Entry{old, rotated})
+	if _, err := io.WriteString(w, old.Value[9:]+" and "+rotated.Value); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "before [secret:TOKEN] and [secret:TOKEN]" {
+		t.Fatal("the stream missed the split old value or the rotated value")
+	}
+}
+
 func TestAQuietStreamIsNotHeldBack(t *testing.T) {
 	m := New([]Entry{{Label: "S", Value: "support-token-9"}})
 	var out bytes.Buffer

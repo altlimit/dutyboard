@@ -113,7 +113,7 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		return &Result{Mode: o.Mode, Message: "a rebase is in progress with nothing left to resolve: run `git rebase --continue`, then integrate again"}, nil
 	}
 	if dirty, _ := git(ctx, path, "status", "--porcelain"); dirty != "" {
-		return &Result{Mode: o.Mode, Message: "the worktree has uncommitted changes — commit what belongs to this duty (and discard what does not), then integrate again:\n" + tail(dirty, 1500)}, nil
+		return &Result{Mode: o.Mode, Message: "the worktree has uncommitted changes — commit what belongs to this duty (and discard what does not), then integrate again:\n" + tail(s.maskOutput(dirty), 1500)}, nil
 	}
 
 	remote := Remote(ctx, s.Repo)
@@ -195,7 +195,7 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		if o.TestCommand != "" {
 			out, err := Shell(ctx, path, o.TestCommand, m.environ())
 			if err != nil {
-				return &Result{Mode: mode, TestOutput: tail(out, 4000),
+				return &Result{Mode: mode, TestOutput: tail(s.maskOutput(out), 4000),
 					Message: fmt.Sprintf("the test command (%s) failed after rebasing onto %s: fix it, commit, and integrate again", o.TestCommand, target)}, nil
 			}
 		}

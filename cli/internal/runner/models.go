@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/altlimit/dutyboard/cli/internal/streamio"
 	"io"
 	"os"
 	"os/exec"
@@ -37,7 +38,7 @@ func Models(ctx context.Context, agent string) ([]Model, error) {
 		cmd.Env = append(os.Environ(), "NO_COLOR=1", "TERM=dumb")
 		cmd.Dir = os.TempDir()
 		var b strings.Builder
-		cmd.Stdout = &limited{w: &b, n: 256 << 10}
+		cmd.Stdout = streamio.Prefix(&b, 256<<10)
 		if err := cmd.Run(); err != nil {
 			return nil, fmt.Errorf("Cursor model discovery failed; check sign-in and update the CLI")
 		}

@@ -18,7 +18,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/altlimit/dutyboard/cli/internal/redact"
 	"github.com/altlimit/dutyboard/cli/internal/sandbox"
+	"github.com/altlimit/dutyboard/cli/internal/streamio"
 )
 
 // Agent is a coding agent the runner can start.
@@ -104,8 +106,15 @@ type Job struct {
 	// OnActivity receives a short line each time the agent starts something: "Editing
 	// src/ui/pause.gd", "Running `npm test`". Called from the reading goroutine; keep it cheap.
 	OnActivity func(string)
-	// MaskActivity runs before a tool description shortens or rewrites the session's text.
-	MaskActivity func(string) string
+	// SecretMasker supplies the current run's matcher before diagnostics and activity are shortened.
+	SecretMasker func() *redact.Masker
+}
+
+func (j Job) maskText(s string) string {
+	if j.SecretMasker == nil {
+		return s
+	}
+	return j.SecretMasker().String(s)
 }
 
 func activityText(mask func(string) string, s string) string {
@@ -236,7 +245,13 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 		return Outcome{Err: err}
 	}
 	var stderr strings.Builder
-	cmd.Stderr = &limited{w: &stderr, n: 8000}
+	cmd.Stderr = streamio.Prefix(&stderr, 8000)
+	var safeStderr *redact.Writer
+	if j.SecretMasker != nil {
+		// The matcher must see the whole stream. A byte limit applied first can cut a secret in two.
+		safeStderr = redact.NewWriter(cmd.Stderr, j.SecretMasker)
+		cmd.Stderr = safeStderr
+	}
 	if err := cmd.Start(); err != nil {
 		return Outcome{Err: err}
 	}
@@ -273,6 +288,11 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 		}
 	}
 	err = cmd.Wait()
+	if safeStderr != nil {
+		if flushErr := safeStderr.Close(); flushErr != nil {
+			err = errors.Join(err, flushErr)
+		}
+	}
 	close(stopped)
 	if runCtx.Err() != nil {
 		// Before this returns: what happens next is often removing the folder these are running in.
@@ -298,24 +318,6 @@ func (j Job) Environ() []string {
 		inherit = os.Environ()
 	}
 	return append(slices.Clone(inherit), j.Env...)
-}
-
-type limited struct {
-	w io.Writer
-	n int
-}
-
-func (l *limited) Write(p []byte) (int, error) {
-	if l.n <= 0 {
-		return len(p), nil
-	}
-	q := p
-	if len(q) > l.n {
-		q = q[:l.n]
-	}
-	l.n -= len(q)
-	_, _ = l.w.Write(q)
-	return len(p), nil
 }
 
 // killedHint explains an agent that died of a signal the runner did not send — its own stops are

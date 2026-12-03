@@ -172,11 +172,11 @@ token is in it too.
 | Where session text leaves the session | What happens |
 | --- | --- |
 | Session event log (`job.Log`, `logs/<board>/<duty>/*.jsonl`), and so `attachLog` | Each line masked before it is written |
-| Live status (`OnActivity` → `run.set`), `describe(outcome)`, fallback lines, park messages | Masked |
+| Live status (`OnActivity` → `run.set`), `describe(outcome)`, fallback lines, park messages | Masked before shortening. Runner stderr goes through the streaming masker before the diagnostic byte limit |
 | The daemon's own log | Its writer masks every linked board's values |
 | Tool calls forwarded to the board (`callTool`) | Every string argument masked; the reply tells the agent a value was replaced. `duty_attach` with `content_base64` that contains a value is refused, naming the secret |
-| Files a no-repository board attaches from `out/` (`attachOutputs`) | A file containing a value is not attached, and the completion is refused naming the file and the secret |
-| `duty_integrate`, for every repository the duty opened | What the duty's commits add, and their messages, are scanned first. A value refuses the integration with commit, path and line, and the secret's name |
+| Files a no-repository board attaches from `out/` (`attachOutputs`) | A value in a file or its filename refuses the attachment and completion with a masked filename and the secret's name |
+| `duty_integrate`, for every repository the duty opened | What the duty's commits add, and their headers and messages, are scanned first. A value refuses the integration with commit, path and line, and the secret's name |
 | A parked duty's snapshot pushed for another machine (`afterPark` → `Snapshot`) | Scanned the same way; with a value in it the snapshot is skipped and the duty says so |
 
 The Git check streams the raw diff and the newly referenced blobs and commit objects. It checks
@@ -185,6 +185,9 @@ existing value in a modified file can therefore block integration. Integration c
 repository before landing the first one. It checks the immutable object sent to the remote again
 after the rebase, tests and squash. A parked snapshot is checked after Git has built the candidate,
 including untracked files, and before Git sends it.
+
+The daemon masks Git status and prep, test, scheduled-check and CI diagnostics before it takes a
+prefix or tail for display. This keeps a diagnostic limit from exposing part of a value.
 
 ## Where values live, and their life
 

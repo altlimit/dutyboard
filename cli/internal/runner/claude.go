@@ -96,7 +96,7 @@ func (c Claude) Run(ctx context.Context, j Job) Outcome {
 	}
 	j.Env = claudeEnv(j.Env)
 	j.Sandbox = j.Sandbox.with(claudeState(j)...)
-	return runProcess(ctx, j, claudeBinary(), args, nil, &claudeStream{dir: j.Dir, last: time.Now(), mask: j.MaskActivity})
+	return runProcess(ctx, j, claudeBinary(), args, nil, &claudeStream{dir: j.Dir, last: time.Now(), mask: j.maskText})
 }
 
 // claudeState is what Claude Code writes as it works: its conversations, settings and refreshed

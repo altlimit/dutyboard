@@ -91,7 +91,7 @@ func (c Cursor) Run(ctx context.Context, j Job) Outcome {
 	defer restore()
 	// Where Cursor's CLI keeps its settings, conversations and sign-in.
 	j.Sandbox = j.Sandbox.with(j.homePaths(".cursor", filepath.Join(".config", "cursor"))...)
-	return runProcess(ctx, j, cursorBinary(), cursorArgs(j), nil, &cursorStream{dir: j.Dir, mask: j.MaskActivity})
+	return runProcess(ctx, j, cursorBinary(), cursorArgs(j), nil, &cursorStream{dir: j.Dir, mask: j.maskText})
 }
 
 const cursorSessionPrefix = "cursor:"
