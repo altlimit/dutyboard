@@ -48,6 +48,7 @@ func SetBoardSecrets(ctx context.Context, u *ui.UI) error {
 		return nil
 	}
 	u.Say("Type each value, or @path to read it from a file — the way to give a value of several lines.")
+	u.Say("For a value that starts with @, put the value in a file and enter @path to that file.")
 
 	shown := ""
 	// ask asks for one secret until it is given a value that secret can take, or Enter, or -.
@@ -140,22 +141,22 @@ func secretInput(s board.BoardSecret, typed string) (string, error) {
 	if rest, ok := strings.CutPrefix(path, "~"); ok && (rest == "" || os.IsPathSeparator(rest[0])) {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", err
+			return "", errors.New("cannot find your home folder; use an absolute path after @")
 		}
 		path = filepath.Join(home, rest)
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", errors.New("cannot open the secret file; check the path after @")
 	}
 	defer f.Close()
 	// Bounded, so a path to something without end is not read without end.
 	b, err := io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
 	if err != nil {
-		return "", err
+		return "", errors.New("cannot read the secret file")
 	}
 	if len(b) > maxSecretFileBytes {
-		return "", fmt.Errorf("%s holds more than %s can", path, s.Name)
+		return "", fmt.Errorf("the secret file holds more than %s can", s.Name)
 	}
 	value := string(b)
 	if s.As != board.SecretFile {

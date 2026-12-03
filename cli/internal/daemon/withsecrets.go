@@ -17,6 +17,8 @@ import (
 // runTokenLabel stands in for a session's run token where it is masked.
 const runTokenLabel = "DUTYBOARD_RUN_TOKEN"
 
+var errSecretRunEnded = errors.New("this is not a session the dutyboard daemon is running — it may have been stopped")
+
 // usesSecrets reports whether a session of this kind may give a command the board's secrets: one that
 // works a duty or sets the board up. A note review, or a session that drafts the board's rules or team
 // or looks back on its work, runs nothing that needs one.
@@ -34,7 +36,7 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 	d.mu.Unlock()
 	switch {
 	case runToken == "" || run == nil:
-		return nil, errors.New("this is not a session the dutyboard daemon is running — it may have been stopped")
+		return nil, errSecretRunEnded
 	case run.byBoard.Load():
 		return nil, errors.New("this duty was moved on the board and this session is being stopped: stop now")
 	case !usesSecrets(run.Kind):
@@ -96,9 +98,14 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 		if s.As != board.SecretFile {
 			continue
 		}
-		if grant.Dir = d.secretFilesDir(run, v); grant.Dir == "" {
-			return nil, errors.New("this machine could not make a private folder for file secrets — its log says why")
+		dir, err := d.secretFilesDir(run, v)
+		if err != nil {
+			return nil, err
 		}
+		if dir == "" {
+			return nil, errors.New("this session has no private folder for file secrets")
+		}
+		grant.Dir = dir
 		break
 	}
 	grant.Mask = append(grant.Mask, localmcp.Masked{Label: runTokenLabel, Value: run.Token})
@@ -108,15 +115,22 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 
 // secretFilesDir is the run's folder for file secrets, made for a session that may be given them on a
 // board that declares any, so that a sandboxed agent can be let write there; "" otherwise.
-func (d *Daemon) secretFilesDir(run *Run, v board.BoardView) string {
+func (d *Daemon) secretFilesDir(run *Run, v board.BoardView) (string, error) {
 	if run.SecretsDir == "" || !usesSecrets(run.Kind) || len(v.DeclaredSecrets()) == 0 {
-		return ""
+		return "", nil
+	}
+	// endRun unregisters the token under this lock before removing the directory. Keep the check
+	// and creation together so even a caller already holding the Run cannot recreate it.
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tokens[run.Token] != run {
+		return "", errSecretRunEnded
 	}
 	if err := os.MkdirAll(run.SecretsDir, 0o700); err != nil {
 		d.log.Printf("%s: making the folder for file secrets: %v", run.Board, err)
-		return ""
+		return "", errors.New("this machine could not make a private folder for file secrets — its log says why")
 	}
-	return run.SecretsDir
+	return run.SecretsDir, nil
 }
 
 // removeSecretFiles removes the files a run's commands were given secrets in, once the run has ended:

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -222,6 +223,55 @@ func TestFileSecretsAreGivenInTheRunsOwnFolder(t *testing.T) {
 	}
 }
 
+func TestAStoredFileSecretIsRefusedAfterChangingToEnv(t *testing.T) {
+	d, _ := grantingDaemon(t)
+	const token, name = "tok-work", "SIGNING_KEY"
+	first, err := d.Secrets(t.Context(), token, []string{name})
+	if err != nil || len(first.Secrets) != 1 || first.Secrets[0].Value != signingKey || first.Secrets[0].As != board.SecretFile {
+		t.Fatal("the multiline value should first be usable as a file")
+	}
+	d.views["shop"] = declaring("shop", board.BoardSecret{Name: name})
+	grant, err := d.Secrets(t.Context(), token, []string{name})
+	if grant != nil || err == nil || !strings.Contains(err.Error(), "no value for "+name) || strings.Contains(err.Error(), "BEGIN KEY") {
+		t.Fatal("the current env declaration should refuse the multiline value by name")
+	}
+	if got := boardSecret(t, "shop", name); got != signingKey {
+		t.Fatal("the refusal should leave the stored bytes intact")
+	}
+}
+
+func TestAnOverlappingSecretRequestCannotRecreateTheEndedRunsFolder(t *testing.T) {
+	d, _ := grantingDaemon(t)
+	// A request has already read its run from d.tokens. End that run before it reaches MkdirAll.
+	run := d.tokens["tok-work"]
+	v := d.view(run.Board)
+	if _, err := d.Secrets(t.Context(), run.Token, []string{"SIGNING_KEY"}); err != nil {
+		t.Fatal(err)
+	}
+	d.endRun(run)
+	if dir, err := d.secretFilesDir(run, v); dir != "" || !errors.Is(err, errSecretRunEnded) {
+		t.Fatalf("folder request after endRun = %q, %v", dir, err)
+	}
+	if _, err := os.Stat(run.SecretsDir); !os.IsNotExist(err) {
+		t.Fatalf("the ended run's folder was recreated: %v", err)
+	}
+}
+
+func TestFileSecretsRequireAPrivateFolder(t *testing.T) {
+	d, _ := grantingDaemon(t)
+	if grant, err := d.Secrets(t.Context(), "tok-legacy", []string{"SIGNING_KEY"}); grant != nil || err == nil || !strings.Contains(err.Error(), "no private folder") {
+		t.Fatal("a run without a folder must not receive a file secret")
+	}
+	run := d.tokens["tok-work"]
+	run.SecretsDir = filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(run.SecretsDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if grant, err := d.Secrets(t.Context(), run.Token, []string{"SIGNING_KEY"}); grant != nil || err == nil || !strings.Contains(err.Error(), "could not make a private folder") {
+		t.Fatal("a filesystem error must refuse the grant")
+	}
+}
+
 // A sandboxed agent may write only where it is let: the run's folder is let for a session that may be
 // given secrets on a board that declares them, and for no other.
 func TestTheRunsFolderIsWritableWhereSecretsCanBeGiven(t *testing.T) {
@@ -240,6 +290,7 @@ func TestTheRunsFolderIsWritableWhereSecretsCanBeGiven(t *testing.T) {
 		writable bool
 	}{
 		{"a work session on a board with secrets", work, d.views["shop"], true},
+		{"a setup session on a board with secrets", d.tokens["tok-setup"], d.views["shop"], true},
 		{"a note review", review, d.views["shop"], false},
 		{"a board with none", &Run{Board: "none", Kind: "work", SecretsDir: state.Path("run", "secrets", "none")}, none, false},
 	}

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
+	"time"
 
 	"github.com/zalando/go-keyring"
 )
@@ -49,13 +49,12 @@ func inheritsLegacy() bool {
 	return errors.Is(err, os.ErrNotExist)
 }
 
-var fileMu sync.Mutex
-
 // ErrNoCredential is a credential that was never stored.
 var ErrNoCredential = errors.New("not stored")
 
-// keyringSet is keyring.Set. Tests put a keyring in its place that refuses what a real one does.
+// Tests use these to simulate a keyring that refuses writes while still answering reads.
 var keyringSet = keyring.Set
+var keyringDelete = keyring.Delete
 
 // SetCredential stores a secret in the OS keyring, or in credentials.json (0600) where there is no
 // keyring — a headless Linux box or WSL without a secret service, which is common for exactly the
@@ -64,7 +63,9 @@ func SetCredential(name, value string) error {
 	if os.Getenv("DUTYBOARD_NO_KEYRING") == "" {
 		if err := keyringSet(keyringService(), name, value); err == nil {
 			// A stale copy in the file would outlive a rotation in the keyring.
-			_ = deleteFileCredential(name)
+			if err := deleteFileCredential(name); err != nil {
+				return fmt.Errorf("stored in the keyring, but could not remove the fallback copy: %w", err)
+			}
 			return nil
 		}
 		// Credential asks the keyring first, so a copy it kept from before would go on being the answer
@@ -103,7 +104,7 @@ func Credential(name string) (string, error) {
 			}
 		}
 	}
-	creds, err := fileCredentials()
+	creds, err := fileCredentials(Path("credentials.json"))
 	if err != nil {
 		return "", err
 	}
@@ -122,50 +123,61 @@ func DeleteCredential(name string) error {
 // deleteKeyringCredential removes a secret from the keyring, under every name Credential reads it by.
 // Not there, or no keyring at all, is not a failure.
 func deleteKeyringCredential(name string) {
-	_ = keyring.Delete(keyringService(), name)
+	_ = keyringDelete(keyringService(), name)
 	if inheritsLegacy() {
 		// Or the next read would find it under the old name and bring it back.
-		_ = keyring.Delete(legacyKeyring, name)
+		_ = keyringDelete(legacyKeyring, name)
 	}
 }
 
-func fileCredentials() (map[string]string, error) {
+func fileCredentials(path string) (map[string]string, error) {
 	creds := map[string]string{}
-	err := readJSON(Path("credentials.json"), &creds)
+	err := readJSON(path, &creds)
 	if errors.Is(err, os.ErrNotExist) {
 		return creds, nil
 	}
 	var syntax *json.SyntaxError
 	if errors.As(err, &syntax) {
 		// Its message quotes the file, and the file is secrets: say where, not what.
-		return creds, fmt.Errorf("%s is damaged at byte %d", Path("credentials.json"), syntax.Offset)
+		return creds, fmt.Errorf("%s is damaged at byte %d", path, syntax.Offset)
 	}
 	return creds, err
 }
 
 func setFileCredential(name, value string) error {
-	fileMu.Lock()
-	defer fileMu.Unlock()
-	creds, err := fileCredentials()
-	if err != nil {
-		return err
-	}
-	creds[name] = value
-	return WriteJSON(Path("credentials.json"), creds, 0o600)
+	return updateFileCredentials(func(creds map[string]string) bool {
+		creds[name] = value
+		return true
+	})
 }
 
 func deleteFileCredential(name string) error {
-	fileMu.Lock()
-	defer fileMu.Unlock()
-	creds, err := fileCredentials()
+	return updateFileCredentials(func(creds map[string]string) bool {
+		if _, ok := creds[name]; !ok {
+			return false
+		}
+		delete(creds, name)
+		return true
+	})
+}
+
+func updateFileCredentials(change func(map[string]string) bool) (err error) {
+	path := Path("credentials.json")
+	// Lock a stable file. WriteJSON replaces credentials.json, and another process could lock the
+	// new file while this process still held a lock on the old one.
+	lock, err := lockCredentialFile(path+".lock", 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("locking the credentials file: %w", err)
+	}
+	defer func() { err = errors.Join(err, lock.Close()) }()
+	creds, err := fileCredentials(path)
 	if err != nil {
 		return err
 	}
-	if _, ok := creds[name]; !ok {
+	if !change(creds) {
 		return nil
 	}
-	delete(creds, name)
-	return WriteJSON(Path("credentials.json"), creds, 0o600)
+	return WriteJSON(path, creds, 0o600)
 }
 
 // MCPSecret is the credential name a board's MCP server's secret is kept under on this machine.

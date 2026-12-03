@@ -97,11 +97,11 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-func secretsDaemon(t *testing.T, f *secretsBoardServer) (*Daemon, *syncBuffer) {
+func secretsDaemon(t *testing.T, handler http.Handler) (*Daemon, *syncBuffer) {
 	t.Helper()
 	t.Setenv("DUTYBOARD_HOME", t.TempDir())
 	t.Setenv("DUTYBOARD_NO_KEYRING", "1")
-	srv := httptest.NewServer(f)
+	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	logs := &syncBuffer{}
 	return &Daemon{
@@ -229,19 +229,22 @@ func TestABoardSecretsRequestIsRefusedWholeForOneBadEntry(t *testing.T) {
 	if err := d.refresh(ctx); err != nil {
 		t.Fatal(err)
 	}
+	const misplacedName, misplacedBoard, value = "ABCDEFGHIJKLMNOPQRST", "ab0123456789ef", "aws_undeclared999"
 	f.set([]board.BoardView{shop}, board.Request{RequestID: "req_1", Kind: "board_secrets", Status: "running",
-		Input: sealFor(t, boardSecretValue{"shop", "NPM_TOKEN", "npm_goodvalue123"}, boardSecretValue{"shop", "AWS_KEY", "aws_undeclared999"})})
+		Input: sealFor(t, boardSecretValue{"shop", "NPM_TOKEN", "npm_goodvalue123"}, boardSecretValue{"shop", misplacedName, value}, boardSecretValue{misplacedBoard, "NPM_TOKEN", value})})
 	d.workSecrets(ctx, board.Request{RequestID: "req_1", Kind: "board_secrets"})
 
 	rep := f.lastReport()
-	if rep == nil || rep["status"] != "failed" || !strings.Contains(rep["result"].(string), "declares AWS_KEY for shop") {
+	if rep == nil || rep["status"] != "failed" || !strings.Contains(rep["result"].(string), "undeclared secrets for shop, an unlinked board") {
 		t.Fatalf("reported %v", rep)
 	}
-	if boardSecret(t, "shop", "NPM_TOKEN") != "" || boardSecret(t, "shop", "AWS_KEY") != "" {
+	if boardSecret(t, "shop", "NPM_TOKEN") != "" || boardSecret(t, "shop", misplacedName) != "" || boardSecret(t, misplacedBoard, "NPM_TOKEN") != "" {
 		t.Fatal("something was stored from a request that was refused")
 	}
-	if strings.Contains(logs.String(), "aws_undeclared999") || strings.Contains(f.everythingSent(), "aws_undeclared999") {
-		t.Fatal("the refused value was logged or sent")
+	for _, hidden := range []string{misplacedName, misplacedBoard, value} {
+		if strings.Contains(logs.String(), hidden) || strings.Contains(f.everythingSent(), hidden) {
+			t.Fatal("a refused value was logged or sent")
+		}
 	}
 }
 
@@ -259,9 +262,9 @@ func TestBoardSecretsToStoreRefusals(t *testing.T) {
 		plain []byte
 		want  string
 	}{
-		"an undeclared name":         {envelope(boardSecretValue{"shop", "OTHER_TOKEN", "value-12345"}), "declares OTHER_TOKEN for shop"},
-		"another board's name":       {envelope(boardSecretValue{"blog", "NPM_TOKEN", "value-12345"}), "declares NPM_TOKEN for blog"},
-		"a board with no profile":    {envelope(boardSecretValue{"no-profile", "NPM_TOKEN", "value-12345"}), "declares NPM_TOKEN for no-profile"},
+		"an undeclared name":         {envelope(boardSecretValue{"shop", "OTHER_TOKEN", "value-12345"}), "undeclared secrets for shop"},
+		"another board's name":       {envelope(boardSecretValue{"blog", "NPM_TOKEN", "value-12345"}), "undeclared secrets for an unlinked board"},
+		"a board with no profile":    {envelope(boardSecretValue{"no-profile", "NPM_TOKEN", "value-12345"}), "undeclared secrets for no-profile"},
 		"a short value":              {envelope(boardSecretValue{"shop", "NPM_TOKEN", "x7q2zk"}), "shorter than 8"},
 		"a padded short env value":   {envelope(boardSecretValue{"shop", "NPM_TOKEN", " x7q2zkk "}), "shorter than 8"},
 		"a padded short file":        {envelope(boardSecretValue{"shop", "CERT", "x7q2zkk\n"}), "shorter than 8"},
@@ -270,13 +273,13 @@ func TestBoardSecretsToStoreRefusals(t *testing.T) {
 		"an over-long value":         {envelope(boardSecretValue{"shop", "NPM_TOKEN", long}), "one line of at most 8192"},
 		"several lines in env":       {envelope(boardSecretValue{"shop", "NPM_TOKEN", "first-line\nsecond-line"}), "one line"},
 		"an over-long file":          {envelope(boardSecretValue{"shop", "CERT", strings.Repeat("c", board.MaxFileSecretChars+1)}), "longer than 16384"},
-		"the same name twice":        {envelope(boardSecretValue{"shop", "NPM_TOKEN", "value-12345"}, boardSecretValue{"shop", "NPM_TOKEN", "value-67890"}), "sent twice"},
+		"the same name twice":        {envelope(boardSecretValue{"shop", "NPM_TOKEN", "value-12345"}, boardSecretValue{"shop", "NPM_TOKEN", "value-67890"}), "NPM_TOKEN for shop was sent twice"},
 		"nothing":                    {envelope(), "no secrets were sent"},
 		"a newer envelope":           {[]byte(`{"v":2,"secrets":[]}`), "update it"},
 		"not what the console makes": {[]byte(`npm_plainvalue123`), "update it"},
 		// A console that put the value where the name or the board goes.
-		"a value as the name":  {envelope(boardSecretValue{"shop", "npm_value_in_name", "NPM_TOKEN"}), "declares a name no secret can have for shop"},
-		"a value as the board": {envelope(boardSecretValue{"ghp_ValueInBoard/x", "NPM_TOKEN", "value-12345"}), "declares NPM_TOKEN for a board that cannot exist"},
+		"a value as the name":  {envelope(boardSecretValue{"shop", "npm_value_in_name", "NPM_TOKEN"}), "undeclared secrets for shop"},
+		"a value as the board": {envelope(boardSecretValue{"ghp_ValueInBoard/x", "NPM_TOKEN", "value-12345"}), "undeclared secrets for an unlinked board"},
 	} {
 		_, err := boardSecretsToStore(links, tc.plain)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

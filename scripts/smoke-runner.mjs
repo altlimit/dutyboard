@@ -196,6 +196,9 @@ async function main() {
   const fakeCodex = join(work, "fake-codex");
   const fakeCursor = join(work, "fake-cursor");
   const fakeAntigravity = join(work, "fake-agy");
+  const oldSecrets = join(home, "run", "secrets", "old-run");
+  mkdirSync(oldSecrets, { recursive: true, mode: 0o700 });
+  writeFileSync(join(oldSecrets, "SIGNING_KEY"), "fixture left by an earlier daemon", { mode: 0o600 });
   const daemon = spawn(bin, ["--no-service"], {
     env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: fakeCursor, DUTYBOARD_ANTIGRAVITY: fakeAntigravity, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), FAKE_SANDBOX_PROBE: outside, DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1" },
     stdio: ["ignore", "pipe", "pipe"],
@@ -209,6 +212,7 @@ async function main() {
     // --- setup and rules, before anything else ---------------------------------
     const setup = await until("setup done", async () => (await get(link.setup_duty_id)).status === "done" && (await get(link.setup_duty_id)));
     check("the daemon runs the machine's setup duty first", !!setup, setup);
+    check("daemon startup sweeps the file secrets left by an earlier daemon", !existsSync(oldSecrets));
     // The agent records what it saw after its last call returns, which can be just after the board
     // already says done.
     const setupEvent = await until("setup event", () => events(log).find((e) => e.event === "setup"), 10_000);

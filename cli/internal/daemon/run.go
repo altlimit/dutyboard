@@ -848,7 +848,7 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 	if run.Spec.Repo != "" {
 		j.Writable = append(j.Writable, filepath.Join(run.Spec.Repo, ".git"))
 	}
-	if dir := d.secretFilesDir(run, v); dir != "" {
+	if dir, err := d.secretFilesDir(run, v); err == nil && dir != "" {
 		j.Writable = append(j.Writable, dir)
 	}
 	if run.Kind == "setup" && !run.Files {

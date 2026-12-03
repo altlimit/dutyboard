@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -208,7 +207,9 @@ func boardSecretsToStore(links []board.BoardView, plain []byte) ([]boardSecretVa
 		return nil, errors.New("no secrets were sent")
 	}
 	declared := map[secretKey]board.BoardSecret{}
+	linked := map[string]bool{}
 	for _, b := range links {
+		linked[b.ProjectID] = true
 		for _, s := range b.DeclaredSecrets() {
 			declared[secretKey{b.ProjectID, s.Name}] = s
 		}
@@ -220,9 +221,14 @@ func boardSecretsToStore(links []board.BoardView, plain []byte) ([]boardSecretVa
 		spec, ok := declared[key]
 		switch {
 		case !ok:
-			unknown = append(unknown, sentName(s))
+			// The envelope can put values in either field. Only repeat verified identifiers.
+			id := "an unlinked board"
+			if linked[s.Board] {
+				id = s.Board
+			}
+			unknown = append(unknown, id)
 		case sent[key]:
-			return nil, fmt.Errorf("%s was sent twice", sentName(s))
+			return nil, fmt.Errorf("%s for %s was sent twice", spec.Name, s.Board)
 		default:
 			if err := spec.CheckValue(s.Value); err != nil {
 				return nil, fmt.Errorf("%s: %w", s.Board, err)
@@ -231,25 +237,9 @@ func boardSecretsToStore(links []board.BoardView, plain []byte) ([]boardSecretVa
 		sent[key] = true
 	}
 	if len(unknown) > 0 {
-		return nil, fmt.Errorf("no board this machine works declares %s — the board's secrets may have changed; reload the page and send them again", strings.Join(unknown, ", "))
+		return nil, fmt.Errorf("received undeclared secrets for %s — the board's secrets may have changed; reload the page and send them again", strings.Join(unknown, ", "))
 	}
 	return in.Secrets, nil
-}
-
-var boardIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,60}$`)
-
-// sentName is how a board and name the console sent are said back, in a refusal and in the log. What
-// could not be a board's id or a secret's name is not repeated: a console that put a value in the wrong
-// field must not have it written down.
-func sentName(s boardSecretValue) string {
-	name, id := s.Name, s.Board
-	if !board.ValidSecretName(name) {
-		name = "a name no secret can have"
-	}
-	if !boardIDPattern.MatchString(id) {
-		id = "a board that cannot exist"
-	}
-	return name + " for " + id
 }
 
 // describeBoardSecrets names board secrets by board, never their values.

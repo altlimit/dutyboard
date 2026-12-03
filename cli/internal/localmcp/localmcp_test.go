@@ -277,14 +277,15 @@ func TestSecretsGivesUpOnADaemonThatDoesNotAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			defer c.Close()
+		c, err := ln.Accept()
+		if err != nil {
+			return
 		}
+		defer c.Close()
+		<-stop
 	}()
 	if err := os.MkdirAll(state.Path("run"), 0o700); err != nil {
 		t.Fatal(err)
@@ -296,13 +297,18 @@ func TestSecretsGivesUpOnADaemonThatDoesNotAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	started := time.Now()
-	_, err = c.Secrets("tok", []string{"API_KEY"}, 200*time.Millisecond)
-	if !errors.Is(err, ErrNoAnswer) || err.Error() != "the dutyboard daemon did not answer within 200ms" {
-		t.Fatalf("asked a daemon that never answers: %v", err)
-	}
-	if waited := time.Since(started); waited > 2*time.Second {
-		t.Fatalf("waited %s for a daemon that never answers", waited)
+	answer := make(chan error, 1)
+	go func() {
+		defer c.Close()
+		_, err := c.Secrets("tok", []string{"API_KEY"}, 200*time.Millisecond)
+		answer <- err
+	}()
+	select {
+	case err := <-answer:
+		if !errors.Is(err, ErrNoAnswer) || err.Error() != "the dutyboard daemon did not answer within 200ms" {
+			t.Fatalf("asked a daemon that never answers: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the client did not give up on the unresponsive daemon within 2 seconds")
 	}
 }

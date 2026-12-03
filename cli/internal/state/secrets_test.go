@@ -1,6 +1,7 @@
 package state
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -150,6 +151,29 @@ func TestAValueTheKeyringRefusesReplacesTheOneItKept(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(home, "credentials.json")); strings.Contains(string(b), big) {
 		t.Fatal("credentials.json still holds the large value")
+	}
+}
+
+func TestSetCredentialRefusesWhenTheKeyringKeepsTheOldValue(t *testing.T) {
+	account(t)
+	smallKeyring(t)
+	name := BoardSecret("shop", "SIGNING_KEY")
+	const old = "small-old-value"
+	if err := SetCredential(name, old); err != nil {
+		t.Fatal(err)
+	}
+	keyringDelete = func(_, _ string) error { return errors.New("keyring is read-only") }
+	t.Cleanup(func() { keyringDelete = keyring.Delete })
+
+	if err := SetCredential(name, strings.Repeat("k", 3000)); err == nil || !strings.Contains(err.Error(), "would not remove the old one") {
+		t.Fatalf("expected refusal, got %v", err)
+	}
+	if got, err := Credential(name); err != nil || got != old {
+		t.Fatal("the old keyring entry should still be available")
+	}
+	t.Setenv("DUTYBOARD_NO_KEYRING", "1")
+	if _, err := Credential(name); !errors.Is(err, ErrNoCredential) {
+		t.Fatal("the rejected value must not be stored in the fallback file")
 	}
 }
 

@@ -140,6 +140,39 @@ func TestSetBoardSecretsAsksForWhatIsMissingAndReadsFiles(t *testing.T) {
 	}
 }
 
+func TestSetBoardSecretsDoesNotShowFailedFileInputs(t *testing.T) {
+	pairedWith(t, []board.BoardView{{ProjectID: "shop", Linked: true, Profile: &board.Profile{Secrets: []board.BoardSecret{{Name: "NPM_TOKEN"}}}}})
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "secret-value-in-place-of-a-path")
+	unreadable := filepath.Join(dir, "secret-directory")
+	if err := os.Mkdir(unreadable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "token")
+	const value = "@literal-secret-value"
+	if err := os.WriteFile(file, []byte(value), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &scripted{answers: []string{"@" + missing, "@" + unreadable, "@~/secret-home-path", "@" + file}}
+	if err := SetBoardSecrets(context.Background(), ui.NewRemote(s)); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.asked) != 4 || kept(t, "NPM_TOKEN") != value {
+		t.Fatal("the CLI should re-prompt on file errors and preserve a leading @ read from a file")
+	}
+	said := strings.Join(s.events, "\n")
+	for _, hidden := range []string{filepath.Base(missing), filepath.Base(unreadable), "secret-home-path", value} {
+		if strings.Contains(said, hidden) {
+			t.Error("the CLI echoed a secret input")
+		}
+	}
+	if !strings.Contains(said, "check the path after @") || !strings.Contains(said, "use an absolute path after @") || !strings.Contains(said, "For a value that starts with @, put the value in a file") {
+		t.Error("the CLI should explain the file input and how to enter a leading @")
+	}
+}
+
 func TestSetBoardSecretsKeepsWhatIsSetUnlessAsked(t *testing.T) {
 	pairedWith(t, []board.BoardView{{ProjectID: "shop", Linked: true, Profile: &board.Profile{Secrets: []board.BoardSecret{{Name: "NPM_TOKEN"}}}}})
 	if err := state.SetBoardSecret("shop", "NPM_TOKEN", "npm_kept_value_1"); err != nil {
@@ -205,7 +238,7 @@ func TestSecretInputRefusesAFileTooLargeToBeASecret(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Repeat("a", maxSecretFileBytes+1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := secretInput(board.BoardSecret{Name: "CERT", As: board.SecretFile}, "@"+path); err == nil || !strings.Contains(err.Error(), "holds more than CERT can") {
+	if _, err := secretInput(board.BoardSecret{Name: "CERT", As: board.SecretFile}, "@"+path); err == nil || !strings.Contains(err.Error(), "holds more than CERT can") || strings.Contains(err.Error(), path) {
 		t.Fatalf("err = %v", err)
 	}
 	if v, err := secretInput(board.BoardSecret{Name: "CERT"}, "typed_value"); err != nil || v != "typed_value" {
