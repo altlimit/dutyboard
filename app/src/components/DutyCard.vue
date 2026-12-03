@@ -48,6 +48,7 @@ const role = computed(() => {
         <span v-if="showPriority" class="badge" :class="`badge--${d.priority}`">{{ priorityLabel(d.priority) }}</span>
         <span v-if="d.kind === 'setup' || d.kind === 'rules'" class="badge badge--active">{{ d.kind }}</span>
         <span v-if="d.kind === 'roster'" class="badge badge--active" title="Drafts the board's team for its owner to accept">team</span>
+        <span v-if="d.report === true" class="badge">report</span>
         <span v-if="role" class="badge badge--role" :title="d.status === 'active' ? `${role} is working it` : `With ${role}`">{{ role }}</span>
         <span v-if="d.bounces && d.status !== 'done'" class="badge" :title="`A reviewer has sent this back ${d.bounces} time${d.bounces === 1 ? '' : 's'}`">sent back ×{{ d.bounces }}</span>
         <span class="badge">{{ originLabel(d, user) }}</span>

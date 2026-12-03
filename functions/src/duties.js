@@ -127,6 +127,14 @@ export const MAX_EXPIRE_DAYS = 365;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 export const expireDays = (v, field = "expire_after_days") => intIn(v, field, 0, MAX_EXPIRE_DAYS, 0);
+
+export function reportFlag(value, kind) {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") throw badRequest("'report' must be true or false");
+  if ((kind || "work") !== "work") throw badRequest("only work duties can be reports");
+  return value;
+}
+
 /** When a duty in `status` is removed from the board, or null if it is not. */
 export const expiresAt = (duty, status, now) => (status === "done" && duty.expire_after_days > 0 ? now + duty.expire_after_days * DAY_MS : null);
 const EXCLUSIVE_KINDS = new Set(["setup", "rules"]);
@@ -1543,6 +1551,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store);
   const priority = oneOf(body.priority, "priority", PRIORITIES, "next");
   const kind = internal.note ? "note" : internal.reviewNotes ? "note_review" : oneOf(body.kind, "kind", KINDS, "work");
+  const report = reportFlag(body.report, kind);
   const delaySeconds = filingDelay(body, priority, kind);
   const submit = ctx.caller.scope === "submit";
   const agentId = submit ? "" : agentIdFrom(ctx, body, { required: false });
@@ -1666,6 +1675,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     last_question: review ? str(body.question, "question", { max: 4000, fallback: `Created from ${sources.length === 1 ? "note" : "notes"}. Approve this suggested duty?` }) : null,
     last_resolution: null,
     kind,
+    ...(kind === "work" ? { report: report ?? false } : {}),
     reserved_for: reservedFor,
     affinity: null,
     lane: null,
@@ -1871,6 +1881,7 @@ export function seedDuty(project, { title, brief, kind, priority = "next", reser
     last_question: null,
     last_resolution: null,
     kind,
+    ...(kind === "work" ? { report: false } : {}),
     reserved_for: reservedFor,
     affinity: null,
     lane: null,
@@ -2360,6 +2371,7 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   const agentId = agentIdFrom(ctx, body, { required: false });
   const now = Date.now();
+  const report = terminal === "done" && reportFlag(body.report, duty.kind);
 
   if (duty.kind === "note") throw conflict("notes stay in the notes lane; delete a note to remove it");
   if (duty.approval_required && ctx.caller.kind !== "human") throw forbidden("only a person may approve or reject this suggestion");
@@ -2383,6 +2395,7 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
     pending_outcome: null,
     status: terminal,
     outcome_summary: summary,
+    ...(report ? { report: true } : {}),
     holder: null,
     lane: null,
     affinity: null,
@@ -3316,6 +3329,7 @@ export async function updateDuty(ctx, body) {
   const next = { ...stripMeta(duty), updated_at: now };
 
   if (Object.hasOwn(body, "agent_options")) next.agent_options = dutyAgentOptions(body.agent_options);
+  if (Object.hasOwn(body, "report")) next.report = reportFlag(body.report, duty.kind);
   if (body.title != null) next.title = str(body.title, "title", { required: true, max: 200 });
   if (body.brief != null) next.brief = str(body.brief, "brief", { required: true, max: MAX_BRIEF });
   if (body.priority != null) {
@@ -3754,6 +3768,7 @@ function briefOf(duty, { full = false } = {}) {
   // A note an agent left: from which duty, and by whom, so a person can see why it was written.
   if (duty.from_duty_id) out.from = { duty_id: duty.from_duty_id, role: duty.from_role || null, name: duty.created_by_name || null };
   if (duty.approval_required) out.approval_required = true;
+  if (duty.report === true) out.report = true;
   if (duty.reserved_for) out.reserved_for = duty.reserved_for;
   // Who on the board's team has it, and what the last role said when handing it on.
   if (duty.role) out.role = duty.role;

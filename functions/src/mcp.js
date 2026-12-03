@@ -98,6 +98,7 @@ const delaySchema = { type: "integer", minimum: 1, maximum: MAX_DELAY_SECONDS, d
 const SUBMIT_INSTRUCTIONS = `This connection files work on a DutyBoard and follows it; the board's own agents do the work. duty_enqueue files a duty — give it a brief a person or agent with no other context can act on, and an external_ref (your own id for the request) so a retry answers the duty already filed instead of filing it twice. duty_get reads one as it stands now; duty_changes lists those you filed that moved since a time you pass back; a finished duty's outcome_summary says what was done. duty_attach gives a duty its input files. duty_cancel takes back one nobody has started. You see only the duties this connection filed.`;
 
 const s = (description, extra = {}) => ({ type: "string", description, ...extra });
+const reportSchema = { type: "boolean", description: "true when this duty's whole output is a report for people to read, with findings in outcome_summary and anything longer attached, and nothing in the project is to change. Once done it waits, unread, for everyone on the board." };
 
 const dutyOptionsSchema = {
   type: ["array", "null"], minItems: 1, maxItems: 30,
@@ -157,6 +158,7 @@ const TOOLS = [
     description: "While holding a note_review, create proposed work in Needs you. Read ALL source_note_ids on the review, their files, threads and existing suggestions first. Consider related notes together; one duty can have several source notes. Supply source_note_ids naming the 1–50 notes supporting this proposal, all from the held review. Source links persist after approval, and each note lists its linked proposals. The duty cannot run until a human explicitly approves. Reuse external_ref for retries. Never implement the suggestion during the review.",
     inputSchema: { type: "object", properties: {
       title: s("Short title of the proposed work."), brief: s("What should be done and how to verify it."),
+      report: reportSchema,
       question: s("Optional clarification or approval question for the person."),
       source_note_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 50, description: "Notes from this review that support this proposal. Required for reviews containing more than one note; one source is inferred for legacy single-note reviews." },
       priority: s("Priority after approval.", { enum: PRIORITIES }),
@@ -205,6 +207,7 @@ const TOOLS = [
         agent_options: dutyOptionsSchema,
         title: s("One line naming the work."),
         brief: s("What needs doing and why, in a few sentences. This is what a future agent reads with no other context."),
+        report: reportSchema,
         priority: s("How it schedules.", { enum: PRIORITIES, default: "next" }),
         delay_seconds: delaySchema,
         spawned_by: s("The duty you were working on when you found this."),
@@ -377,6 +380,7 @@ const TOOLS = [
       properties: {
         duty_id: s("The duty you are finishing."),
         outcome_summary: s("What was actually done, in markdown: one sentence first, then a few bullets when there is more than one change."),
+        report: { type: "boolean", description: "true only when the outcome summary and any attached files are this duty's whole output: nothing was changed, landed or deployed. It then waits, unread, for everyone on the board. A duty filed as a report already is one." },
         agent_id: s("Which agent you are. Defaults to the id configured on this connection."),
       },
       required: ["duty_id", "outcome_summary"],
@@ -606,6 +610,7 @@ const TOOLS = [
         agent_options: dutyOptionsSchema,
         title: s("One line naming the work, used as each filed duty's title."),
         brief: s("What needs doing, every time it comes round. Written for an agent with no other context."),
+        report: reportSchema,
         cron: s("Five fields — minute, hour, day of the month, month, day of the week. '0 9 * * 1' is 9am every Monday."),
         priority: s("How each filed duty schedules.", { enum: STANDARD_PRIORITIES, default: "next" }),
         reserved_for: s("A machine's agent prefix, if the work can only be done on that machine."),
@@ -645,6 +650,7 @@ const TOOLS = [
         schedule_id: s("The schedule, from duty_schedule_list."),
         title: s("A new title for the duties it files."),
         brief: s("A new brief."),
+        report: reportSchema,
         cron: s("A new five-field repeat."),
         priority: s("How each filed duty schedules.", { enum: STANDARD_PRIORITIES }),
         enabled: { type: "boolean", description: "False pauses it; true starts it again." },

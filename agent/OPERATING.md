@@ -387,6 +387,7 @@ twice.
 - A person can cancel a duty at any time. It ends `failed`, your session is stopped, and the
   machine's worktree or folder for it is removed. Anything after that is refused.
 - `duty_complete` needs a non-empty `outcome_summary`.
+- For a duty whose whole output is a report, put the findings in `outcome_summary`, attach anything longer, and pass `report: true` to `duty_complete`.
 - Use `duty_fail` only for work that genuinely cannot be done. Anything a person could
   unblock is a `needs_decision`, not a failure.
 - A schedule can only be written while you hold an active duty, and one occurrence of it files

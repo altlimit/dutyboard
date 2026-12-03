@@ -200,6 +200,7 @@ function snapshotOf(duty, status, consoleUrl) {
     title: duty.title,
     status,
     priority: duty.priority,
+    report: duty.report === true,
     external_ref: duty.external_ref || null,
     metadata: duty.metadata || null,
     outcome_summary: duty.outcome_summary || null,

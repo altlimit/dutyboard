@@ -68,6 +68,7 @@ function openRun(event, dutyId) {
         <p class="row small muted" style="margin: 0.3rem 0 0">
           <span class="badge" :class="schedule.enabled ? 'badge--active' : ''">{{ schedule.enabled ? "On" : "Paused" }}</span>
           <span>{{ repeat }}{{ schedule.tz ? ` (${schedule.tz})` : "" }}</span>
+          <span v-if="schedule.report">a report each time</span>
           <span v-if="schedule.runs">{{ schedule.runs }} {{ schedule.runs === 1 ? "run" : "runs" }} so far</span>
         </p>
       </div>

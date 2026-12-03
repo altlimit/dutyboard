@@ -31,7 +31,7 @@ import { dutyAgentOptions } from "./profile.js";
 import { scheduleId } from "./ids.js";
 import { putOp } from "./store.js";
 import { requireHuman, resolveProject } from "./identity.js";
-import { STANDARD_PRIORITIES as PRIORITIES, RANK, PARKED, UNFINISHED, MAX_OPEN_DUTIES, expireDays, seedDuty, stripMeta } from "./duties.js";
+import { STANDARD_PRIORITIES as PRIORITIES, RANK, PARKED, UNFINISHED, MAX_OPEN_DUTIES, expireDays, reportFlag, seedDuty, stripMeta } from "./duties.js";
 import { notifyNeedsYou } from "./notify.js";
 import { putDuty, writeDutyOps } from "./duty-write.js";
 
@@ -239,6 +239,7 @@ export function scheduleView(row, now = Date.now()) {
     agent_options: row.agent_options ?? null,
     reserved_for: row.reserved_for || null,
     expire_after_days: row.expire_after_days || 0,
+    report: row.report === true,
     check: row.check || null,
     quiet_runs: row.quiet_runs || 0,
     last_quiet_at: row.last_quiet_at || null,
@@ -329,6 +330,7 @@ export async function updateSchedule(ctx, body) {
     tz: has(body, "tz") ? body.tz : row.tz,
     offset_min: has(body, "offset_min") ? body.offset_min : row.offset_min,
     expire_after_days: has(body, "expire_after_days") ? body.expire_after_days : row.expire_after_days,
+    report: has(body, "report") ? body.report : row.report,
     check: has(body, "check") ? body.check : row.check,
   };
   const fields = scheduleFields(ctx, wanted, now);
@@ -524,6 +526,7 @@ function scheduleFields(ctx, body, now) {
       offset_checked_at: has(body, "offset_min") ? now : null,
       // How long each duty it files stays on the board once done; 0 keeps them.
       expire_after_days: expireDays(body.expire_after_days),
+      report: reportFlag(body.report) ?? false,
       // A command the machine runs before waking an agent for the duty; see quietDuty.
       check: str(body.check, "check", { max: 2000, fallback: "" }) || null,
     },
@@ -759,6 +762,7 @@ async function fireSchedule(ctx, row, now) {
         agent_options: row.agent_options ?? null,
         schedule_id: row.key,
         expire_after_days: row.expire_after_days || 0,
+        report: row.report === true,
         expires_at: null,
         check: row.check || null,
         // Straight to the role the last run was routed to. A role the team no longer has falls back

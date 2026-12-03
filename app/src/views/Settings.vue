@@ -2,6 +2,7 @@
 import SaveFeedback from "../components/SaveFeedback.vue";
 import DutyLink from "../components/DutyLink.vue";
 import DutyAgentPriority from "../components/DutyAgentPriority.vue";
+import DutyReportField from "../components/DutyReportField.vue";
 import BoardNav from "../components/BoardNav.vue";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
@@ -1315,6 +1316,7 @@ function tabKey(event) {
               <template v-if="s.enabled && s.next_due_at"> — next {{ runText(s.next_due_at, s.tz) }}</template>
               <template v-if="s.origin === 'agent'"> · set up by {{ s.created_by_name || "an agent" }}</template>
               <template v-if="s.expire_after_days"> · each removed {{ s.expire_after_days === 1 ? "a day" : `${s.expire_after_days} days` }} after it is done</template>
+              <template v-if="s.report"> · a report each time</template>
             </p>
             <p v-if="s.runs || s.skipped" class="hint">
               Filed {{ s.runs }}<template v-if="s.runs === 1"> duty</template><template v-else> duties</template>
@@ -1456,6 +1458,7 @@ function tabKey(event) {
               Keeps the board from filling up with old runs. The next run still hears how the last one went.
             </p>
           </div>
+          <DutyReportField v-model="scheduleForm.report" :disabled="busy" />
           <div class="row">
             <button class="primary" type="submit" :disabled="busy || !zoneKnown || !scheduleForm.title.trim() || !scheduleForm.brief.trim()">
               {{ scheduleForm.schedule_id ? "Save" : "Make it recur" }}

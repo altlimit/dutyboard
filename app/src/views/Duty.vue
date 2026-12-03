@@ -1,6 +1,7 @@
 <script setup>
 import DutyLink from "../components/DutyLink.vue";
 import DutyAgentPriority from "../components/DutyAgentPriority.vue";
+import DutyReportField from "../components/DutyReportField.vue";
 import BoardNav from "../components/BoardNav.vue";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
@@ -69,6 +70,7 @@ const KEEP_DELAY = "keep_delay";
 const MAX_BRIEF = 4000;
 const edit = ref({ title: "", brief: "", priority: "next", status: "queued" });
 let originalBrief = "";
+let originalReport = false;
 
 let socket = null;
 let refreshTimer = null;
@@ -197,6 +199,7 @@ async function loadAttachments(read) {
 function resetEdit() {
   // Match the textarea's newline normalization without rewriting an unchanged stored brief.
   originalBrief = (duty.value.brief || "").replace(/\r\n?/g, "\n");
+  originalReport = duty.value.report === true;
   edit.value = {
     title: duty.value.title,
     brief: originalBrief,
@@ -204,6 +207,7 @@ function resetEdit() {
     agent_options: duty.value.agent_options?.map((o) => ({ ...o })) ?? null,
     status: duty.value.status,
     expire_after_days: duty.value.expire_after_days || 0,
+    report: originalReport,
   };
 }
 
@@ -331,11 +335,12 @@ const addNote = () =>
 async function saveEdits() {
   await act(async () => {
     if (edit.value.agent_options?.length === 0) throw new Error("Add a model combination, or use board defaults.");
-    const { brief, priority, ...fields } = edit.value;
+    const { brief, priority, report, ...fields } = edit.value;
     if (brief !== originalBrief) {
       if (brief.trim().length > MAX_BRIEF) throw new Error(`Shorten the brief to ${MAX_BRIEF.toLocaleString("en-US")} characters or fewer before saving.`);
       fields.brief = brief;
     }
+    if (report !== originalReport) fields.report = report;
     await api("/duty/update", { duty_id: props.dutyId, ...fields, ...(priority === KEEP_DELAY ? {} : { priority }) });
     editing.value = false;
   }, "Saved.", { feedback: { error: saveError, notice: saveNotice } });
@@ -415,6 +420,7 @@ onUnmounted(() => {
           <span v-if="duty.kind === 'setup'" class="badge badge--active" title="Gets one machine ready for the project">setup</span>
           <span v-if="duty.kind === 'rules'" class="badge badge--active" title="Drafts the board's rules for the owner to accept">rules</span>
           <span v-if="duty.kind === 'roster'" class="badge badge--active" title="Drafts the board's team for the owner to accept">team</span>
+          <span v-if="duty.report === true" class="badge">report</span>
           <span v-if="roleLabel" class="badge badge--role" :title="duty.status === 'active' ? `${roleLabel} is working it` : `It is with ${roleLabel}, the role on this board's team that takes it next`">
             {{ duty.status === "active" ? "" : "with " }}{{ roleLabel }}
           </span>
@@ -500,6 +506,7 @@ onUnmounted(() => {
             </select>
             <p v-if="duty.status === 'done'" class="hint">It is done already, so a new choice counts from now.</p>
           </div>
+          <DutyReportField v-if="(duty.kind || 'work') === 'work'" v-model="edit.report" :disabled="posting" />
           <div class="row">
             <button ref="saveButton" class="primary" type="submit" :disabled="posting">Save</button>
             <button type="button" :disabled="posting" @click="cancelEdit">Cancel</button>

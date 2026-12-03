@@ -1286,7 +1286,7 @@ only when you first try it hosted.
 | --- | --- | --- |
 | `/duty/poll` | agent | Held duty + the top of the queue, with any resolution folded in. |
 | `/duty/claim` | agent | `queued` → `active`, for exactly one agent. |
-| `/duty/enqueue` | both | New work. `immediate_blocker` interrupts what the caller holds. `external_ref` makes a retry answer the duty already filed; `metadata` is the caller's own; `reserved_for` sends it to one runner. |
+| `/duty/enqueue` | both | New work. Optional `report` marks a work duty whose output is a report. `immediate_blocker` interrupts what the caller holds. `external_ref` makes a retry answer the duty already filed; `metadata` is the caller's own; `reserved_for` sends it to one runner. |
 | `/duty/get` | both | One duty or note; notes include paginated linked suggestions with `suggestions_cursor`. |
 | `/duty/list` | both | Browse lanes without claiming; `status`, `limit` and `cursor`. Not available to submit tokens. |
 | `/duty/suggest` | agent | During a held review, file an approval-required suggestion linked to its supporting `source_note_ids`. |
@@ -1296,7 +1296,7 @@ only when you first try it hosted.
 | `/duty/changes` | token | The duties this token filed that changed since `since`, oldest first, with `next_since` to pass back. |
 | `/duty/cancel` | both | Call a duty off: `→ failed`, with the reason. A person may cancel any unfinished duty on their board, and the machine holding it stops the session and removes its worktree or folder. A token may cancel only what it filed, while nobody is working on it. |
 | `/duty/checkpoint` | both | Post to the thread; optionally park the duty. |
-| `/duty/complete` | agent | `active` → `done`. Requires an outcome summary. Refused once, with the notes, when a person wrote on the duty since the session was shown its notes. |
+| `/duty/complete` | agent | `active` → `done`. Requires an outcome summary. On work duties, `report: true` sets the flag and `false` or omission preserves it. Refused once, with the notes, when a person wrote on the duty since the session was shown its notes. |
 | `/duty/fail` | agent | `→ failed`, with a reason. Refused for unread notes like complete. |
 | `/duty/quiet` | machine | A scheduled duty whose check found nothing to do: removed, and counted on its schedule. |
 | `/duty/thread` | both | The decision log for one duty. |
@@ -1306,7 +1306,7 @@ only when you first try it hosted.
 | `/duty/attachment/delete` | both | Remove a file, and the object behind it. |
 | `/duty/resolve` | human | Answer a question; re-queue at the front. |
 | `/duty/reopen` | human | `done`/`failed` → `queued`, with a required note saying why. |
-| `/duty/update` · `/duty/delete` | human | Edit a duty; remove one (owner only). |
+| `/duty/update` · `/duty/delete` | human | Edit a duty, including setting `report` to `true` or `false` on work duties. Remove a duty (owner only). |
 | `/board/links` · `/board/call` | agent | Discover outgoing grants; invoke an allowed operation with target `project_id` and nested `arguments`. |
 | `/board/access/list` | human | Read incoming and outgoing grants on an accessible board. |
 | `/board/access/set` · `/board/access/remove` | owner | Grant or revoke source-board access to the receiving board. |
@@ -1323,7 +1323,7 @@ only when you first try it hosted.
 | `/board/rules/submit` | agent | While holding an active duty of any kind but a note review: hand in proposed rules, as a draft a person accepts. The board keeps one draft; a new one replaces it. |
 | `/board/rules/set` · `/board/rules/accept` | owner | Write the rules by hand, or put the draft in force. |
 | `/schedules/list` | any | The board's recurring duties, what each repeats and when it next comes round. |
-| `/schedules/create` · `/schedules/update` · `/schedules/delete` | human, or an agent holding a duty | Make work recur, change or pause it, stop it. `next_due_at` on an update moves the next run, which is how the console files one now. |
+| `/schedules/create` · `/schedules/update` · `/schedules/delete` | human, or an agent holding a duty | Make work recur, change or pause it, stop it. Optional `report` applies to each duty the schedule files. `next_due_at` on an update moves the next run, which is how the console files one now. |
 | `/schedules/sync` | any | Tell the board what its schedules' timezones are worth in minutes from UTC, and read back what it believes. |
 | `/schedules/history` | any | The duties one schedule has filed, newest first, with how each went. A page at a time (`limit` up to 50, `cursor` for the rest). |
 | `/me/access` | human | Repair this person's `boards` claim; says whether their token is behind. |

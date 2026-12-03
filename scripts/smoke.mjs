@@ -704,10 +704,10 @@ async function main() {
   check("options were kept with the question", !!thread.entries.find((e) => e.metadata && e.metadata.suggested_options), thread.entries);
 
   // --- MCP ----------------------------------------------------------------
-  const rpc = async (method, params, id = 1) => {
+  const rpc = async (method, params, id = 1, token = agent) => {
     const res = await fetch(`${API}/mcp?agent=alpha`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${agent}` },
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     });
     return res.status === 202 ? null : res.json();
@@ -725,6 +725,49 @@ async function main() {
   const mcpBad = await rpc("tools/call", { name: "duty_claim", arguments: { duty_id: "duty_nope" } });
   check("a failing tool answers isError, not a protocol error", mcpBad.result.isError === true, mcpBad);
   check("and says what went wrong", /NOT_FOUND/.test(mcpBad.result.content[0].text), mcpBad.result.content);
+
+  // --- report duties -----------------------------------------------------
+  const reportBoard = `${projectId}-reports`;
+  await call("/projects/create", { project_id: reportBoard, name: "Report duties" }, human);
+  const reportAgent = (await call("/tokens/mint", { project_id: reportBoard, name: "Reporter", default_agent_id: "alpha" }, human)).token;
+  const reportBody = { title: "Water levels", brief: "Summarize the readings." };
+  const reportTool = async (name, args) => (await rpc("tools/call", { name, arguments: args }, 1, reportAgent)).result;
+  const readReport = async duty_id => (await call("/duty/get", { duty_id }, human)).duty;
+  for (const name of ["duty_enqueue", "duty_suggest", "duty_complete", "duty_schedule_create", "duty_schedule_update"]) {
+    const schema = tools.result.tools.find(tool => tool.name === name)?.inputSchema;
+    check(`${name} offers an optional report boolean`, schema?.properties.report?.type === "boolean" && !schema.required?.includes("report"));
+  }
+
+  const restReport = await call("/duty/enqueue", { project_id: reportBoard, ...reportBody, report: true }, human);
+  check("REST files a report", (await readReport(restReport.duty_id)).report === true);
+  await call("/duty/claim", { duty_id: restReport.duty_id }, reportAgent);
+  await call("/duty/complete", { duty_id: restReport.duty_id, outcome_summary: "Steady.", report: false }, reportAgent);
+  check("REST completion preserves a filed report", (await readReport(restReport.duty_id)).report === true);
+  await call("/duty/update", { duty_id: restReport.duty_id, report: false }, human);
+  check("REST editing can clear a completed report", (await readReport(restReport.duty_id)).report === undefined);
+  const wrongKind = await call("/duty/enqueue", { project_id: reportBoard, ...reportBody, kind: "setup", report: false }, human, { expectStatus: true });
+  check("REST refuses report on a non-work duty", wrongKind.status === 400 && /only work duties/.test(wrongKind.json.error?.message), wrongKind);
+
+  const mcpReport = await reportTool("duty_enqueue", { ...reportBody, report: true });
+  check("MCP files a report", !mcpReport.isError && (await readReport(mcpReport.structuredContent.duty_id)).report === true, mcpReport);
+  const mcpDuty = mcpReport.structuredContent.duty_id;
+  await call("/duty/update", { duty_id: mcpDuty, report: false }, human);
+  await call("/duty/claim", { duty_id: mcpDuty }, reportAgent);
+  const scheduledReport = await reportTool("duty_schedule_create", { ...reportBody, cron: "0 9 * * 1", report: true });
+  check("MCP creates a recurring report", !scheduledReport.isError && scheduledReport.structuredContent.schedule.report === true, scheduledReport);
+  const reportScheduleId = scheduledReport.structuredContent.schedule.schedule_id;
+  const unflaggedSchedule = await reportTool("duty_schedule_update", { schedule_id: reportScheduleId, report: false });
+  check("MCP can stop making future runs reports", !unflaggedSchedule.isError && unflaggedSchedule.structuredContent.schedule.report === false, unflaggedSchedule);
+  await call("/schedules/update", { schedule_id: reportScheduleId, report: true }, human);
+  const reportSchedules = await call("/schedules/list", { project_id: reportBoard }, human);
+  check("REST lists a recurring report", reportSchedules.schedules.find(s => s.schedule_id === reportScheduleId)?.report === true);
+
+  const invalidReport = await reportTool("duty_complete", { duty_id: mcpDuty, outcome_summary: "Steady.", report: "true" });
+  check("MCP rejects a non-boolean report at completion", invalidReport.isError && /must be true or false/.test(invalidReport.content[0].text), invalidReport);
+  const completedReport = await reportTool("duty_complete", { duty_id: mcpDuty, outcome_summary: "Steady.", report: true });
+  const savedReport = await readReport(mcpDuty);
+  check("MCP completion adds the flag with the outcome", !completedReport.isError && savedReport.report === true && savedReport.status === "done", savedReport);
+  await call("/projects/delete", { project_id: reportBoard, confirm: reportBoard }, human);
 
   // --- the console's own read path ---------------------------------------
   // The browser reads the datastore DIRECTLY with its identity token; row rules on the
@@ -2046,13 +2089,14 @@ async function main() {
   );
   if (reviewed) {
     await call("/duty/claim", { duty_id: clockReview.id }, notesAgent);
-    const fromClock = await call("/duty/suggest", { title: "Print the menu card", brief: "Large type, one page.", source_note_ids: [clockNote.duty_id] }, notesAgent);
+    const fromClock = await call("/duty/suggest", { title: "Report on the menu card", brief: "Summarize the readability of the one-page card.", source_note_ids: [clockNote.duty_id], report: true }, notesAgent);
     check("what it suggests still waits for a person", fromClock.status === "needs_decision", fromClock);
     await call("/duty/complete", { duty_id: clockReview.id, outcome_summary: `Suggested ${fromClock.duty_id}.` }, notesAgent);
     check("finishing the review deletes no note", (await call("/duty/get", { duty_id: clockNote.duty_id }, human, { expectStatus: true })).status === 200);
     await call("/duty/resolve", { duty_id: fromClock.duty_id, approve: true, resolution_text: "Approved." }, human);
+    check("an approved suggestion keeps its report flag", (await readReport(fromClock.duty_id)).report === true);
     await call("/duty/claim", { duty_id: fromClock.duty_id }, notesAgent);
-    await call("/duty/complete", { duty_id: fromClock.duty_id, outcome_summary: "Printed." }, notesAgent);
+    await call("/duty/complete", { duty_id: fromClock.duty_id, outcome_summary: "The one-page card is readable at arm's length." }, notesAgent);
     const noteGone = await call("/duty/get", { duty_id: clockNote.duty_id }, human, { expectStatus: true });
     check("once the work from a note is done, the note is deleted", noteGone.status === 404, noteGone);
     const doneThread = (await call("/duty/thread", { duty_id: fromClock.duty_id }, human)).entries || [];
@@ -2336,7 +2380,7 @@ async function main() {
     check("submit token cannot choose its own deadline", delayInjection.status === 400);
     await call("/duty/cancel", { duty_id: delayedSubmit.duty_id, reason: "Checked" }, sub);
 
-    const filed = await call("/duty/enqueue", { title: "Build 42", brief: "Run build 42 and report.", external_ref: "build-42", metadata: { run: 42 } }, sub);
+    const filed = await call("/duty/enqueue", { title: "Build 42", brief: "Run build 42 and report.", external_ref: "build-42", metadata: { run: 42 }, report: true }, sub);
     check("a submit token files a duty", filed.status === "queued" && filed.external_ref === "build-42" && !filed.existing, filed);
     const refiled = await call("/duty/enqueue", { title: "Build 42", brief: "Run build 42 and report.", external_ref: "build-42" }, sub);
     check("filing the same external_ref again answers the duty already filed", refiled.duty_id === filed.duty_id && refiled.existing === true, refiled);
@@ -2391,7 +2435,7 @@ async function main() {
     check("and calling one it was not offered is an unknown tool", !!subClaim.error, subClaim);
 
     const before = await call("/duty/changes", { since: 0 }, sub);
-    check("its changes list what it filed", before.duties.some((d) => d.id === filed.duty_id && d.status === "queued"), before);
+    check("its changes list the report it filed", before.duties.some((d) => d.id === filed.duty_id && d.status === "queued" && d.report === true), before);
     check("and nothing it did not", !before.duties.some((d) => d.id === humans.duty_id || d.id === theirs.duty_id), before.duties.map((d) => d.id));
     const quiet = await call("/duty/changes", { since: before.next_since }, sub);
     check("asked again from where it left off, nothing has moved", quiet.duties.length === 0, quiet);

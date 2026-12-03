@@ -10,6 +10,7 @@ import { api, putSigned } from "../lib/altengine.js";
 import { PRIORITIES, expiryChoices } from "../lib/duties.js";
 import { pastedFiles } from "../lib/paste.js";
 import DutyAgentPriority from "./DutyAgentPriority.vue";
+import DutyReportField from "./DutyReportField.vue";
 
 const props = defineProps({
   projectId: { type: String, default: "" },
@@ -52,7 +53,7 @@ watch(board, loadBoard);
 
 /** How long a finished duty stays, as the board's settings say a new one should start. */
 const defaultExpiry = () => (profile.value && profile.value.expire_after_days) || 0;
-const blankDraft = () => ({ title: "", brief: "", priority: "next", delay_seconds: "", agent_options: null, expire_after_days: defaultExpiry() });
+const blankDraft = () => ({ title: "", brief: "", priority: "next", delay_seconds: "", agent_options: null, expire_after_days: defaultExpiry(), report: false });
 const draft = ref(blankDraft());
 watch(() => draft.value.priority, (priority) => {
   if (priority !== "delayed") draft.value.delay_seconds = "";
@@ -63,7 +64,7 @@ watch(profile, () => {
 const adding = ref(false);
 const error = ref("");
 
-/** "More options": models, priority, how long it stays. Folded unless one of them was set. */
+/** Show choices that differ from the default even while the options are folded. */
 const moreOpen = ref(false);
 const changed = computed(() => {
   const out = [];
@@ -72,6 +73,7 @@ const changed = computed(() => {
   if (draft.value.expire_after_days !== defaultExpiry()) {
     out.push(draft.value.expire_after_days ? `removed ${draft.value.expire_after_days === 1 ? "a day" : `${draft.value.expire_after_days} days`} after done` : "kept on the board");
   }
+  if (draft.value.report) out.push("report");
   return out;
 });
 const titleInput = ref(null);
@@ -160,6 +162,7 @@ async function add() {
       ...(draft.value.priority === "delayed" ? { delay_seconds: draft.value.delay_seconds } : {}),
       agent_options: draft.value.agent_options,
       expire_after_days: draft.value.expire_after_days,
+      report: draft.value.report,
       // The files go up once it exists; a runner that claims it first waits for this many.
       expect_files: files.value.length,
     });
@@ -255,6 +258,7 @@ const submitLabel = computed(() => {
           </select>
           <p class="hint">For one-off work nobody needs the record of — it is removed with its thread and files.</p>
         </div>
+        <DutyReportField v-model="draft.report" :disabled="adding" />
       </div>
     </details>
     <p v-if="error" class="notice notice--error" role="alert" style="margin: 0">{{ error }}</p>
