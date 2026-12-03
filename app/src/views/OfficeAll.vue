@@ -12,6 +12,7 @@ import { provideOfficeQuestions } from "../lib/officeQuestions.js";
 import { useBoards } from "../lib/useBoards.js";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
+import OfficeDisplay from "../components/OfficeDisplay.vue";
 import OfficeRoom from "../components/OfficeRoom.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
 import QuickDuty from "../components/QuickDuty.vue";
@@ -68,7 +69,6 @@ const failed = computed(() => officeDuties.value.filter((d) => d.status === "fai
 const finished = computed(() => officeDone.value.map((d) => officeRoomRow(d, {
   note: outcomeNote(d), board: roomTag(d.project_id),
 })));
-const waiting = ref(null);
 const quick = ref(null);
 
 // A duty, or a recurring duty from the desk on call for it, read over the office — kept in the
@@ -186,64 +186,74 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="wrap wrap--full stack">
-    <div>
-      <h1>Office</h1>
-      <p class="muted small" style="margin: 0">Each board is a room of cubicles, one per role. Whoever has nothing in hand is in the breakroom.</p>
-    </div>
-
-    <p v-if="error || officeError" class="notice notice--error" role="alert">{{ error || officeError }}</p>
-    <p v-if="loading" class="muted" role="status">Loading…</p>
-    <p v-else-if="!all.length" class="empty">No boards yet, so the building is empty. Create one, then put it on a machine.</p>
-    <template v-else>
-      <div class="row row--between">
-        <p class="row small muted" style="margin: 0; gap: 0.6rem">
-          <span v-if="liveState" class="livedot" :class="`livedot--${liveState}`" role="status">{{ liveState === "live" ? "Live" : liveState }}</span>
-          <span>{{ officeBoards.length }} {{ officeBoards.length === 1 ? "room" : "rooms" }}</span>
-          <button v-if="hiddenQuiet" type="button" class="link small" @click="showQuiet = true">Show {{ hiddenQuiet }} quiet {{ hiddenQuiet === 1 ? "board" : "boards" }}</button>
-          <button v-else-if="showQuiet" type="button" class="link small" @click="showQuiet = false">Hide quiet boards</button>
-        </p>
-        <!-- At the top, and opening over the office: no scrolling down to file something. -->
-        <QuickDuty ref="quick" :boards="officeBoards" @added="loadOffice" />
+  <OfficeDisplay :show-floor="!loading && !!all.length && officeLoaded" :error="error || officeError">
+    <template #header="{ enter }">
+      <div>
+        <h1>Office</h1>
+        <p class="muted small" style="margin: 0">Each board is a room of cubicles, one per role. Whoever has nothing in hand is in the breakroom.</p>
       </div>
-      <p v-if="!officeLoaded" class="muted" role="status">Opening the office…</p>
+
+      <p v-if="error || officeError" class="notice notice--error" role="alert">{{ error || officeError }}</p>
+      <p v-if="loading" class="muted" role="status">Loading…</p>
+      <p v-else-if="!all.length" class="empty">No boards yet, so the building is empty. Create one, then put it on a machine.</p>
       <template v-else>
-        <OfficeBuilding
-          :boards="officeBoards"
-          :duties="officeDuties"
-          :recent="officeDone"
-          :next="upcoming ? upcoming.next : {}"
-          :activity="activity"
-          @ask="(key) => openAsking(key)"
-          @add="(id) => quick && quick.open(id)"
-          @desk="({ key }) => openDesk(key)"
-        />
-        <WaitingOnYou ref="waiting" :duties="asking" :boards="boardsById" @answered="rereadDuties" @open="openDuty" />
-        <div class="office-rooms">
-          <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
-          <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
-          <OfficeRoom title="Out tray" sub="recently updated" :rows="finished" :shown="8" empty="Nothing finished yet." tone="done" />
+        <div class="row row--between">
+          <p class="row small muted" style="margin: 0; gap: 0.6rem">
+            <span v-if="liveState" class="livedot" :class="`livedot--${liveState}`" role="status">{{ liveState === "live" ? "Live" : liveState }}</span>
+            <span>{{ officeBoards.length }} {{ officeBoards.length === 1 ? "room" : "rooms" }}</span>
+            <button v-if="hiddenQuiet" type="button" class="link small" @click="showQuiet = true">Show {{ hiddenQuiet }} quiet {{ hiddenQuiet === 1 ? "board" : "boards" }}</button>
+            <button v-else-if="showQuiet" type="button" class="link small" @click="showQuiet = false">Hide quiet boards</button>
+          </p>
+          <div class="row">
+            <button v-if="officeLoaded" type="button" @click="enter">Full screen</button>
+            <QuickDuty ref="quick" :boards="officeBoards" @added="loadOffice" />
+          </div>
         </div>
+        <p v-if="!officeLoaded" class="muted" role="status">Opening the office…</p>
       </template>
     </template>
-    <DeskDrawer
-      v-if="readingDesk && deskReady"
-      :key="readingDesk"
-      :desk-key="readingDesk"
-      :boards="officeBoards"
-      :duties="officeDuties"
-      :activity="activity"
-      :next="upcoming ? upcoming.next : {}"
-      @close="closeDesk"
-      @answered="rereadDuties"
-      @open="openDuty"
-      @schedule="openSchedule"
-    />
-    <template v-if="deskReady && all.length">
-      <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
-      <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
+    <template #floor>
+      <OfficeBuilding
+        :boards="officeBoards"
+        :duties="officeDuties"
+        :recent="officeDone"
+        :next="upcoming ? upcoming.next : {}"
+        :activity="activity"
+        @ask="openAsking"
+        @add="(id) => quick && quick.open(id)"
+        @desk="({ key }) => openDesk(key)"
+      />
     </template>
-  </div>
+    <template #questions>
+      <WaitingOnYou :duties="asking" :boards="boardsById" @answered="rereadDuties" @open="openDuty" />
+    </template>
+    <template #details>
+      <div class="office-rooms">
+        <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
+        <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
+        <OfficeRoom title="Out tray" sub="recently updated" :rows="finished" :shown="8" empty="Nothing finished yet." tone="done" />
+      </div>
+    </template>
+    <template #panels>
+      <DeskDrawer
+        v-if="readingDesk && deskReady"
+        :key="readingDesk"
+        :desk-key="readingDesk"
+        :boards="officeBoards"
+        :duties="officeDuties"
+        :activity="activity"
+        :next="upcoming ? upcoming.next : {}"
+        @close="closeDesk"
+        @answered="rereadDuties"
+        @open="openDuty"
+        @schedule="openSchedule"
+      />
+      <template v-if="deskReady && all.length">
+        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
+        <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="readingSchedule.projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
+      </template>
+    </template>
+  </OfficeDisplay>
 </template>
 
 <style scoped>

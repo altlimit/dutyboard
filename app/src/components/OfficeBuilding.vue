@@ -184,7 +184,9 @@ function centre(selector) {
   if (!el) return null;
   const a = box.getBoundingClientRect();
   const b = el.getBoundingClientRect();
-  return { x: b.left - a.left + b.width / 2, y: b.top - a.top + b.height / 2 };
+  // The fullscreen floor is scaled, but walkers and papers use the building's own coordinates.
+  const scale = a.width / parseFloat(getComputedStyle(box).width);
+  return { x: (b.left - a.left + b.width / 2) / scale, y: (b.top - a.top + b.height / 2) / scale };
 }
 const personAt = (key) => centre(`[data-person="${CSS.escape(key)}"]`);
 const deskAt = (key) => centre(`[data-desk="${CSS.escape(key)}"]`);

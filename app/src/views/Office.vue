@@ -9,6 +9,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import BoardNav from "../components/BoardNav.vue";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
+import OfficeDisplay from "../components/OfficeDisplay.vue";
 import OfficeRoom from "../components/OfficeRoom.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
 import QuickDuty from "../components/QuickDuty.vue";
@@ -279,8 +280,6 @@ onUnmounted(() => {
   if (runnerTimer) clearTimeout(runnerTimer);
 });
 
-/** The questions waiting on you, beside the building; a "?" in it brings one to the front. */
-const waiting = ref(null);
 const quick = ref(null);
 
 // The duty read over the office — or the recurring duty the on-call desk is waiting for — kept in the
@@ -291,94 +290,91 @@ const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
 </script>
 
 <template>
-  <div class="wrap wrap--full stack">
-    <BoardNav :project-id="projectId" :name="board?.name" active="office" />
-    <div class="row row--between">
-      <div>
-        <h1>{{ board ? board.name : projectId }} <span class="muted" style="font-weight: 500">— the office</span></h1>
-        <p class="row small muted" style="margin: 0; gap: 0.6rem">
-          <span class="livedot" :class="`livedot--${liveState}`" role="status">{{ liveState === "live" ? "Live" : liveState }}</span>
-          <router-link v-if="runners.length" :to="{ name: 'settings', params: { projectId } }">{{ machinesOnline }} of {{ runners.length }} {{ runners.length === 1 ? "machine" : "machines" }} online</router-link>
-          <span v-else>No machine works this board yet</span>
-          <span v-if="teamed">{{ roles.length }} roles</span>
+  <OfficeDisplay :show-floor="!loading && !!board" :error="error || dutyError" single>
+    <template #header="{ enter }">
+      <BoardNav :project-id="projectId" :name="board?.name" active="office" />
+      <div class="row row--between">
+        <div>
+          <h1>{{ board ? board.name : projectId }} <span class="muted" style="font-weight: 500">— the office</span></h1>
+          <p class="row small muted" style="margin: 0; gap: 0.6rem">
+            <span class="livedot" :class="`livedot--${liveState}`" role="status">{{ liveState === "live" ? "Live" : liveState }}</span>
+            <router-link v-if="runners.length" :to="{ name: 'settings', params: { projectId } }">{{ machinesOnline }} of {{ runners.length }} {{ runners.length === 1 ? "machine" : "machines" }} online</router-link>
+            <span v-else>No machine works this board yet</span>
+            <span v-if="teamed">{{ roles.length }} roles</span>
+          </p>
+        </div>
+        <div class="row" :class="{ 'board-actions': searchable }">
+          <FinishedSearchBox v-if="searchable" ref="searchBox" v-model="searchQuery" :searching="searching" @search="openFinished" />
+          <button v-if="officeLoaded" type="button" @click="enter">Full screen</button>
+          <QuickDuty v-if="board" ref="quick" :boards="[{ project_id: projectId, name: board.name }]" @added="loadDuties" />
+          <router-link class="btn" :to="{ name: 'board', params: { projectId } }">All duties</router-link>
+        </div>
+      </div>
+
+      <p v-if="error || dutyError" class="notice notice--error" role="alert">{{ error || dutyError }}</p>
+      <p v-if="loading" class="muted" role="status">Loading…</p>
+      <template v-else-if="board">
+        <p v-if="!teamed" class="notice">
+          This board has no team, so there is one cubicle: each duty is worked start to finish by whichever agent claims it.
+          <router-link :to="{ name: 'settings', params: { projectId }, query: { tab: 'team' } }">Give it a team</router-link>
+          to see duties pass from role to role.
         </p>
-      </div>
-      <div class="row" :class="{ 'board-actions': searchable }">
-        <FinishedSearchBox v-if="searchable" ref="searchBox" v-model="searchQuery" :searching="searching" @search="openFinished" />
-        <QuickDuty v-if="board" ref="quick" :boards="[{ project_id: projectId, name: board.name }]" @added="loadDuties" />
-        <router-link class="btn" :to="{ name: 'board', params: { projectId } }">All duties</router-link>
-      </div>
-    </div>
-
-    <p v-if="error || dutyError" class="notice notice--error" role="alert">{{ error || dutyError }}</p>
-    <p v-if="loading" class="muted" role="status">Loading…</p>
-
-    <template v-else-if="board">
-      <p v-if="!teamed" class="notice">
-        This board has no team, so there is one cubicle: each duty is worked start to finish by whichever agent claims it.
-        <router-link :to="{ name: 'settings', params: { projectId }, query: { tab: 'team' } }">Give it a team</router-link>
-        to see duties pass from role to role.
-      </p>
-      <p v-if="truncated" class="notice notice--warn">This board has more duties in its working set than the office draws. The most recently touched {{ WORKING_SET }} are shown.</p>
-
-      <div class="office">
-        <section aria-labelledby="floor-h" style="min-width: 0">
-          <h2 id="floor-h" class="sr-only">The team</h2>
-          <OfficeBuilding :boards="rooms" :duties="duties" :recent="recent" :next="next" :activity="activity" single @ask="openHere" @desk="({ key }) => openDesk(key)" @add="() => quick && quick.open(projectId)" />
-        </section>
-
-        <aside class="rooms">
-          <WaitingOnYou ref="waiting" class="waiting-room" @open="openDuty" :duties="needsYou" :boards="{ [projectId]: rooms[0] || {} }" single @answered="loadDuties" />
-
-          <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
-          <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
-          <OfficeRoom title="Across the floor" sub="latest handoffs" :rows="feed" :empty="teamed ? 'No duty has been handed on yet.' : 'Handoffs appear here once the board has a team.'" />
-          <OfficeRoom v-if="doneLoaded" title="Out tray" sub="recently updated" :rows="finished" empty="Nothing finished yet." tone="done" :more="moreDone" :loading="loadingMore || (moreDone && refreshingDuties)" @more="loadMoreDone" />
-        </aside>
-      </div>
+        <p v-if="truncated" class="notice notice--warn">This board has more duties in its working set than the office draws. The most recently touched {{ WORKING_SET }} are shown.</p>
+      </template>
     </template>
-    <DeskDrawer
-      v-if="readingDesk && officeLoaded"
-      :key="readingDesk"
-      :desk-key="readingDesk"
-      :boards="rooms"
-      :duties="duties"
-      :activity="activity"
-      :next="next"
-      single
-      @close="closeDesk"
-      @answered="loadDuties"
-      @open="openDuty"
-      @schedule="openSchedule"
-    />
-    <SidePanel v-if="finishedOpen" label="Finished work" @close="closeFinished">
-      <p v-if="searchError" class="notice notice--error" role="alert">{{ searchError }}</p>
-      <p v-if="searching" class="muted" role="status">Searching…</p>
-      <FinishedHits
-        v-if="hits"
-        :project-id="projectId"
-        :query="searchQuery"
-        :hits="hits"
-        :reindexing="reindexing"
-        :reindexed="reindexed"
-        in-panel
-        @clear="closeFinished"
-        @reindex="reindex({ confirmWithSearch: true })"
+    <template #floor>
+      <OfficeBuilding :boards="rooms" :duties="duties" :recent="recent" :next="next" :activity="activity" single @ask="openHere" @desk="({ key }) => openDesk(key)" @add="() => quick && quick.open(projectId)" />
+    </template>
+    <template #questions>
+      <WaitingOnYou class="waiting-room" @open="openDuty" :duties="needsYou" :boards="{ [projectId]: rooms[0] || {} }" single @answered="loadDuties" />
+    </template>
+    <template #details>
+      <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
+      <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
+      <OfficeRoom title="Across the floor" sub="latest handoffs" :rows="feed" :empty="teamed ? 'No duty has been handed on yet.' : 'Handoffs appear here once the board has a team.'" />
+      <OfficeRoom v-if="doneLoaded" title="Out tray" sub="recently updated" :rows="finished" empty="Nothing finished yet." tone="done" :more="moreDone" :loading="loadingMore || (moreDone && refreshingDuties)" @more="loadMoreDone" />
+    </template>
+    <template #panels>
+      <DeskDrawer
+        v-if="readingDesk && officeLoaded"
+        :key="readingDesk"
+        :desk-key="readingDesk"
+        :boards="rooms"
+        :duties="duties"
+        :activity="activity"
+        :next="next"
+        single
+        @close="closeDesk"
+        @answered="loadDuties"
+        @open="openDuty"
+        @schedule="openSchedule"
       />
-    </SidePanel>
-    <template v-if="!readingDesk || officeLoaded">
-      <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
-      <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
+      <SidePanel v-if="finishedOpen" label="Finished work" @close="closeFinished">
+        <p v-if="searchError" class="notice notice--error" role="alert">{{ searchError }}</p>
+        <p v-if="searching" class="muted" role="status">Searching…</p>
+        <FinishedHits
+          v-if="hits"
+          :project-id="projectId"
+          :query="searchQuery"
+          :hits="hits"
+          :reindexing="reindexing"
+          :reindexed="reindexed"
+          in-panel
+          @clear="closeFinished"
+          @reindex="reindex({ confirmWithSearch: true })"
+        />
+      </SidePanel>
+      <template v-if="!readingDesk || officeLoaded">
+        <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
+        <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
+      </template>
     </template>
-  </div>
+  </OfficeDisplay>
 </template>
 
 <style scoped>
-.office { display: grid; grid-template-columns: minmax(0, 1fr) minmax(16rem, 22rem); gap: 1rem; align-items: start; }
-@media (max-width: 1000px) {
-  .office { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 700px) {
+  .board-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-
-.rooms { display: grid; gap: 0.75rem; min-width: 0; }
 .waiting-room { border: 2px solid var(--warn); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; min-width: 0; }
 </style>
