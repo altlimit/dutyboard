@@ -110,6 +110,18 @@ func validateDeliveryWorktree(ctx context.Context, path string, s Spec, repo *st
 	return nil
 }
 
+// A moved checkout also retains its branch in the pinned clone.
+func (m *Manager) requireUnopenedDeliveryRepo(ctx context.Context, s Spec) error {
+	tip, err := deliveryRefHead(ctx, s.Repo, "refs/heads/"+s.Branch())
+	if err != nil {
+		return err
+	}
+	if tip != "" {
+		return fmt.Errorf("delivery repository %s has retained branch %s; restore its worktree at %q before retrying", deliveryRepoName(s.Name), s.Branch(), m.PathOf(s))
+	}
+	return nil
+}
+
 func deliveryBranchWorktree(ctx context.Context, s Spec) (string, error) {
 	return deliveryGit(ctx, s.Repo, "for-each-ref", "--format=%(worktreepath)", "--", "refs/heads/"+s.Branch())
 }

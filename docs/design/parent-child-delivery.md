@@ -331,7 +331,9 @@ canceled group needs more work.
 
 `Manager.PrepareDelivery` pins the configured clone, remote and base for every
 repository, then records clean parent seeds. An unopened extra is `null` in the
-prepare payload. `EnsureDeliveryChild` opens worktrees from the private accumulator.
+prepare payload. If the parent branch exists without its checkout at the configured path,
+restore that checkout and resolve any drafts before preparing. This also applies to a
+checkout moved with Git. `EnsureDeliveryChild` opens worktrees from the private accumulator.
 When the child is first to open a repository, this uses the pinned local base ref.
 The daemon may refresh that remote-tracking ref before opening the repository. A lazy
 seed can exist locally before the server knows about it. The first acknowledged receipt
@@ -377,8 +379,12 @@ all included worktrees, including repositories opened only by children. Root mer
 conflicts and dirty worktrees stay on disk for resolution. Before the first seed CAS,
 record its common ancestor with the configured base tip as the history baseline. A
 lazy seed uses its own base commit. Later movement of the delivery branch leaves this
-baseline fixed. Settled recovery, seal inputs, and import verify the full tip tree and
-the history since that baseline, including unpublished parent commits in the first seed.
+baseline fixed. Before returning a receipt for submission or replay, verify its full tip
+tree and the history since that baseline, including unpublished parent commits in the
+first seed. Settled recovery, seal inputs and import use the same check.
+Object loss blocks submission and replay. Restore the objects to recover the same receipt.
+Recording a verified server reply settles the saved operation even if tip contents have
+since disappeared. Further replay and sealing still require the objects.
 Without a recorded baseline, check all reachable history. Both paths have a deadline
 per repository and cover a parent that already has the commit checked out.
 The caller owns the server prepare/seal/publication transitions and their

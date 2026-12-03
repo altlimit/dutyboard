@@ -108,13 +108,10 @@ func (m *Manager) Contribute(ctx context.Context, group DeliveryGroup, attempt D
 		case deliveryAborted, deliveryAborting:
 			return errors.New("this delivery operation is being aborted or was already aborted; use a new reservation after settlement")
 		case deliveryAcknowledged:
-			receipt, err = d.receipt(op)
-			if err != nil {
-				return err
-			}
-			return d.verifyRetainedReceipt(ctx, op)
+			receipt, err = d.readyReceipt(ctx, op)
+			return err
 		}
-		if err := d.reconcile(ctx, attempt.OperationID, op); err != nil {
+		if err := d.reconcile(ctx, attempt.OperationID, op, false); err != nil {
 			return err
 		}
 		if err := m.requireCleanAppliedWorktrees(ctx, d, op); err != nil {
@@ -148,7 +145,7 @@ func (m *Manager) Contribute(ctx context.Context, group DeliveryGroup, attempt D
 				return fmt.Errorf("private contribution to %s: %w", name, err)
 			}
 		}
-		if err := d.reconcile(ctx, attempt.OperationID, op); err != nil {
+		if err := d.reconcile(ctx, attempt.OperationID, op, false); err != nil {
 			return err
 		}
 		if err := m.requireCleanAppliedWorktrees(ctx, d, op); err != nil {
@@ -161,7 +158,7 @@ func (m *Manager) Contribute(ctx context.Context, group DeliveryGroup, attempt D
 		if len(drift) > 0 {
 			return &drift[0]
 		}
-		receipt, err = d.receipt(op)
+		receipt, err = d.readyReceipt(ctx, op)
 		return err
 	})
 	if err != nil {
@@ -193,12 +190,8 @@ func (m *Manager) startContribution(ctx context.Context, d *localDelivery, a Del
 		}
 		s := d.childSpec(name, a.Child)
 		if !m.Exists(s) {
-			tip, err := deliveryRefHead(ctx, s.Repo, "refs/heads/"+s.Branch())
-			if err != nil {
+			if err := m.requireUnopenedDeliveryRepo(ctx, s); err != nil {
 				return nil, err
-			}
-			if tip != "" {
-				return nil, fmt.Errorf("delivery repository %s has retained branch %s; restore its worktree before contributing", name, s.Branch())
 			}
 			continue
 		}
@@ -260,7 +253,7 @@ func (m *Manager) contributeRepo(ctx context.Context, d *localDelivery, a Delive
 		if err := ctx.Err(); err != nil {
 			return errors.Join(err, casErr) // leave intent for recovery using a fresh context
 		}
-		if err := d.reconcileStep(ctx, name, step); err != nil {
+		if err := d.reconcileStep(ctx, name, step, false); err != nil {
 			return errors.Join(err, casErr)
 		}
 		if step.Applied {
@@ -328,14 +321,14 @@ func requireDeliveryCandidate(ctx context.Context, path, candidate string) error
 	return err
 }
 
-func (d *localDelivery) reconcile(ctx context.Context, id string, op *state.DeliveryOperation) error {
+func (d *localDelivery) reconcile(ctx context.Context, id string, op *state.DeliveryOperation, serverAccepted bool) error {
 	if d.journal.Pending != id || (op.Phase != "" && op.Phase != deliveryAborting) || (len(op.Repos) == 0 && op.Phase != deliveryAborting) {
 		return errors.New("delivery journal does not contain the active reservation")
 	}
 	for _, name := range d.names {
 		step := op.Repos[name]
 		if step != nil {
-			if err := d.reconcileStep(ctx, name, step); err != nil {
+			if err := d.reconcileStep(ctx, name, step, serverAccepted); err != nil {
 				return err
 			}
 		} else if _, err := d.stableHead(ctx, name); err != nil {
@@ -345,7 +338,7 @@ func (d *localDelivery) reconcile(ctx context.Context, id string, op *state.Deli
 	return nil
 }
 
-func (d *localDelivery) reconcileStep(ctx context.Context, name string, step *state.DeliveryGitStep) error {
+func (d *localDelivery) reconcileStep(ctx context.Context, name string, step *state.DeliveryGitStep, serverAccepted bool) error {
 	path, repo := d.specs[name].Repo, d.journal.Repos[name]
 	if err := deliveryObject(ctx, path, step.Base); err != nil {
 		return err
@@ -364,10 +357,15 @@ func (d *localDelivery) reconcileStep(ctx context.Context, name string, step *st
 		return err
 	}
 	if actual == step.Candidate {
+		alreadyRecorded := step.Applied && repo.Head == actual
+		// Recording the server's acceptance of an already applied step sends no receipt.
+		if serverAccepted && alreadyRecorded {
+			return nil
+		}
 		if err := deliveryConnected(ctx, path, step.Base, actual); err != nil {
 			return err
 		}
-		if step.Applied && repo.Head == actual {
+		if alreadyRecorded {
 			return nil
 		}
 		step.Applied, repo.Head = true, actual
@@ -417,7 +415,11 @@ func (d *localDelivery) receipt(op *state.DeliveryOperation) (*ContributionRecei
 	return receipt, nil
 }
 
-func (d *localDelivery) verifyRetainedReceipt(ctx context.Context, op *state.DeliveryOperation) error {
+func (d *localDelivery) readyReceipt(ctx context.Context, op *state.DeliveryOperation) (*ContributionReceipt, error) {
+	receipt, err := d.receipt(op)
+	if err != nil {
+		return nil, err
+	}
 	for _, name := range d.names {
 		step := op.Repos[name]
 		if step == nil {
@@ -425,18 +427,18 @@ func (d *localDelivery) verifyRetainedReceipt(ctx context.Context, op *state.Del
 		}
 		head, err := d.actualHead(ctx, name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		path := d.specs[name].Repo
 		contains, err := deliveryAncestor(ctx, path, step.Candidate, head)
 		if err != nil || !contains {
-			return errors.Join(fmt.Errorf("delivery ref %s no longer retains acknowledged commit %s", d.ref(name), step.Candidate), err)
+			return nil, errors.Join(fmt.Errorf("delivery ref %s no longer retains receipt commit %s", d.ref(name), step.Candidate), err)
 		}
-		if err := deliveryConnected(ctx, path, step.Base, step.Candidate); err != nil {
-			return err
+		if err := deliverySnapshotConnected(ctx, path, d.journal.Repos[name].HistoryBase, step.Candidate); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	return receipt, nil
 }
 
 func (d *localDelivery) appliedDrift(ctx context.Context, op *state.DeliveryOperation) ([]DeliveryDrift, error) {
@@ -516,7 +518,7 @@ func (m *Manager) RecoverDelivery(ctx context.Context, group DeliveryGroup) (*De
 			return err
 		}
 		op := d.journal.Operations[id]
-		if err := d.reconcile(ctx, id, op); err != nil {
+		if err := d.reconcile(ctx, id, op, false); err != nil {
 			return err
 		}
 		recovery = &DeliveryRecovery{
@@ -533,7 +535,7 @@ func (m *Manager) RecoverDelivery(ctx context.Context, group DeliveryGroup) (*De
 		}
 		if complete && !recovery.Aborting {
 			var err error
-			recovery.Receipt, err = d.receipt(op)
+			recovery.Receipt, err = d.readyReceipt(ctx, op)
 			if err != nil {
 				return err
 			}
@@ -572,7 +574,7 @@ func (m *Manager) AbortDelivery(ctx context.Context, group DeliveryGroup, a Deli
 		if op.Phase == deliveryAborted {
 			return nil
 		}
-		if err := d.reconcile(ctx, a.OperationID, op); err != nil {
+		if err := d.reconcile(ctx, a.OperationID, op, false); err != nil {
 			return err
 		}
 		for name, step := range op.Repos {
@@ -610,7 +612,7 @@ func (m *Manager) AcknowledgeDelivery(ctx context.Context, group DeliveryGroup, 
 		if op.Phase == phase {
 			return nil
 		}
-		if err := d.reconcile(ctx, a.OperationID, op); err != nil {
+		if err := d.reconcile(ctx, a.OperationID, op, !aborted); err != nil {
 			return err
 		}
 		if aborted != (op.Phase == deliveryAborting) {

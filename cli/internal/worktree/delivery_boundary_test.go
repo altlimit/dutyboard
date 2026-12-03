@@ -220,3 +220,145 @@ func TestDeliveryHistoryBaselineWithoutPublishedAncestor(t *testing.T) {
 		t.Fatalf("snapshot accepted a mutable ref as a recovered baseline: %v", err)
 	}
 }
+
+func TestDeliveryPrepareRequiresParentCheckoutRestoration(t *testing.T) {
+	for _, moved := range []bool{true, false} {
+		mode := "retained branch"
+		if moved {
+			mode = "moved checkout"
+		}
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			m, g, remotes := deliveryFixture(t, true)
+			s := g.Repos[1]
+			base := must(t, ctx, s.Repo, "rev-parse", "origin/main")
+			heads, err := m.PrepareDelivery(ctx, g)
+			if err != nil || len(heads) != 2 || heads[1].Head != nil {
+				t.Fatalf("unopened extra: %+v, %v", heads, err)
+			}
+			path, _, err := m.Ensure(ctx, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitIn(t, path, "plan", "parent work", "parent plan")
+			plan := must(t, ctx, path, "rev-parse", "HEAD")
+			displaced := filepath.Join(t.TempDir(), "moved")
+			if moved {
+				must(t, ctx, s.Repo, "worktree", "move", "--", path, displaced)
+				write(t, filepath.Join(displaced, "draft"), "preserve me")
+			} else {
+				must(t, ctx, s.Repo, "worktree", "remove", "--", path)
+			}
+			if heads, err := m.PrepareDelivery(ctx, g); heads != nil || err == nil || !strings.Contains(err.Error(), "restore its worktree") || !strings.Contains(err.Error(), path) {
+				t.Fatalf("missing parent restore guidance: %+v %v", heads, err)
+			}
+			if ref := must(t, ctx, s.Repo, "for-each-ref", "--format=%(objectname)", deliveryRef(g, "tools")); ref != "" {
+				t.Fatalf("refusal initialized tools at %s", ref)
+			}
+			if moved {
+				must(t, ctx, s.Repo, "worktree", "move", "--", displaced, path)
+				if _, err := m.PrepareDelivery(ctx, g); err == nil || !strings.Contains(err.Error(), "clean worktree") || read(t, filepath.Join(path, "draft")) != "preserve me" {
+					t.Fatalf("restored dirty checkout: %v", err)
+				}
+				must(t, ctx, path, "add", "draft")
+				must(t, ctx, path, "commit", "-m", "keep draft")
+			} else {
+				must(t, ctx, s.Repo, "worktree", "add", "--", path, s.Branch())
+			}
+			tip := must(t, ctx, path, "rev-parse", "HEAD")
+			heads, err = m.PrepareDelivery(ctx, g)
+			if err != nil || heads[1].Head == nil || *heads[1].Head != tip {
+				t.Fatalf("restored parent seed: %+v %v", heads, err)
+			}
+			child := openDeliveryChild(t, m, g, "duty_A", "tools")
+			assertDeliveryAncestor(t, child, plan, must(t, ctx, child, "rev-parse", "HEAD"))
+			assertRemoteDelivery(t, remotes["tools"], base)
+		})
+	}
+}
+
+func TestDeliveryReceiptRequiresRetainedObjects(t *testing.T) {
+	for _, file := range []string{"app.txt", "history.txt", "child.txt"} {
+		t.Run(file, func(t *testing.T) {
+			ctx := context.Background()
+			m, g, remotes := deliveryFixture(t, false)
+			s := g.Repos[0]
+			seed := getDeliveryHead(t, s.Repo, g, mainDelivery)
+			parent := m.PathOf(s)
+			if file == "history.txt" {
+				commitIn(t, parent, file, "old contents", "parent history")
+			}
+			var source string
+			if file != "child.txt" {
+				source = must(t, ctx, parent, "rev-parse", "HEAD")
+			}
+			if file == "history.txt" {
+				commitIn(t, parent, file, "new contents", "replace parent history")
+				if _, err := m.PrepareDelivery(ctx, g); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := DeliveryAttempt{"duty_A", "tested-snapshot", 0}
+			path := openDeliveryChild(t, m, g, a.Child, mainDelivery)
+			if file == "child.txt" {
+				commitIn(t, path, file, "child contents", "child work")
+				source = must(t, ctx, path, "rev-parse", "HEAD")
+			}
+			blob := must(t, ctx, s.Repo, "rev-parse", source+":"+file)
+			object := filepath.Join(s.Repo, ".git", "objects", blob[:2], blob[2:])
+			backup := read(t, object)
+			checks := map[string]ContributionCheck{mainDelivery: {TestCommand: "test -s app.txt"}}
+			want := contributeDelivery(t, m, g, a, checks)
+			if want.NoChanges != (file != "child.txt") {
+				t.Fatalf("unexpected receipt: %+v", want)
+			}
+			removeBlob := func() {
+				t.Helper()
+				if err := os.Remove(object); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restoreBlob := func() {
+				t.Helper()
+				write(t, object, backup)
+			}
+			removeBlob()
+			m = &Manager{Root: m.Root}
+			if recovered, err := m.RecoverDelivery(ctx, g); recovered != nil || err == nil || !strings.Contains(err.Error(), blob) {
+				t.Fatalf("damaged pending snapshot recovered: %+v %v", recovered, err)
+			}
+			if r, err := m.Contribute(ctx, g, a, checks); r != nil || err == nil || !strings.Contains(err.Error(), blob) {
+				t.Fatalf("damaged pending snapshot retried: %+v %v", r, err)
+			}
+			restoreBlob()
+			recovered, err := m.RecoverDelivery(ctx, g)
+			if err != nil || recovered == nil || recovered.Attempt != a || !reflect.DeepEqual(recovered.Receipt, want) {
+				t.Fatalf("lost original reservation after repair: %+v %v", recovered, err)
+			}
+			// The server accepted the verified receipt before the local object was lost again.
+			removeBlob()
+			ackDelivery(t, m, g, a, false)
+			if r, err := m.Contribute(ctx, g, a, nil); r != nil || err == nil || !strings.Contains(err.Error(), blob) {
+				t.Fatalf("damaged acknowledged snapshot replayed: %+v %v", r, err)
+			}
+			if _, err := m.DeliveryHeads(ctx, g); err == nil || !strings.Contains(err.Error(), blob) {
+				t.Fatalf("damaged acknowledged snapshot was sealable: %v", err)
+			}
+			restoreBlob()
+			if got := contributeDelivery(t, m, g, a, nil); !reflect.DeepEqual(got, want) {
+				t.Fatalf("acknowledged receipt changed after repair: %+v", got)
+			}
+			assertRemoteDelivery(t, remotes[mainDelivery], seed)
+		})
+	}
+}
+
+func TestDeliveryPrepareRejectsUnreadableParentBranch(t *testing.T) {
+	ctx := context.Background()
+	m, g, _ := deliveryFixture(t, true)
+	s := g.Repos[1]
+	must(t, ctx, s.Repo, "symbolic-ref", "refs/heads/"+s.Branch(), "refs/heads/main")
+	if heads, err := m.PrepareDelivery(ctx, g); heads != nil || err == nil || !strings.Contains(err.Error(), "must be direct") {
+		t.Fatalf("ambiguous parent branch treated as unopened: %+v %v", heads, err)
+	}
+}

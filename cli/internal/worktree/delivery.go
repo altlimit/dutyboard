@@ -241,6 +241,8 @@ func (m *Manager) PrepareDelivery(ctx context.Context, group DeliveryGroup) ([]D
 					repo.SeedIntent = head
 				}
 				repo.Announced = true
+			} else if err := m.requireUnopenedDeliveryRepo(ctx, s); err != nil {
+				return err
 			}
 			if repo.Announced {
 				seedCount++
