@@ -2,10 +2,12 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,15 +16,11 @@ import (
 )
 
 func TestCIMasksTheLogAndCommandErrorsBeforeShortening(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the fake gh executable is a POSIX shell script")
-	}
 	const value = "test-ci-secret-do-not-print"
 	const marker = "[secret:CI_KEY]"
 	const logLimit = 2400
 	const fragment = 12
 	dir := t.TempDir()
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	// Put the secret at the head of the log tail and across the stderr capture boundary.
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = workflow ]; then
@@ -31,9 +29,7 @@ if [ "$1" = workflow ]; then
 fi
 printf '%%s' '%s%s'
 `, (64<<10)-fragment, value, value, strings.Repeat("x", logLimit-fragment))
-	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	installTestGH(t, dir, script)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -53,4 +49,259 @@ printf '%%s' '%s%s'
 			t.Fatal("the CI command error did not retain the redacted diagnostic")
 		}
 	})
+}
+
+func TestClassify(t *testing.T) {
+	for _, tc := range []struct {
+		name, conclusion string
+		jobs             []Job
+		kind             OutcomeKind
+		skipped          []string
+	}{
+		{"failed run", "failure", nil, Failed, nil},
+		{"cancelled run", "cancelled", nil, Failed, nil},
+		{"run skipped", "skipped", nil, Skipped, nil},
+		{"run neutral", "neutral", nil, Skipped, nil},
+		{"stale publish", "success", []Job{{"build", "success"}, {"publish", "skipped"}, {"deploy", "skipped"}}, Skipped, []string{"publish", "deploy"}},
+		{"already published", "success", []Job{{"publish", "skipped"}, {"deploy", "success"}}, Deployed, nil},
+		{"optional job", "success", []Job{{"build", "success"}, {"notify-on-failure", "skipped"}}, Deployed, nil},
+		{"unknown deployment job", "success", []Job{{"ship", "skipped"}, {"build", "skipped"}}, Skipped, []string{"ship", "build"}},
+		{"no jobs available", "success", nil, Deployed, nil},
+		{"non-skipped deployment on a successful run", "success", []Job{{"publish", "failure"}}, Deployed, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, skipped := Classify(Run{Conclusion: tc.conclusion}, tc.jobs)
+			if got != tc.kind || !slices.Equal(skipped, tc.skipped) {
+				t.Fatalf("Classify = %q, %v; want %q, %v", got, skipped, tc.kind, tc.skipped)
+			}
+		})
+	}
+}
+
+type testGitHub struct {
+	runs func(context.Context) ([]Run, error)
+	jobs func(int64) ([]Job, error)
+}
+
+func (g testGitHub) Runs(ctx context.Context, _, _ string) ([]Run, error) {
+	return g.runs(ctx)
+}
+
+func (g testGitHub) Jobs(_ context.Context, _ string, id int64) ([]Job, error) {
+	return g.jobs(id)
+}
+
+func TestFollow(t *testing.T) {
+	const workflow = ".github/workflows/release.yml"
+	running := Run{ID: 42, Status: "in_progress", Path: workflow}
+	passed := Run{ID: 42, Status: "completed", Path: workflow, Conclusion: "success"}
+	oldFailure := Run{ID: 41, Status: "completed", Path: workflow, Conclusion: "failure"}
+	laterFailure := oldFailure
+	laterFailure.CreatedAt = time.Date(2026, 6, 5, 12, 30, 0, 0, time.UTC)
+	unrelated := Run{ID: 44, Status: "completed", Path: ".github/workflows/ci.yml", Conclusion: "failure"}
+	latestPush := Run{ID: 43, Status: "completed", Path: workflow, Conclusion: "failure", Event: "push"}
+	dispatched := passed
+	dispatched.Event = "workflow_dispatch"
+	unavailable := errors.New("API unavailable")
+
+	type listing struct {
+		runs []Run
+		err  error
+	}
+	for _, tc := range []struct {
+		name       string
+		listings   []listing // the final listing repeats
+		dispatched bool
+		want       []OutcomeKind
+		wantErr    error
+		maxCalls   int
+		wantJobs   []int64
+	}{
+		{"newest named run with unrelated CI and unavailable jobs", []listing{{runs: []Run{passed, unrelated, oldFailure}}}, false, []OutcomeKind{Deployed}, nil, 1, []int64{42}},
+		{"creation date orders runs before IDs", []listing{{runs: []Run{laterFailure, passed}}}, false, []OutcomeKind{Failed}, nil, 1, nil},
+		{"dispatch ignores push events", []listing{{runs: []Run{latestPush, dispatched}}}, true, []OutcomeKind{Deployed}, nil, 1, []int64{42}},
+		{"dispatch without a matching event", []listing{{runs: []Run{latestPush}}}, true, []OutcomeKind{Missing}, nil, 0, nil},
+		{"first error is final", []listing{{err: unavailable}, {runs: []Run{passed}}}, false, nil, unavailable, 1, nil},
+		{"three consecutive errors", []listing{{runs: []Run{running}}, {err: unavailable}}, false, nil, unavailable, 4, nil},
+		{"a good response resets the error count", []listing{{runs: []Run{running}}, {err: unavailable}, {err: unavailable},
+			{runs: []Run{running}}, {err: unavailable}, {err: unavailable}, {runs: []Run{passed}}}, false, []OutcomeKind{Deployed}, nil, 7, []int64{42}},
+		{"a run stays pending at the deadline even if a subsequent listing omits it", []listing{{runs: []Run{running}}, {}},
+			false, []OutcomeKind{Running}, nil, 0, nil},
+		{"an older completed run does not replace a newer observed run", []listing{{runs: []Run{running}}, {runs: []Run{oldFailure}}},
+			false, []OutcomeKind{Running}, nil, 0, nil},
+		{"no workflow names", []listing{{err: unavailable}}, false, nil, nil, -1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			var jobs []int64
+			g := testGitHub{
+				runs: func(context.Context) ([]Run, error) {
+					got := tc.listings[min(calls, len(tc.listings)-1)]
+					calls++
+					return got.runs, got.err
+				},
+				jobs: func(id int64) ([]Job, error) {
+					jobs = append(jobs, id)
+					return []Job{{"publish", "skipped"}}, unavailable
+				},
+			}
+			var outcomes []OutcomeKind
+			names := []string{workflow}
+			if tc.maxCalls == -1 {
+				names = nil
+			}
+			err := Follow(t.Context(), g, "clone", "sha", names, Options{
+				Dispatched: tc.dispatched, Poll: 2 * time.Millisecond, Grace: 20 * time.Millisecond,
+				Late: 40 * time.Millisecond, Within: 160 * time.Millisecond,
+			}, func(o Outcome) { outcomes = append(outcomes, o.Kind) })
+			if !errors.Is(err, tc.wantErr) || !slices.Equal(outcomes, tc.want) || !slices.Equal(jobs, tc.wantJobs) {
+				t.Fatalf("Follow = %v, outcomes %v, job requests %v; want %v, %v, %v", err, outcomes, jobs, tc.wantErr, tc.want, tc.wantJobs)
+			}
+			if tc.maxCalls != 0 && calls != max(0, tc.maxCalls) {
+				t.Fatalf("run listings = %d; want %d", calls, max(0, tc.maxCalls))
+			}
+		})
+	}
+}
+
+func TestFollowCancelsAnOutstandingListing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	g := testGitHub{runs: func(call context.Context) ([]Run, error) {
+		cancel()
+		<-call.Done()
+		return nil, nil
+	}}
+	err := Follow(ctx, g, "clone", "sha", []string{"release.yml"}, Options{Grace: time.Nanosecond}, func(o Outcome) {
+		t.Errorf("cancelled watch reported %+v", o)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Follow = %v; want cancellation", err)
+	}
+}
+
+func TestFollowCancelsAnOutstandingJobsListing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	g := testGitHub{
+		runs: func(context.Context) ([]Run, error) {
+			return []Run{{ID: 42, Path: "release.yml", Status: "completed", Conclusion: "success"}}, nil
+		},
+		jobs: func(int64) ([]Job, error) {
+			cancel()
+			return nil, context.Canceled
+		},
+	}
+	err := Follow(ctx, g, "clone", "sha", []string{"release.yml"}, Options{}, func(o Outcome) {
+		t.Errorf("cancelled watch reported %+v", o)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Follow = %v; want cancellation", err)
+	}
+}
+
+func TestFollowGraceAndLateLook(t *testing.T) {
+	const grace = 25 * time.Millisecond
+	const late = 80 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	g := testGitHub{runs: func(context.Context) ([]Run, error) { return nil, nil }}
+	count := 0
+	err := Follow(ctx, g, "clone", "sha", []string{"release.yml"}, Options{
+		Poll: 2 * time.Millisecond, Grace: grace, Late: late, Within: time.Second,
+	}, func(o Outcome) {
+		count++
+		if o.Kind != None || time.Since(start) < grace {
+			t.Errorf("got %+v after %s, before the grace period ended", o, time.Since(start))
+		}
+	})
+	if err != nil || count != 1 || time.Since(start) < late {
+		t.Fatalf("Follow = %v after %s with %d outcomes; want a single note and a watch through %s", err, time.Since(start), count, late)
+	}
+}
+
+func TestFollowUsesItsDeadlineForAnOutstandingListing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var limited bool
+	g := testGitHub{runs: func(call context.Context) ([]Run, error) {
+		deadline, ok := call.Deadline()
+		limited = ok && time.Until(deadline) <= 25*time.Millisecond
+		<-call.Done()
+		return nil, call.Err()
+	}}
+	err := Follow(ctx, g, "clone", "sha", []string{"release.yml"}, Options{Within: 25 * time.Millisecond}, func(o Outcome) {
+		t.Errorf("failed listing reported %+v", o)
+	})
+	if !limited || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Follow = %v, listing received watch deadline: %t", err, limited)
+	}
+}
+
+func TestDispatchRejectsOptionAsWorkflow(t *testing.T) {
+	installTestGH(t, t.TempDir(), "#!/bin/sh\nexit 0\n")
+	if err := Dispatch(t.Context(), t.TempDir(), "--repo=other/project", "main", nil); err == nil || !strings.Contains(err.Error(), "start with a dash") {
+		t.Fatalf("Dispatch accepted a workflow that gh could parse as a flag: %v", err)
+	}
+}
+
+func installTestGH(t *testing.T, dir, script string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the gh transport double is a POSIX shell script")
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGitHubCLI(t *testing.T) {
+	installTestGH(t, t.TempDir(), `#!/bin/sh
+[ "$1" = api ] || exit 1
+case "$2" in
+  'repos/{owner}/{repo}/actions/runs?head_sha=abc%26per_page%3D1&per_page=100')
+    printf '%s' '{"total_count":1,"workflow_runs":[{"id":42,"path":".github/workflows/release.yml","status":"completed","conclusion":"success","event":"push","html_url":"https://github.com/o/r/actions/runs/42","created_at":"2026-06-05T12:30:00Z"}]}' ;;
+  'repos/{owner}/{repo}/actions/runs?head_sha=empty&per_page=100')
+    printf '%s' '{"total_count":0,"workflow_runs":[]}' ;;
+  'repos/{owner}/{repo}/actions/runs?head_sha=partial&per_page=100')
+    printf '%s' '{"total_count":101,"workflow_runs":[]}' ;;
+  'repos/{owner}/{repo}/actions/runs?head_sha=missing&per_page=100')
+    printf '%s' '{}' ;;
+  'repos/{owner}/{repo}/actions/runs?head_sha=malformed&per_page=100')
+    printf '%s' '{"workflow_runs":' ;;
+  'repos/{owner}/{repo}/actions/runs/42/jobs?filter=latest&per_page=100')
+    printf '%s' '{"total_count":1,"jobs":[{"name":"publish","conclusion":"skipped"}]}' ;;
+  'repos/{owner}/{repo}/actions/runs/101/jobs?filter=latest&per_page=100')
+    printf '%s' '{"total_count":101,"jobs":[]}' ;;
+  'repos/{owner}/{repo}/actions/runs/102/jobs?filter=latest&per_page=100')
+    printf '%s' '{}' ;;
+  *) exit 1 ;;
+esac
+`)
+	cli, repo := CLI{}, t.TempDir()
+	runs, err := cli.Runs(t.Context(), repo, "abc&per_page=1")
+	want := Run{ID: 42, Path: ".github/workflows/release.yml", Status: "completed", Conclusion: "success", Event: "push",
+		URL: "https://github.com/o/r/actions/runs/42", CreatedAt: time.Date(2026, 6, 5, 12, 30, 0, 0, time.UTC)}
+	if err != nil || !slices.Equal(runs, []Run{want}) {
+		t.Fatalf("Runs = %+v, %v", runs, err)
+	}
+	if runs, err := cli.Runs(t.Context(), repo, "empty"); err != nil || len(runs) != 0 {
+		t.Fatalf("empty run listing = %+v, %v", runs, err)
+	}
+	for _, name := range []string{"partial", "missing", "malformed"} {
+		if _, err := cli.Runs(t.Context(), repo, name); err == nil {
+			t.Errorf("Runs accepted a %s response", name)
+		}
+	}
+	jobs, err := cli.Jobs(t.Context(), repo, 42)
+	if err != nil || !slices.Equal(jobs, []Job{{"publish", "skipped"}}) {
+		t.Fatalf("Jobs = %+v, %v", jobs, err)
+	}
+	for _, id := range []int64{101, 102} {
+		if _, err := cli.Jobs(t.Context(), repo, id); err == nil {
+			t.Errorf("Jobs accepted an incomplete response for %d", id)
+		}
+	}
 }

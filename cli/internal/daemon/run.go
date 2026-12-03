@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -52,7 +53,8 @@ type Run struct {
 	// removed when the run ends, so one killed outright leaves nothing behind it.
 	SecretsDir string
 	redactions runRedactions
-	repoMu     sync.Mutex // serializes opening, integrating and snapshotting this duty's worktrees
+	repoMu     sync.Mutex // serializes worktree operations and protects landed
+	landed     map[string]string
 
 	mu         sync.Mutex
 	st, det    string
@@ -145,6 +147,21 @@ func (r *Run) integration() *worktree.Result {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.integrated
+}
+
+func (r *Run) loadRecord() state.RunRecord {
+	r.repoMu.Lock()
+	defer r.repoMu.Unlock()
+	records, _ := state.RunRecords()
+	rec := records[r.DutyID]
+	r.landed = maps.Clone(rec.Landed)
+	return rec
+}
+
+func (r *Run) landedCommit(repo string) string {
+	r.repoMu.Lock()
+	defer r.repoMu.Unlock()
+	return r.landed[repo]
 }
 
 // launch starts a session for a claimed (or already held) duty.
@@ -308,8 +325,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 	}
 	run.Worktree = path
 
-	records, _ := state.RunRecords()
-	rec := records[run.DutyID]
+	rec := run.loadRecord()
 	rec.Board, rec.Agent = run.Board, run.Agent
 	// The board's other repositories: the folders for all of them, and a worktree of each the duty
 	// opened before — or of every one, for a setup, which has to make the machine ready for them all.
@@ -488,8 +504,8 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			if run.byBoard.Load() {
 				d.noteRemoved(dctx, run, true)
 			}
-			if fresh.Status == "done" && res != nil && res.OK && !res.NoOp && (res.Mode == worktree.ModePush || res.Mode == worktree.ModeSquash) {
-				d.watchDeploy(dctx, run, v, spec, res.Commit)
+			if fresh.Status == "done" {
+				d.watchDeploy(dctx, run, v, spec, run.landedCommit(""))
 			}
 			return
 		case "active":
@@ -739,6 +755,8 @@ func (d *Daemon) noteRemoved(ctx context.Context, run *Run, stopped bool) {
 // removeWork removes a finished duty's worktrees — or, on a board with no repository, its folder. The
 // folder a board run through its MCP servers keeps between duties stays.
 func (d *Daemon) removeWork(ctx context.Context, run *Run, v board.BoardView, keepBranch bool) {
+	run.repoMu.Lock()
+	defer run.repoMu.Unlock()
 	if run.Files {
 		dir, _, _ := d.filesFolder(run)
 		_ = os.RemoveAll(dir)

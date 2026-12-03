@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -12,9 +11,6 @@ import (
 // fakeGH puts a gh on PATH that logs its arguments and answers as the real one does.
 func fakeGH(t *testing.T, protocol, create string) string {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("the fake gh is a shell script")
-	}
 	dir := t.TempDir()
 	log := filepath.Join(dir, "calls")
 	script := `#!/bin/sh
@@ -25,10 +21,7 @@ case "$1 $2" in
   "config get") echo "` + protocol + `" ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installTestGH(t, dir, script)
 	return log
 }
 

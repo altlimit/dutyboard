@@ -248,6 +248,7 @@ type Repo struct {
 type Deploy struct {
 	Method     string   `json:"method"`
 	Workflow   string   `json:"workflow"`
+	Workflows  []string `json:"workflows,omitempty"`
 	Branch     string   `json:"branch"`
 	Command    string   `json:"command"`
 	CheckAfter bool     `json:"check_after"`
@@ -256,6 +257,17 @@ type Deploy struct {
 	// AltengineInstances are names a board allowed before targets had a kind: either kind of deploy.
 	AltengineInstances []string          `json:"altengine_instances"`
 	AltengineTargets   []AltengineTarget `json:"altengine_targets"`
+}
+
+// Watched returns the workflow files to follow, including on boards with the legacy field only.
+func (d Deploy) Watched() []string {
+	if len(d.Workflows) > 0 {
+		return d.Workflows
+	}
+	if d.Workflow != "" {
+		return []string{d.Workflow}
+	}
+	return nil
 }
 
 // AltengineTarget is an instance a board's sessions may deploy to, and as what.

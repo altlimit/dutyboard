@@ -99,7 +99,7 @@ These are in force on this board. Follow them in everything you do for this duty
 - Needs {{.Name}}{{if .Version}} {{.Version}}{{end}}{{if .Why}} ({{.Why}}){{end}}
 {{- end}}
 {{- if .Deploy.Method}}
-- Deploys by: {{.Deploy.Method}}{{if .Deploy.Workflow}} ({{.Deploy.Workflow}}){{end}}{{if and (eq .Deploy.Method "command") (not $.HasDeployCommand)}} (no deploy command configured){{else if .Deploy.Command}} — `{{.Deploy.Command}}`{{end}}
+- Deploys by: {{.Deploy.Method}}{{with .Deploy.Watched}} ({{join . ", "}}){{end}}{{if and (eq .Deploy.Method "command") (not $.HasDeployCommand)}} (no deploy command configured){{else if .Deploy.Command}} — `{{.Deploy.Command}}`{{end}}
 {{- if eq .Deploy.Method "ci" "ci-dispatch"}} — the daemon watches CI after your work lands; do not trigger or wait for it yourself.{{end}}
 {{- if $.CanDeployAfterIntegration}}
 {{- $command := ""}}

@@ -2,6 +2,7 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"time"
@@ -83,6 +84,8 @@ type RunRecord struct {
 	Attempts int    `json:"attempts"`
 	// Repos are the board's other repositories the duty has opened a worktree of.
 	Repos []string `json:"repos,omitempty"`
+	// Landed maps each repository name (empty for main) to the last commit pushed for the duty.
+	Landed map[string]string `json:"landed,omitempty"`
 	// Check is what the schedule's check said when it woke an agent for the duty.
 	Check string `json:"check,omitempty"`
 	// Role is the role on the board's team the last session worked the duty as. A different role
@@ -131,7 +134,32 @@ func SaveRunRecord(duty string, rec *RunRecord) error {
 	if rec == nil {
 		delete(all, duty)
 	} else {
-		all[duty] = *rec
+		next := *rec
+		// The session may have read its record before an integration pushed a newer commit.
+		if len(all[duty].Landed) != 0 {
+			next.Landed = all[duty].Landed
+		}
+		all[duty] = next
 	}
+	return WriteJSON(Path("state.json"), all, 0o600)
+}
+
+// SaveRunLanding records a push without overwriting changes to the session's record.
+func SaveRunLanding(duty, repo, commit string) error {
+	runsMu.Lock()
+	defer runsMu.Unlock()
+	all, err := readRuns()
+	if err != nil {
+		return err
+	}
+	rec, ok := all[duty]
+	if !ok {
+		return fmt.Errorf("no run record for %s", duty)
+	}
+	if rec.Landed == nil {
+		rec.Landed = map[string]string{}
+	}
+	rec.Landed[repo] = commit
+	all[duty] = rec
 	return WriteJSON(Path("state.json"), all, 0o600)
 }

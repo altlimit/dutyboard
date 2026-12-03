@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"time"
 
@@ -16,12 +18,69 @@ import (
 
 // Run is one GitHub Actions run.
 type Run struct {
-	ID         int64  `json:"databaseId"`
-	Status     string `json:"status"`
+	ID         int64     `json:"id"`
+	Path       string    `json:"path"`
+	Status     string    `json:"status"`
+	Conclusion string    `json:"conclusion"`
+	URL        string    `json:"html_url"`
+	Event      string    `json:"event"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+type Job struct {
+	Name       string `json:"name"`
 	Conclusion string `json:"conclusion"`
-	URL        string `json:"url"`
-	HeadSha    string `json:"headSha"`
-	Event      string `json:"event"`
+}
+
+// GitHub supplies the runs for a commit and the jobs for a completed run.
+type GitHub interface {
+	Runs(ctx context.Context, repo, commit string) ([]Run, error)
+	Jobs(ctx context.Context, repo string, run int64) ([]Job, error)
+}
+
+// CLI uses the repository of the clone, with the machine's GitHub CLI credentials.
+type CLI struct {
+	Mask func() *redact.Masker
+}
+
+func (g CLI) Runs(ctx context.Context, repo, commit string) ([]Run, error) {
+	endpoint := "repos/{owner}/{repo}/actions/runs?head_sha=" + url.QueryEscape(commit) + "&per_page=100"
+	var page struct {
+		Total int   `json:"total_count"`
+		Runs  []Run `json:"workflow_runs"`
+	}
+	if err := g.read(ctx, repo, endpoint, &page); err != nil {
+		return nil, err
+	}
+	if page.Runs == nil || page.Total > len(page.Runs) {
+		return nil, errors.New("GitHub returned an incomplete workflow run listing")
+	}
+	return page.Runs, nil
+}
+
+func (g CLI) Jobs(ctx context.Context, repo string, run int64) ([]Job, error) {
+	endpoint := fmt.Sprintf("repos/{owner}/{repo}/actions/runs/%d/jobs?filter=latest&per_page=100", run)
+	var page struct {
+		Total int   `json:"total_count"`
+		Jobs  []Job `json:"jobs"`
+	}
+	if err := g.read(ctx, repo, endpoint, &page); err != nil {
+		return nil, err
+	}
+	if page.Jobs == nil || page.Total > len(page.Jobs) {
+		return nil, errors.New("GitHub returned an incomplete job listing")
+	}
+	return page.Jobs, nil
+}
+
+func (g CLI) read(ctx context.Context, repo, endpoint string, dst any) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	out, err := ghWithMask(ctx, repo, g.Mask, "api", endpoint)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(out, dst)
 }
 
 // ErrNoGH is a machine without the GitHub CLI signed in: CI is not watched, and the duty says so.
@@ -73,42 +132,212 @@ func Available(ctx context.Context, repo string) bool {
 
 // Dispatch starts a workflow that only runs when dispatched, on ref.
 func Dispatch(ctx context.Context, repo, workflow, ref string, mask func() *redact.Masker) error {
+	if strings.HasPrefix(workflow, "-") {
+		return errors.New("a workflow name cannot start with a dash")
+	}
 	_, err := ghWithMask(ctx, repo, mask, "workflow", "run", workflow, "--ref", ref)
 	return err
 }
 
-// Watch waits for the run of workflow for commit to finish, or for within to pass. A dispatched
-// run is found by its event and its head commit, since it is not triggered by the commit itself.
-func Watch(ctx context.Context, repo, workflow, commit string, dispatched bool, within time.Duration, mask func() *redact.Masker) (*Run, error) {
-	deadline := time.Now().Add(within)
-	for {
-		args := []string{"run", "list", "--workflow", workflow, "--commit", commit, "--limit", "5", "--json", "databaseId,status,conclusion,url,headSha,event"}
-		if dispatched {
-			args = append(args, "--event", "workflow_dispatch")
-		}
-		out, err := ghWithMask(ctx, repo, mask, args...)
-		if err != nil {
-			return nil, err
-		}
-		var runs []Run
-		if err := json.Unmarshal(out, &runs); err != nil {
-			return nil, err
-		}
-		if len(runs) > 0 && runs[0].Status == "completed" {
-			return &runs[0], nil
-		}
-		if time.Now().After(deadline) {
-			if len(runs) > 0 {
-				return &runs[0], fmt.Errorf("the run was still %s after %s", runs[0].Status, within)
-			}
-			return nil, fmt.Errorf("no %s run appeared for %.12s within %s", workflow, commit, within)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(20 * time.Second):
+type OutcomeKind string
+
+const (
+	Deployed OutcomeKind = "deployed"
+	Skipped  OutcomeKind = "skipped"
+	None     OutcomeKind = "none"
+	Failed   OutcomeKind = "failed"
+	Running  OutcomeKind = "running"
+	Missing  OutcomeKind = "missing"
+)
+
+type Outcome struct {
+	Kind        OutcomeKind
+	Workflow    string
+	Workflows   []string // for None
+	Run         Run
+	SkippedJobs []string
+}
+
+// Classify decides what a completed run shipped. An unavailable or empty job listing preserves
+// the run-level result. If there are deploying jobs, unrelated jobs do not determine deployment.
+func Classify(run Run, jobs []Job) (OutcomeKind, []string) {
+	switch run.Conclusion {
+	case "skipped", "neutral":
+		return Skipped, nil
+	case "success":
+	default:
+		return Failed, nil
+	}
+	var deploying []Job
+	for _, job := range jobs {
+		if deployWords.MatchString(job.Name) {
+			deploying = append(deploying, job)
 		}
 	}
+	if len(deploying) > 0 {
+		jobs = deploying
+	}
+	var skipped []string
+	for _, job := range jobs {
+		if job.Conclusion != "skipped" {
+			return Deployed, nil
+		}
+		skipped = append(skipped, job.Name)
+	}
+	if len(skipped) > 0 {
+		return Skipped, skipped
+	}
+	return Deployed, nil
+}
+
+type Options struct {
+	Dispatched                bool
+	Poll, Grace, Late, Within time.Duration // defaults: 20s, 3m, 20m, 60m
+}
+
+// Follow reports the outcomes for the named workflows as they become known. A watch uses one run
+// listing per poll, and stops once all workflows settle or their deadlines pass.
+func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []string, o Options, report func(Outcome)) error {
+	if o.Poll <= 0 {
+		o.Poll = 20 * time.Second
+	}
+	if o.Grace <= 0 {
+		o.Grace = 3 * time.Minute
+	}
+	if o.Late <= 0 {
+		o.Late = 20 * time.Minute
+	}
+	if o.Within <= 0 {
+		o.Within = 60 * time.Minute
+	}
+	start := time.Now()
+	grace, late, end := start.Add(o.Grace), start.Add(o.Late), start.Add(o.Within)
+	watchCtx, cancel := context.WithDeadline(ctx, end)
+	defer cancel()
+
+	type pendingRun struct {
+		workflow string
+		run      Run
+	}
+	pending := make([]pendingRun, 0, len(workflows))
+	for _, name := range workflows {
+		pending = append(pending, pendingRun{workflow: name})
+	}
+	started, saidNone := false, false
+	following := false
+	listed, failures := false, 0
+	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !time.Now().Before(end) {
+			for _, p := range pending {
+				if p.run.ID != 0 {
+					report(Outcome{Kind: Running, Workflow: p.workflow, Run: p.run})
+				}
+			}
+			return nil
+		}
+
+		runs, err := gh.Runs(watchCtx, repo, commit)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		now := time.Now()
+		if err != nil {
+			failures++
+			if !listed || failures >= 3 {
+				return err
+			}
+		} else {
+			listed, failures = true, 0
+			following = false
+			latest := newestRuns(runs, o.Dispatched)
+			next := pending[:0]
+			for _, p := range pending {
+				if r, ok := latest[path.Base(p.workflow)]; ok && (r.ID == p.run.ID || newerRun(r, p.run)) {
+					p.run = r
+					started = true
+				}
+				switch {
+				case p.run.Status == "completed":
+					outcome := Outcome{Workflow: p.workflow, Run: p.run}
+					var jobs []Job
+					if p.run.Conclusion == "success" {
+						found, err := gh.Jobs(watchCtx, repo, p.run.ID)
+						if err == nil {
+							jobs = found
+						}
+					}
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					outcome.Kind, outcome.SkippedJobs = Classify(p.run, jobs)
+					report(outcome)
+				case p.run.ID != 0:
+					following = true
+					next = append(next, p)
+				case o.Dispatched && !now.Before(grace):
+					report(Outcome{Kind: Missing, Workflow: p.workflow})
+				case now.Before(late):
+					next = append(next, p)
+				}
+			}
+			pending = next
+			if !o.Dispatched && !started && !saidNone && !now.Before(grace) {
+				report(Outcome{Kind: None, Workflows: workflows})
+				saidNone = true
+			}
+		}
+		if len(pending) == 0 {
+			return nil
+		}
+
+		delay := o.Poll
+		if !following && !now.Before(grace) {
+			delay = min(2*time.Minute, 6*o.Poll)
+		}
+		wake := minTime(now.Add(delay), end)
+		for _, boundary := range []time.Time{grace, late} {
+			if now.Before(boundary) {
+				wake = minTime(wake, boundary)
+			}
+		}
+		timer := time.NewTimer(time.Until(wake))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
+func newestRuns(runs []Run, dispatched bool) map[string]Run {
+	latest := make(map[string]Run)
+	for _, run := range runs {
+		if dispatched && run.Event != "workflow_dispatch" {
+			continue
+		}
+		name := path.Base(run.Path)
+		prev, ok := latest[name]
+		if !ok || newerRun(run, prev) {
+			latest[name] = run
+		}
+	}
+	return latest
+}
+
+func newerRun(run, prev Run) bool {
+	return run.CreatedAt.After(prev.CreatedAt) || (run.CreatedAt.Equal(prev.CreatedAt) && run.ID > prev.ID)
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
 }
 
 // FailedLog is the tail of a run's failing steps' logs.

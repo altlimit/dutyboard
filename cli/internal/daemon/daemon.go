@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
+	"github.com/altlimit/dutyboard/cli/internal/deploy"
 	"github.com/altlimit/dutyboard/cli/internal/live"
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
@@ -66,6 +67,7 @@ type Daemon struct {
 	log       *log.Logger
 	logOutput *daemonLog
 	exe       string
+	github    deploy.GitHub // nil uses gh with the run's redactions
 	// bridge is the local MCP bridge's address, which every session is given (localmcp.BridgeEnv). Set
 	// in Run before any session starts.
 	bridge string

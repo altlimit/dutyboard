@@ -761,3 +761,24 @@ func TestAltengineDeployNeedsATarget(t *testing.T) {
 		t.Error("altengine deploy or check instruction rendered without a target")
 	}
 }
+
+func TestSystemNamesWatchedWorkflows(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		deploy board.Deploy
+		want   string
+	}{
+		{"list", board.Deploy{Method: "ci", Workflows: []string{"deploy-site.yml", "release.yml"}, Workflow: "ignored.yml"},
+			"- Deploys by: ci (deploy-site.yml, release.yml) — the daemon watches CI"},
+		{"legacy", board.Deploy{Method: "ci-dispatch", Workflow: "deploy.yml"},
+			"- Deploys by: ci-dispatch (deploy.yml) — the daemon watches CI"},
+		{"unnamed", board.Deploy{Method: "ci"}, "- Deploys by: ci — the daemon watches CI"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := System(Input{Board: board.BoardView{Profile: &board.Profile{Deploy: tc.deploy}}})
+			if err != nil || !strings.Contains(got, tc.want) {
+				t.Fatalf("prompt is missing %q (%v)", tc.want, err)
+			}
+		})
+	}
+}

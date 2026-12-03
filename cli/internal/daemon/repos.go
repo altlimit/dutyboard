@@ -239,6 +239,15 @@ func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView) 
 			main = res
 		}
 		results = append(results, RepoResult{Repo: repo.spec.Name, Result: res})
+		if res.OK && !res.NoOp && (res.Mode == worktree.ModePush || res.Mode == worktree.ModeSquash) {
+			if run.landed == nil {
+				run.landed = map[string]string{}
+			}
+			run.landed[repo.spec.Name] = res.Commit
+			if err := state.SaveRunLanding(run.DutyID, repo.spec.Name, res.Commit); err != nil {
+				d.log.Printf("recording the landing of %s: %v", run.DutyID, repoError(repo.spec, err))
+			}
+		}
 		if !res.OK {
 			return main, results, nil
 		}

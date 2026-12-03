@@ -141,7 +141,7 @@ gh api "repos/{owner}/{repo}/actions/runs?head_sha=<commit>&per_page=100"
 ```
 
 `gh` fills `{owner}/{repo}` from the clone it runs in, as `gh run list` does today. Each run carries
-`path` (`.github/workflows/release.yml`), `status`, `conclusion`, `event`, `html_url`, `id`. A run
+`path` (`.github/workflows/release.yml`), `status`, `conclusion`, `event`, `html_url`, `id` and `created_at`. A run
 belongs to a named workflow when the base name of its `path` equals the base name of the entry
 (so `.github/workflows/x.yml` in an old profile still matches). With several runs of one workflow
 for the commit, the newest counts. For `ci-dispatch` only `workflow_dispatch` runs count, as today.
@@ -176,14 +176,16 @@ The loop, every `Poll`:
    that appears in that time is followed and reported like any other. Pushes normally get their runs
    within seconds: here all three workflows of a commit share one `created_at`.
 4. At `Grace` with at least one started: the ones that did not start are dropped at `Late`, with
-   nothing said. A path filter left them out.
+   nothing said. When the watch is only looking for unstarted workflows after `Grace`, it also
+   switches to the late-look interval.
 5. At `Within` (60 minutes): each run still going is reported `running`, and `Follow` returns.
 6. Dispatched workflows are started by the daemon, so a missing one is not "nothing to deploy": at
    `Grace` it is reported `missing`.
 
 Cost: one request per poll for a repository however many workflows it names, and one `Jobs` request
-per completed run. At most 180 listings per landing per repository; on this board a run takes about
-two and a half minutes, so about ten.
+per completed run whose conclusion is `success`. The watch uses one page of up to 100 runs or jobs
+per request. A truncated run list is a listing error. A truncated job list uses the same fallback
+as a failed jobs request. Each request has a 20-second deadline within the one-hour watch.
 
 Rejected:
 
