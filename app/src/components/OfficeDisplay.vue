@@ -57,8 +57,8 @@ function fullscreenChanged() {
 
 function onKeydown(event) {
   if (!active.value || event.key !== "Escape") return;
-  // A drawer handles its own Escape first, even when it is inside the fullscreen element.
-  if (document.activeElement?.closest("dialog[open]")) return;
+  // Let the browser cancel the open modal even if its focused control has disappeared.
+  if (display.value.querySelector("dialog:modal")) return;
   event.preventDefault();
   leave();
 }

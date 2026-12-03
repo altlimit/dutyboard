@@ -47,6 +47,13 @@ async function focused(page, control) {
   await element.dispose();
 }
 
+async function signIn(page, path) {
+  await page.goto(`${site}/#${path}`);
+  await page.getByLabel("Email", { exact: true }).fill(email);
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+}
+
 async function fitted(page, expectedRooms) {
   await page.waitForFunction((count) => {
     const building = document.querySelector(".building");
@@ -145,9 +152,20 @@ async function check(page, { path, mode, width, height, all }) {
   await drawer.getByRole("button", { name: "Send answer" }).click();
   assert.ok((await response).ok());
   await drawer.locator(".entry--resolution").getByText(answer, { exact: true }).waitFor();
-  await drawer.getByRole("button", { name: "Close", exact: true }).click();
+  // The focused Send answer button disappears. Escape still belongs to the open drawer.
+  await page.keyboard.press("Escape");
   await drawer.waitFor({ state: "detached" });
+  await exit.waitFor();
+  assert.equal(await page.evaluate(() => !!document.fullscreenElement), mode === "native");
   await question.waitFor({ state: "detached" });
+  await page.keyboard.press("Escape");
+  await exit.waitFor({ state: "detached" });
+  await page.waitForFunction(() => document.fullscreenElement === null);
+  await focused(page, entry);
+
+  await entry.press("Enter");
+  await focused(page, exit);
+  if (mode === "native") await page.waitForFunction(() => document.fullscreenElement?.matches(".office-display--active"));
 
   if (mode === "declined" && !all) {
     const pendingTitle = "Answer while leaving fullscreen";
@@ -220,6 +238,50 @@ async function check(page, { path, mode, width, height, all }) {
   console.log(`Office fullscreen passed at ${width}×${height} (${mode}, ${path}).`);
 }
 
+async function checkMotion(browser) {
+  const project_id = `${board}-motion`;
+  const agent_id = "fullscreen-motion";
+  await api("/projects/create", { project_id, name: "Fullscreen motion room" });
+  const enqueue = (title) => api("/duty/enqueue", { project_id, title, brief: "Fullscreen motion fixture" });
+  const { duty_id } = await enqueue("Start work from the breakroom");
+  const { token } = await api("/tokens/mint", { project_id, name: "Motion fixture", default_agent_id: agent_id });
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, reducedMotion: "no-preference" });
+  page.setDefaultTimeout(8000);
+  try {
+    await signIn(page, `/b/${project_id}/office`);
+    await page.getByRole("button", { name: "Full screen", exact: true }).press("Enter");
+    await page.waitForFunction(() => document.fullscreenElement?.matches(".office-display--active"));
+    await fitted(page, 2);
+    const scale = await page.locator(".building").evaluate((el) => el.getBoundingClientRect().width / el.offsetWidth);
+    assert.ok(scale > 1.2, `walking fixture needs a magnified floor, got ${scale}×`);
+    await page.locator(".livedot--live").waitFor({ state: "attached" });
+    await page.locator(".room--break [data-person]").waitFor();
+    // Give the floor watcher a previous live snapshot before the claim changes where the agent is.
+    await enqueue("Prime the floor watcher");
+    await page.getByRole("link", { name: /2 waiting in the tray/ }).waitFor();
+    await api("/duty/claim", { duty_id, agent_id }, token);
+
+    const endpoint = await page.waitForFunction(() => {
+      const walker = document.querySelector(".building .walker");
+      const animation = walker?.getAnimations()[0];
+      if (!animation) return false;
+      // Read the rendered endpoint before the animation's finish handler removes the walker.
+      animation.finish();
+      const walk = walker.getBoundingClientRect();
+      const seat = document.querySelector(".cube [data-person]").getBoundingClientRect();
+      const x = walk.left + walk.width / 2 - (seat.left + seat.width / 2);
+      const y = walk.top + walk.height / 2 - (seat.top + seat.height / 2);
+      return { offset: Math.hypot(x, y) };
+    });
+    const { offset } = await endpoint.jsonValue();
+    assert.ok(offset < 1, `walker missed its desk by ${offset.toFixed(2)}px at ${scale.toFixed(2)}× scale`);
+    await page.locator(".building .walker").waitFor({ state: "detached" });
+    console.log(`Office walker reached its desk at ${scale.toFixed(2)}× scale.`);
+  } finally {
+    await page.close();
+  }
+}
+
 // Match the actual headless window to the TV viewport so wheel input can reach its center.
 const browser = await chromium.launch({ args: ["--window-size=1920,1080"] });
 try {
@@ -242,10 +304,7 @@ try {
     page.setDefaultTimeout(8000);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
-    await page.goto(`${site}/#/office`);
-    await page.getByLabel("Email", { exact: true }).fill(email);
-    await page.getByLabel("Password", { exact: true }).fill(password);
-    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await signIn(page, "/office");
     await page.getByRole("button", { name: "Full screen", exact: true }).waitFor();
     assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
 
@@ -268,6 +327,7 @@ try {
     assert.deepEqual(errors, []);
     await context.close();
   }
+  await checkMotion(browser);
 } finally {
   await browser.close();
 }
