@@ -6,13 +6,14 @@
 // run, and nothing is lost or left behind on the way.
 import assert from "node:assert/strict";
 import app from "../functions/src/index.js";
-import { createSchedule } from "../functions/src/schedules.js";
+import { createSchedule, updateSchedule } from "../functions/src/schedules.js";
 import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, DUTY_DELETIONS, REMOVAL_CALLS, WAKE_CALLS } from "../functions/src/duties.js";
 import { updateProfile } from "../functions/src/profile.js";
-import { RUN_CALLS, meterRun } from "../functions/src/budget.js";
+import { RUN_CALLS, RUN_RESERVE, meterRun } from "../functions/src/budget.js";
 import { sha256Hex } from "../functions/src/ids.js";
 import { DUTY_LOCKS } from "../functions/src/duty-write.js";
-import { testStore } from "./test-store.mjs";
+import { notifyNeedsYou } from "../functions/src/notify.js";
+import { interleaveStoreCall, testStore } from "./test-store.mjs";
 
 const owner = { kind: "human", uid: "owner", name: "Owner" };
 const OLD = Date.now() - 100 * 24 * 3600e3;
@@ -249,6 +250,70 @@ const busy = await clockThrough(0, 3);
 // thread and keeps the accepted cleanup due for the next run.
 const long = await clockThrough(2401, 12);
 
+// A due queue larger than a tick's batch, with an edit that wins the first filing transaction.
+const scheduleRuns = await (async () => {
+  const t = testStore();
+  const p = platform(t);
+  const ctx = { caller: owner, store: t.store, cfg: {}, env: {}, publish: async () => {} };
+  const clockTime = Math.floor(Date.now() / 3600_000) * 3600_000 + 30 * 60_000;
+  const at = clockTime - 60_000;
+  const ids = [];
+  for (let i = 0; i < 31; i++) {
+    const project_id = `recurring-${Math.floor(i / 10)}`;
+    if (i % 10 === 0) await t.store.putOne("projects", project_id, { owner_uid: owner.uid });
+    const { schedule } = await createSchedule(ctx, { project_id, title: `Report ${i}`, brief: "Summarize readings.", cron: "0 * * * *" });
+    ids.push(schedule.schedule_id);
+    const row = t.table("schedules").get(schedule.schedule_id);
+    await t.store.putOne("schedules", row.key, { ...row, next_due_at: at + i });
+  }
+  const schedule_id = ids[0];
+  const realNow = Date.now;
+  Date.now = () => clockTime;
+  try {
+    const { value: first } = await interleaveStoreCall(t.store, "transaction",
+      ops => ops.some(op => op.collection === "schedules" && op.key === schedule_id),
+      () => run(p, "cron"),
+      () => updateSchedule(ctx, { schedule_id, report: true }));
+    assert.equal(first.status, 200);
+    assert.equal(first.body.filed, 25);
+    assert.equal([...t.table("duties").values()].find(d => d.schedule_id === schedule_id).report, true);
+    const second = await run(p, "cron");
+    assert.equal(second.status, 200);
+    assert.equal(second.body.filed, 6);
+    assert.equal(t.table("duties").size, ids.length);
+    assert.equal(new Set([...t.table("duties").values()].map(d => d.fire_key)).size, ids.length);
+    assert.ok(ids.every(id => t.table("schedules").get(id).runs === 1));
+    return [first.calls, second.calls];
+  } finally {
+    Date.now = realNow;
+  }
+})();
+
+// A skipped schedule may notify people after its write. Its fan-out shares the run's budget.
+{
+  const sent = [];
+  const queries = [];
+  let left = RUN_RESERVE + 1;
+  const ctx = {
+    caller: { kind: "agent" },
+    cfg: { channelInstance: "live" },
+    budget: { left: () => left },
+    env: { channel: { publish: async (_, channel) => { left--; sent.push(channel); } } },
+    store: { query: async collection => {
+      left--;
+      queries.push(collection);
+      return { rows: collection === "memberships" ? [{ uid: "member" }] : [] };
+    } },
+  };
+  const notify = () => notifyNeedsYou(ctx, { key: "board", owner_uid: owner.uid, name: "Board" }, { key: "duty", title: "Skipped" }, "Keep running?");
+  await notify();
+  assert.deepEqual(queries, []);
+  left = RUN_RESERVE + 30;
+  await notify();
+  assert.deepEqual(sent, ["user.owner"]);
+  assert.deepEqual(queries, ["memberships", "push_subscriptions"]);
+}
+
 // A finish that lets fifty notes go, the first ten with 4,001 entries in their threads, through the request
 // that ends the duty: it judges what it can afford and leaves the rest to the clock, which removes them
 // over the runs that follow, each within its calls.
@@ -393,6 +458,7 @@ console.log(
   `Run budget passed: every run within ${RUN_CALLS} calls, metered on env as the emulator and as hosts (${hosted.join(", ")}) hand it over. ` +
     `A busy minute in ${busy.length} runs (${busy.map((r) => r.calls).join(", ")}); ` +
     `with long threads to delete, ${long.length} runs (${long.map((r) => r.calls).join(", ")}). ` +
+    `31 due schedules and one conflicting edit: ${scheduleRuns.join(", ")} calls across two ticks. ` +
     `A finish from fifty notes, ten with long threads: ${fifty.finish} calls, ${fifty.started} notes started, the rest in ${fifty.runs.length} clock runs (${fifty.runs.join(", ")}). ` +
     `A person deleting a 50,000-entry thread: ${deleted.map((a) => `${a.status} in ${a.calls} calls`).join(", ")}. ` +
     `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}. ` +

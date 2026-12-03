@@ -12,6 +12,7 @@ const guard = (collection) => ({
 });
 const DUTY = guard("duties");
 const AGENT = guard("agents");
+const SCHEDULE = guard("schedules");
 
 // Every replacement or deletion of an existing work duty and every agent write must claim
 // the revision it read, in the same transaction as the thread, holder and other side effects.
@@ -20,6 +21,9 @@ export const putDuty = (row, set) => guardedPut(DUTY, "duties", row.key, row, se
 export const deleteDutyRow = (row) => guardedDelete(DUTY, "duties", row.key, row, Date.now());
 export const putAgent = (key, row, set) => guardedPut(AGENT, "agents", key, row, set, Date.now()).ops;
 export const deleteAgentRow = (row) => guardedDelete(AGENT, "agents", row.key, row, Date.now());
+// A schedule edit and the occurrence it files must contend on the same revision.
+export const putSchedule = (row, set) => guardedPut(SCHEDULE, "schedules", row.key, row, set, Date.now()).ops;
+export const deleteScheduleRow = (row) => guardedDelete(SCHEDULE, "schedules", row.key, row, Date.now());
 
 /**
  * Commit the operations, possibly through another guarded writer when the transaction also
@@ -36,7 +40,7 @@ export async function writeDutyOps(ctx, ops, commit = () => ctx.store.transactio
     return await commit();
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
-    for (const { prefix } of [DUTY, AGENT]) {
+    for (const { prefix } of [DUTY, AGENT, SCHEDULE]) {
       const revisions = locks.filter((op) => op.data.replaces.startsWith(prefix)).map((op) => {
         const value = op.data.replaces;
         const colon = value.lastIndexOf(":");
@@ -44,7 +48,10 @@ export async function writeDutyOps(ctx, ops, commit = () => ctx.store.transactio
       });
       if (!revisions.length) continue;
       const current = await ctx.store.getMany(prefix.slice(0, -1), revisions.map(([key]) => key));
-      if (revisions.some(([key, rev]) => rowRev(current.get(key)) !== rev || (prefix === DUTY.prefix && !current.has(key)))) {
+      if (revisions.some(([key, rev]) => rowRev(current.get(key)) !== rev || (prefix !== AGENT.prefix && !current.has(key)))) {
+        if (prefix === SCHEDULE.prefix) {
+          throw conflict("this schedule changed while the request was running — try again", { concurrent_schedule: true });
+        }
         throw conflict("this duty or its holder changed while the request was running — try again", { concurrent_write: true });
       }
     }

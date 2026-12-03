@@ -153,11 +153,28 @@ try {
       await scheduleRow.getByRole("button", { name: "Edit", exact: true }).click();
       const recurringEdit = page.getByRole("dialog", { name: "Recurring duty", exact: true });
       assert.equal(await reportBox(recurringEdit).isChecked(), true);
-      await reportBox(recurringEdit).uncheck();
+      // The open draft keeps its checkbox while another client clears the saved flag.
+      const independent = await api("/schedules/update", { schedule_id: schedule.schedule_id, report: false });
+      assert.equal(independent.schedule.report, false);
+      assert.equal(await reportBox(recurringEdit).isChecked(), true);
+      const revised = "Weekly water readings";
+      await recurringEdit.getByLabel("Title", { exact: true }).fill(revised);
+      const savingTitle = page.waitForRequest(req => req.url().endsWith("/schedules/update"));
       await recurringEdit.getByRole("button", { name: "Save", exact: true }).click();
       await recurringEdit.waitFor({ state: "detached" });
-      await scheduleRow.getByText(/a report each time/).waitFor({ state: "detached" });
-      assert.equal((await api("/schedules/list", { project_id: board })).schedules[0].report, false);
+      assert.equal(Object.hasOwn((await savingTitle).postDataJSON(), "report"), false);
+      const updatedRow = page.locator(".schedules > li").filter({ hasText: revised });
+      await updatedRow.waitFor();
+      const { schedules: [saved] } = await api("/schedules/list", { project_id: board });
+      assert.equal(saved.title, revised);
+      assert.equal(saved.report, false);
+
+      await updatedRow.getByRole("button", { name: "Edit", exact: true }).click();
+      assert.equal(await reportBox(recurringEdit).isChecked(), false);
+      await reportBox(recurringEdit).check();
+      await recurringEdit.getByRole("button", { name: "Save", exact: true }).click();
+      await updatedRow.getByText(/a report each time/).waitFor();
+      assert.equal((await api("/schedules/list", { project_id: board })).schedules[0].report, true);
 
       const setup = await api("/duty/enqueue", { project_id: board, kind: "setup", title: "Prepare the runner", brief: "Register the tools." });
       await open(`/d/${setup.duty_id}`);

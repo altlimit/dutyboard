@@ -42,6 +42,7 @@ export function cronOf(draft) {
 export function scheduleDraft(row) {
   const base = { schedule_id: "", title: "", brief: "", priority: "next", agent_options: null, expire_after_days: 0, report: false, check: "", repeat: "weekly", day: 1, date: 1, time: "09:00", cron: "0 9 * * 1", tz: browserZone() };
   if (!row) return base;
+  const report = row.report === true;
   const draft = {
     ...base,
     schedule_id: row.schedule_id,
@@ -50,7 +51,8 @@ export function scheduleDraft(row) {
     priority: row.priority,
     agent_options: row.agent_options?.map((o) => ({ ...o })) ?? null,
     expire_after_days: row.expire_after_days || 0,
-    report: row.report === true,
+    report,
+    originalReport: report,
     check: row.check || "",
     cron: row.cron,
     tz: row.tz || "UTC",
@@ -81,7 +83,8 @@ export function schedulePayload(draft) {
     priority: draft.priority,
     agent_options: draft.agent_options ?? null,
     expire_after_days: Number(draft.expire_after_days) || 0,
-    report: draft.report,
+    // Omit an unchanged checkbox so editing other fields preserves a newer report setting.
+    ...(draft.report !== draft.originalReport ? { report: draft.report } : {}),
     check: (draft.check || "").trim(),
     cron: cronOf(draft),
     tz: draft.tz,

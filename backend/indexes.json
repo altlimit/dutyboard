@@ -577,7 +577,7 @@
     {
       "fields": ["replaces"],
       "unique": true,
-      "for": "function: a duty or agent update claims the revision it read in the same transaction as the update"
+      "for": "function: a duty, agent, or schedule update claims the revision it read in the same transaction as the update"
     },
     {
       "fields": ["at"],

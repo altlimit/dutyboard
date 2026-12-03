@@ -7,7 +7,7 @@ import { badRequest, conflict, forbidden, notFound, str, intIn } from "./http.js
 import { deleteOp, putOp } from "./store.js";
 import { BOARD_LOCKS, writeBoard } from "./board-write.js";
 import { NOTE_LOCKS } from "./note-write.js";
-import { deleteAgentRow, deleteDutyRow, writeDutyOps } from "./duty-write.js";
+import { deleteAgentRow, deleteDutyRow, deleteScheduleRow, writeDutyOps } from "./duty-write.js";
 import { slugify } from "./ids.js";
 import { isMember, requireHuman, resolveProject } from "./identity.js";
 import { liveConfigured, mintLive, mintBoardsLive } from "./live.js";
@@ -298,6 +298,8 @@ export async function deleteProject(ctx, body) {
   }
 
   const removed = {
+    // Stop existing schedules before sweeping their duties, including any run that won the race.
+    schedules: await sweep(ctx, "schedules", project.key),
     // Commit guarded row removals before deleting the content attached to those rows.
     duties: await sweep(ctx, "duties", project.key),
     agents: await sweep(ctx, "agents", project.key),
@@ -311,7 +313,6 @@ export async function deleteProject(ctx, body) {
     tokens: await sweep(ctx, "tokens", project.key),
     // Each holding the secret its token's deliveries were signed with.
     webhooks: await sweep(ctx, "webhooks", project.key),
-    schedules: await sweep(ctx, "schedules", project.key),
     finishes: await sweep(ctx, "finishes", project.key),
     role_events: await sweep(ctx, "role_events", project.key),
     duty_usage: await sweep(ctx, "duty_usage", project.key),
@@ -335,7 +336,7 @@ export async function deleteProject(ctx, body) {
 /** Delete every row in `collection` belonging to a project, a bounded page at a time.
  *  Every one of these can grow without limit, so none of them is read in one go. */
 async function sweep(ctx, collection, projectId) {
-  const guarded = collection === "duties" || collection === "agents";
+  const guarded = collection === "duties" || collection === "agents" || collection === "schedules";
   const limit = guarded ? 50 : SWEEP_PAGE;
   let total = 0;
   for (;;) {
@@ -352,6 +353,7 @@ async function sweep(ctx, collection, projectId) {
     if (guarded) {
       await writeDutyOps(ctx, rows.flatMap((row) => {
         if (collection === "agents") return deleteAgentRow(row);
+        if (collection === "schedules") return deleteScheduleRow(row);
         return row.kind === "note" ? [deleteOp("duties", row.key)] : deleteDutyRow(row);
       }));
     } else {

@@ -15,6 +15,7 @@ import { requireHuman } from "./identity.js";
 import { sha256Hex } from "./ids.js";
 import { liveConfigured } from "./live.js";
 import { isPushEndpoint, makeVapidKeys, sendPush } from "./webpush.js";
+import { affordable, canAfford } from "./budget.js";
 
 export const userChannel = (uid) => `user.${uid}`;
 
@@ -171,6 +172,7 @@ const withTimeout = (p, ms) => Promise.race([p, new Promise((_, reject) => setTi
  */
 export async function notifyNeedsYou(ctx, project, duty, question) {
   try {
+    if (!canAfford(ctx, 2)) return;
     const uids = new Set([project.owner_uid]);
     const { rows } = await ctx.store.query("memberships", {
       where: [{ field: "project_id", op: "=", value: project.key }],
@@ -193,7 +195,9 @@ export async function notifyNeedsYou(ctx, project, duty, question) {
       duty_id: duty.key,
       url: `#/b/${encodeURIComponent(project.key)}/d/${encodeURIComponent(duty.key)}`,
     };
-    await Promise.all([...uids].map((uid) => Promise.all([liveTo(ctx, uid, payload), pushTo(ctx, uid, payload, duty.key)])));
+    // One live event, one device query, VAPID read/create/read, and a send and delete per device.
+    const recipients = affordable(ctx, 5 + 2 * MAX_DEVICES, uids.size);
+    await Promise.all([...uids].slice(0, recipients).map((uid) => Promise.all([liveTo(ctx, uid, payload), pushTo(ctx, uid, payload, duty.key)])));
   } catch (err) {
     console.log("notifying failed (ignored):", err && err.message);
   }

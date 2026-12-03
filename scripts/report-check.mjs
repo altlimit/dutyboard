@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { claimDuty, completeDuty, enqueueDuty, failDuty, getDuty, pollDuties, updateDuty } from "../functions/src/duties.js";
-import { createSchedule, runDueSchedules, scheduleView, updateSchedule } from "../functions/src/schedules.js";
+import { createSchedule, deleteSchedule, noteScheduleOutcome, runDueSchedules, scheduleView, syncScheduleZones, updateSchedule } from "../functions/src/schedules.js";
 import { withWebhooks } from "../functions/src/webhooks.js";
+import { RUN_RESERVE } from "../functions/src/budget.js";
+import { deleteProject } from "../functions/src/projects.js";
 import { scheduleDraft, schedulePayload } from "../app/src/lib/schedules.js";
 import { interleaveStoreCall, testStore } from "./test-store.mjs";
 
@@ -131,8 +133,11 @@ const scheduleId = schedule.schedule_id;
 const changeSchedule = fields => updateSchedule(ctx(), { schedule_id: scheduleId, ...fields });
 assert.equal(schedule.report, true);
 assert.equal(table("schedules").get(scheduleId).report, true);
-assert.equal(schedulePayload(scheduleDraft(schedule)).report, true);
-assert.equal(scheduleDraft().report, false);
+const draft = scheduleDraft(schedule);
+assert.equal(draft.report, true);
+assert.equal(Object.hasOwn(schedulePayload(draft), "report"), false);
+assert.equal(schedulePayload({ ...draft, report: false }).report, false);
+assert.equal(schedulePayload(scheduleDraft()).report, false);
 await assert.rejects(changeSchedule({ report: null }), invalid);
 assert.equal((await changeSchedule({ title: "Weekly readings" })).schedule.report, true);
 assert.equal(scheduleView({ ...schedule, key: scheduleId, report: undefined }).report, false);
@@ -153,4 +158,156 @@ const second = await fire(now + 60_000);
 assert.equal(row(second).report, false);
 assert.equal(Object.hasOwn(await get(second), "report"), false);
 assert.equal((await createSchedule(ctx(), recurring)).schedule.report, false);
-console.log("Report flag: validation, legacy data, guarded completion, webhook snapshots, and recurring runs passed.");
+
+const raceBoard = "schedule-races";
+await store.putOne("projects", raceBoard, { owner_uid: "owner", name: "Schedule races" });
+const due = Date.now();
+const change = (id, fields) => updateSchedule(ctx(), { schedule_id: id, ...fields });
+const tick = (at = due) => runDueSchedules(ctx(), { now: at, projectKey: raceBoard });
+const scheduleRow = id => table("schedules").get(id);
+const scheduleWrite = id => ops => ops.some(op => op.op === "put" && op.collection === "schedules" && op.key === id);
+const occurrences = id => [...table("duties").values()].filter(d => d.schedule_id === id);
+async function dueSchedule(report) {
+  const { schedule: next } = await createSchedule(ctx(), { ...recurring, project_id: raceBoard, report });
+  await change(next.schedule_id, { next_due_at: due });
+  return next.schedule_id;
+}
+
+for (const before of [false, true]) {
+  const id = await dueSchedule(before);
+  const result = await interleaveStoreCall(store, "transaction", scheduleWrite(id), () => tick(), async () => {
+    const edit = await change(id, { report: !before, title: "Latest readings" });
+    assert.equal(edit.schedule.report, !before);
+  });
+  assert.equal(result.value?.filed, 1);
+  assert.equal(scheduleRow(id).report, !before);
+  assert.equal(scheduleRow(id).runs, 1);
+  assert.deepEqual(occurrences(id).map(d => [d.report, d.title]), [[!before, "Latest readings"]]);
+
+  const finished = row(scheduleRow(id).last_duty_id);
+  const outcome = "Levels remained steady.";
+  await interleaveStoreCall(store, "transaction", scheduleWrite(id), () => noteScheduleOutcome(ctx(), finished, outcome),
+    () => change(id, { report: before }));
+  assert.equal(scheduleRow(id).report, before);
+  assert.equal(scheduleRow(id).last_outcome, outcome);
+  assert.equal(row(finished.key).report, !before, "a later edit leaves the committed occurrence as filed");
+}
+
+{
+  const id = await dueSchedule(true);
+  const result = await interleaveStoreCall(store, "transaction", scheduleWrite(id), () => tick(),
+    () => deleteSchedule(ctx(), { schedule_id: id }));
+  assert.equal(result.value?.filed, 0);
+  assert.equal(scheduleRow(id), undefined);
+  assert.deepEqual(occurrences(id), []);
+}
+
+{
+  const id = await dueSchedule(true);
+  const result = await interleaveStoreCall(store, "transaction", scheduleWrite(id), () => tick(),
+    () => change(id, { report: false, enabled: false }));
+  assert.equal(result.value?.filed, 0);
+  assert.equal(scheduleRow(id).report, false);
+  assert.equal(scheduleRow(id).enabled, false);
+  assert.deepEqual(occurrences(id), []);
+}
+
+{
+  const id = await dueSchedule(true);
+  const result = await interleaveStoreCall(store, "transaction", scheduleWrite(id), () => tick(),
+    () => change(id, { report: false, next_due_at: due + 60_000 }));
+  assert.equal(result.value?.filed, 0);
+  assert.equal(scheduleRow(id).next_due_at, due + 60_000);
+  assert.equal((await tick(due + 60_000)).filed, 1);
+  assert.deepEqual(occurrences(id).map(d => d.report), [false]);
+}
+
+{
+  const id = await dueSchedule(true);
+  const edit = () => change(id, { report: false });
+  const stale = await interleaveStoreCall(store, "transaction", scheduleWrite(id), edit, async () => {
+    assert.equal((await tick()).filed, 1);
+  });
+  assert.equal(stale.error?.status, 409);
+  assert.equal(scheduleRow(id).report, true);
+  const fired = scheduleRow(id).last_duty_id;
+  assert.equal((await edit()).schedule.report, false);
+  assert.equal(scheduleRow(id).last_duty_id, fired);
+  assert.equal(scheduleRow(id).runs, 1);
+  assert.equal(row(fired).report, true);
+}
+
+{
+  const id = await dueSchedule(false);
+  let left = RUN_RESERVE + 50;
+  const bounded = { ...ctx(), budget: { left: () => left } };
+  const result = await interleaveStoreCall(store, "transaction", scheduleWrite(id),
+    () => runDueSchedules(bounded, { now: due, projectKey: raceBoard }), async () => {
+      await change(id, { report: true });
+      left = RUN_RESERVE;
+    });
+  assert.equal(result.value?.filed, 0);
+  assert.equal(scheduleRow(id).report, true);
+  assert.equal(scheduleRow(id).next_due_at, due);
+  assert.equal((await tick()).filed, 1);
+  assert.deepEqual(occurrences(id).map(d => d.report), [true]);
+}
+
+{
+  const id = await dueSchedule(true);
+  assert.equal((await tick()).filed, 1);
+  const last = row(scheduleRow(id).last_duty_id);
+  await update(last.key, { status: "done" });
+  await interleaveStoreCall(store, "transaction", scheduleWrite(id), () => noteScheduleOutcome(ctx(), last, "Old run"), async () => {
+    await change(id, { report: false, next_due_at: due + 60_000 });
+    assert.equal((await tick(due + 60_000)).filed, 1);
+  });
+  assert.notEqual(scheduleRow(id).last_duty_id, last.key);
+  assert.equal(scheduleRow(id).last_outcome, undefined, "a stale outcome cannot be recorded for a newer occurrence");
+  assert.equal(scheduleRow(id).report, false);
+}
+
+{
+  const id = await dueSchedule(true);
+  const sync = () => syncScheduleZones(ctx(), { project_id: raceBoard, offsets: { UTC: 60 } });
+  const stale = await interleaveStoreCall(store, "transaction", scheduleWrite(id), sync, () => change(id, { report: false }));
+  assert.equal(stale.error?.status, 409);
+  assert.equal(scheduleRow(id).offset_min, 0);
+  assert.ok((await sync()).updated > 0);
+  assert.equal(scheduleRow(id).offset_min, 60);
+  assert.equal(scheduleRow(id).report, false);
+}
+
+{
+  const id = await dueSchedule(true);
+  const ensure = store.ensureUniqueIndex;
+  store.ensureUniqueIndex = async (collection, fields) => collection === "duty_writes" ? false : ensure(collection, fields);
+  try {
+    await assert.rejects(change(id, { report: false }), { status: 503 });
+    assert.equal((await tick()).filed, 0);
+    assert.equal(scheduleRow(id).report, true);
+    assert.deepEqual(occurrences(id), []);
+  } finally {
+    store.ensureUniqueIndex = ensure;
+  }
+  store.ensureUniqueIndex = async (collection, fields) => collection === "duties" && fields[0] === "fire_key" ? false : ensure(collection, fields);
+  try {
+    assert.equal((await tick()).filed, 0);
+    assert.deepEqual(occurrences(id), []);
+  } finally {
+    store.ensureUniqueIndex = ensure;
+  }
+  await change(id, { enabled: false });
+}
+
+{
+  const id = await dueSchedule(true);
+  const result = await interleaveStoreCall(store, "transaction", scheduleWrite(id), () => tick(),
+    () => deleteProject(ctx(), { project_id: raceBoard, confirm: raceBoard }));
+  assert.equal(result.value?.filed, 0);
+  assert.ok(!table("projects").has(raceBoard));
+  assert.ok(![...table("schedules").values()].some(s => s.project_id === raceBoard));
+  assert.ok(![...table("duties").values()].some(d => d.project_id === raceBoard));
+}
+
+console.log("Report flag: validation, legacy data, guarded completion, webhook snapshots, and schedule races passed.");

@@ -31,9 +31,10 @@ import { dutyAgentOptions } from "./profile.js";
 import { scheduleId } from "./ids.js";
 import { putOp } from "./store.js";
 import { requireHuman, resolveProject } from "./identity.js";
-import { STANDARD_PRIORITIES as PRIORITIES, RANK, PARKED, UNFINISHED, MAX_OPEN_DUTIES, expireDays, reportFlag, seedDuty, stripMeta } from "./duties.js";
+import { STANDARD_PRIORITIES as PRIORITIES, RANK, PARKED, UNFINISHED, MAX_OPEN_DUTIES, expireDays, reportFlag, seedDuty } from "./duties.js";
 import { notifyNeedsYou } from "./notify.js";
-import { putDuty, writeDutyOps } from "./duty-write.js";
+import { deleteScheduleRow, putDuty, putSchedule, writeDutyOps } from "./duty-write.js";
+import { canAfford } from "./budget.js";
 
 /**
  * Bounds, in the spirit of the ones in duties.js: they exist to protect the bill from software
@@ -45,6 +46,11 @@ const MAX_SCHEDULES = 10;
 const MIN_INTERVAL_MS = 15 * 60 * 1000;
 /** How many due schedules one tick files. A tick that finds more comes back a minute later. */
 const MAX_PER_TICK = 25;
+// Board and duty reads, quota check, revision guard and its conflict reads, and a live/webhook event.
+// The optional notification checks its own budget after the transaction.
+const FIRE_CALLS = 16;
+// A revision index check, transaction, and a read to identify a conflicting revision.
+const SCHEDULE_WRITE_CALLS = 3;
 /** How far back a schedule catches up. A board that was down for a week files today's duty, not
  *  last Tuesday's — a missed occurrence is missed, not queued. */
 const CATCH_UP_MS = 60 * 60 * 1000;
@@ -319,7 +325,6 @@ export async function updateSchedule(ctx, body) {
 
   const now = Date.now();
   if (has(body, "delay_seconds") || has(body, "eligible_at")) throw badRequest("recurring duties do not accept one-time delays");
-  const next = { ...strip(row) };
   const wanted = {
     title: has(body, "title") ? body.title : row.title,
     brief: has(body, "brief") ? body.brief : row.brief,
@@ -334,7 +339,7 @@ export async function updateSchedule(ctx, body) {
     check: has(body, "check") ? body.check : row.check,
   };
   const fields = scheduleFields(ctx, wanted, now);
-  Object.assign(next, fields.data, { updated_at: now });
+  const next = { ...fields.data, updated_at: now };
   // A different ask may be different work: the role that reads duties first routes the next run again.
   if (fields.data.title !== row.title || fields.data.brief !== row.brief || body.route === null) next.route = null;
   if (has(body, "enabled")) next.enabled = !!body.enabled;
@@ -354,16 +359,16 @@ export async function updateSchedule(ctx, body) {
   if (fields.data.cron !== row.cron || fields.data.offset_min !== (row.offset_min || 0) || (next.enabled && !row.enabled)) {
     next.next_due_at = fields.runs[0];
   }
-  await ctx.store.putOne("schedules", row.key, next);
+  await writeDutyOps(ctx, putSchedule(row, next));
   await ctx.publish(project.key, null, { t: "board", what: "schedules" });
-  return { ok: true, schedule: scheduleView({ ...next, key: row.key }, now) };
+  return { ok: true, schedule: scheduleView({ ...row, ...next }, now) };
 }
 
 /** `POST /schedules/delete` — stop it for good. Duties it already filed stay where they are. */
 export async function deleteSchedule(ctx, body) {
   const { row, project } = await loadSchedule(ctx, body.schedule_id);
   if (ctx.caller.kind === "agent") await mustHoldSomething(ctx, project);
-  await ctx.store.delete("schedules", [row.key]);
+  await writeDutyOps(ctx, deleteScheduleRow(row));
   await ctx.publish(project.key, null, { t: "board", what: "schedules" });
   return { ok: true, schedule_id: row.key };
 }
@@ -474,6 +479,7 @@ export async function syncScheduleZones(ctx, body) {
   });
   const now = Date.now();
   const ops = [];
+  let updated = 0;
   // What the board believes each zone is worth, so a caller with a real timezone database can
   // send corrections only when it disagrees — and can ask, by sending no offsets at all.
   const zones = new Map();
@@ -486,7 +492,7 @@ export async function syncScheduleZones(ctx, body) {
     if (!has(offsets, zone)) continue;
     const offset = offsetOf(offsets[zone]);
     const changed = offset !== (row.offset_min || 0);
-    const next = { ...strip(row), offset_min: offset, offset_checked_at: now };
+    const next = { offset_min: offset, offset_checked_at: now };
     if (changed && row.enabled) {
       // The clocks moved under it. Re-aim from now, so "9am" is 9am again on the next run and
       // the occurrence it was already lined up for is not fired twice.
@@ -496,11 +502,14 @@ export async function syncScheduleZones(ctx, body) {
         next.enabled = false;
       }
     }
-    if (changed || !row.offset_checked_at) ops.push(putOp("schedules", row.key, next));
+    if (changed || !row.offset_checked_at) {
+      ops.push(...putSchedule(row, next));
+      updated++;
+    }
     zones.set(zone, { tz: zone, offset_min: offset, checked_at: now });
   }
-  if (ops.length) await ctx.store.transaction(ops);
-  return { ok: true, project_id: project.key, updated: ops.length, zones: [...zones.values()] };
+  if (ops.length) await writeDutyOps(ctx, ops);
+  return { ok: true, project_id: project.key, updated, zones: [...zones.values()] };
 }
 
 /** The fields a create and an update both work out, so the two cannot drift apart. */
@@ -577,12 +586,17 @@ async function mustHoldSomething(ctx, project) {
 }
 
 const has = (o, k) => Object.prototype.hasOwnProperty.call(o || {}, k);
-const strip = (row) => {
-  const { key, _created, _updated, ...rest } = row;
-  return rest;
-};
-
 // --- the tick -------------------------------------------------------------
+
+async function retryScheduleWrite(ctx, row, calls, write) {
+  try {
+    return await write(row);
+  } catch (err) {
+    if (!err.details?.concurrent_schedule || !canAfford(ctx, calls + 1)) throw err;
+    const current = await ctx.store.get("schedules", row.key);
+    if (current) return write(current);
+  }
+}
 
 /**
  * File the duties that are due, and move their schedules on.
@@ -597,7 +611,8 @@ const strip = (row) => {
 export async function runDueSchedules(ctx, { now = Date.now(), projectKey = null, limit = MAX_PER_TICK } = {}) {
   // The mutex, asked for once per isolate: an install that predates recurring duties gains the
   // constraint on the first tick rather than on a step in a runbook nobody runs.
-  await ctx.store.ensureUniqueIndex("duties", ["fire_key"]);
+  const none = { filed: 0, skipped: 0, checked: 0 };
+  if (!canAfford(ctx, 2) || !(await ctx.store.ensureUniqueIndex("duties", ["fire_key"]))) return none;
   const where = [
     { field: "enabled", op: "=", value: true },
     { field: "next_due_at", op: "<=", value: now },
@@ -608,13 +623,18 @@ export async function runDueSchedules(ctx, { now = Date.now(), projectKey = null
     ({ rows } = await ctx.store.query("schedules", { where, order: [{ field: "next_due_at", dir: "asc" }], limit }));
   } catch (err) {
     console.log("schedules: could not read what is due:", err && err.message);
-    return { filed: 0, skipped: 0, checked: 0 };
+    return none;
   }
   let filed = 0;
   let skipped = 0;
   for (const row of rows) {
+    if (!canAfford(ctx, FIRE_CALLS)) break;
     try {
-      const outcome = await fireSchedule(ctx, row, now);
+      const outcome = await retryScheduleWrite(ctx, row, FIRE_CALLS, current => {
+        // A concurrent edit can leave this occurrence due. If the clock moved on, the next tick
+        // handles the new occurrence in queue order.
+        if (current.enabled && current.next_due_at === row.next_due_at) return fireSchedule(ctx, current, now);
+      });
       if (outcome === "filed") filed++;
       if (outcome === "skipped") skipped++;
     } catch (err) {
@@ -630,7 +650,7 @@ async function fireSchedule(ctx, row, now) {
   const project = await ctx.store.get("projects", row.project_id);
   if (!project) {
     // The board is gone; the schedule is litter.
-    await ctx.store.delete("schedules", [row.key]);
+    await writeDutyOps(ctx, deleteScheduleRow(row));
     return "gone";
   }
   project.key = project.key || row.project_id;
@@ -641,13 +661,12 @@ async function fireSchedule(ctx, row, now) {
   } catch (err) {
     // Off, and on the record. A schedule that stops with no reason on screen is the same problem
     // as one that never stops: nobody can tell what happened by looking.
-    await ctx.store.putOne("schedules", row.key, {
-      ...strip(row),
+    await writeDutyOps(ctx, putSchedule(row, {
       enabled: false,
       disabled_reason: `its repeat could not be read: ${clip(String((err && err.message) || "unreadable"), 300)}`,
       disabled_at: now,
       updated_at: now,
-    });
+    }));
     console.log(`schedules: ${row.key} turned off, its repeat is unreadable:`, err && err.message);
     return "off";
   }
@@ -671,8 +690,7 @@ async function fireSchedule(ctx, row, now) {
       `filed last — is still open. Finish it, delete it, or pause the schedule; until one of those, ` +
       `nothing new is filed.`;
     const ops = [
-      putOp("schedules", row.key, {
-        ...strip(row),
+      ...putSchedule(row, {
         next_due_at: nextDue,
         last_occurrence: fireKey(row.key, due),
         skipped: (row.skipped || 0) + 1,
@@ -717,7 +735,6 @@ async function fireSchedule(ctx, row, now) {
     }
     await writeDutyOps(ctx, ops);
     if (ask) {
-      const project = { key: row.project_id, owner_uid: row.owner_uid };
       await ctx.publish(row.project_id, open.key, { t: "duty", id: open.key, status: "needs_decision" });
       await notifyNeedsYou(ctx, project, { ...open, status: "needs_decision" }, question);
     }
@@ -735,13 +752,12 @@ async function fireSchedule(ctx, row, now) {
     MAX_OPEN_DUTIES,
   );
   if (openCount >= MAX_OPEN_DUTIES) {
-    await ctx.store.putOne("schedules", row.key, {
-      ...strip(row),
+    await writeDutyOps(ctx, putSchedule(row, {
       next_due_at: nextDue,
       last_occurrence: fireKey(row.key, due),
       skipped: (row.skipped || 0) + 1,
       updated_at: now,
-    });
+    }));
     console.log(`schedules: ${row.key} skipped, board ${row.project_id} is at its unfinished-duty limit`);
     return "skipped";
   }
@@ -771,10 +787,9 @@ async function fireSchedule(ctx, row, now) {
       },
     },
   );
-  await ctx.store.transaction([
+  await writeDutyOps(ctx, [
     op,
-    putOp("schedules", row.key, {
-      ...strip(row),
+    ...putSchedule(row, {
       next_due_at: nextDue,
       last_occurrence: fireKey(row.key, due),
       last_fired_at: now,
@@ -828,12 +843,12 @@ export async function rememberRoute(ctx, scheduleId, projectKey, route) {
   const row = await ctx.store.get("schedules", scheduleId);
   if (!row || row.project_id !== projectKey) return;
   if (row.route && row.route.role === route.role && row.route.risk === route.risk) return;
-  await ctx.store.putOne("schedules", row.key, { ...strip(row), route });
+  await writeDutyOps(ctx, putSchedule(row, { route }));
   await ctx.publish(projectKey, null, { t: "board", what: "schedules" });
 }
 
 export async function noteScheduleOutcome(ctx, duty, outcome) {
-  if (!duty || !outcome) return;
+  if (!duty || !outcome || !canAfford(ctx, SCHEDULE_WRITE_CALLS + 1)) return;
   try {
     const { rows } = await ctx.store.query("schedules", {
       where: [{ field: "last_duty_id", op: "=", value: duty.key }],
@@ -841,7 +856,10 @@ export async function noteScheduleOutcome(ctx, duty, outcome) {
     });
     const row = rows[0];
     if (!row) return;
-    await ctx.store.putOne("schedules", row.key, { ...strip(row), last_outcome: clip(String(outcome), 1200), updated_at: Date.now() });
+    await retryScheduleWrite(ctx, row, SCHEDULE_WRITE_CALLS, async current => {
+      if (current.last_duty_id !== duty.key) return;
+      await writeDutyOps(ctx, putSchedule(current, { last_outcome: clip(String(outcome), 1200), updated_at: Date.now() }));
+    });
   } catch (err) {
     // The schedule not learning what happened costs the next run some context. It is not worth
     // failing a completed duty over.
@@ -854,13 +872,15 @@ export async function noteScheduleOutcome(ctx, duty, outcome) {
  * enough for the board to show the schedule is alive, without a done duty for every quiet run.
  */
 export async function noteQuietRun(ctx, duty) {
-  if (!duty || !duty.schedule_id) return;
+  if (!duty || !duty.schedule_id || !canAfford(ctx, SCHEDULE_WRITE_CALLS + 2)) return;
   try {
     const row = await ctx.store.get("schedules", duty.schedule_id);
     if (!row) return;
     const now = Date.now();
-    await ctx.store.putOne("schedules", duty.schedule_id, { ...strip(row), quiet_runs: (row.quiet_runs || 0) + 1, last_quiet_at: now, updated_at: now });
-    await ctx.publish(duty.project_id, null, { t: "board", what: "schedules" });
+    await retryScheduleWrite(ctx, row, SCHEDULE_WRITE_CALLS + 1, async current => {
+      await writeDutyOps(ctx, putSchedule(current, { quiet_runs: (current.quiet_runs || 0) + 1, last_quiet_at: now, updated_at: now }));
+      await ctx.publish(duty.project_id, null, { t: "board", what: "schedules" });
+    });
   } catch (err) {
     console.log("schedules: could not record a quiet run:", err && err.message);
   }

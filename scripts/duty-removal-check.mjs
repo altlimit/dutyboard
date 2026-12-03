@@ -214,6 +214,7 @@ for (const resume of ["owner", "clock"]) {
   await f.store.putOne("schedules", key, { ...f.table("schedules").get(key), last_duty_id: f.id, next_due_at: due });
   const skip = (ops) => ops.some(op => op.collection === "threads" && op.data?.metadata?.skipped_at === due);
   const stale = await interleaveStoreCall(f.store, "transaction", skip, () => runDueSchedules(f.ctx), () => remove(f));
+  assert.equal(stale.value?.filed, 0);
   assert.equal(stale.value?.skipped, 0);
   assert.deepEqual(f.thread(), [], "a skipped schedule occurrence cannot leave a note on a removed duty");
 }
