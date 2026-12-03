@@ -820,10 +820,15 @@ const fullFindings = Array.from({ length: SENT_BACKS_KEPT + 1 }, (_, i) => ({
   title: `Finding ${i} `.padEnd(200, "t"),
   from: "Reviewer".padEnd(40, "r"),
   to: "Builder".padEnd(40, "b"),
-  note: `Finding ${i} starts here.\n`.padEnd(600, "n"),
+  note: `Finding ${i} starts here.\n\`\`\`js\n`.padEnd(596, "n") + "\n```",
 }));
 function checkRetroBrief(brief, findings) {
   assert.ok(brief.length <= 4000, `generated brief length: ${brief.length}`);
+  const list = brief.split("\n\n")[1];
+  assert.equal(
+    list.split("\n").length, findings.length,
+    "each excerpt occupies one Markdown list line even when a closing fence is clipped",
+  );
   assert.deepEqual(
     [...brief.matchAll(/^- `(duty_[0-9A-Z]{26})`/gm)].map(match => match[1]),
     findings.map(finding => finding.duty_id),

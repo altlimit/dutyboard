@@ -21,6 +21,7 @@ watch(
   <NavBar />
   <UpdateNotice v-if="signedIn" />
   <main id="main" ref="main" tabindex="-1">
-    <router-view />
+    <!-- A duty's pending writes belong to this visit, even when they finish after navigation. -->
+    <router-view :key="route.name === 'duty' ? route.path : undefined" />
   </main>
 </template>

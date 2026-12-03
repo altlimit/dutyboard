@@ -181,8 +181,69 @@ try {
     assert.equal((await response).status(), 200);
     await page.getByText(revised, { exact: true }).waitFor();
     assert.equal(await page.locator(".save-feedback--visible").count(), 0);
-    assert.deepEqual(errors, []);
     console.log(`Drawer at ${width}px: a write finishing after close updates the board.`);
+
+    const queued = async title => (await api("/duty/enqueue", { project_id: board, title, brief: "Original brief." })).duty_id;
+    const dutyPath = id => `${boardPath}/d/${id}`;
+    const heading = title => page.getByRole("heading", { name: title, exact: true });
+    const edit = page.getByRole("button", { name: "Edit", exact: true });
+    const save = page.getByRole("button", { name: "Save", exact: true });
+    const brief = page.getByLabel("Brief", { exact: true });
+    const feedback = page.locator(".save-feedback--visible");
+    const navigate = id => page.evaluate(path => { location.hash = path; }, dutyPath(id));
+
+    for (const [status, revisit] of [[200, false], [409, false], [200, true]]) {
+      const label = `Standalone at ${width}px, delayed ${status}, ${revisit ? "new visit to A" : "Back to B"}`;
+      const titleA = `${label}: A`;
+      const titleB = `${label}: B`;
+      const dutyA = await queued(titleA);
+      const dutyB = await queued(titleB);
+      await open(dutyPath(dutyB));
+      await heading(titleB).waitFor();
+      await navigate(dutyA);
+      await heading(titleA).waitFor();
+      await edit.click();
+      const submitted = "Save this on the first visit to A.";
+      await brief.fill(submitted);
+      const pending = page.waitForRequest(r => r.url().endsWith("/duty/update"));
+      const settled = updateResponse();
+      const release = Promise.withResolvers();
+      await page.route("**/duty/update", async route => {
+        await release.promise;
+        if (status === 200) await route.continue();
+        else await route.fulfill({ status, json: { error: { message: "A's old write was refused." } } });
+      }, { times: 1 });
+
+      const draft = "Keep this draft and the cursor in its brief.";
+      try {
+        await save.click();
+        assert.equal((await pending).postDataJSON().duty_id, dutyA);
+        await page.goBack();
+        await heading(titleB).waitFor();
+        if (revisit) {
+          await navigate(dutyA);
+          await heading(titleA).waitFor();
+        }
+        await edit.click();
+        await brief.fill(draft);
+      } finally {
+        release.resolve();
+      }
+      const result = await settled;
+      assert.equal(result.status(), status, label);
+      await result.finished();
+      // Flush the response's UI updates before checking for unwanted feedback or focus changes.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await brief.count(), 1, `${label}: the draft stays open`);
+      assert.equal(await brief.inputValue(), draft, label);
+      assert.equal(await feedback.count(), 0, `${label}: the old response cannot show feedback`);
+      assert.equal(await focused(brief), true, `${label}: the old response cannot move focus`);
+      assert.equal(await save.isEnabled(), true, `${label}: the new editor is ready to save`);
+      assert.equal((await getDuty(dutyA)).brief, status === 200 ? submitted : "Original brief.");
+      assert.equal((await getDuty(dutyB)).brief, "Original brief.");
+      console.log(`${label}: the active editor keeps its draft, feedback and focus.`);
+    }
+    assert.deepEqual(errors, []);
     await context.close();
   }
 } finally {
