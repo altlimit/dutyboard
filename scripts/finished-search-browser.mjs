@@ -256,6 +256,110 @@ try {
         }
         assert.equal(await searchBox.inputValue(), "");
         assert.equal(new URL(page.url()).hash, `#${path}`);
+
+        const query = office ? "officereopen" : "dutiesreopen";
+        const cancelledTitle = `${query} cancelled duty`;
+        const editedTitle = `${query} edited duty`;
+        const deskLink = page.getByRole("link", { name: /open desk$/ });
+        const desk = page.getByRole("dialog", { name: "Agent", exact: true });
+        const queued = office ? desk : page.getByRole("region", { name: "Queued", exact: true });
+
+        if (office) {
+          await page.getByRole("button", { name: "Add a duty", exact: true }).click();
+          const add = page.getByRole("dialog", { name: "New duty" });
+          await add.getByLabel("Title", { exact: true }).fill(cancelledTitle);
+          await add.getByLabel("Brief", { exact: true }).fill("Cancel and send back this duty.");
+          await add.getByRole("button", { name: "Add to the queue", exact: true }).click();
+          await add.waitFor({ state: "detached" });
+          await deskLink.click();
+        } else {
+          await enqueue(cancelledTitle);
+          await page.getByRole("button", { name: "Refresh", exact: true }).click();
+        }
+        await queued.getByRole("link", { name: new RegExp(cancelledTitle) }).click();
+        await duty.getByRole("button", { name: "Cancel duty", exact: true }).click();
+        await duty.getByRole("heading", { name: "Did not work?", exact: true }).waitFor();
+        await page.keyboard.press("Escape");
+        await duty.waitFor({ state: "detached" });
+        if (office) {
+          await page.keyboard.press("Escape");
+          await desk.waitFor({ state: "detached" });
+        }
+
+        await finish(editedTitle);
+        await api("/board/reindex", { project_id: board });
+        await searchBox.click();
+        await run(query);
+        await scope.getByRole("heading", { name: `2 finished duties matching ${query}`, exact: true }).waitFor();
+        const cancelledHit = scope.locator(".hits").getByRole("link", { name: new RegExp(cancelledTitle) });
+        const editedHit = scope.locator(".hits").getByRole("link", { name: new RegExp(editedTitle) });
+        const backToPage = scope.getByRole("button", { name: office ? "Back to the office" : "Back to the board", exact: true });
+        const drawerFallback = office ? results.getByRole("button", { name: "Close", exact: true }) : searchBox;
+        await cancelledHit.getByText(/Cancelled by/).waitFor();
+        await enter(page, cancelledHit);
+        await duty.getByLabel("What is wrong").fill("Try the work again.");
+        await duty.getByRole("button", { name: "Send back to the queue", exact: true }).click();
+        await duty.getByText(/Previously reported as failed/).waitFor();
+        await page.keyboard.press("Escape");
+        await duty.waitFor({ state: "detached" });
+        await scope.getByRole("heading", { name: `1 finished duty matching ${query}`, exact: true }).waitFor();
+        assert.equal(await cancelledHit.count(), 0);
+        await editedHit.getByText("done", { exact: true }).waitFor();
+        await assertFocused(drawerFallback);
+
+        await enter(page, editedHit);
+        await duty.getByRole("button", { name: "Edit", exact: true }).click();
+        await duty.getByLabel("Status", { exact: true }).selectOption("queued");
+        const save = duty.getByRole("button", { name: "Save", exact: true });
+        if (width === 390) {
+          // Return to the still-present hit before the real write completes.
+          const saveRequest = page.waitForRequest((req) => req.url().endsWith("/duty/update"));
+          const allowSave = Promise.withResolvers();
+          await page.route("**/duty/update", async (route) => {
+            await allowSave.promise;
+            await route.continue();
+          }, { times: 1 });
+          try {
+            await save.click();
+            await saveRequest;
+            await page.keyboard.press("Escape");
+            await duty.waitFor({ state: "detached" });
+            await assertFocused(editedHit);
+          } finally {
+            allowSave.resolve();
+          }
+        } else {
+          await save.click();
+          await duty.getByText("Queued", { exact: true }).waitFor();
+          await page.keyboard.press("Escape");
+          await duty.waitFor({ state: "detached" });
+        }
+        const noHits = scope.getByRole("heading", { name: `0 finished duties matching ${query}`, exact: true });
+        await noHits.waitFor();
+        assert.equal(await editedHit.count(), 0);
+        await assertFocused(width === 390 ? backToPage : drawerFallback);
+
+        if (office) {
+          await page.keyboard.press("Escape");
+          await results.waitFor({ state: "detached" });
+          await assertFocused(searchBox);
+          await deskLink.click();
+        } else {
+          await enter(page, backToPage);
+        }
+        await queued.getByRole("link", { name: new RegExp(cancelledTitle) }).waitFor();
+        await queued.getByRole("link", { name: new RegExp(editedTitle) }).waitFor();
+        if (office) {
+          await page.keyboard.press("Escape");
+          await desk.waitFor({ state: "detached" });
+        }
+        await searchBox.click();
+        await run(query);
+        await noHits.waitFor();
+        if (office) {
+          await page.keyboard.press("Escape");
+          await results.waitFor({ state: "detached" });
+        }
       }
 
       if (width === 390) {

@@ -1,9 +1,10 @@
 <script setup>
+import { nextTick, ref, watch } from "vue";
 import DutyLink from "./DutyLink.vue";
 import { ago } from "../lib/duties.js";
 import { plain } from "../lib/markdown.js";
 
-defineProps({
+const props = defineProps({
   projectId: { type: String, required: true },
   query: { type: String, required: true },
   hits: { type: Array, required: true },
@@ -12,6 +13,15 @@ defineProps({
   inPanel: Boolean,
 });
 const emit = defineEmits(["clear", "reindex"]);
+const back = ref(null);
+const list = ref(null);
+
+// A write can remove the hit after the drawer has already returned focus to it.
+watch(() => props.hits, async () => {
+  if (!list.value?.contains(document.activeElement)) return;
+  await nextTick();
+  if (document.activeElement === document.body) back.value?.focus({ preventScroll: true });
+});
 </script>
 
 <template>
@@ -21,7 +31,7 @@ const emit = defineEmits(["clear", "reindex"]);
         {{ hits.length }} finished {{ hits.length === 1 ? "duty" : "duties" }} matching
         <span class="mono">{{ query }}</span>
       </h2>
-      <button type="button" @click="emit('clear')">{{ inPanel ? "Back to the office" : "Back to the board" }}</button>
+      <button ref="back" type="button" @click="emit('clear')">{{ inPanel ? "Back to the office" : "Back to the board" }}</button>
     </div>
     <div v-if="!hits.length" class="stack">
       <p class="muted small" style="margin: 0">
@@ -39,7 +49,7 @@ const emit = defineEmits(["clear", "reindex"]);
         </button>
       </p>
     </div>
-    <ul v-else class="hits" :class="{ 'hits--wide': !inPanel }">
+    <ul v-else ref="list" class="hits" :class="{ 'hits--wide': !inPanel }">
       <li v-for="h in hits" :key="h.duty_id">
         <DutyLink class="boardcard" :project-id="projectId" :duty-id="h.duty_id">
           <strong>{{ h.title }}</strong>

@@ -78,6 +78,7 @@ export function useFinishedSearch(projectId) {
   }
 
   function patch(duty) {
+    if (duty.status !== "done" && duty.status !== "failed") return drop(duty.key);
     if (hits.value) {
       hits.value = hits.value.map((hit) => (
         hit.duty_id === duty.key ? { ...hit, title: duty.title, status: duty.status } : hit

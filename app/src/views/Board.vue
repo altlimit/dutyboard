@@ -98,6 +98,7 @@ const activity = computed(() => activityByDuty(runners.value));
 
 const projectId = computed(() => props.projectId);
 const searchable = ref(false);
+const searchBox = ref(null);
 const { query: searchQuery, searching, hits, reindexing, reindexed, error, run: runSearch, clear: clearSearch, reindex, drop, patch } =
   useFinishedSearch(projectId);
 const liveState = ref("connecting");
@@ -111,6 +112,12 @@ async function openAdd() {
 }
 // A duty read over the board, in a panel, kept in the address (see useDutyPanel). Cards open it there.
 const { reading, closeDuty } = useDutyPanel({ projectId });
+// The dialog restores its opener when the hit survives. A reopened duty can remove that link.
+watch(reading, async (current) => {
+  if (current || !hits.value) return;
+  await nextTick();
+  if (document.activeElement === document.body) searchBox.value?.focus();
+});
 // Files that did not make it onto a duty that did. Kept apart from `error` because it needs
 // a link to the duty — the duty exists, and that page is where to try again.
 const attachFailed = ref(null); // { dutyId, title, lines: string[] }
@@ -422,7 +429,7 @@ function onDeleted(dutyId) {
 /**
  * A duty answered, edited, cancelled or sent back in the panel: re-read the column it was in and the
  * one it is in now. Its live event is this tab's echo and never arrives. `blocked` and `queued` as on
- * a delete, because cancelling a setup moves what waited on it. A search hit is patched in place.
+ * a delete, because cancelling a setup moves what waited on it.
  */
 function onChanged(duty) {
   patch(duty);
@@ -532,7 +539,7 @@ onUnmounted(() => {
         </p>
       </div>
       <div class="row board-actions">
-        <FinishedSearchBox v-if="searchable" v-model="searchQuery" :searching="searching" @search="runSearch" />
+        <FinishedSearchBox v-if="searchable" ref="searchBox" v-model="searchQuery" :searching="searching" @search="runSearch" />
         <button type="button" @click="loadAll">Refresh</button>
         <button class="primary" type="button" @click="openAdd">Add duty</button>
       </div>
