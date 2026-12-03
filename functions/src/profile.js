@@ -124,7 +124,7 @@ const EMAIL = /^[^\s@]+@[^\s@]+$/;
 
 /** Repositories a board has besides its main one. */
 export const MAX_REPOS = 8;
-const REPO_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const REPO_NAME = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 /** Workflows a daemon follows after a duty lands, for one repository. */
 export const MAX_WORKFLOWS = 5;

@@ -21,6 +21,18 @@
   ],
   "duties": [
     {
+      "fields": ["project_id", "delivery_parent_id", "created_at"],
+      "for": "server and member: delivery children by parent, oldest first"
+    },
+    {
+      "fields": ["owner_uid", "project_id", "delivery_parent_id", "created_at"],
+      "for": "owner: delivery children by parent, oldest first"
+    },
+    {
+      "fields": ["project_id", "delivery_retained"],
+      "for": "server: check for retained delivery groups before deleting a board"
+    },
+    {
       "fields": ["project_id", "status", "eligible_at"],
       "for": "server: earliest future deadline for the machine wake timer"
     },

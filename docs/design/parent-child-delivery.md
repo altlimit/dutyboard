@@ -1,7 +1,7 @@
 # Parent–child delivery
 
 Design for `duty_01M8WNGSQ3M0A3796TAAWNZK5Z`. This document specifies work to build;
-the feature is not implemented by this documentation commit.
+the function contract is implemented in slice 1. A daemon must opt into protocol 1 before a group can be created.
 
 ## Goal and scope
 
@@ -179,6 +179,69 @@ explicit different group or cross-board filing. This prevents child-discovered w
 from escaping the delivery scope. Blockers also retain `parent_id`/`blocked_by` for
 their local wake behavior. Nested decomposition is flattened into sibling children;
 if more than 50 slots are needed, ask for a new deliverable instead of bypassing the cap.
+
+### Protocol 1 wire contract
+
+All seven `/duty/delivery/` machine routes take `{duty_id, agent_id, delivery_protocol: 1,
+generation, operation_id}`. Use a board-scoped machine key and the active holder's agent ID.
+`generation` is a non-negative safe integer, initially zero. `operation_id` is 1–64 ASCII
+letters, digits, underscores or hyphens. A stable ID belongs to one logical operation within
+the group. Object IDs are lowercase full SHA-1 or SHA-256 values. Use `_main` for the primary
+repository and profile names for the additional repositories. Receipts are canonicalized by
+repository name and limited to 16 KiB of UTF-8 JSON and nine repositories. Paths, refs, and
+commands have no wire fields.
+
+| Route | Duty | Additional body fields and effect |
+| --- | --- | --- |
+| `prepare` | Parent | `unpublished: true`, `repos: [{name, head}]` for all configured repositories. Use `head: null` for a repository the parent has not opened. At least one seed is required. Prepare again with a fresh ID and the current generation to record a changed committed seed before a new batch. A changed seed advances the generation. Preserve existing non-null seeds and the configured name set. |
+| `begin` | Child | Reserve the next generation against the supplied current generation. Keep the same operation ID for `ack` or `abort`. Only one contribution can be pending inside the group. |
+| `ack` | Child | `no_changes: boolean`, `repos: [{name, base, head}]`. Send changed repositories and any newly seeded repositories. `base` is the old accumulator HEAD or the validated initial seed for a lazy repository. For a tested no-change contribution use `no_changes: true` and an empty array or newly seeded repositories with equal base and head. Use the generation passed to `begin`. Acknowledgment advances the generation. |
+| `abort` | Child | `refs_unchanged: true` attests that the reservation moved no refs. Use the generation passed to `begin`. Aborting keeps the current generation. |
+| `seal` | Parent | `repos: [{name, head}]` for every non-null accumulator HEAD at the current generation. Keep the seal's operation ID and generation for `unseal` or `result`. |
+| `unseal` | Parent | `unpublished: true` attests that no repository was published and there is no unresolved publication intent. |
+| `result` | Parent | `repos: [{name, head, mode, number?}]` has one outcome for each sealed repository. Modes are `push`, `squash`, `pr`, `branch`, and `no_changes`. A PR requires its positive `number`. Use the actual outcome commit for delivery and the sealed HEAD for `no_changes`. Only an acknowledged `push` or `squash` can enter the parent's deploy wait. |
+
+Each success replies with `{ok: true, duty_id, parent_id, delivery_protocol: 1,
+generation, operation_id, phase}`. For a parent operation, `parent_id` equals `duty_id`.
+`begin` also returns `reserved_generation` while `generation` still names the current
+generation. An identical retry returns the original reply, including after settlement.
+A different step payload using the same ID returns 409. A valid settlement uses its start's
+ID and endpoint. The current holder can recover an operation after a lane change.
+The replay history is bounded to 64 preparations, 256 contribution reservations and 64
+seals per group. Settlement for each reserved operation uses its existing history slot.
+
+`/duty/claim`, `/duty/poll` and `/machine/poll` require explicit `delivery_protocol: 1`
+to claim or offer grouped work. Send it with grouped enqueue, wait, handoff, status
+checkpoints, completion, failure and deployment calls. `duty_children` is a read and
+takes no protocol field. It returns `{parent_id, parent, counts, children, cursor}`.
+The parent and counts are null when the group is unavailable. `duty_get` exposes
+`delivery_heads`, `delivery_pending`, `delivery_seal` and `delivery_result` on a
+parent. A child reports `delivery_parent_available` and its detailed contribution
+receipt. The counts are `total`, `terminal`, `integrated`, `no_changes`, `excluded`, and
+`failed`. Contribution counts advance on acknowledgment, even if a child is still active.
+`failed` counts failed children that have not been excluded. Counts retain the original
+membership and outcomes after individual rows expire.
+
+`duty_wait_children` replies with `{ok: true, duty_id, delivery_protocol: 1, generation,
+status, ready}`. `ready: true` leaves the held parent active. `ready: false` parks it
+as `blocked` with `waiting_on: children`. An immediate child blocker filed by the
+parent enters the same wait atomically, while an immediate sibling blocker preserves the
+legacy interrupt between siblings. Exclusion replies with `{ok: true, duty_id, parent_id,
+state: "excluded"}`.
+
+Opt in before using the legacy role-directed split flow. A duty in such a split keeps
+its existing acceptance path. During closure, finish or abort an outstanding contribution
+and record or explicitly unseal a pending publication before canceling or failing the
+parent. Their attestations require the bound machine still holding the work. If a
+person needs to resolve an ambiguous operation, the holder can park it in Needs you
+with the reservation or seal intact. Resolution queues it for the bound machine to
+reconcile. Once the operation settles, an owner can cancel the parent and all unfinished
+children in one transaction.
+Completed child rows have no expiry deadline during retention. Terminal parent closure
+starts each completed child's configured expiry period. Reopening a child requires its
+owner and invalidates its current completion receipt while preserving the latest prior
+accepted receipt. Reopen a delivered parent as corrective work or file a fresh duty if
+a canceled group needs more work.
 
 ## Lifecycle and local Git protocol
 

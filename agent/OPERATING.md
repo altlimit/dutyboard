@@ -103,9 +103,13 @@ duty_handoff(
   that did it with every finding in one pass, numbered — where, what is wrong, what you expect.
 - A question only a person can answer is not a handoff: use `duty_checkpoint` with
   `set_status: "needs_decision"`.
-- Work too big for one duty is split: `duty_enqueue` each piece with **`role`** set to the role
-  that should work it, then finish your duty with the plan as its outcome. `role` is accepted only
-  for a piece split out of the duty you hold.
+- For a legacy split, use `duty_enqueue` with the **`role`** for each piece, then finish the
+  duty with the plan as its outcome. The role is accepted only for a piece of the duty you hold.
+- When a compatible daemon offers grouped delivery, use `delivery_parent_id` to file the pieces.
+  Call `duty_wait_children` to release the parent while they run, then review the combined work
+  in the parent. Delivery children never deploy. Their verified changes accumulate in their
+  parent's private work; only the parent delivers the combined result.
+  A legacy blocking dependency continues to interrupt and resume the duty that filed it.
 - A reviewer that has sent the same work back as many times as the board allows, a duty handed on
   as many times as the board allows without being finished, and — on a board that asks to approve
   plans — a planning role's handoff, go to a person first. The answer to your `duty_handoff` says so;

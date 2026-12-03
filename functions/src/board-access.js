@@ -3,6 +3,7 @@
 import { badRequest, forbidden, notFound, str, oneOf } from "./http.js";
 import { requireHuman, requireAgent, resolveProject, checkAgentId, memberKey } from "./identity.js";
 import { sha256Hex } from "./ids.js";
+import { deliveryMember } from "./delivery.js";
 
 export const BOARD_ACCESS_LEVELS = ["read", "write", "full"];
 export const MAX_BOARD_LINKS = 50;
@@ -11,7 +12,7 @@ const keyOf = (source, target) => `${target}:${source}`;
 
 // An explicit allowlist keeps new tools closed until their permission is decided.
 export const BOARD_OPERATIONS = Object.freeze({
-  note_list: "read", duty_list: "read", duty_get: "read", duty_thread: "read", duty_search: "read",
+  note_list: "read", duty_children: "read", duty_list: "read", duty_get: "read", duty_thread: "read", duty_search: "read",
   duty_attachments: "read", board_profile: "read", board_rules: "read", board_roster: "read", board_memory: "read",
   duty_schedule_list: "read", duty_schedule_history: "read",
   duty_enqueue: "write", duty_attach: "write",
@@ -130,11 +131,14 @@ export async function callWithBoardAccess(ctx, body, handler) {
   const args = { ...input, project_id: targetID };
   // Every reference remains inside the target, even handlers whose secondary references
   // predate board linking. A supplied id cannot turn B access into C access.
-  for (const field of ["duty_id", "note_id", "parent_id", "spawned_by"]) {
+  for (const field of ["duty_id", "note_id", "parent_id", "spawned_by", "delivery_parent_id"]) {
     if (!args[field]) continue;
     const id = str(args[field], field, { required: true, max: 64 });
     const row = await ctx.store.get("duties", id);
     if (!row || row.project_id !== targetID) throw notFound(`duty '${id}' not found`);
+    if (BOARD_OPERATIONS[operation] !== "read" && (field === "delivery_parent_id" || deliveryMember(row))) {
+      throw forbidden("linked boards may read delivery groups only");
+    }
     if (operation === "duty_attach" && grant.row.level === "write" && row.origin_board_id !== caller.projectId) {
       throw forbidden("WRITE may attach files only to duties filed by this source board");
     }
@@ -150,8 +154,8 @@ export async function callWithBoardAccess(ctx, body, handler) {
   const actor = checkAgentId(caller, str(body.agent_id ?? ctx.defaultAgentId, "agent_id", { max: 64, fallback: "" }));
   const sourceAgent = actor ? await ctx.store.get("agents", `${caller.projectId}:${actor}`) : null;
   const sourceHeld = sourceAgent?.active_duty_id ? await ctx.store.get("duties", sourceAgent.active_duty_id) : null;
-  if (sourceHeld?.status === "active" && sourceHeld.kind === "note_review" && BOARD_OPERATIONS[operation] !== "read") {
-    throw forbidden("a note review may read linked boards, but may not start or change their work");
+  if (sourceHeld?.status === "active" && (sourceHeld.kind === "note_review" || sourceHeld.delivery_parent_id) && BOARD_OPERATIONS[operation] !== "read") {
+    throw forbidden("a note review or delivery child may read linked boards only");
   }
   const sourceDutyID = str(body.source_duty_id, "source_duty_id", { max: 64, fallback: "" });
   if (sourceDutyID) {
@@ -159,8 +163,8 @@ export async function callWithBoardAccess(ctx, body, handler) {
     if (!duty || duty.project_id !== caller.projectId || duty.status !== "active" || duty.assigned_agent_id !== actor) {
       throw forbidden("the source duty must be active and held by this agent");
     }
-    if (duty.kind === "note_review" && BOARD_OPERATIONS[operation] !== "read") {
-      throw forbidden("a note review may read linked boards, but may not start or change their work");
+    if ((duty.kind === "note_review" || duty.delivery_parent_id) && BOARD_OPERATIONS[operation] !== "read") {
+      throw forbidden("a note review or delivery child may read linked boards only");
     }
   }
   // A stable, distinct agent identity avoids collisions with target-board agents. Do not

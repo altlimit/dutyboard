@@ -1966,6 +1966,63 @@ async function main() {
     check("and when its time is up, the function's clock removes it", expired);
   }
 
+  // A simulated protocol 1 machine exercises the server contract. The production daemon
+  // advertises no such capability in this slice.
+  if (LOCAL) {
+    const project_id = `smoke-delivery-${Date.now().toString(36)}`;
+    const machineCall = (path, args, expectStatus) => call(path, args, mkey, { board: project_id, expectStatus });
+    await call("/projects/create", {
+      name: "Grouped delivery", project_id, profile: { repo_url: "https://github.com/example/delivery.git" }, runner: { parallel: 2 },
+    }, human);
+    await call("/machine/link", { project_id, setup: false }, mkey);
+    const { duty_id: root } = await call("/duty/enqueue", { project_id, title: "Deliver the whole", brief: "Combine two children." }, human);
+    const route = "/duty/delivery/";
+    const protocol = { delivery_protocol: 1 };
+    await machineCall("/duty/claim", { duty_id: root, agent_id: lane1 });
+    const seed = { name: "_main", head: "1".repeat(40) };
+    const prepare = { duty_id: root, agent_id: lane1, ...protocol, generation: 0, operation_id: "prepare", unpublished: true, repos: [seed] };
+    check("delivery prepare requires advertised readiness", (await machineCall(route + "prepare", prepare, true)).status === 409);
+    await call("/machine/readiness", { items: [claudeReady, keeps, { key: "parent_child_delivery_v1", label: "Delivery test", state: "ok" }] }, mkey);
+    const prepared = await machineCall(route + "prepare", prepare);
+    check("delivery prepare pins generation and protocol", prepared.generation === 0 && prepared.delivery_protocol === 1 && prepared.phase === "open", prepared);
+    const children = [];
+    for (const suffix of ["first", "second"]) {
+      const child = await machineCall("/duty/enqueue", {
+        title: `Deliver the ${suffix} piece`, brief: "Test this piece.", agent_id: lane1, ...protocol, delivery_parent_id: root,
+      });
+      children.push(child.duty_id);
+      check("delivery enqueue records the parent", child.delivery_parent_id === root, child);
+    }
+    const first = await call("/duty/children", { duty_id: root, limit: 1 }, human);
+    const second = await call("/duty/children", { duty_id: root, limit: 1, cursor: first.cursor }, human);
+    check("indexed delivery child pages report exact counts", first.counts.total === 2 && !!first.cursor &&
+      new Set([first.children[0]?.id, second.children[0]?.id]).size === 2, { first, second });
+    check("delivery child cannot claim before its parent waits", (await machineCall("/duty/claim", { duty_id: children[0], agent_id: lane2, ...protocol }, true)).status === 409);
+    const waited = await machineCall("/duty/wait-children", { duty_id: root, agent_id: lane1, ...protocol, message: "Ready for child work." });
+    check("parent waits without a deploy deadline", waited.status === "blocked" && !waited.ready &&
+      !(await call("/duty/get", { duty_id: root }, human)).duty.wake_at, waited);
+    for (const [index, child] of children.entries()) {
+      check("a downgraded runner cannot claim with stale readiness", (await machineCall("/duty/claim", { duty_id: child, agent_id: lane2 }, true)).status === 409);
+      await machineCall("/duty/claim", { duty_id: child, agent_id: lane2, ...protocol });
+      const begin = { duty_id: child, agent_id: lane2, ...protocol, generation: index, operation_id: `contribution-${index}` };
+      await machineCall(route + "begin", begin);
+      const ackBody = { ...begin, no_changes: true, repos: [] };
+      const ack = await machineCall(route + "ack", ackBody);
+      check("delivery acknowledgments replay without advancing the generation again", ack.generation === index + 1 &&
+        isDeepStrictEqual(await machineCall(route + "ack", ackBody), ack), ack);
+      check("delivery children cannot wait for deployment", (await machineCall("/duty/deploying", { ...begin, outcome_summary: "No child deploy." }, true)).status === 409);
+      await machineCall("/duty/complete", { duty_id: child, agent_id: lane2, ...protocol, outcome_summary: "No change needed." });
+    }
+    await machineCall("/duty/claim", { duty_id: root, agent_id: lane1, ...protocol });
+    const seal = { ...prepare, generation: 2, operation_id: "seal" };
+    await machineCall(route + "seal", seal);
+    const result = await machineCall(route + "result", { ...seal, repos: [{ ...seed, mode: "no_changes" }] });
+    check("only the parent records delivery", result.phase === "delivered" && result.generation === 2, result);
+    await machineCall("/duty/complete", { duty_id: root, agent_id: lane1, ...protocol, outcome_summary: "Verified all pieces." });
+    await call("/projects/delete", { project_id, confirm: project_id }, human);
+    await call("/machine/readiness", { items: [claudeReady, keeps] }, mkey);
+  }
+
   // --- a duty that waits for its deploy before it is done ---------------------------------------
   //
   // The machine holds a session's complete while what it landed deploys (/duty/deploying), then wakes it
@@ -2680,6 +2737,16 @@ async function main() {
     "/duty/quiet": (d) => ({ duty_id: d, agent_id: "x" }),
     "/duty/deploying": (d) => ({ duty_id: d, agent_id: "x", outcome_summary: "no" }),
     "/duty/deployed": (d) => ({ duty_id: d, agent_id: "x", report: "no", complete: true }),
+    "/duty/children": (d) => ({ duty_id: d }),
+    "/duty/wait-children": (d) => ({ duty_id: d, agent_id: "x", message: "wait", delivery_protocol: 1 }),
+    "/duty/child-exclude": (d) => ({ duty_id: d, reason: "exclude" }),
+    "/duty/delivery/prepare": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", unpublished: true, repos: [{ name: "_main", head: "1".repeat(40) }] }),
+    "/duty/delivery/begin": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try" }),
+    "/duty/delivery/ack": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", no_changes: true, repos: [] }),
+    "/duty/delivery/abort": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", refs_unchanged: true }),
+    "/duty/delivery/seal": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", repos: [] }),
+    "/duty/delivery/unseal": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", unpublished: true }),
+    "/duty/delivery/result": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", repos: [] }),
     "/duty/notes": (d) => ({ duty_id: d, agent_id: "x" }),
     "/duty/search": () => ({ project_id: projectId, query: "anything" }),
     "/duty/attach": (d) => ({ duty_id: d, name: "x.png", size: 10, content_type: "image/png" }),

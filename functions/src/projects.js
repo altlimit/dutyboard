@@ -5,7 +5,7 @@
 
 import { badRequest, conflict, forbidden, notFound, str, intIn } from "./http.js";
 import { deleteOp, putOp } from "./store.js";
-import { BOARD_LOCKS, writeBoard } from "./board-write.js";
+import { BOARD_LOCKS, boardRev, writeBoard } from "./board-write.js";
 import { NOTE_LOCKS } from "./note-write.js";
 import { deleteAgentRow, deleteDutyRow, deleteScheduleRow, writeDutyOps } from "./duty-write.js";
 import { slugify } from "./ids.js";
@@ -295,6 +295,21 @@ export async function deleteProject(ctx, body) {
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store, { ownerOnly: true });
   if (body.confirm !== project.key) {
     throw forbidden(`to delete this board, send confirm: "${project.key}"`);
+  }
+
+  // Use the same board revision as delivery preparation. Once deletion starts, a new
+  // group cannot appear behind the sweep cursor or after the last page of duties.
+  if (!project.removing) {
+    const retained = await ctx.store.countAtMost("duties", [
+      { field: "project_id", op: "=", value: project.key },
+      { field: "delivery_retained", op: "=", value: true },
+    ], 1);
+    if (retained) throw conflict("close the board's delivery groups before deleting it");
+    const marked = await writeBoard(ctx, project.key, (row) => {
+      if (boardRev(row) !== boardRev(project)) throw conflict("the board changed before deletion; try again");
+      return { set: { removing: true } };
+    });
+    if (!marked) throw notFound("the board no longer exists");
   }
 
   const removed = {

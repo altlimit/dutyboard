@@ -27,6 +27,7 @@ import { writeBoard } from "./board-write.js";
 import { requireHuman, requireMachine, resolveProject, memberKey, linkKey } from "./identity.js";
 import { liveConfigured, mintMachineLive, machinesPresent, publishMachine } from "./live.js";
 import { olderRelease } from "./version.js";
+import { deliveryMachineMatches, deliveryView, machineDeliveryReady, requestDeliveryProtocol } from "./delivery.js";
 import { runnableDuties, dutyRunnerTooOld, MAX_OPEN_DUTIES, activeDuties, seedDuty, stripMeta, blockBehindSetup, notesReviewDue, runDueNoteReviews } from "./duties.js";
 import { writeDutyOps } from "./duty-write.js";
 import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl, boardSecretName, SECRET_KINDS, stampProfile } from "./profile.js";
@@ -958,6 +959,7 @@ export async function reportReadiness(ctx, body) {
 export async function pollMachine(ctx, body) {
   const caller = requireMachine(ctx.caller);
   const limit = intIn(body.limit, "limit", 1, 10, 5);
+  const deliveryReady = await machineDeliveryReady(ctx, requestDeliveryProtocol(body));
   const links = await myLinks(ctx);
   const projects = await ctx.store.getMany("projects", links.map((l) => l.project_id));
 
@@ -984,7 +986,7 @@ export async function pollMachine(ctx, body) {
       if (!project || runnerTooOld(ctx, project, caller.machineRow.name)) return null;
       const [active, runnable, machines, roster, upcoming] = await Promise.all([
         activeDuties(ctx, project.key),
-        runnableDuties(ctx, project.key, caller.agentPrefix, limit, project, now),
+        runnableDuties(ctx, project.key, caller.agentPrefix, limit, project, now, deliveryReady),
         // Whether anyone else could resume this machine's parked work — which decides whether that
         // work is worth snapshotting to the repository's remote when it parks.
         ctx.store.countAtMost("machine_links", [{ field: "project_id", op: "=", value: project.key }], MAX_LINKS_PER_BOARD),
@@ -1009,7 +1011,7 @@ export async function pollMachine(ctx, body) {
         parallel: (project.runner && project.runner.parallel) || null,
         machines,
         rules_version: project.rules_version || 0,
-        active: active.map((d) => ({ duty_id: d.key, agent_id: d.assigned_agent_id, kind: d.kind || "work", agent_options: dutyOptions(ctx, roster, d), role: role(d), mine: mine(d) && !dutyRunnerTooOld(ctx, d) })),
+        active: active.map((d) => ({ duty_id: d.key, agent_id: d.assigned_agent_id, kind: d.kind || "work", agent_options: dutyOptions(ctx, roster, d), role: role(d), mine: mine(d) && !dutyRunnerTooOld(ctx, d) && deliveryMachineMatches(ctx, d, deliveryReady) })),
         runnable: runnable.map((d) => ({
           duty_id: d.key,
           agent_options: dutyOptions(ctx, roster, d),
@@ -1020,6 +1022,7 @@ export async function pollMachine(ctx, body) {
           delay_seconds: d.delay_seconds ?? null,
           eligible_at: d.eligible_at ?? null,
           kind: d.kind || "work",
+          ...deliveryView(d),
           reserved: !!d.reserved_for,
           resumes: !!(d.affinity && d.affinity.machine_id === caller.machineId),
         })),

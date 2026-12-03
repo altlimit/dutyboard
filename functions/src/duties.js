@@ -39,15 +39,15 @@
 //      machine is linked are blocked behind it, nothing else is claimed until it finishes, and then
 //      they go back to the front of the queue.
 
-import { dutyAgentOptions } from "./profile.js";
+import { dutyAgentOptions, isFolderBoard } from "./profile.js";
 import { olderRelease } from "./version.js";
 import { notifyNeedsYou } from "./notify.js";
 import { badRequest, conflict, forbidden, notFound, unavailable, str, oneOf, intIn, clip } from "./http.js";
-import { dutyId, threadId, ulid } from "./ids.js";
+import { dutyId, threadId, ulid, sha256Hex } from "./ids.js";
 import { rosterInForce, hasRoster, roleFor, roleContext, dutyOptions, intakeOf, settingsFrom, ROSTER_MIN_RELEASE, RISKS, RETRO_EVERY, SENT_BACKS_KEPT } from "./roster.js";
 import { memoryOf } from "./memory.js";
 import { deleteOp, isUniqueViolation, putOp, stripMeta } from "./store.js";
-import { writeBoard } from "./board-write.js";
+import { boardRev, writeBoard } from "./board-write.js";
 import { affordable, canAfford } from "./budget.js";
 import { changeNote, recordNotes, writeNotes } from "./note-write.js";
 import { deleteDutyRow, putAgent, putDuty, writeDutyOps } from "./duty-write.js";
@@ -58,6 +58,12 @@ import { indexFinished, unindexDuties } from "./searching.js";
 import { machinesPresent } from "./live.js";
 import { noteScheduleOutcome, noteQuietRun, rememberRoute } from "./schedules.js";
 import { runnerPrefixes } from "./tokens.js";
+import {
+  DELIVERY_CHILD_LIMIT, acceptedContribution, changeDeliveryCounts, deliveryGeneration, deliveryGroup,
+  deliveryMachineMatches, deliveryMember, deliveryOperationId, deliveryProof, deliveryRepositories,
+  deliverySummary, deliveryView, emptyDeliveryCounts, excludedChild, machineDeliveryReady,
+  requestDeliveryProtocol, requireDeliveryMachine, terminalDeliveryChild,
+} from "./delivery.js";
 
 // Drop the fields `flat()` added so a re-put writes the document and not our envelope. Defined beside
 // `flat` in store.js; still exported here for the modules that have always imported it from here.
@@ -248,6 +254,7 @@ export async function pollDuties(ctx, body) {
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store);
   const agentId = agentIdFrom(ctx, body, { required: false });
   const limit = intIn(body.limit, "limit", 1, 10, 3);
+  const ready = await machineDeliveryReady(ctx, requestDeliveryProtocol(body));
 
   let active = null;
   if (agentId) {
@@ -261,10 +268,10 @@ export async function pollDuties(ctx, body) {
       // from under it. The duty row is the truth, so heal the agent row rather than
       // reporting an active duty that is not active.
       if (duty && duty.status === "active" && duty.assigned_agent_id === agentId) {
-        active = briefOf(duty, { full: true });
+        active = duty;
       }
     }
-    const activeId = active?.id ?? null;
+    const activeId = active?.key ?? null;
     if (!existing || agent.active_duty_id !== activeId || now - (agent.last_seen_at || 0) >= AGENT_TOUCH_MS) {
       try {
         await writeDutyOps(ctx, putAgent(key, agent, { active_duty_id: activeId, last_seen_at: now }));
@@ -275,10 +282,10 @@ export async function pollDuties(ctx, body) {
     }
   }
 
-  const rows = await runnableDuties(ctx, project.key, agentId, limit, project);
+  const rows = await runnableDuties(ctx, project.key, agentId, limit, project, Date.now(), ready);
   return {
     project_id: project.key,
-    active_duty: active,
+    active_duty: active && deliveryMachineMatches(ctx, active, ready) ? briefOf(active, { full: true }) : null,
     runnable_duties: rows.map((d) => briefOf(d)),
   };
 }
@@ -291,7 +298,7 @@ export async function pollDuties(ctx, body) {
  * machine that is still around to resume it. Poll and claim apply the same rules through
  * `claimBlocker`, so nothing is offered that the claim would then refuse.
  */
-export async function runnableDuties(ctx, projectKey, agentId, limit, project = null, now = Date.now()) {
+export async function runnableDuties(ctx, projectKey, agentId, limit, project = null, now = Date.now(), deliveryReady = false) {
   const teamed = hasRoster(project || (await ctx.store.get("projects", projectKey)));
   const settingUp = await hasUnfinished(ctx, projectKey, [{ field: "kind", op: "=", value: "setup" }]);
   const eligible = [];
@@ -310,8 +317,12 @@ export async function runnableDuties(ctx, projectKey, agentId, limit, project = 
       limit: Math.min(limit + RUNNABLE_OVERFETCH, MAX_OPEN_DUTIES - scanned),
       ...(cursor ? { cursor } : {}),
     });
-    const present = await presenceFor(ctx, page.rows);
-    eligible.push(...page.rows.filter((d) => !claimBlocker(ctx, d, agentId, present, now, teamed) && (!settingUp || d.kind === "setup")));
+    const candidates = page.rows.filter((duty) => deliveryMachineMatches(ctx, duty, deliveryReady));
+    const roots = await ctx.store.getMany("duties", [...new Set(candidates.map((duty) => duty.delivery_parent_id).filter(Boolean))]);
+    const present = await presenceFor(ctx, candidates);
+    eligible.push(...candidates.filter((duty) =>
+      (!duty.delivery_parent_id || deliveryChildRunnable(duty, roots.get(duty.delivery_parent_id))) &&
+      !claimBlocker(ctx, duty, agentId, present, now, teamed) && (!settingUp || duty.kind === "setup")));
     cursor = page.cursor;
     scanned += page.rows.length;
     // Model-specific duties for other machines must not hide later runnable work.
@@ -338,6 +349,7 @@ async function hasUnfinished(ctx, projectKey, where) {
 export async function blockBehindSetup(ctx, project, setup, machineName, now = Date.now()) {
   const active = (await activeDuties(ctx, project.key)).filter((d) => d.kind !== "setup");
   if (!active.length) return { ops: [], events: [] };
+  if (active.some(deliveryMember)) throw conflict("pause or finish the active delivery group before starting machine setup");
   const { rows: links } = await ctx.store.query("machine_links", {
     where: [{ field: "project_id", op: "=", value: project.key }],
     limit: 50,
@@ -489,6 +501,382 @@ function claimBlocker(ctx, duty, agentId, present, now, teamed = false) {
   return null;
 }
 
+// Group metadata and child/agent changes always commit against the same root revision.
+async function deliveryRootOf(ctx, child) {
+  const root = await ctx.store.get("duties", child.delivery_parent_id);
+  if (!root || root.project_id !== child.project_id || root.delivery_parent_id ||
+      deliveryGroup(root)?.machine_id !== child.delivery_machine_id ||
+      !root.delivery_group?.members.includes(child.key)) {
+    throw conflict("the delivery parent or its membership is unavailable");
+  }
+  return root;
+}
+
+async function deliveryChildrenOf(ctx, root) {
+  const { members, machine_id: machine } = root.delivery_group;
+  if (members.length > DELIVERY_CHILD_LIMIT) throw conflict("invalid delivery group size");
+  const found = await ctx.store.getMany("duties", members);
+  return members.map((id) => {
+    const child = found.get(id);
+    if (!child || child.project_id !== root.project_id || child.kind !== "work" ||
+        child.delivery_parent_id !== root.key || child.delivery_machine_id !== machine ||
+        child.delivery_protocol !== 1) throw conflict("a delivery child is unavailable");
+    return child;
+  });
+}
+
+const waitingForChildren = (duty) => duty.status === "blocked" && duty.waiting_on === "children";
+const groupFinished = (counts) => counts.total === counts.terminal;
+const deliveryChildRunnable = (child, root) => root && root.project_id === child.project_id &&
+  waitingForChildren(root) && deliveryGroup(root)?.phase === "open" &&
+  root.delivery_group.machine_id === child.delivery_machine_id && root.delivery_group.members.includes(child.key) &&
+  !excludedChild(child);
+
+function deliveryHeld(duty, agentId) {
+  if (duty.status !== "active" || duty.assigned_agent_id !== agentId) {
+    throw conflict("this delivery duty must be active and held by the requesting agent");
+  }
+}
+
+function mutableDelivery(duty, group) {
+  if (group.phase !== "open") throw conflict("the delivery group is frozen");
+  if (group.pending?.duty_id === duty.key) throw conflict("settle this child's pending contribution first");
+}
+
+function releaseToChildren(ctx, now) {
+  return {
+    ...PARKED, status: "blocked", waiting_on: "children", blocked_by: null,
+    holder: null, lane: null, affinity: machineAffinity(ctx, now), updated_at: now,
+  };
+}
+
+function releaseFromChildren(now) {
+  return {
+    ...NOT_WAITING, status: "queued", blocked_by: null, holder: null, lane: null,
+    priority: "immediate_blocker", prio_rank: RANK.immediate_blocker, updated_at: now,
+  };
+}
+
+async function childTransition(ctx, duty, next, ops, now) {
+  const root = await deliveryRootOf(ctx, duty);
+  const group = root.delivery_group;
+  mutableDelivery(duty, group);
+  const counts = changeDeliveryCounts(group.counts, duty, next);
+  const woke = waitingForChildren(root) && groupFinished(counts);
+  const resumedWait = root.status === "queued" && groupFinished(group.counts) && !groupFinished(counts);
+  ops.push(...putDuty(root, {
+    delivery_group: { ...group, counts },
+    ...(woke ? releaseFromChildren(now) : {}),
+    ...(resumedWait ? { ...NOT_WAITING, status: "blocked", waiting_on: "children", blocked_by: null, updated_at: now } : {}),
+  }));
+  return { id: root.key, ...(woke || resumedWait ? { status: woke ? "queued" : "blocked" } : {}) };
+}
+
+async function publishDelivery(ctx, project, root) {
+  await ctx.publish(project, root.id, { t: "duty", ...root });
+}
+
+/** Return children oldest first. A child whose parent expired retains its relationship. */
+export async function listDeliveryChildren(ctx, body) {
+  if (ctx.caller.scope === "submit") throw forbidden("submit credentials cannot read delivery groups");
+  const duty = await loadDuty(ctx, body.duty_id);
+  const project = await projectOfDuty(ctx.caller, duty, ctx.store);
+  const limit = intIn(body.limit, "limit", 1, DELIVERY_CHILD_LIMIT, 20);
+  const cursor = str(body.cursor, "cursor", { max: 4000 }) || undefined;
+  const id = duty.delivery_parent_id || duty.key;
+  const root = duty.delivery_parent_id ? await ctx.store.get("duties", id) : duty;
+  if (!root || root.project_id !== project.key || !root.delivery_group) {
+    return { parent_id: id, parent: null, counts: null, children: [], cursor: null };
+  }
+  const page = await ctx.store.query("duties", {
+    where: [{ field: "project_id", op: "=", value: project.key }, { field: "delivery_parent_id", op: "=", value: id }],
+    order: [{ field: "created_at", dir: "asc" }],
+    limit, cursor,
+  });
+  return {
+    parent_id: id,
+    parent: { id, title: root.title, status: root.status, delivery_group: deliverySummary(root) },
+    counts: root.delivery_group.counts,
+    children: page.rows.map((child) => ({
+      id: child.key, title: child.title, status: child.status, role: child.role || null,
+      ...deliveryView(child),
+      ...(excludedChild(child) ? { exclusion_reason: child.delivery_contribution.reason } : {}),
+      outcome_summary: clip(child.outcome_summary, 400) || null,
+    })),
+    cursor: page.rows.length === limit ? page.cursor : null,
+  };
+}
+
+export async function waitDeliveryChildren(ctx, body) {
+  const agentId = agentIdFrom(ctx, body, { required: true });
+  const root = await loadDuty(ctx, body.duty_id);
+  const project = await projectOfDuty(ctx.caller, root, ctx.store);
+  await requireDeliveryMachine(ctx, body, root);
+  const group = deliveryGroup(root);
+  if (group?.phase !== "open") throw conflict("an open delivery parent is required");
+  const message = str(body.message, "message", { required: true, max: 4000 });
+  const reply = { ok: true, duty_id: root.key, delivery_protocol: 1, generation: group.generation };
+  if (waitingForChildren(root) && root.assigned_agent_id === agentId) return { ...reply, status: "blocked", ready: false };
+  deliveryHeld(root, agentId);
+  if (groupFinished(group.counts)) return { ...reply, status: "active", ready: true };
+
+  const entries = await ctx.store.countAtMost("threads", [{ field: "duty_id", op: "=", value: root.key }], MAX_THREAD_ENTRIES);
+  if (entries >= MAX_THREAD_ENTRIES) throw conflict("this delivery parent's thread is full");
+  const now = Date.now();
+  const ops = [
+    ...putDuty(root, releaseToChildren(ctx, now)),
+    putOp("threads", threadId(), {
+      duty_id: root.key, project_id: project.key, owner_uid: project.owner_uid,
+      ...authorOf(ctx.caller, agentId), kind: "checkpoint", message, metadata: { waiting_on: "children" }, created_at: now,
+    }),
+  ];
+  const key = agentKey(project.key, agentId);
+  const agent = await ctx.store.get("agents", key);
+  if (agent?.active_duty_id === root.key) ops.push(...putAgent(key, agent, { active_duty_id: null, last_seen_at: now }));
+  await writeDutyOps(ctx, ops);
+  await ctx.publish(project.key, root.key, { t: "duty", id: root.key, status: "blocked", ag: agentEvent(agentId, null, now) });
+  return { ...reply, status: "blocked", ready: false };
+}
+
+export async function excludeDeliveryChild(ctx, body) {
+  requireHuman(ctx.caller);
+  const child = await loadDuty(ctx, body.duty_id);
+  const project = await projectOfDuty(ctx.caller, child, ctx.store, { ownerOnly: true });
+  const reason = str(body.reason, "reason", { required: true, max: 1000 });
+  if (!child.delivery_parent_id || !terminalDeliveryChild(child) ||
+      child.delivery_contribution?.state !== "pending" || child.delivery_contribution.previous) {
+    throw conflict("only a terminal delivery child that has never contributed may be excluded");
+  }
+  const now = Date.now();
+  const next = { delivery_contribution: { state: "excluded", reason, at: now }, updated_at: now };
+  const ops = [
+    ...putDuty(child, next),
+    putOp("threads", threadId(), {
+      duty_id: child.key, project_id: project.key, owner_uid: project.owner_uid, ...authorOf(ctx.caller),
+      kind: "checkpoint", message: reason, metadata: { delivery_contribution: "excluded" }, created_at: now,
+    }),
+  ];
+  const parent = await childTransition(ctx, child, { ...child, ...next }, ops, now);
+  await writeDutyOps(ctx, ops);
+  await publishDelivery(ctx, project.key, { id: child.key });
+  await publishDelivery(ctx, project.key, parent);
+  return { ok: true, duty_id: child.key, parent_id: parent.id, state: "excluded" };
+}
+
+const repoNames = (repos) => repos.map((repo) => repo.name);
+const sameRepoNames = (left, right) => left.length === right.length && left.every((name, i) => name === right[i]);
+const sameRepoHeads = (left, right) => left.length === right.length &&
+  left.every(({ name, head }, i) => name === right[i].name && head === right[i].head);
+
+// One bounded replay record per logical operation. Reserve settlement in the same record;
+// an accepted begin or seal can always be acknowledged or rolled back even at the cap.
+const DELIVERY_OPERATION_LIMITS = { prepare: 64, begin: 256, seal: 64 };
+const DELIVERY_SETTLEMENT_OF = { ack: "begin", abort: "begin", unseal: "seal", result: "seal" };
+const deliveryOperationReceipt = (action, body) => {
+  if (action === "prepare") return { unpublished: deliveryProof(body, "unpublished"), repos: deliveryRepositories(body.repos, action) };
+  if (action === "ack") return { no_changes: oneOf(body.no_changes, "no_changes", [true, false]), repos: deliveryRepositories(body.repos, action) };
+  if (action === "abort") return { refs_unchanged: deliveryProof(body, "refs_unchanged") };
+  if (action === "unseal") return { unpublished: deliveryProof(body, "unpublished") };
+  if (action === "seal" || action === "result") return { repos: deliveryRepositories(body.repos, action) };
+  return {};
+};
+
+/** Machine-only actions. The daemon attests to local Git and test outcomes. */
+export async function deliveryOperation(ctx, body, action) {
+  const duty = await loadDuty(ctx, body.duty_id);
+  const project = await projectOfDuty(ctx.caller, duty, ctx.store);
+  await requireDeliveryMachine(ctx, body, duty);
+  const agentId = agentIdFrom(ctx, body, { required: true });
+  deliveryHeld(duty, agentId);
+  const generation = deliveryGeneration(body.generation);
+  const id = deliveryOperationId(body.operation_id);
+  const receipt = deliveryOperationReceipt(action, body);
+  const childAction = action === "begin" || action === "ack" || action === "abort";
+  if (childAction ? !duty.delivery_parent_id : !!duty.delivery_parent_id) throw conflict("this delivery action requires the other duty type");
+  const root = childAction ? await deliveryRootOf(ctx, duty) : duty;
+  const group = deliveryGroup(root);
+  const ledger = root.delivery_ops || [];
+  const previous = ledger.find((entry) => entry.id === id);
+  const digest = sha256Hex(JSON.stringify([duty.key, action, generation, receipt]));
+  const settlement = DELIVERY_SETTLEMENT_OF[action];
+
+  if (previous) {
+    const replay = replayDeliveryOperation(previous, action, digest, duty.key, root.key);
+    if (replay) return replay;
+    if (previous.start.action !== settlement) throw conflict("operation_id already used for a different delivery request");
+  } else if (settlement) {
+    throw conflict("unknown delivery operation");
+  } else if (ledger.filter((entry) => entry.start.action === action).length >= DELIVERY_OPERATION_LIMITS[action]) {
+    throw conflict("this delivery group has reached its operation limit");
+  }
+  if (generation !== (group?.generation ?? 0)) throw conflict("delivery generation changed", { generation: group?.generation ?? 0 });
+  if (action !== "prepare" && !group) throw conflict("prepare a delivery group first");
+
+  const now = Date.now();
+  const ops = [];
+  const set = {};
+  let board = null;
+  const next = group ? { ...group } : {
+    protocol: 1, phase: "open", machine_id: ctx.caller.machineId, generation: 0,
+    members: [], counts: emptyDeliveryCounts(), pending: null, heads: [], seal: null,
+  };
+  if (action === "prepare") {
+    board = await prepareDelivery(ctx, root, project, next, receipt.repos);
+    set.delivery_parent_id = null;
+    set.delivery_retained = true;
+  } else if (childAction) {
+    if (action === "begin") await reviewDelivery(ctx, project, duty);
+    const child = changeContribution(root, duty, next, id, action, receipt, now);
+    if (action === "ack") next.counts = changeDeliveryCounts(next.counts, duty, { ...duty, ...child });
+    // A begin/abort also guards the child so release of its holder cannot race this operation.
+    ops.push(...putDuty(duty, child));
+  } else {
+    await changePublication(ctx, root, project, next, id, action, receipt.repos, set, now);
+  }
+
+  const step = { action, digest, generation: next.generation };
+  set.delivery_ops = previous ? ledger.map((entry) => entry.id === id ? { ...entry, end: step } : entry)
+    : [...ledger, { id, start: step }];
+  const writes = [...ops, ...putDuty(root, { ...set, delivery_group: next, updated_at: now })];
+  try {
+    if (board) {
+      const written = await writeDutyOps(ctx, writes, () => writeBoard(ctx, project.key, (current) => {
+        if (boardRev(current) !== boardRev(board)) throw conflict("the board changed during delivery preparation; try again");
+        return { set: {}, ops: writes };
+      }));
+      if (!written) throw conflict("the board is no longer available for delivery preparation");
+    } else {
+      await writeDutyOps(ctx, writes);
+    }
+  } catch (err) {
+    if (err.status === 409) {
+      const current = await ctx.store.get("duties", root.key);
+      const saved = current?.delivery_ops?.find((entry) => entry.id === id);
+      const replay = saved && replayDeliveryOperation(saved, action, digest, duty.key, root.key);
+      if (replay) return replay;
+    }
+    throw err;
+  }
+  await publishDelivery(ctx, project.key, { id: root.key });
+  if (childAction) await publishDelivery(ctx, project.key, { id: duty.key });
+  return deliveryReply(action, duty.key, root.key, id, next.generation);
+}
+
+function replayDeliveryOperation(entry, action, digest, dutyId, rootId) {
+  const step = entry.start.action === action ? entry.start : entry.end;
+  if (!step) return null;
+  if (step.digest !== digest) throw conflict("operation_id already used for a different delivery request");
+  return deliveryReply(action, dutyId, rootId, entry.id, step.generation);
+}
+
+function deliveryReply(action, dutyId, rootId, operationId, generation) {
+  const phase = action === "seal" ? "sealed" : action === "result" ? "delivered" : "open";
+  return {
+    ok: true, duty_id: dutyId, parent_id: rootId, delivery_protocol: 1, generation, operation_id: operationId, phase,
+    ...(action === "begin" ? { reserved_generation: generation + 1 } : {}),
+  };
+}
+
+async function reviewDelivery(ctx, project, duty) {
+  const roster = duty.role ? await rosterInForce(ctx, project.key) : null;
+  const role = roleFor(roster, duty);
+  refuseUnreviewed(roster, role);
+  if (roster?.roles.some((candidate) => candidate.reviews) && !role?.reviews) {
+    throw conflict("a reviewer must accept this delivery");
+  }
+  await unreadNotes(ctx, duty, "done");
+}
+
+async function prepareDelivery(ctx, root, project, group, repos) {
+  if ((root.kind || "work") !== "work" || root.approval_required || root.schedule_id || root.acceptance_of || root.acceptance_duty_id ||
+      root.delivery_group && !deliveryGroup(root) || root.delivery_started || root.deploy_report || root.pending_outcome) {
+    throw conflict("delivery groups start with unpublished work outside schedules and acceptance");
+  }
+  mutableDelivery(root, group);
+  const board = await ctx.store.get("projects", project.key);
+  if (!board || board.removing) throw conflict("the board is being removed");
+  if (isFolderBoard(board)) throw conflict("delivery groups require a repository workspace");
+  if (!root.delivery_group && (root.split_from || await ctx.store.countAtMost("duties", [
+    { field: "project_id", op: "=", value: project.key },
+    { field: "split_from", op: "=", value: root.key },
+  ], 1))) throw conflict("finish the existing legacy split as a separate delivery");
+  const profile = board.profile;
+  const names = [...(profile?.repo_url ? ["_main"] : []), ...(profile?.repos || []).map((repo) => repo.name)].sort();
+  if (!names.length || !sameRepoNames(repoNames(repos), names) || !repos.some((repo) => repo.head)) {
+    throw conflict("prepare must name the configured repositories and at least one committed seed");
+  }
+  if (group.heads.length) {
+    if (!sameRepoNames(repoNames(group.heads), names) || group.heads.some((repo, index) => repo.head && !repos[index].head)) {
+      throw conflict("this group's repositories and existing seeds must be retained");
+    }
+    if (!sameRepoHeads(group.heads, repos)) group.generation++;
+  }
+  group.heads = repos;
+  return board;
+}
+
+function changeContribution(root, duty, group, id, action, receipt, now) {
+  if (group.phase !== "open" || !waitingForChildren(root) || duty.delivery_contribution.state !== "pending") {
+    throw conflict("contributions require an open group waiting for an unfinished child");
+  }
+  if (action === "begin") {
+    if (group.pending) throw conflict("another contribution is pending");
+    group.pending = { duty_id: duty.key, operation_id: id, generation: group.generation + 1 };
+    return {};
+  }
+  if (group.pending?.operation_id !== id || group.pending.duty_id !== duty.key) {
+    throw conflict("this contribution reservation is no longer pending");
+  }
+  group.pending = null;
+  if (action === "abort") return {};
+
+  const previous = new Map(group.heads.map(({ name, head }) => [name, head]));
+  const changed = receipt.repos.some(({ base, head }) => base !== head);
+  if (receipt.repos.some(({ name, base }) => !previous.has(name) || (previous.get(name) && previous.get(name) !== base)) ||
+      receipt.no_changes === changed) {
+    throw conflict("the contribution must match the current repository seeds and its no_changes flag");
+  }
+  const heads = new Map(receipt.repos.map(({ name, head }) => [name, head]));
+  group.heads = group.heads.map((repo) => heads.has(repo.name) ? { ...repo, head: heads.get(repo.name) } : repo);
+  group.generation++;
+  return {
+    delivery_contribution: {
+      state: receipt.no_changes ? "no_changes" : "integrated", generation: group.generation,
+      operation_id: id, repos: receipt.repos, at: now,
+    },
+    updated_at: now,
+  };
+}
+
+async function changePublication(ctx, root, project, group, id, action, repos, set, now) {
+  if (action === "seal") {
+    if (group.phase !== "open" || group.pending || !group.counts.total || !groupFinished(group.counts)) {
+      throw conflict("delivery can only seal an open group whose children are all terminal");
+    }
+    await reviewDelivery(ctx, project, root);
+    const children = await deliveryChildrenOf(ctx, root);
+    if (children.some((child) => !excludedChild(child) && (child.status !== "done" || !acceptedContribution(child)))) {
+      throw conflict("every child needs an accepted contribution or owner exclusion");
+    }
+    if (!sameRepoHeads(repos, group.heads.filter((repo) => repo.head))) throw conflict("seal HEADs must match the combined accumulator");
+    group.phase = "sealed";
+    group.seal = { operation_id: id, generation: group.generation, repos };
+    return;
+  }
+  if (group.phase !== "sealed" || group.seal?.operation_id !== id) throw conflict("this delivery seal is no longer pending");
+  if (action === "unseal") {
+    group.phase = "open";
+    group.seal = null;
+    return;
+  }
+  if (!sameRepoNames(repoNames(repos), repoNames(group.seal.repos)) ||
+      repos.some((repo, index) => repo.mode === "no_changes" && repo.head !== group.seal.repos[index].head)) {
+    throw conflict("delivery result must settle every repository in the seal");
+  }
+  group.phase = "delivered";
+  set.delivery_result = { operation_id: id, generation: group.generation, repos, at: now };
+}
+
 /**
  * `POST /duty/get` — one duty as it stands now.
  *
@@ -504,11 +892,23 @@ export async function getDuty(ctx, body) {
   // A session reading the duty it holds is told its role again: a runner that restarted reads the
   // duty here, not through a claim.
   const roster = ctx.caller.kind === "agent" && ctx.caller.scope !== "submit" && (duty.kind || "work") === "work" ? await rosterInForce(ctx, duty.project_id) : null;
+  const deliveryDetails = ctx.caller.scope !== "submit";
+  const deliveryParent = deliveryDetails && duty.delivery_parent_id
+    ? await ctx.store.get("duties", duty.delivery_parent_id) : null;
   return {
     ...(roster ? { roster: roleContext(roster, duty) } : {}),
     ...(linked ? { suggestions: linked.rows.map(d => ({ ...briefOf(d, { full: true }), review_duty_id: d.spawned_by, outcome_summary: d.outcome_summary || null })), suggestions_cursor: linked.cursor } : {}),
     duty: {
       ...briefOf(duty, { full: true }),
+      ...(deliveryDetails ? deliveryView(duty, true) : {}),
+      ...(deliveryDetails && duty.delivery_parent_id ? {
+        delivery_parent_available: deliveryParent?.project_id === duty.project_id && !!deliveryParent.delivery_group,
+      } : {}),
+      ...(deliveryDetails && duty.delivery_group ? {
+        delivery_heads: duty.delivery_group.heads,
+        delivery_pending: duty.delivery_group.pending,
+        delivery_seal: duty.delivery_group.seal,
+      } : {}),
       ...(roster ? { agent_options: dutyOptions(ctx, roster, duty), role: roleFor(roster, duty).id } : {}),
       handoffs: duty.handoffs || 0,
       bounces: duty.bounces || 0,
@@ -645,6 +1045,15 @@ export async function claimDuty(ctx, body) {
   const duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   const now = Date.now();
+  let deliveryRoot = null;
+  const protocol = requestDeliveryProtocol(body);
+  if (deliveryMember(duty)) {
+    await requireDeliveryMachine(ctx, { delivery_protocol: protocol }, duty);
+    if (duty.delivery_parent_id) {
+      deliveryRoot = await deliveryRootOf(ctx, duty);
+      if (!deliveryChildRunnable(duty, deliveryRoot)) throw conflict("the delivery parent is not waiting for children");
+    }
+  }
 
   if (duty.status !== "queued") {
     throw conflict(`duty '${duty.key}' is ${duty.status}, not queued`, { status: duty.status });
@@ -659,7 +1068,7 @@ export async function claimDuty(ctx, body) {
     throw conflict("a machine's setup has the board to itself until it finishes", { waiting_for: "setup" });
   }
 
-  await withinBudget(ctx, duty, board, project, now);
+  await withinBudget(ctx, duty, board, project, now, deliveryRoot);
   const [active, roster] = await Promise.all([activeDuties(ctx, project.key), hasRoster(board) ? rosterInForce(ctx, project.key) : null]);
   const lane = pickLane(duty, board, active, project.key);
   // The role this claim works as. A duty filed before the board had a team, or naming a role the team
@@ -721,6 +1130,7 @@ export async function claimDuty(ctx, body) {
   try {
     await writeDutyOps(ctx, [
       ...putDuty(duty, claimed),
+      ...(deliveryRoot ? putDuty(deliveryRoot, {}) : []),
       ...putAgent(aKey, agent, { active_duty_id: duty.key, last_seen_at: now }),
     ]);
   } catch (err) {
@@ -1547,6 +1957,72 @@ export async function suggestDuty(ctx, body) {
  * until this is done": the held duty moves to `blocked` referencing the new child, and
  * the agent is freed to claim the child on its next poll.
  */
+function deliveryFilingId(body, held, spawning) {
+  const named = str(body.delivery_parent_id, "delivery_parent_id", { max: 64 });
+  const inferred = held?.delivery_parent_id || spawning?.delivery_parent_id;
+  if (inferred && named && named !== inferred) throw conflict("a child files new work into its own delivery group");
+  return inferred || named || null;
+}
+
+async function checkDeliveryFiling(ctx, body, project, deliveryId, held, kind, priority) {
+  if (!deliveryId) {
+    if (priority === "immediate_blocker" && held && deliveryGroup(held)) {
+      throw conflict("file an interrupting child into the held delivery group");
+    }
+    return null;
+  }
+  if (kind !== "work") throw conflict("only ordinary work can join a delivery group");
+  const root = await loadDuty(ctx, deliveryId);
+  await projectOfDuty(ctx.caller, root, ctx.store);
+  await requireDeliveryMachine(ctx, body, root);
+  if (root.project_id !== project.key || deliveryGroup(root)?.protocol !== 1) {
+    throw conflict("a prepared same-board delivery parent is required");
+  }
+  return root;
+}
+
+function addDeliveryChild(root, held, agentId, groupId, agent, priority, child, id, ops, ctx, now) {
+  if (!held || (held.key !== groupId && held.delivery_parent_id !== groupId)) {
+    throw conflict("hold this delivery parent or one of its children before filing");
+  }
+  deliveryHeld(held, agentId);
+  const group = root.delivery_group;
+  mutableDelivery(held, group);
+  if (group.members.length >= DELIVERY_CHILD_LIMIT) throw conflict("a delivery group can have at most 50 children");
+  const interrupt = priority === "immediate_blocker";
+  if (interrupt && child.parent_id && child.parent_id !== held.key) {
+    throw conflict("a delivery blocker can only interrupt its own held duty");
+  }
+  const set = {
+    delivery_group: {
+      ...group, members: [...group.members, id], counts: changeDeliveryCounts(group.counts, null, child),
+    },
+    updated_at: now,
+  };
+  if (held.key === root.key) {
+    if (group.pending) throw conflict("settle the pending contribution before adding a batch");
+    if (interrupt) Object.assign(set, releaseToChildren(ctx, now));
+  } else {
+    if (!deliveryChildRunnable(held, root)) throw conflict("the delivery parent is not waiting for children");
+    ops.push(...putDuty(held, interrupt
+      ? { ...PARKED, status: "blocked", blocked_by: id, holder: null, lane: null, updated_at: now } : {}));
+  }
+  if (interrupt) {
+    child.parent_id = held.key;
+    ops.push(...putAgent(agentKey(root.project_id, agentId), agent, { active_duty_id: null, last_seen_at: now }));
+  }
+  ops.push(...putDuty(root, set));
+  return interrupt ? held.key : null;
+}
+
+function filedWithDelivery(existing, project, deliveryId) {
+  if ((deliveryId || existing.delivery_parent_id) &&
+      (existing.project_id !== project.key || (existing.delivery_parent_id || null) !== deliveryId)) {
+    throw conflict("external_ref already belongs to a different delivery group or board");
+  }
+  return filedAlready(existing);
+}
+
 export async function enqueueDuty(ctx, body, internal = {}) {
   const project = await resolveProject(ctx.caller, body.project_id, ctx.store);
   const priority = oneOf(body.priority, "priority", PRIORITIES, "next");
@@ -1563,6 +2039,8 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   if (spawning?.project_id === project.key && spawning.kind === "note_review" && (held?.key !== spawning.key || held.status !== "active")) {
     throw conflict("this note review is no longer held; its session must stop");
   }
+  const groupId = deliveryFilingId(body, held, spawning?.project_id === project.key ? spawning : null);
+  const deliveryRoot = await checkDeliveryFiling(ctx, body, project, groupId, held, kind, priority);
   const review = held?.status === "active" && held.kind === "note_review" ? held : null;
   if (internal.suggest && !review) throw conflict("claim a note review before suggesting duties");
   if (review && (body.kind && body.kind !== "work" || body.parent_id)) throw forbidden("a note review only creates suggested work");
@@ -1592,7 +2070,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     : externalRef ? `${refOwner(ctx.caller)}:${externalRef}` : null;
   if (apiRef) {
     const existing = await dutyByRef(ctx, apiRef);
-    if (existing) return filedAlready(existing);
+    if (existing) return filedWithDelivery(existing, project, groupId);
   }
 
   if (internal.note) {
@@ -1627,6 +2105,8 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   const reservedFor = await reservation(ctx, body, project.key);
   const metadata = metadataFrom(body.metadata);
   const role = await filedRole(ctx, body, project, { kind, held, outsider: submit || !!review || !!ctx.caller.crossBoard });
+  const legacySplit = !deliveryRoot && role && body.role && held;
+  if (legacySplit && deliveryGroup(held)) throw conflict("file grouped pieces with delivery_parent_id");
 
   const duty = {
     project_id: project.key,
@@ -1649,7 +2129,11 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     role,
     // A piece an agent split out of the duty it held, naming who works it. When every piece of one
     // duty is finished, the whole is checked once more (see `acceptanceOps`).
-    split_from: role && body.role && held ? held.key : null,
+    split_from: legacySplit ? held.key : null,
+    ...(deliveryRoot ? {
+      delivery_parent_id: groupId, delivery_machine_id: deliveryRoot.delivery_group.machine_id,
+      delivery_protocol: 1, delivery_contribution: { state: "pending" }, delivery_retained: true,
+    } : {}),
     priority,
     prio_rank: RANK[priority],
     ...(delaySeconds == null ? {} : { delay_seconds: delaySeconds, eligible_at: now + delaySeconds * 1000 }),
@@ -1708,12 +2192,15 @@ export async function enqueueDuty(ctx, body, internal = {}) {
 
   // Does this interrupt something the caller is holding?
   let blocked = null;
-  if (priority === "immediate_blocker" && agentId && !review) {
+  if (deliveryRoot) {
+    blocked = addDeliveryChild(deliveryRoot, held, agentId, groupId, agent, priority, duty, id, ops, ctx, now);
+  } else if (priority === "immediate_blocker" && agentId && !review) {
     const aKey = agentKey(project.key, agentId);
     const agent = await ctx.store.get("agents", aKey);
     if (agent && agent.active_duty_id) {
       const held = await ctx.store.get("duties", agent.active_duty_id);
       if (held && held.status === "active") {
+        if (deliveryMember(held)) throw conflict("file an interrupting child into the held delivery group");
         duty.parent_id = duty.parent_id || held.key;
         ops.push(...putDuty(held, { ...PARKED, status: "blocked", blocked_by: id, holder: null, lane: null, updated_at: now }));
         ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
@@ -1722,6 +2209,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     }
   }
 
+  if (legacySplit && blocked !== held.key) ops.push(...putDuty(held, {}));
   if (apiRef) await ctx.store.ensureUniqueIndex("duties", ["api_ref"]);
   try {
     if (review) await writeNotes(ctx, [review.key, ...sources.map((n) => n.key)], (rows) => linkSuggestion(rows, { review, agentId, sources, rounds: duty.source_note_rounds, id, ops }));
@@ -1736,10 +2224,11 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   } catch (err) {
     // Two retries of one external_ref, at once: the other one's duty is the answer to both.
     const existing = apiRef && (isUniqueViolation(err) || err.status === 409) ? await dutyByRef(ctx, apiRef) : null;
-    if (existing) return filedAlready(existing);
+    if (existing) return filedWithDelivery(existing, project, groupId);
     throw err;
   }
   await ctx.publish(project.key, id, { t: "duty", id, status: duty.status });
+  if (deliveryRoot && blocked !== groupId) await publishDelivery(ctx, project.key, { id: groupId });
   if (internal.reviewNotes || review) await ctx.publish(project.key, null, { t: "notes" });
   if (review) await notifyNeedsYou(ctx, project, { ...duty, key: id }, duty.last_question);
   if (blocked) {
@@ -1752,7 +2241,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     });
   }
 
-  return { duty_id: id, status: duty.status, priority, kind, delay_seconds: duty.delay_seconds ?? null, eligible_at: duty.eligible_at ?? null, reserved_for: reservedFor, blocked_duty_id: blocked, external_ref: externalRef };
+  return { duty_id: id, status: duty.status, priority, kind, delay_seconds: duty.delay_seconds ?? null, eligible_at: duty.eligible_at ?? null, reserved_for: reservedFor, blocked_duty_id: blocked, external_ref: externalRef, ...(groupId ? { delivery_parent_id: groupId } : {}) };
 }
 
 /**
@@ -1800,6 +2289,7 @@ const filedAlready = (duty) => ({
   blocked_duty_id: null,
   external_ref: duty.external_ref || null,
   existing: true,
+  ...(duty.delivery_parent_id ? { delivery_parent_id: duty.delivery_parent_id } : {}),
 });
 
 /** The caller's own fields, carried on the duty and handed back on every read and webhook. Small,
@@ -1900,6 +2390,22 @@ export function seedDuty(project, { title, brief, kind, priority = "next", reser
  * With `set_status: "needs_decision"` this is the non-blocking pause: the question goes
  * on the duty's thread, the duty parks, and the agent is released to claim other work.
  */
+async function checkDeliveryRelease(ctx, body, duty, agentId, { resolution = false, decision = false } = {}) {
+  if (!deliveryMember(duty)) return null;
+  if (resolution) {
+    if (waitingForChildren(duty)) throw conflict("the parent must wait for its children to finish");
+  } else {
+    await requireDeliveryMachine(ctx, body, duty);
+    deliveryHeld(duty, agentId);
+  }
+  const root = duty.delivery_parent_id ? await deliveryRootOf(ctx, duty) : duty;
+  const recovery = decision || (resolution && duty.status === "needs_decision");
+  if (!recovery && (root.delivery_group.phase === "sealed" || root.delivery_group.pending?.duty_id === duty.key)) {
+    throw conflict("settle the pending delivery operation before releasing this duty, or park for a recovery decision");
+  }
+  return duty.delivery_parent_id ? root : null;
+}
+
 export async function checkpointDuty(ctx, body) {
   const duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
@@ -1956,6 +2462,8 @@ export async function checkpointDuty(ctx, body) {
 
   const ops = [putOp("threads", entryKey, entry)];
 
+  const deliveryRoot = setStatus && setStatus !== duty.status
+    ? await checkDeliveryRelease(ctx, body, duty, agentId, { decision: setStatus === "needs_decision" }) : null;
   let state = duty.status;
   let freed = null; // set when this checkpoint releases the agent, for the live payload
   if (setStatus && setStatus !== duty.status) {
@@ -1974,6 +2482,7 @@ export async function checkpointDuty(ctx, body) {
       next.last_resolution = null;
     }
     ops.push(...putDuty(duty, next));
+    if (deliveryRoot) ops.push(...putDuty(deliveryRoot, {}));
     if (FREES_AGENT.has(setStatus) && duty.assigned_agent_id) {
       const aKey = agentKey(project.key, duty.assigned_agent_id);
       const agent = await ctx.store.get("agents", aKey);
@@ -2027,6 +2536,7 @@ export async function handoffDuty(ctx, body) {
   if (duty.status !== "active" || duty.assigned_agent_id !== agentId) {
     throw conflict(`duty '${duty.key}' is not one you are holding`, { status: duty.status, assigned_agent_id: duty.assigned_agent_id || null });
   }
+  const deliveryRoot = await checkDeliveryRelease(ctx, body, duty, agentId);
   const roster = (duty.kind || "work") === "work" ? await rosterInForce(ctx, project.key) : null;
   const from = roleFor(roster, duty);
   if (!from) throw conflict("this board has no team to hand a duty to — finish it yourself, or park it with a question");
@@ -2086,6 +2596,7 @@ export async function handoffDuty(ctx, body) {
   };
   const ops = [
     ...putDuty(duty, next),
+    ...(deliveryRoot ? putDuty(deliveryRoot, {}) : []),
     putOp("threads", threadId(), {
       duty_id: duty.key,
       project_id: project.key,
@@ -2224,7 +2735,7 @@ export function retroDuty(sentBacks) {
  * person whether to go on. The duty parks with the question; answering it grants the same allowance
  * again. A bound on the bill, in the spirit of MAX_OPEN_DUTIES: hitting it means something is looping.
  */
-async function withinBudget(ctx, duty, board, project, now) {
+async function withinBudget(ctx, duty, board, project, now, deliveryRoot) {
   const minutes = board && board.runner && board.runner.duty_minutes != null ? board.runner.duty_minutes : DEFAULT_DUTY_MINUTES;
   if (!minutes || (duty.kind || "work") !== "work") return;
   const usage = await ctx.store.get("duty_usage", duty.key);
@@ -2234,6 +2745,7 @@ async function withinBudget(ctx, duty, board, project, now) {
   const hours = (ms) => `${Math.round(ms / 360000) / 10}h`;
   const question = `Agents have spent ${hours(used)} of session time on this duty, over this board's limit of ${hours(allowed)} for one duty. Answer to let it go on for as long again — or cancel it, or say what should change.`;
   await writeDutyOps(ctx, [
+    ...(deliveryRoot ? putDuty(deliveryRoot, {}) : []),
     ...putDuty(duty, { ...PARKED, status: "needs_decision", last_question: question, last_resolution: null, budget_asked_ms: minutes * 60000, holder: null, lane: null, updated_at: now }),
     putOp("threads", threadId(), { duty_id: duty.key, project_id: project.key, owner_uid: project.owner_uid, author_type: "agent", author_id: "DutyBoard", kind: "question", message: question, metadata: null, created_at: now }),
   ]);
@@ -2272,7 +2784,7 @@ async function acceptanceOps(ctx, project, finishing, roster, now) {
   const parentKey = finishing.split_from || finishing.key;
   const parent = finishing.split_from ? await ctx.store.get("duties", finishing.split_from) : finishing;
   // Checked once; and a check of the whole that itself files follow-ups is not checked again in turn.
-  if (!parent || parent.acceptance_duty_id || parent.acceptance_of) return { ops: [], id: null };
+  if (!parent || parent.acceptance_duty_id || parent.acceptance_of || deliveryMember(parent)) return { ops: [], id: null };
   // The split duty has to be finished too: while its role is still filing pieces, the count is not final.
   if (finishing.split_from && parent.status !== "done" && parent.status !== "failed") return { ops: [], id: null };
   const { rows } = await ctx.store.query("duties", {
@@ -2366,6 +2878,63 @@ export async function cancelDuty(ctx, body) {
   return finishDuty(ctx, { duty_id: duty.key, reason: `Cancelled by ${caller.tokenName || "the token that filed it"}${said}` }, "failed", { duty, cancelled: true });
 }
 
+async function deliveryFinishAccess(ctx, body, duty, agentId, terminal, cancelled) {
+  if (cancelled) {
+    requireHuman(ctx.caller);
+    await projectOfDuty(ctx.caller, duty, ctx.store, { ownerOnly: true });
+  } else {
+    await requireDeliveryMachine(ctx, body, duty);
+    if (!(duty.delivery_group?.phase === "delivered" && waitingForDeploy(duty) && terminal === "done")) {
+      deliveryHeld(duty, agentId);
+    }
+  }
+  if (terminal !== "done") return;
+  if (duty.delivery_parent_id ? !acceptedContribution(duty) : duty.delivery_group.phase !== "delivered") {
+    throw conflict("the duty needs its acknowledged delivery receipt before completion");
+  }
+}
+
+async function closeDeliveryGroup(ctx, root, summary, finished, ops, now) {
+  const group = root.delivery_group;
+  if (group.pending || group.phase === "sealed") {
+    throw conflict("settle the pending contribution or publication before closing this group");
+  }
+  const children = await deliveryChildrenOf(ctx, root);
+  let counts = group.counts;
+  const stopping = children.filter((child) => !terminalDeliveryChild(child));
+  const keys = stopping.filter((child) => child.status === "active" && child.assigned_agent_id)
+    .map((child) => agentKey(root.project_id, child.assigned_agent_id));
+  const agents = await ctx.store.getMany("agents", keys);
+  const events = [];
+  for (const child of children) {
+    const stopped = !terminalDeliveryChild(child);
+    const next = {
+      delivery_retained: false,
+      expires_at: expiresAt(child, child.status, now),
+      ...(stopped ? {
+        ...PARKED, status: "failed", holder: null, lane: null, affinity: null, blocked_by: null,
+        outcome_summary: clip(`Delivery parent closed. ${summary}`, 4000),
+        finished_at: now, updated_at: now,
+      } : {}),
+    };
+    if (stopped) {
+      const key = agentKey(root.project_id, child.assigned_agent_id);
+      const agent = agents.get(key);
+      const freed = agent?.active_duty_id === child.key;
+      if (freed) ops.push(...putAgent(key, agent, { active_duty_id: null, last_seen_at: now }));
+      counts = changeDeliveryCounts(counts, child, { ...child, ...next });
+      events.push({
+        t: "duty", id: child.key, status: next.status,
+        ...(freed ? { ag: agentEvent(child.assigned_agent_id, null, now) } : {}),
+      });
+    }
+    ops.push(...putDuty(child, next));
+  }
+  finished.delivery_retained = false;
+  finished.delivery_group = { ...group, phase: root.delivery_result ? "delivered" : "cancelled", counts };
+  return events;
+}
+
 async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false } = {}) {
   const duty = held || (await loadDuty(ctx, body.duty_id));
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
@@ -2376,13 +2945,20 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
   if (duty.kind === "note") throw conflict("notes stay in the notes lane; delete a note to remove it");
   if (duty.approval_required && ctx.caller.kind !== "human") throw forbidden("only a person may approve or reject this suggestion");
   const summaryField = terminal === "done" ? "outcome_summary" : "reason";
-  const summary = str(body[summaryField] ?? body.outcome_summary, summaryField, { required: true, max: 4000 });
+  let summary = str(body[summaryField] ?? body.outcome_summary, summaryField, { required: true, max: 4000 });
 
   if (duty.status === "done" || duty.status === "failed") {
     throw conflict(`duty '${duty.key}' is already ${duty.status}`, { status: duty.status });
   }
   if (duty.assigned_agent_id && agentId && duty.assigned_agent_id !== agentId) {
     throw forbidden(`duty '${duty.key}' is assigned to agent '${duty.assigned_agent_id}'`);
+  }
+  const grouped = deliveryMember(duty);
+  if (grouped) {
+    await deliveryFinishAccess(ctx, body, duty, agentId, terminal, cancelled);
+    if (duty.delivery_parent_id && terminal === "done") summary = `Integrated into parent; not deployed.
+
+${clip(summary, 3960)}`;
   }
   // On a board with a team, the role holding the duty decides whether it may be the one to finish it.
   const roster = duty.role && (duty.kind || "work") === "work" ? await rosterInForce(ctx, project.key) : null;
@@ -2399,7 +2975,7 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
     holder: null,
     lane: null,
     affinity: null,
-    expires_at: expiresAt(duty, terminal, now),
+    expires_at: duty.delivery_parent_id ? null : expiresAt(duty, terminal, now),
     finished_at: now,
     updated_at: now,
   };
@@ -2431,11 +3007,15 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
 
   // The last piece of a split duty: one more duty, to check the pieces together. Only a board with a
   // team splits work between roles, so only a duty that has a role is looked at.
-  const whole = roster && !duty.acceptance_of
+  const whole = roster && !duty.acceptance_of && !grouped
     ? await acceptanceOps(ctx, project, { ...duty, outcome_status: terminal, outcome_text: summary }, roster, now)
     : { ops: [], id: null };
   ops.push(...whole.ops);
   if (whole.onSelf) finished.acceptance_duty_id = whole.id;
+  const groupEvents = grouped && !duty.delivery_parent_id
+    ? await closeDeliveryGroup(ctx, duty, summary, finished, ops, now) : [];
+  const deliveryParent = duty.delivery_parent_id
+    ? await childTransition(ctx, duty, { ...duty, ...finished }, ops, now) : null;
   ops.push(...putDuty(duty, finished));
 
   const holder = agentId || duty.assigned_agent_id;
@@ -2464,6 +3044,11 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false }
     status: terminal,
     ...(freed ? { ag: agentEvent(freed, null, now) } : {}),
   });
+  if (deliveryParent) await publishDelivery(ctx, project.key, deliveryParent);
+  // Notify child drawers and all affected queue columns in bounded batches.
+  for (let i = 0; i < groupEvents.length; i += 10) {
+    await Promise.all(groupEvents.slice(i, i + 10).map((event) => ctx.publish(project.key, event.id, event)));
+  }
   if (parent) await ctx.publish(project.key, parent, { t: "duty", id: parent, status: "queued" });
   for (const id of waiting) await ctx.publish(project.key, id, { t: "duty", id, status: "queued" });
   if (whole.id) await ctx.publish(project.key, whole.id, { t: "duty", id: whole.id, status: "queued" });
@@ -2839,6 +3424,16 @@ const MAX_OUTCOME = 4000;
  * `wake_at` (`wakeStalledDeploys`). Refused as a finish would be: to a role whose work is verified first,
  * and while a person's note is unread. REST only: a session must not park its own duty past its deploy.
  */
+async function checkDeliveryDeploy(ctx, body, duty) {
+  if (duty.delivery_parent_id) throw conflict("delivery children never deploy separately");
+  if (!deliveryGroup(duty)) return;
+  await requireDeliveryMachine(ctx, body, duty);
+  if (duty.delivery_group.phase !== "delivered" ||
+      !duty.delivery_result?.repos.some((repo) => repo.mode === "push" || repo.mode === "squash")) {
+    throw conflict("the combined delivery must land before waiting for a deploy");
+  }
+}
+
 export async function deployingDuty(ctx, body) {
   const agentId = agentIdFrom(ctx, body, { required: true });
   const duty = await loadDuty(ctx, body.duty_id);
@@ -2850,6 +3445,7 @@ export async function deployingDuty(ctx, body) {
   if ((duty.kind || "work") !== "work" || duty.status !== "active" || duty.assigned_agent_id !== agentId) {
     throw conflict(`duty '${duty.key}' is not an active work duty that '${agentId}' holds`, { status: duty.status, kind: duty.kind || "work" });
   }
+  await checkDeliveryDeploy(ctx, body, duty);
   const roster = duty.role ? await rosterInForce(ctx, project.key) : null;
   refuseUnreviewed(roster, roleFor(roster, duty));
   await unreadNotes(ctx, duty, "done");
@@ -2861,6 +3457,7 @@ export async function deployingDuty(ctx, body) {
       ...PARKED,
       status: "blocked",
       waiting_on: "deploy",
+      delivery_started: true,
       waiting_rev: rowRev(duty) + 1,
       waiting_for: waitingFor || null,
       wake_at: wakeAt,
@@ -2907,6 +3504,7 @@ export async function deployedDuty(ctx, body) {
   let duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   if (!ctx.caller.machineId) throw forbidden("only the machine following a duty's deploy reports it");
+  await checkDeliveryDeploy(ctx, body, duty);
   const report = str(body.report, "report", { required: true, max: MAX_DEPLOY_REPORT });
   if (body.complete != null && typeof body.complete !== "boolean") throw badRequest("'complete' must be true or false");
   if (!waitingForDeploy(duty) || !duty.affinity || duty.affinity.machine_id !== ctx.caller.machineId) {
@@ -2915,7 +3513,7 @@ export async function deployedDuty(ctx, body) {
   const waitRev = duty.waiting_rev;
   for (let attempt = 1; ; attempt++) {
     try {
-      return await recordDeployReport(ctx, project, duty, agentId, report, body.complete === true);
+      return await recordDeployReport(ctx, project, duty, agentId, report, body.complete === true, body.delivery_protocol);
     } catch (err) {
       if (!err.details?.concurrent_write || waitRev == null) throw err;
       // An edit or note can win without consuming this wait. Read it again, but never
@@ -2928,7 +3526,7 @@ export async function deployedDuty(ctx, body) {
   }
 }
 
-async function recordDeployReport(ctx, project, duty, agentId, report, complete) {
+async function recordDeployReport(ctx, project, duty, agentId, report, complete, protocol) {
   if (complete && !(await notesSince(ctx, duty)).length) {
     // As the agent that held it, which is one of this machine's: the finish is that session's, held until now.
     // Keep both parts when their combined size exceeds an outcome's limit. The original summary is
@@ -2937,7 +3535,7 @@ async function recordDeployReport(ctx, project, duty, agentId, report, complete)
     const summaryLimit = MAX_OUTCOME - 2 - Math.min(report.length, MAX_OUTCOME / 2);
     const earlier = clip(summary, summaryLimit);
     const outcome = earlier ? `${earlier}\n\n${clip(report, MAX_OUTCOME - earlier.length - 2)}` : report;
-    const finish = { duty_id: duty.key, agent_id: duty.assigned_agent_id || agentId, outcome_summary: outcome };
+    const finish = { duty_id: duty.key, agent_id: duty.assigned_agent_id || agentId, outcome_summary: outcome, delivery_protocol: protocol };
     return finishDuty(ctx, finish, "done", { duty });
   }
   const now = Date.now();
@@ -3157,6 +3755,11 @@ export async function reopenDuty(ctx, body) {
   const duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   const now = Date.now();
+  if (deliveryMember(duty)) await projectOfDuty(ctx.caller, duty, ctx.store, { ownerOnly: true });
+  if (deliveryGroup(duty) && duty.delivery_group.phase !== "delivered") {
+    throw conflict("this delivery parent cannot reopen; file corrective work as a new duty");
+  }
+  if (excludedChild(duty)) throw conflict("an excluded delivery child cannot reopen; file new work");
   const note = str(body.note ?? body.reason, "note", { required: true, max: 4000 });
 
   if (duty.status !== "done" && duty.status !== "failed") {
@@ -3193,6 +3796,11 @@ export async function reopenDuty(ctx, body) {
   const usage = await ctx.store.get("duty_usage", duty.key);
   const usedMs = (usage && usage.ms) || 0;
 
+  const contribution = duty.delivery_parent_id ? {
+    state: "pending",
+    ...(acceptedContribution(duty) ? { previous: duty.delivery_contribution }
+      : duty.delivery_contribution.previous ? { previous: duty.delivery_contribution.previous } : {}),
+  } : null;
   const ops = [
     putOp("threads", threadId(), {
       duty_id: duty.key,
@@ -3206,6 +3814,9 @@ export async function reopenDuty(ctx, body) {
     }),
     ...putDuty(duty, {
       status: "queued",
+      delivery_started: false,
+      ...(contribution ? { delivery_contribution: contribution } : {}),
+      ...(duty.delivery_group ? { delivery_reopened: true } : {}),
       priority,
       prio_rank: RANK[priority],
       delay_seconds: null,
@@ -3243,7 +3854,10 @@ export async function reopenDuty(ctx, body) {
     }
   }
 
+  const parent = contribution
+    ? await childTransition(ctx, duty, { ...duty, status: "queued", delivery_contribution: contribution }, ops, now) : null;
   await writeDutyOps(ctx, ops);
+  if (parent) await publishDelivery(ctx, project.key, parent);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "queued" });
 
   // Out of the finished index, best-effort like everything else search does. It is not
@@ -3273,7 +3887,9 @@ export async function resolveDuty(ctx, body) {
     throw conflict(`duty '${duty.key}' is already ${duty.status}`, { status: duty.status });
   }
 
+  const deliveryRoot = await checkDeliveryRelease(ctx, body, duty, null, { resolution: true });
   const ops = [
+    ...(deliveryRoot ? putDuty(deliveryRoot, {}) : []),
     putOp("threads", threadId(), {
       duty_id: duty.key,
       project_id: project.key,
@@ -3341,7 +3957,10 @@ export async function updateDuty(ctx, body) {
     }
     if (next.priority !== "delayed") next.prio_rank = RANK[next.priority];
   }
-  if (body.status != null) {
+  if (body.status != null && deliveryMember(duty) && body.status !== duty.status) {
+    throw conflict("use the delivery lifecycle actions to change this duty's status");
+  }
+  if (body.status != null && !deliveryMember(duty)) {
     next.status = oneOf(body.status, "status", STATUSES);
     if ((duty.kind === "note" || next.status === "note") && next.status !== duty.status) throw conflict("notes cannot be moved into the work queue");
     if (duty.approval_required && next.status !== duty.status) throw conflict("use Approve or Reject for this suggestion");
@@ -3358,7 +3977,7 @@ export async function updateDuty(ctx, body) {
   // The clock starts when it is done, and stops when it no longer is; a new setting on a duty that is
   // already done counts from now.
   if (next.status !== duty.status || next.expire_after_days !== (duty.expire_after_days || 0)) {
-    next.expires_at = expiresAt(next, next.status, now);
+    next.expires_at = duty.delivery_retained ? null : expiresAt(next, next.status, now);
   }
 
   const ops = [];
@@ -3427,6 +4046,7 @@ export async function deleteDuty(ctx, body) {
 async function beginRemoval(ctx, duty, mode) {
   const projectKey = duty.project_id;
   const now = Date.now();
+  if (duty.delivery_retained) throw conflict("close the delivery group before deleting its evidence");
   const pending = { ...stripMeta(duty), deletion_started_at: now, deletion_mode: mode };
   const ops = [putOp(DUTY_DELETIONS, duty.key, pending)];
   if (duty.kind !== "note") ops.push(...deleteDutyRow(duty));
@@ -3702,7 +4322,8 @@ export async function loadDuty(ctx, id) {
 async function unblockParent(ctx, duty, now, ops) {
   if (!duty.parent_id) return null;
   const parent = await ctx.store.get("duties", duty.parent_id);
-  if (!parent || parent.status !== "blocked" || parent.blocked_by !== duty.key) return null;
+  if (!parent || parent.project_id !== duty.project_id || waitingForChildren(parent) ||
+      parent.status !== "blocked" || parent.blocked_by !== duty.key) return null;
   ops.push(
     ...putDuty(parent, {
       ...NOT_WAITING,
@@ -3758,6 +4379,7 @@ function briefOf(duty, { full = false } = {}) {
     kind: duty.kind || "work",
     agent_options: duty.agent_options ?? null,
     unblocked_context: null,
+    ...deliveryView(duty),
   };
   if (duty.origin_board_id) { out.origin_board_id = duty.origin_board_id; out.origin_duty_id = duty.origin_duty_id || null; }
   if (duty.source_note_id) out.source_note_id = duty.source_note_id;

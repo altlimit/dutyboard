@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import app from "../functions/src/index.js";
 import { createSchedule, updateSchedule } from "../functions/src/schedules.js";
-import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, DUTY_DELETIONS, REMOVAL_CALLS, WAKE_CALLS } from "../functions/src/duties.js";
+import { createNote, processNote, suggestDuty, claimDuty, completeDuty, resolveDuty, enqueueDuty, cancelDuty, deliveryOperation, waitDeliveryChildren, DUTY_DELETIONS, REMOVAL_CALLS, WAKE_CALLS } from "../functions/src/duties.js";
 import { updateProfile } from "../functions/src/profile.js";
 import { RUN_CALLS, RUN_RESERVE, meterRun } from "../functions/src/budget.js";
 import { sha256Hex } from "../functions/src/ids.js";
@@ -516,3 +516,61 @@ console.log(
     `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}. ` +
     `One wake of a stalled deploy at its most: ${wakeBound} calls, against WAKE_CALLS ${WAKE_CALLS}.`,
 );
+
+// Expired ordinary duties pass a retained delivery child over more than one
+// full cron run. Closure starts the child's normal retention deadline.
+{
+  const t = testStore();
+  const p = platform(t);
+  const machine = {
+    kind: "agent", projectId: "group", machineId: "machine", agentPrefix: "machine", machineRow: { name: "Machine" },
+  };
+  const c = (caller) => ({ caller, store: t.store, cfg: {}, env: {}, publish: async () => {} });
+  const file = (caller, fields) => enqueueDuty(c(caller), { project_id: "group", title: "Group", brief: "Work.", ...fields });
+  const request = (duty_id, agent_id) => ({ duty_id, agent_id, delivery_protocol: 1 });
+  await t.store.putOne("projects", "group", { owner_uid: "owner", profile: { repo_url: "https://example.org/repo" } });
+  await t.store.putOne("machine_readiness", "machine", { items: [{ key: "parent_child_delivery_v1", state: "ok" }] });
+  const { duty_id: root } = await file(owner, {});
+  const parent = request(root, "machine/1");
+  await claimDuty(c(machine), parent);
+  await deliveryOperation(c(machine), {
+    ...parent, generation: 0, operation_id: "prep", unpublished: true, repos: [{ name: "_main", head: "1".repeat(40) }],
+  }, "prepare");
+
+  const { duty_id: child } = await file(machine, { ...parent, delivery_parent_id: root, expire_after_days: 1 });
+  await waitDeliveryChildren(c(machine), { ...parent, message: "Waiting." });
+  await claimDuty(c(machine), request(child, "machine/2"));
+  const receipt = { ...request(child, "machine/2"), generation: 0, operation_id: "change" };
+  await deliveryOperation(c(machine), receipt, "begin");
+  await deliveryOperation(c(machine), { ...receipt, no_changes: true, repos: [] }, "ack");
+  await completeDuty(c(machine), { ...receipt, outcome_summary: "Verified." });
+  const epoch = Date.now();
+  for (let i = 0; i < 60; i++) {
+    await t.store.putOne("duties", `expired-${i}`, {
+      project_id: "group", owner_uid: "owner", status: "done", kind: "work", expires_at: epoch - 60 + i,
+    });
+  }
+  const clock = Date.now;
+  try {
+    Date.now = () => epoch + 2 * 86400_000;
+    for (let i = 0; t.table("duties").size > 2; i++) {
+      assert.ok(i < 12, "the expired queue did not drain");
+      const count = t.table("duties").size;
+      const tick = await run(p, "cron");
+      assert.equal(tick.body.ok, true);
+      assert.ok(t.table("duties").size < count, "each run removed expired work");
+      if (i === 0) assert.ok(t.table("duties").size > 2, "there is more than one run's work");
+      assert.equal(t.table("duties").get(child)?.delivery_retained, true);
+      assert.equal(t.table("duties").get(child)?.expires_at, null);
+    }
+    await cancelDuty(c(owner), { duty_id: root, reason: "Keep the private work for recovery." });
+    assert.equal(t.table("duties").get(child).expires_at, Date.now() + 86400_000);
+    Date.now = () => epoch + 4 * 86400_000;
+    assert.equal((await run(p, "cron")).body.ok, true);
+    assert.equal(t.table("duties").has(child), false);
+    assert.equal(t.table("duties").get(root).delivery_group.phase, "cancelled");
+  } finally {
+    Date.now = clock;
+  }
+  console.log("Delivery retention passed at the 500-call cron boundary with an expiry backlog and eventual cleanup.");
+}

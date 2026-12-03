@@ -17,7 +17,7 @@
 // look to most clients like the server broke.
 
 import { HttpError, badRequest, json, readBoundedText } from "./http.js";
-import { listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
+import { listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
 import { getRoster, submitRoster, LEVELS, RISKS, MAX_CHARTER_CHARS, MAX_ROLES } from "./roster.js";
 import { getMemory, writeMemory, MAX_MEMORY_CHARS } from "./memory.js";
 import { deleteAttachment, attachToDuty, listAttachments, MAX_BYTES, MAX_INLINE_BYTES } from "./attachments.js";
@@ -25,6 +25,7 @@ import { searchDuties } from "./searching.js";
 import { createSchedule, deleteSchedule, listSchedules, scheduleHistory, updateSchedule } from "./schedules.js";
 import { getProfile, proposeProfile, getRules, submitRules, DEPLOY_METHODS, REPO_DEPLOY_METHODS } from "./profile.js";
 import { VERSION } from "./version.js";
+import { DELIVERY_GUIDANCE } from "./delivery.js";
 
 import { BOARD_OPERATIONS, linkedBoards, callWithBoardAccess } from "./board-access.js";
 
@@ -59,7 +60,7 @@ RUNNER SELECTION AND USAGE LIMITS
 board_profile returns runner.use_machine_defaults: true means inherit this machine's enabled list and order; otherwise runner.options is the board priority override (or legacy runner.agent/model/effort). The daemon chooses among combinations enabled on this machine and falls back when usage is exhausted, keeping the same duty and workspace. Resume from checkpoints and verify existing changes. Model catalogs come from installed CLIs; do not invent model names or edit runner configuration. Machine availability, board priorities and Refresh models are owner controls. A duty's agent_options overrides board priority; null inherits it. Recurring schedules copy agent_options to each occurrence. Only combinations enabled on the machine can run. After a server-side account or usage fix, the board or machine owner can use Retry now to clear usage cooldowns; Refresh models and Check again do not do that. Agents cannot reset usage, change access grants, or approve notes through MCP.
 
 THE TEAM
-A board may have a team: named roles — a Duty Officer, an Architect, an Engineer, QA, or whatever the board's owner accepted — that a duty passes between. When it does, the duty you claim comes with 'roster': 'role' is who you are for this duty and its 'charter' is the standard you work to, on top of the board's rules; 'team' is everyone you can pass it to and what each is for; 'handoff' is what the last role said when passing it to you, which is part of your brief. Work as your role and no further. duty_handoff passes the SAME duty to another role with a note — the thread, the files and the workspace go with it — and then it is no longer yours: stop. A role marked 'reviewed' never lands or completes its own work: it hands the duty to a role that 'reviews', which verifies it, lands it and completes it, or hands it straight back with findings. Nothing is finished until a reviewer has seen it work. The role with 'intake' reads every new duty first and decides who works it, so nobody filing a duty names a role — except when you split the duty you hold into pieces, where duty_enqueue takes the role each piece is for. A duty carries a 'risk' — low, normal or high — that says how careful its review must be; set it with duty_handoff when you route or plan the work, and raise it whenever the work turns out to touch something sensitive. When every piece of a duty you split has finished, the board files one more duty to check that the pieces work together. board_roster shows the team, and one role's charter when you name it. A board with no team has no 'roster': work the duty start to finish yourself.
+A board may have a team: named roles — a Duty Officer, an Architect, an Engineer, QA, or whatever the board's owner accepted — that a duty passes between. When it does, the duty you claim comes with 'roster': 'role' is who you are for this duty and its 'charter' is the standard you work to, on top of the board's rules; 'team' is everyone you can pass it to and what each is for; 'handoff' is what the last role said when passing it to you, which is part of your brief. Work as your role and no further. duty_handoff passes the SAME duty to another role with a note — the thread, the files and the workspace go with it — and then it is no longer yours: stop. A role marked 'reviewed' never lands or completes its own work: it hands the duty to a role that 'reviews', which verifies it, lands it and completes it, or hands it straight back with findings. Nothing is finished until a reviewer has seen it work. The role with 'intake' reads every new duty first and decides who works it, so nobody filing a duty names a role — except when you split the duty you hold into pieces, where duty_enqueue takes the role each piece is for. A duty carries a 'risk' — low, normal or high — that says how careful its review must be; set it with duty_handoff when you route or plan the work, and raise it whenever the work turns out to touch something sensitive. For a legacy split, the board files a separate check of the pieces. With grouped delivery, wait for the children and review their combined work in the parent. ${DELIVERY_GUIDANCE} board_roster shows the team, and one role's charter when you name it. A board with no team has no 'roster': work the duty start to finish yourself.
 
 THE TEAM'S MEMORY
 The board keeps one short memory for its agents — what the next session must know about this project that it cannot work out from the code, the rules or the profile: decisions and why, how things are really run, traps, where things live. It comes with the duty you claim ('memory'), and board_memory reads it. Anything worth remembering goes there, with board_memory_write, before you finish: if it is not written there, the next session does not know it. It is small and it is replaced whole, so read it, edit it — cut what is stale, merge what repeats — and write back the full text with the version you read. Never put a secret, a credential or anyone's personal data in it.
@@ -200,7 +201,7 @@ const TOOLS = [
     name: "duty_enqueue",
     title: "Add work you discovered",
     description:
-      "Put newly discovered work on the board. Use priority 'immediate_blocker' when you cannot continue without it: the duty you are holding moves to blocked behind the new one, you are freed to claim it, and finishing it puts the parent back at the front of the queue automatically. Use 'next' or 'backlog' only when the duty you hold asks you to file work or a person told you to; something you merely noticed goes in note_add instead, where it costs nothing until a person wants it. For a one-time retry use priority delayed and delay_seconds, for example 60: it becomes eligible as Next after 60 seconds without interrupting the held duty or repeating. Use a distinct external_ref per attempt; retrying the same ref keeps the original deadline. While holding a note_review, this creates an approval-required suggestion instead; prefer duty_suggest, which also accepts a question.",
+      "Put newly discovered work on the board. Use priority 'immediate_blocker' when you cannot continue without it: the duty you are holding moves to blocked behind the new one, you are freed to claim it, and finishing it puts the parent back at the front of the queue automatically. Use 'next' or 'backlog' only when the duty you hold asks you to file work or a person told you to; something you merely noticed goes in note_add instead, where it costs nothing until a person wants it. For a one-time retry use priority delayed and delay_seconds, for example 60: it becomes eligible as Next after 60 seconds without interrupting the held duty or repeating. Use a distinct external_ref per attempt; retrying the same ref keeps the original deadline. While holding a note_review, this creates an approval-required suggestion instead; prefer duty_suggest, which also accepts a question." + " " + DELIVERY_GUIDANCE,
     inputSchema: {
       type: "object",
       properties: {
@@ -210,6 +211,7 @@ const TOOLS = [
         report: reportSchema,
         priority: s("How it schedules.", { enum: PRIORITIES, default: "next" }),
         delay_seconds: delaySchema,
+        delivery_parent_id: s("The held delivery parent, on this board. Requires a compatible daemon. A legacy blocking dependency does not group delivery."),
         spawned_by: s("The duty you were working on when you found this."),
         source_note_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 50, description: "During a note review, notes supporting this proposal. Required for multi-note reviews; prefer duty_suggest." },
         agent_id: s("Which agent you are. Defaults to the id configured on this connection."),
@@ -371,10 +373,32 @@ const TOOLS = [
     handler: checkpointDuty,
   },
   {
+    name: "duty_children",
+    title: "Read a delivery group",
+    description: "Read a delivery parent, exact counts, and a page of its children. Supply the returned cursor for more. Legacy dependencies are separate.",
+    inputSchema: { type: "object", properties: {
+      duty_id: s("The delivery parent or one of its children."),
+      limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
+      cursor: s("Cursor from the previous page."),
+    }, required: ["duty_id"] },
+    handler: listDeliveryChildren,
+  },
+  {
+    name: "duty_wait_children",
+    title: "Wait for delivery children",
+    description: "Park the held delivery parent until all children are terminal, freeing its lane. When it is already ready, stay active. Requires a compatible daemon. " + DELIVERY_GUIDANCE,
+    inputSchema: { type: "object", properties: {
+      duty_id: s("The delivery parent you hold."),
+      message: s("A checkpoint for the parent's thread."),
+      agent_id: s("Which agent holds the parent. The daemon supplies this."),
+    }, required: ["duty_id", "message"] },
+    handler: waitDeliveryChildren,
+  },
+  {
     name: "duty_complete",
     title: "Finish a duty",
     description:
-      "Mark the duty done. The outcome summary is permanent and is the only record of what happened — write what changed and where, not that you finished. If this duty was blocking a parent, the parent returns to the front of the queue. Refused, once, if a person wrote a note on the duty while you worked: the refusal carries the note — act on it, then complete again.",
+      "Mark the duty done. The outcome summary is permanent and is the only record of what happened — write what changed and where, not that you finished. If this duty was blocking a parent, the parent returns to the front of the queue. Refused, once, if a person wrote a note on the duty while you worked: the refusal carries the note — act on it, then complete again." + " " + DELIVERY_GUIDANCE,
     inputSchema: {
       type: "object",
       properties: {
@@ -687,7 +711,7 @@ const SUBMIT_TOOLS = new Set(["duty_enqueue", "duty_get", "duty_changes", "duty_
 
 /** Fields a submit token's tools leave out: it holds no duty, so there is no agent_id or
  *  spawned_by for it to fill in. */
-const SUBMIT_HIDDEN_FIELDS = new Set(["agent_id", "spawned_by"]);
+const SUBMIT_HIDDEN_FIELDS = new Set(["agent_id", "spawned_by", "delivery_parent_id"]);
 
 const allowedTool = (ctx, name) => ctx.caller.scope !== "submit" || SUBMIT_TOOLS.has(name);
 
