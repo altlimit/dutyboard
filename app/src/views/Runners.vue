@@ -351,7 +351,7 @@ onUnmounted(() => {
             <span v-if="m.paused" class="badge badge--needs_decision">paused</span>
           </div>
           <button type="button" :disabled="busy" @click="update(m, { paused: !m.paused }, m.paused ? `${m.name} resumed.` : `${m.name} paused: it starts nothing new until resumed.`)">
-            {{ m.paused ? "Resume" : "Pause" }}<span class="sr-only"> {{ m.name }}</span>
+            {{ m.paused ? "Resume" : "Pause" }}<span class="sr-only">&nbsp;{{ m.name }}</span>
           </button>
         </div>
         <p class="machine__summary small muted">
@@ -453,7 +453,7 @@ onUnmounted(() => {
                       :title="m.online ? '' : `${m.name} is offline`"
                       @click="toolWork(m, it, 'install_tool')"
                     >
-                      Install<span class="sr-only"> {{ it.label }}</span>
+                      Install<span class="sr-only">&nbsp;{{ it.label }}</span>
                     </button>
                     <button
                       v-if="it.actions.includes('sign_in')"

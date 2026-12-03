@@ -1199,7 +1199,7 @@ function tabKey(event) {
             </button>
             <span v-if="retried[r.machine_id]" class="small muted" role="status">{{ retried[r.machine_id] }}</span>
             <button v-if="isOwner || (me && r.owner_uid === me.uid)" type="button" class="link small" :disabled="busy" @click="unlinkRunner(r)">
-              Unlink<span class="sr-only"> {{ r.machine_name }}</span>
+              Unlink<span class="sr-only">&nbsp;{{ r.machine_name }}</span>
             </button>
           </li>
         </ul>
@@ -1505,7 +1505,7 @@ function tabKey(event) {
             </label>
             <span v-else-if="m.can_run_agents" class="badge">runs agents</span>
             <button v-if="isOwner" type="button" class="link small" :disabled="busy" @click="removeMember(m)">
-              Remove<span class="sr-only"> {{ m.name || m.identifier }}</span>
+              Remove<span class="sr-only">&nbsp;{{ m.name || m.identifier }}</span>
             </button>
           </li>
         </ul>

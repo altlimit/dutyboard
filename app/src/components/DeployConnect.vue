@@ -169,7 +169,7 @@ onUnmounted(() => clearInterval(timer));
           </div>
           <div v-else class="row" style="margin-top: 0.3rem">
             <button type="button" :disabled="busy || !canConnect(m)" :title="canConnect(m) ? '' : whyNot(m)" @click="connect(m)">
-              {{ statusOf(m).tone === "ok" ? "Connect again" : "Connect" }}<span class="sr-only"> {{ m.name }} to altengine</span>
+              {{ statusOf(m).tone === "ok" ? "Connect again" : "Connect" }}<span class="sr-only">&nbsp;{{ m.name }} to altengine</span>
             </button>
             <span v-if="!canConnect(m)" class="small muted">{{ whyNot(m) }}</span>
             <span v-else-if="m.remote_setup === 'ask'" class="small muted">someone at {{ m.name }} accepts it by running <code class="mono">dutyboard</code> there</span>

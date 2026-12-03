@@ -16,20 +16,47 @@ async function api(path, body) {
 }
 const board = `feedback-${Date.now()}`;
 await api("/projects/create", { project_id: board, name: "Settings feedback" });
-await api("/projects/profile", { project_id: board, profile: { workspace: "repo", type: "webapp", repo_url: "https://github.com/example/test.git" } });
+await api("/projects/profile", { project_id: board, profile: {
+  workspace: "repo", type: "webapp", repo_url: "https://github.com/example/test.git",
+  deploy: { method: "altengine" },
+} });
 await api("/board/roster/set", { project_id: board, preset: "software" });
+
+const link = { project_id: board, machine_id: "feedback-laptop", machine_name: "Laptop", online: true, runs: [] };
+const laptop = {
+  machine_id: link.machine_id, name: link.machine_name, online: true, paused: false, links: [link],
+  os: "linux", arch: "amd64",
+  readiness: { checked_at: Date.now(), items: [
+    { key: "codex", label: "Codex", state: "todo", needed: true, actions: ["install"] },
+    { key: "deploy_key", label: "Altengine", state: "todo", actions: ["sign_in"] },
+  ] },
+};
+const desk = { machine_id: "feedback-desk", name: "Desk", online: false, paused: true, links: [], os: "linux", arch: "amd64" };
+
+async function assertButtonText(scope, name, expected) {
+  const button = scope.getByRole("button", { name });
+  assert.equal((await button.textContent()).replace(/\s+/g, " ").trim(), expected);
+}
+
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const [width, theme] of [[1280, "light"], [390, "dark"]]) {
+  for (const [width, theme] of [[1280, "light"], [1280, "dark"], [390, "light"], [390, "dark"]]) {
     const context = await browser.newContext({ viewport: { width, height: 800 }, reducedMotion: "reduce" });
     await context.addInitScript(theme => localStorage.setItem("dutyboard.theme", theme), theme);
     const page = await context.newPage();
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
+    await page.route("**/board/machines/list", route => route.fulfill({ json: { machines: [laptop, desk] } }));
+    await page.route("**/board/runners", route => route.fulfill({ json: { runners: [link] } }));
+    await page.route("**/board/members/list", route => route.fulfill({ json: {
+      members: [{ uid: "feedback-member", name: "Board member", identifier: "member@dutyboard.test", added_at: Date.now() }],
+      max_members: 10,
+    } }));
     await page.goto(`${site}/#/b/${board}/settings?tab=project`);
     await page.getByLabel("Email", { exact: true }).fill(email);
     await page.getByLabel("Password", { exact: true }).fill(password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
     const feedback = page.locator(".save-feedback--visible:visible");
     async function visibleFeedback(message, role = "status") {
       await feedback.getByRole(role).filter({ hasText: message }).waitFor();
@@ -84,6 +111,12 @@ try {
     await save.click();
     await visibleFeedback("Saved. Machines");
     await dismissFeedback(page.locator("#panel-project"));
+    await assertButtonText(page.locator('[aria-labelledby="deploy-connect-h"]'), /^Connect/, "Connect Laptop to altengine");
+
+    await page.locator("#tab-machines").click();
+    await assertButtonText(page.locator("#panel-machines"), /^Unlink/, "Unlink Laptop");
+    await page.locator("#tab-members").click();
+    await assertButtonText(page.locator("#panel-members"), /^Remove/, "Remove Board member");
 
     await page.getByRole("tab", { name: "Rules", exact: true }).click();
     await page.getByRole("button", { name: "Edit rules" }).click();
@@ -111,16 +144,32 @@ try {
     await row.getByRole("button", { name: "Edit", exact: true }).click();
     await page.getByRole("dialog", { name: "Recurring duty", exact: true }).getByRole("button", { name: "Save", exact: true }).click();
     await visibleFeedback("Recurring duty saved.");
+    const stopName = `Stop Feedback schedule ${width}`;
+    await assertButtonText(row, /^Stop/, stopName);
     page.once("dialog", d => d.accept());
-    await row.getByRole("button", { name: `Stop Feedback schedule ${width}`, exact: true }).click();
+    await row.getByRole("button", { name: stopName, exact: true }).click();
     await visibleFeedback("Recurring duty stopped.");
 
     await page.getByRole("tab", { name: "Team", exact: true }).click();
     await feedback.waitFor({ state: "hidden" });
+    const teamPanel = page.locator("#panel-team");
+    await assertButtonText(teamPanel, /^Edit\s*Engineer$/, "Edit Engineer");
     const memory = page.locator('section[aria-labelledby="memory-h"]');
-    await memory.getByRole("button", { name: "Edit", exact: true }).click();
+    const editMemory = memory.getByRole("button", { name: "Edit", exact: true });
     const dialog = page.getByRole("dialog", { name: "Edit the team's memory", exact: true });
-    await dialog.getByLabel("Memory, in markdown").fill(`Memory from ${width}px browser`);
+    async function escapeMemory(message) {
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "detached" });
+      assert.equal(await editMemory.evaluate(e => e === document.activeElement), true, message);
+    }
+    await editMemory.click();
+    await dialog.waitFor();
+    await escapeMemory("ordinary Escape returns focus to Edit memory");
+
+    const draft = `Memory from ${width}px ${theme} browser`;
+    const memoryField = dialog.getByLabel("Memory, in markdown");
+    await editMemory.click();
+    await memoryField.fill(draft);
     await page.route("**/board/memory/write", route => route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: { message: "Test memory permission changed" } }) }), { times: 1 });
     await dialog.getByRole("button", { name: "Save memory" }).click();
     await visibleFeedback("Test memory permission changed", "alert");
@@ -129,13 +178,16 @@ try {
     await page.screenshot({ path: `/tmp/settings-modal-${width}-${theme}.png` });
     await dismissFeedback(dialog);
     assert.equal(await dialog.getByRole("button", { name: "Save memory" }).evaluate(e => e === document.activeElement), true, "modal save regains focus");
+    await page.keyboard.press("Tab");
+    await escapeMemory("after dismissing a failed save and pressing Tab, Escape returns focus to Edit memory");
+    await editMemory.press("Enter");
+    await memoryField.fill(draft);
     await dialog.getByRole("button", { name: "Save memory" }).click();
     await dialog.waitFor({ state: "hidden" });
     await visibleFeedback("The memory is saved.");
     assert.ok(await page.evaluate(() => scrollY > 400), "team result visible while scrolled");
     await page.screenshot({ path: `/tmp/settings-team-${width}-${theme}.png` });
 
-    const teamPanel = page.locator("#panel-team");
     // Real repeated actions must issue fresh feedback even when the server returns identical text.
     for (const action of ["retro", "draft"]) {
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -166,9 +218,16 @@ try {
     await visibleFeedback("Saved:");
     await page.getByRole("button", { name: "Remove access", exact: true }).click();
     await visibleFeedback("Access removed.");
+
+    await page.goto(`${site}/#/machines`);
+    const laptopRow = page.locator(`#machine-${laptop.machine_id}`);
+    await assertButtonText(laptopRow, /^Pause/, "Pause Laptop");
+    await assertButtonText(page.locator(`#machine-${desk.machine_id}`), /^Resume/, "Resume Desk");
+    await laptopRow.getByRole("button", { name: "Laptop", exact: true }).click();
+    await assertButtonText(laptopRow, /^Install/, "Install Codex");
     assert.deepEqual(errors, []);
     await context.close();
-    console.log(`${width}px ${theme}: scrolled saves, repeat success/error, loading, recovery, dismissal focus/scroll, repeated retro/draft, keyboard, rules, recurring, modal validation, team and access passed.`);
+    console.log(`${width}px ${theme}: settings feedback, recurring, modal validation, Escape focus, team, access and button name spacing passed.`);
   }
 } finally {
   await browser.close();

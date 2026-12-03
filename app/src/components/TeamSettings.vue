@@ -250,7 +250,7 @@ const saveMemory = async () => {
                   <span class="badge" :title="`Runs on a ${levelLabel(r.level).toLowerCase()} model: each machine picks from the combinations it has enabled at that level`">{{ levelLabel(r.level) }}</span>
                   <span v-for="t in roleTraits(r)" :key="t.key" class="badge badge--active" :title="t.hint">{{ t.label }}</span>
                 </div>
-                <button v-if="isOwner" type="button" class="link small" :disabled="busy" @click="startEdit(r, i)">Edit<span class="sr-only"> {{ r.name }}</span></button>
+                <button v-if="isOwner" type="button" class="link small" :disabled="busy" @click="startEdit(r, i)">Edit<span class="sr-only">&nbsp;{{ r.name }}</span></button>
               </div>
               <p class="small" style="margin: 0.2rem 0 0">{{ r.summary }}</p>
               <details>
