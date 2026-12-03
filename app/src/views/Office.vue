@@ -363,7 +363,7 @@ const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
         :reindexed="reindexed"
         in-panel
         @clear="closeFinished"
-        @reindex="reindex"
+        @reindex="reindex({ confirmWithSearch: true })"
       />
     </SidePanel>
     <template v-if="!readingDesk || officeLoaded">

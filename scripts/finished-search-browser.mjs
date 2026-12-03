@@ -47,6 +47,62 @@ async function assertFocused(locator) {
   assert.ok(await locator.evaluate((el) => el === document.activeElement), `Focus should return to ${locator}`);
 }
 
+async function checkReindexRetry(page, panel, indexButton) {
+  const progress = panel.getByRole("button", { name: "Indexing…", exact: true });
+  const completion = panel.getByText(/nothing on this board matches/);
+  async function checkPending() {
+    await progress.waitFor();
+    assert.equal(await progress.isEnabled(), false);
+    assert.equal(await completion.count(), 0, "the pending rebuild has no completion message");
+  }
+  async function checkRetry(message) {
+    await panel.getByRole("alert").filter({ hasText: message }).waitFor();
+    assert.equal(await progress.count(), 0);
+    assert.equal(await completion.count(), 0, "the failed rebuild has no completion message");
+    assert.equal(await indexButton.isEnabled(), true);
+  }
+  const failSecondPage = Promise.withResolvers();
+  await page.route("**/board/reindex", async (route) => {
+    if (route.request().postDataJSON().cursor === undefined) {
+      return route.fulfill({ json: { indexed: 100, more: true, cursor: "second-page" } });
+    }
+    await failSecondPage.promise;
+    return route.fulfill({ status: 503, json: { error: { message: "Second reindex page failed" } } });
+  }, { times: 2 });
+  try {
+    const secondPage = page.waitForRequest((req) => (
+      req.url().endsWith("/board/reindex") && req.postDataJSON().cursor === "second-page"
+    ));
+    await enter(page, indexButton);
+    await secondPage;
+    await checkPending();
+  } finally {
+    failSecondPage.resolve();
+  }
+  await checkRetry("Second reindex page failed");
+
+  const failSearch = Promise.withResolvers();
+  await page.route("**/duty/search", async (route) => {
+    await failSearch.promise;
+    return route.fulfill({ status: 503, json: { error: { message: "Search after indexing failed" } } });
+  }, { times: 1 });
+  try {
+    const followUp = page.waitForRequest((req) => req.url().endsWith("/duty/search"));
+    await enter(page, indexButton);
+    await followUp;
+    await checkPending();
+  } finally {
+    failSearch.resolve();
+  }
+  await checkRetry("Search after indexing failed");
+
+  await enter(page, indexButton);
+  await completion.waitFor();
+  assert.match(await completion.innerText(), /^Indexed 1 finished duty\./);
+  assert.equal(await panel.getByRole("alert").count(), 0);
+  assert.equal(await progress.count(), 0);
+}
+
 const browser = await chromium.launch();
 try {
   for (const [width, theme] of [[1280, "light"], [390, "dark"]]) {
@@ -123,6 +179,14 @@ try {
 
       assert.equal(await page.locator("html").evaluate((el) => getComputedStyle(el).colorScheme), theme);
 
+      if (width === 1280) {
+        await finish("Completed unrelated work");
+        await run("missinghistoryterm");
+        await checkReindexRetry(page, results, results.getByRole("button", { name: indexName, exact: true }));
+        await page.keyboard.press("Escape");
+        await results.waitFor({ state: "detached" });
+      }
+
       for (const view of ["office", "duties"]) {
         const office = view === "office";
         const path = office ? officePath : boardPath;
@@ -176,6 +240,7 @@ try {
         await duty.getByRole("button", { name: "Delete", exact: true }).click();
         await duty.waitFor({ state: "detached" });
         await scope.getByRole("heading", { name: "0 finished duties matching historical" }).waitFor();
+        await scope.getByText(/nothing on this board matches/).waitFor();
         assert.equal(await revisedLink.count(), 0);
         if (office) await assertFocused(results.getByRole("button", { name: "Close", exact: true }));
 
@@ -196,6 +261,16 @@ try {
         await run(query);
         await results.getByRole("heading", { name: `0 finished duties matching ${query}` }).waitFor();
         assert.equal(await results.evaluate((el) => el.scrollWidth), await results.evaluate((el) => el.clientWidth));
+        await page.keyboard.press("Escape");
+        await results.waitFor({ state: "detached" });
+
+        const longTitle = "uniquewidthterm " + "mobilewidth".repeat(16);
+        await finish(longTitle);
+        await run("uniquewidthterm");
+        await enter(page, results.getByRole("button", { name: indexName, exact: true }));
+        await results.locator(".hits").getByText(longTitle, { exact: true }).waitFor();
+        const panelSize = await results.evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth }));
+        assert.equal(panelSize.scroll, panelSize.client, "the long result title fits within the Office panel");
         await page.keyboard.press("Escape");
         await results.waitFor({ state: "detached" });
       }

@@ -216,6 +216,9 @@ Across the floor, Out tray) move onto it unchanged.
   The panel shows pending searches and errors. Closing it clears the search, cancels pending
   requests and returns focus to the search field. A hit opens the duty panel over it. The page's
   `useDutyWrites` handlers also `drop`/`patch` hits. The search stays out of the address.
+- Result titles wrap inside the Office panel. The empty state shows indexing progress until all
+  pages and the follow-up search succeed. If a page or the search fails, the panel shows the
+  error and keeps the index action available for retry.
 
 ## Security, performance, failure, compatibility
 

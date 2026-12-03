@@ -59,6 +59,7 @@ const emit = defineEmits(["clear", "reindex"]);
 
 <style scoped>
 .finished-hits--panel .panel__head h2 { min-width: 0; overflow-wrap: anywhere; }
+.finished-hits--panel .boardcard > strong { overflow-wrap: anywhere; }
 
 /* Search results are not board cards, even though they look like them. A card on the board
    is a glance — three lines of question and stop, because a tall card pushes a column off
