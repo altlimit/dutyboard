@@ -289,7 +289,11 @@ func rebasing(ctx context.Context, path string) bool {
 }
 
 func unmerged(ctx context.Context, path string) []string {
-	out, err := git(ctx, path, "diff", "--name-only", "--diff-filter=U")
+	return unmergedEnv(ctx, path, nil)
+}
+
+func unmergedEnv(ctx context.Context, path string, env []string) []string {
+	out, err := gitEnv(ctx, path, env, "diff", "--name-only", "--diff-filter=U")
 	if err != nil || out == "" {
 		return nil
 	}

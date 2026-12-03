@@ -182,10 +182,17 @@ func (m *Manager) logf(format string, a ...any) {
 // that has none — whose work then stays on its duty branch for a person to merge.
 func Remote(ctx context.Context, repo string) string {
 	out, err := git(ctx, repo, "remote")
-	if err != nil || out == "" {
+	if err != nil {
 		return ""
 	}
+	return preferredRemote(out)
+}
+
+func preferredRemote(out string) string {
 	names := strings.Fields(out)
+	if len(names) == 0 {
+		return ""
+	}
 	for _, n := range names {
 		if n == "origin" {
 			return n
@@ -287,11 +294,15 @@ func (m *Manager) Ensure(ctx context.Context, s Spec) (path string, created bool
 	if remote != "" {
 		m.restoreSnapshot(ctx, s, path, remote)
 	}
+	return path, true, m.prepareNew(ctx, s, path)
+}
+
+func (m *Manager) prepareNew(ctx context.Context, s Spec, path string) error {
 	m.takeCaches(s, path)
 	if err := m.copyFiles(s, path); err != nil {
-		return path, true, err
+		return err
 	}
-	return path, true, m.prepIfNeeded(ctx, s, path, true)
+	return m.prepIfNeeded(ctx, s, path, true)
 }
 
 func (m *Manager) prepHash(s Spec, path string) string {
@@ -561,6 +572,10 @@ func (m *Manager) Handing(ctx context.Context, s Spec) (Handing, error) {
 // Test runs a project command in a duty's worktree with the environment the board's commands get,
 // answering the tail of its output.
 func (m *Manager) Test(ctx context.Context, s Spec, command string) (string, error) {
-	out, err := Shell(ctx, m.PathOf(s), command, m.environ())
+	return m.testAt(ctx, s, m.PathOf(s), command)
+}
+
+func (m *Manager) testAt(ctx context.Context, s Spec, path, command string) (string, error) {
+	out, err := Shell(ctx, path, command, m.environ())
 	return tail(s.maskOutput(out), 4000), err
 }

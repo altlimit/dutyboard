@@ -151,6 +151,10 @@ func readJSON(p string, out any) error {
 
 // WriteJSON writes v to p atomically: a crash mid-write leaves the old file, never half of a new one.
 func WriteJSON(p string, v any, mode os.FileMode) error {
+	return writeJSON(p, v, mode, false)
+}
+
+func writeJSON(p string, v any, mode os.FileMode, durable bool) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
@@ -171,8 +175,16 @@ func WriteJSON(p string, v any, mode os.FileMode) error {
 		tmp.Close()
 		return err
 	}
+	if durable {
+		if err := tmp.Sync(); err != nil {
+			return errors.Join(err, tmp.Close())
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if durable {
+		return replaceDurable(tmp.Name(), p)
 	}
 	return os.Rename(tmp.Name(), p)
 }

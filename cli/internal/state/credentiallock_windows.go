@@ -8,7 +8,7 @@ import (
 
 var lockFileEx = syscall.NewLazyDLL("kernel32.dll").NewProc("LockFileEx")
 
-func tryLockCredentialFile(f *os.File) (bool, error) {
+func tryLockStateFile(f *os.File) (bool, error) {
 	const (
 		lockfileFailImmediately = 1
 		lockfileExclusiveLock   = 2

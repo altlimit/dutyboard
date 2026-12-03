@@ -64,7 +64,11 @@ func baseRef(ctx context.Context, s Spec, remote string) string {
 }
 
 func commitID(ctx context.Context, path, ref string) (string, error) {
-	id, err := git(ctx, path, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+	return commitIDEnv(ctx, path, ref, nil)
+}
+
+func commitIDEnv(ctx context.Context, path, ref string, env []string) (string, error) {
+	id, err := gitEnv(ctx, path, env, "--no-replace-objects", "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 	if err != nil {
 		return "", err
 	}
@@ -90,16 +94,20 @@ func objectID(id string) bool {
 // object from one cat-file process. Full blobs catch binary data and values crossing the boundary
 // between changed and unchanged lines. No working-tree path is opened during the check.
 func scanSecrets(ctx context.Context, path, base, head string, mask *redact.Masker) error {
+	return scanSecretsEnv(ctx, path, base, head, mask, nil)
+}
+
+func scanSecretsEnv(ctx context.Context, path, base, head string, mask *redact.Masker, env []string) error {
 	if mask.Empty() {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, secretCheckTimeout)
 	defer cancel()
-	baseID, err := commitID(ctx, path, base)
+	baseID, err := commitIDEnv(ctx, path, base, env)
 	if err != nil {
 		return fmt.Errorf("cannot verify the base for secret checking: %w", err)
 	}
-	diff, err := startSecretGit(ctx, path, "log", "--format=%x00%H", "--raw", "-z", "--root",
+	diff, err := startSecretGit(ctx, path, env, "log", "--format=%x00%H", "--raw", "-z", "--root",
 		"--no-decorate", "--no-notes", "--no-show-signature", "--no-ext-diff", "--no-textconv",
 		"--no-color", "--no-relative", "--no-abbrev", "--no-renames", "--diff-merges=first-parent",
 		baseID+".."+head, "--")
@@ -107,7 +115,7 @@ func scanSecrets(ctx context.Context, path, base, head string, mask *redact.Mask
 		return err
 	}
 	defer diff.stop()
-	objects, err := startSecretGit(ctx, path, "cat-file", "--batch")
+	objects, err := startSecretGit(ctx, path, env, "cat-file", "--batch")
 	if err != nil {
 		return err
 	}
@@ -203,10 +211,10 @@ type secretGit struct {
 	out *bufio.Reader
 }
 
-func startSecretGit(ctx context.Context, path string, args ...string) (*secretGit, error) {
+func startSecretGit(ctx context.Context, path string, env []string, args ...string) (*secretGit, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects"}, args...)...)
 	cmd.Dir = path
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), env...)
 	cmd.WaitDelay = 5 * time.Second
 	in, err := cmd.StdinPipe()
 	if err != nil {

@@ -327,6 +327,55 @@ canceled group needs more work.
     roots for the existing retained-branch recovery policy, rather than deleting them
     as if they had reached the delivery branch.
 
+### Local Git contract for daemon orchestration
+
+`Manager.PrepareDelivery` pins the configured clone, remote and base for every
+repository, then records clean parent seeds. An unopened extra is `null` in the
+prepare payload. `EnsureDeliveryChild` opens worktrees from the private accumulator.
+When the child is first to open a repository, this uses the pinned local base ref.
+The daemon may refresh that remote-tracking ref before opening the repository. A lazy
+seed can exist locally before the server knows about it. The first acknowledged receipt
+for that repo announces the seed, including equal `base` and `head` for a no-change
+contribution. An unannounced seed is omitted from root seal inputs.
+
+The bound machine uses one OS file lock per group journal. It serializes the group's
+per-repository ref updates and gives the parent a consistent snapshot. This matches
+protocol 1's single outstanding reservation. Different groups have independent locks.
+The journal is kept under daemon state, outside worktree and run records. It persists
+the initial receipt base, each repository's CAS precondition, child and tested candidate
+commits, applied steps and server settlement. The journal saves the tested intent before
+the ref moves. Git holds the candidate on the child branch before CAS and the group ref
+preserves its ancestry afterward. Group operations do not use snapshots on a remote.
+
+Reserve on the server before calling `Contribute`. On restart, `RecoverDelivery`
+returns the pending operation and its repository progress, or an exact receipt ready
+for replay. If the local journal did not record the reservation yet, use the server's
+pending operation. A ref still at its old head requires retesting before a retry. A
+ref at the tested candidate completes the local step. A monotonic competing advance
+that excludes the candidate can be merged and retested against the same receipt base.
+An ambiguous advance or missing contribution object requires recovery on the bound
+machine. Use `AbortDelivery` before sending an abort, then `AcknowledgeDelivery`
+only after verifying the server reply for the original operation, including its
+generation. A reservation with any ref movement must finish with an acknowledgment.
+Applied repositories remain pinned to their tested result during partial recovery.
+
+`DeliveryHeads` and `ImportDelivery` require all operations settled. Compare the
+sorted seal inputs with the server's authoritative heads. Import returns the names of
+all included worktrees, including repositories opened only by children. Root merge
+conflicts and dirty worktrees stay on disk for resolution. The caller owns the server
+prepare/seal/publication transitions and their retry IDs. `CleanupDeliveryWorktree`
+is local and refuses to discard unmerged commits. Use its retained-branch option for
+failed or cancelled work. Worktree cleanup never removes group refs or journals. Keep
+the group's recovery evidence through publication and post-deploy checks. Any eventual
+purge needs the root's acknowledged terminal disposition and no pending publication.
+
+Slice 3 must preserve the reviewed tree when integrating the sealed parent against
+the live base. The ordinary push path's plain `git rebase` can discard the resolution
+recorded in a child merge commit. For grouped push or squash, merge the live base
+into the reviewed root before testing the final candidate. Run the combined tests
+for PR and branch results too. Assert that a child's manual conflict resolution
+survives parent publication after the delivery base moves.
+
 Reopen: before seal an owner can reopen a child, invalidating its completion receipt
 for readiness while retaining already-accumulated code. Its new contribution includes
 the prior code and new fix, never duplicates or removes it. Waking a completed child
