@@ -3,7 +3,7 @@
 // duty first, how it is handed on, that nothing a builder made is finished without a reviewer, what
 // a machine's levels pick, what the team's memory accepts, and what the console may send a machine.
 import assert from "node:assert/strict";
-import { enqueueDuty, claimDuty, getDuty, completeDuty, failDuty, handoffDuty, reopenDuty, resolveDuty, pollDuties, checkpointDuty, reportUsage, addAgentNote, listNotes, MAX_NOTES_PER_DUTY, UNFINISHED } from "../functions/src/duties.js";
+import { enqueueDuty, claimDuty, getDuty, completeDuty, failDuty, handoffDuty, reopenDuty, resolveDuty, pollDuties, checkpointDuty, reportUsage, addAgentNote, listNotes, retroDuty, updateDuty, MAX_NOTES_PER_DUTY, UNFINISHED } from "../functions/src/duties.js";
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster, rolesFrom, levelOf, levelFor, optionsForLevel, LEVELS, MAX_CHARTER_CHARS, ROSTER_MIN_RELEASE, RETRO_EVERY, SENT_BACKS_KEPT } from "../functions/src/roster.js";
 import { submitRules, getRules, updateProfile, getProfile, MAX_BOARD_SECRETS } from "../functions/src/profile.js";
 import { createSchedule, updateSchedule, runDueSchedules } from "../functions/src/schedules.js";
@@ -815,20 +815,46 @@ await clearTeam();
 // --- what reviewers keep sending back becomes a proposal to change the charters and the rules ----
 const rosterRow = () => table("rosters").get("team");
 assert.ok(rosterRow().sent_backs.length >= 1 && rosterRow().sent_backs.every((b) => b.title && b.note && b.from === "QA"), "the board has been keeping them");
+const fullFindings = Array.from({ length: SENT_BACKS_KEPT + 1 }, (_, i) => ({
+  duty_id: `duty_${String(i).padStart(26, "0")}`,
+  title: `Finding ${i} `.padEnd(200, "t"),
+  from: "Reviewer".padEnd(40, "r"),
+  to: "Builder".padEnd(40, "b"),
+  note: `Finding ${i} starts here.\n`.padEnd(600, "n"),
+}));
+function checkRetroBrief(brief, findings) {
+  assert.ok(brief.length <= 4000, `generated brief length: ${brief.length}`);
+  assert.deepEqual(
+    [...brief.matchAll(/^- `(duty_[0-9A-Z]{26})`/gm)].map(match => match[1]),
+    findings.map(finding => finding.duty_id),
+    "each finding keeps its complete duty reference",
+  );
+  assert.match(brief, /full findings \(duty_thread\).*board_roster_submit.*board_rules_submit/s);
+  assert.ok(brief.endsWith("If nothing repeats, say so and change nothing."));
+}
+const largestRetro = retroDuty(fullFindings).brief;
+checkRetroBrief(largestRetro, fullFindings.slice(1));
+for (const finding of fullFindings.slice(1)) {
+  assert.ok(largestRetro.includes(finding.note.split("\n")[0]), "every maximum-size finding leaves an excerpt");
+}
+assert.match(retroDuty([]).brief, /none recorded yet/);
+await store.putOne("rosters", "team", { ...rosterRow(), sent_backs: fullFindings.slice(1) });
 const retros = () => [...table("duties").values()].filter((d) => d.project_id === "team" && d.kind === "retro");
 assert.equal(retros().length, 0);
 for (let i = 0; rosterRow().sent_back_since_retro !== 0 || i === 0; i++) {
   assert.ok(i < RETRO_EVERY + 1, "a retro is filed every RETRO_EVERY send-backs");
-  const d = await file(`Sent back ${i}`);
+  const d = await file(`Sent back ${i} `.padEnd(200, "t"));
   await turn(d.duty_id, "a1", "engineer");
   await turn(d.duty_id, "b1", "qa");
-  await turn(d.duty_id, "q1", "engineer", { note: `${i}. No ownership check on the read.` });
+  const note = `${i}. No ownership check on the read. `.padEnd(4000, "n");
+  await turn(d.duty_id, "q1", "engineer", { note });
+  assert.ok([...table("threads").values()].some(t => t.duty_id === d.duty_id && t.message === note), "full QA finding stays in the duty thread");
   await failDuty(ctx(), { duty_id: d.duty_id, reason: "test over" });
 }
 const [retro] = retros();
 assert.ok(retro && retro.status === "queued", "filed by the board itself");
 assert.match(retro.brief, /QA sent it back to Engineer — \d+\. No ownership check/);
-assert.match(retro.brief, /board_roster_submit.*board_rules_submit/s);
+checkRetroBrief(retro.brief, rosterRow().sent_backs);
 assert.ok(rosterRow().sent_backs.length <= SENT_BACKS_KEPT);
 assert.equal((await retroRoster(ctx(), { project_id: "team" })).existing, true, "one at a time");
 await rejects(() => retroRoster(ctx(member), { project_id: "team" }), /owner/);
@@ -882,7 +908,14 @@ await setRoster(ctx(), { project_id: "team", discard_draft: true });
 assert.equal(rosterRow().sent_backs.length, kept, "changing the team does not forget what was sent back");
 const asked = await retroRoster(ctx(), { project_id: "team" });
 assert.equal(asked.existing, false, "and the owner can ask for one at any time");
-assert.equal(table("duties").get(asked.duty_id).kind, "retro");
+const manualRetro = table("duties").get(asked.duty_id);
+assert.equal(manualRetro.kind, "retro");
+checkRetroBrief(manualRetro.brief, rosterRow().sent_backs);
+await updateDuty(ctx(), { duty_id: asked.duty_id, brief: manualRetro.brief, priority: "backlog" });
+const overLimit = "b".repeat(4001);
+await rejects(() => updateDuty(ctx(), { duty_id: asked.duty_id, brief: overLimit }), /'brief' must be at most 4000 characters/);
+await rejects(() => enqueueDuty(ctx(), { project_id: "team", title: "Long brief", brief: overLimit }), /'brief' must be at most 4000 characters/);
+assert.equal(table("duties").get(asked.duty_id).brief, manualRetro.brief);
 const seenByOwner = await getRoster(ctx(), { project_id: "team" });
 assert.equal(seenByOwner.sent_backs.length, kept);
 assert.equal(seenByOwner.retro_every, RETRO_EVERY);

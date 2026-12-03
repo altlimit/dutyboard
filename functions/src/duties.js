@@ -67,6 +67,7 @@ export const STATUSES = ["note", "queued", "active", "needs_decision", "blocked"
 export const STANDARD_PRIORITIES = ["immediate_blocker", "next", "backlog"];
 export const PRIORITIES = [...STANDARD_PRIORITIES, "delayed"];
 export const MAX_DELAY_SECONDS = 31536000;
+const MAX_BRIEF = 4000;
 
 // Only filing new work may introduce a deadline. Existing deadlines can only be removed.
 function rejectDelayFields(body) {
@@ -1205,7 +1206,7 @@ async function notesProject(ctx, body) {
 
 export async function createNote(ctx, body) {
   requireHuman(ctx.caller);
-  const brief = str(body.brief, "brief", { max: 4000, fallback: "" });
+  const brief = str(body.brief, "brief", { max: MAX_BRIEF, fallback: "" });
   if (!brief && !body.expect_files) throw badRequest("add note text or a file");
   return enqueueDuty(ctx, { project_id: body.project_id, title: body.title, brief: brief || "See attached files.", expect_files: body.expect_files }, { note: true });
 }
@@ -1235,7 +1236,7 @@ export async function addAgentNote(ctx, body) {
   }
   if (held.kind === "note_review") throw forbidden("a note review reads notes and suggests duties from them; it does not add notes");
   const title = str(body.title, "title", { required: true, max: 200 });
-  const brief = str(body.brief, "brief", { required: true, max: 4000 });
+  const brief = str(body.brief, "brief", { required: true, max: MAX_BRIEF });
 
   const { rows } = await ctx.store.query("duties", {
     where: [{ field: "project_id", op: "=", value: project.key }, { field: "from_duty_id", op: "=", value: held.key }],
@@ -1623,7 +1624,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     owner_uid: project.owner_uid,
     parent_id: str(body.parent_id, "parent_id", { max: 64, fallback: null }) || null,
     title: str(body.title, "title", { required: true, max: 200 }),
-    brief: str(body.brief, "brief", { required: true, max: 4000 }),
+    brief: str(body.brief, "brief", { required: true, max: MAX_BRIEF }),
     status: internal.note ? "note" : review ? "needs_decision" : "queued",
     source_note_id: sources[0]?.key || internal.reviewNotes?.[0] || null,
     source_note_ids: review ? sources.map(n => n.key) : internal.reviewNotes || null,
@@ -2181,21 +2182,29 @@ async function noteSentBack(ctx, project, roster, duty, from, to, note, now, ops
   return filed;
 }
 
-/** What a retro duty is asked: the send-backs it is about are in its brief, so it starts from them. */
+/** Give the reviewer a preview of each finding and a duty ID for the full thread. */
 export function retroDuty(sentBacks) {
-  const listed = sentBacks.length
-    ? sentBacks.map((b) => `- “${b.title}” (\`${b.duty_id}\`): ${b.from} sent it back to ${b.to} — ${b.note}`).join("\n")
-    : "- none recorded yet: read the board's recent duties for work that was sent back or reopened.";
+  const intro = "Reviewers on this board have sent work back these times lately:\n\n";
+  const instructions =
+    "\n\nFind what they have in common — the same kind of finding more than once is a standard nobody was told, or one that is too vague to follow. " +
+    "Read the duties' threads for the full findings (duty_thread), and any duty a person reopened. " +
+    "Then propose the smallest changes that would have prevented them: to a role's charter (board_roster_submit, with the whole team), " +
+    "to the project's rules (board_rules_submit, with the whole rules), or both. A person accepts each before it takes effect. " +
+    "If nothing repeats, say so and change nothing.";
+  const recent = sentBacks.slice(-SENT_BACKS_KEPT);
+  let listed = "- none recorded yet: read the board's recent duties for work that was sent back or reopened.";
+  if (recent.length) {
+    const budget = MAX_BRIEF - intro.length - instructions.length - (recent.length - 1);
+    const perFinding = Math.floor(budget / recent.length);
+    listed = recent.map(({ duty_id, title, from, to, note }) => {
+      const reference = `- \`${duty_id}\` — `;
+      const excerpt = `“${clip(title, 50)}”: ${from} sent it back to ${to} — ${note}`.replace(/\s+/g, " ");
+      return reference + clip(excerpt, perFinding - reference.length);
+    }).join("\n");
+  }
   return {
     title: "Look at what keeps being sent back",
-    brief:
-      "Reviewers on this board have sent work back these times lately:\n\n" +
-      listed +
-      "\n\nFind what they have in common — the same kind of finding more than once is a standard nobody was told, or one that is too vague to follow. " +
-      "Read the duties' threads for the full findings (duty_thread), and any duty a person reopened. " +
-      "Then propose the smallest changes that would have prevented them: to a role's charter (board_roster_submit, with the whole team), " +
-      "to the project's rules (board_rules_submit, with the whole rules), or both. A person accepts each before it takes effect. " +
-      "If nothing repeats, say so and change nothing.",
+    brief: intro + listed + instructions,
   };
 }
 
@@ -3308,7 +3317,7 @@ export async function updateDuty(ctx, body) {
 
   if (Object.hasOwn(body, "agent_options")) next.agent_options = dutyAgentOptions(body.agent_options);
   if (body.title != null) next.title = str(body.title, "title", { required: true, max: 200 });
-  if (body.brief != null) next.brief = str(body.brief, "brief", { required: true, max: 4000 });
+  if (body.brief != null) next.brief = str(body.brief, "brief", { required: true, max: MAX_BRIEF });
   if (body.priority != null) {
     next.priority = oneOf(body.priority, "priority", PRIORITIES);
     if (next.priority === "delayed" && duty.priority !== "delayed") throw badRequest("file new work to set a delay");

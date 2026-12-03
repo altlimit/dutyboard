@@ -1,0 +1,190 @@
+#!/usr/bin/env node
+// Emulator E2E: npm run setup, npm run demo, npm run dev; use an installed Playwright.
+import assert from "node:assert/strict";
+const { chromium } = await import(process.env.DUTYBOARD_PLAYWRIGHT_MODULE || "playwright");
+const base = (process.env.ALTENGINE_URL || "http://127.0.0.1:9191").replace(/\/+$/, "");
+assert.match(base, /^http:\/\/(localhost|127\.0\.0\.1):\d+$/, "emulator only");
+const site = `http://localhost:${process.env.DUTYBOARD_PORT || 5173}`;
+const email = process.env.DUTYBOARD_DEMO_EMAIL || "demo@dutyboard.test";
+const password = process.env.DUTYBOARD_DEMO_PASSWORD || "dutyboard-demo-account";
+async function post(url, body, token) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
+  });
+  assert.ok(res.ok, `${url}: ${res.status}`);
+  return res.json();
+}
+const auth = await post(`${base}/v1/auth/dutyboard-auth/signin`, { identifier: email, password });
+const api = (path, body) => post(`${base}/fn/dutyboard/board${path}`, body, auth.id_token);
+const board = `duty-save-${Date.now()}`;
+await api("/projects/create", { project_id: board, name: "Duty edit feedback" });
+
+const legacyBrief = "The full finding stays in the brief with a [reference](https://example.test/).\r\n\r\n".repeat(150);
+const getDuty = async duty_id => (await api("/duty/get", { duty_id })).duty;
+async function legacyDuty(title) {
+  const { duty_id } = await api("/duty/enqueue", { project_id: board, title, brief: "Seed" });
+  // The current API cannot file an oversized brief. Reproduce a row from an older release.
+  const documentsUrl = `${base}/v1/datastore/dutyboard/ns/_default/col/duties/documents`;
+  const { documents: [{ data }] } = await post(`${documentsUrl}/get`, { keys: [duty_id] }, "dev");
+  await post(documentsUrl, {
+    documents: [{ key: duty_id, data: { ...data, kind: "retro", brief: legacyBrief } }],
+  }, "dev");
+  return duty_id;
+}
+
+const browser = await chromium.launch({ headless: true });
+try {
+  for (const [width, theme] of [[1280, "light"], [390, "dark"]]) {
+    const context = await browser.newContext({ viewport: { width, height: 680 }, reducedMotion: "reduce" });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    await context.addInitScript(theme => location.protocol.startsWith("http") && localStorage.setItem("dutyboard.theme", theme), theme);
+    const errors = [];
+    page.on("pageerror", err => errors.push(err.message));
+    const boardPath = `/b/${board}`;
+    await page.goto(`${site}/#${boardPath}`);
+    await page.getByLabel("Email", { exact: true }).fill(email);
+    await page.getByLabel("Password", { exact: true }).fill(password);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.getByRole("button", { name: "Add duty", exact: true }).waitFor();
+    const open = async path => {
+      await page.goto("about:blank");
+      await page.goto(`${site}/#${path}`);
+    };
+    const updateResponse = () => page.waitForResponse(r => r.url().endsWith("/duty/update"));
+    const focused = control => control.evaluate(el => el === document.activeElement);
+
+    for (const embedded of [true, false]) {
+      const label = `${embedded ? "Drawer" : "Standalone"} at ${width}px`;
+      const id = await legacyDuty(label);
+      await open(embedded ? `${boardPath}?duty=${id}` : `${boardPath}/d/${id}`);
+      const scope = embedded ? page.getByRole("dialog", { name: "Duty", exact: true }) : page.getByRole("main");
+      const edit = scope.getByRole("button", { name: "Edit", exact: true });
+      const save = scope.getByRole("button", { name: "Save", exact: true });
+      const brief = scope.getByLabel("Brief", { exact: true });
+      const title = scope.getByLabel("Title", { exact: true });
+      const feedback = scope.locator(".save-feedback--visible");
+      const scroll = () => scope.evaluate((el, embedded) => embedded ? el.scrollTop : scrollY, embedded);
+
+      async function scrollToSave() {
+        await save.scrollIntoViewIfNeeded();
+        assert.ok(await scroll() > 200, `${label}: editing above the fold is scrolled away`);
+      }
+      async function visibleFeedback(role, message) {
+        const announcement = feedback.getByRole(role).filter({ hasText: message });
+        await announcement.waitFor();
+        const box = await feedback.boundingBox();
+        assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= 680, label);
+        assert.equal(await announcement.getAttribute("aria-atomic"), "true");
+        assert.ok(await announcement.evaluate(el => {
+          const rect = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(rect.left + 4, rect.top + 4))
+            && el.scrollWidth <= el.clientWidth && el.parentElement.scrollHeight <= el.parentElement.clientHeight;
+        }), `${label}: feedback is readable and in front of the scroller`);
+      }
+      async function dismissTo(control) {
+        const before = await scroll();
+        const dismiss = feedback.getByRole("button", { name: "Dismiss notification" });
+        if (control === edit) {
+          await page.keyboard.press("Tab");
+          assert.equal(await focused(dismiss), true, `${label}: Tab reaches feedback before links in the brief`);
+        } else {
+          await dismiss.focus();
+        }
+        await dismiss.press("Enter");
+        await feedback.waitFor({ state: "hidden" });
+        assert.equal(await focused(control), true, `${label}: dismissal restores focus in the duty`);
+        assert.equal(await scroll(), before, `${label}: dismissal preserves scroll`);
+      }
+
+      await edit.click();
+      const original = legacyBrief.replaceAll("\r\n", "\n");
+      assert.equal(await brief.inputValue(), original);
+      if (!embedded) {
+        await brief.fill("A draft to discard");
+        await brief.fill(original);
+      }
+      await scope.getByLabel("Priority", { exact: true }).selectOption("backlog");
+      await scrollToSave();
+      const updated = updateResponse();
+      await save.press("Enter");
+      const result = await updated;
+      assert.equal(result.status(), 200, label);
+      assert.equal(Object.hasOwn(result.request().postDataJSON(), "brief"), false, label);
+      await visibleFeedback("status", "Saved.");
+      assert.ok(await scroll() > 200, `${label}: save preserves the reading position`);
+      assert.equal(await focused(edit), true, `${label}: focus returns to Edit when the form closes`);
+      await dismissTo(edit);
+      const stored = await getDuty(id);
+      assert.equal(stored.priority, "backlog");
+      assert.equal(stored.brief, legacyBrief);
+
+      await edit.click();
+      const limit = "x".repeat(4000);
+      await brief.fill(`${limit}x`);
+      await scrollToSave();
+      const before = await scroll();
+      await save.press("Enter");
+      await visibleFeedback("alert", "Shorten the brief to 4,000 characters or fewer before saving.");
+      assert.equal(await brief.inputValue(), `${limit}x`, `${label}: draft text survives validation`);
+      assert.equal(await scroll(), before, `${label}: validation preserves scroll`);
+      assert.equal(await focused(save), true, `${label}: validation leaves the editor focused`);
+      await dismissTo(save);
+
+      // A rejected write keeps the editor and respects another control focused during the request.
+      await brief.fill(limit);
+      await scrollToSave();
+      await page.route("**/duty/update", async route => {
+        await title.evaluate(el => el.focus({ preventScroll: true }));
+        await route.fulfill({ status: 409, json: { error: { message: "This duty changed. Save again to retry." } } });
+      }, { times: 1 });
+      await save.press("Enter");
+      await visibleFeedback("alert", "This duty changed. Save again to retry.");
+      assert.equal(await focused(title), true, `${label}: feedback does not steal focus`);
+      await dismissTo(title);
+
+      const edited = updateResponse();
+      await save.press("Enter");
+      const accepted = await edited;
+      assert.equal(accepted.status(), 200, label);
+      assert.equal(accepted.request().postDataJSON().brief, limit, label);
+      await visibleFeedback("status", "Saved.");
+      await dismissTo(edit);
+      assert.equal((await getDuty(id)).brief, limit);
+      console.log(`${label}: scrolled success and errors, keyboard dismissal, priority-only save, and the brief limit passed.`);
+    }
+
+    const id = await legacyDuty(`Close during save at ${width}px`);
+    await open(`${boardPath}?duty=${id}`);
+    const drawer = page.getByRole("dialog", { name: "Duty", exact: true });
+    await drawer.getByRole("button", { name: "Edit", exact: true }).click();
+    const revised = `Saved after close at ${width}px`;
+    await drawer.getByLabel("Title", { exact: true }).fill(revised);
+    const request = page.waitForRequest(r => r.url().endsWith("/duty/update"));
+    const response = updateResponse();
+    const gate = Promise.withResolvers();
+    await page.route("**/duty/update", async route => {
+      await gate.promise;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await drawer.getByRole("button", { name: "Save", exact: true }).click();
+      await request;
+      await drawer.getByRole("button", { name: "Close", exact: true }).click();
+      await drawer.waitFor({ state: "hidden" });
+    } finally {
+      gate.resolve();
+    }
+    assert.equal((await response).status(), 200);
+    await page.getByText(revised, { exact: true }).waitFor();
+    assert.equal(await page.locator(".save-feedback--visible").count(), 0);
+    assert.deepEqual(errors, []);
+    console.log(`Drawer at ${width}px: a write finishing after close updates the board.`);
+    await context.close();
+  }
+} finally {
+  await browser.close();
+}

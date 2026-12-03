@@ -2,7 +2,7 @@
 import DutyLink from "../components/DutyLink.vue";
 import DutyAgentPriority from "../components/DutyAgentPriority.vue";
 import BoardNav from "../components/BoardNav.vue";
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { announceDutyWrite } from "../lib/useDutyPanel.js";
 import { api, getDocs, query, subscribeLive } from "../lib/altengine.js";
@@ -13,6 +13,7 @@ import { activityByDuty, activityLine, optionLabel } from "../lib/runners.js";
 import NoteActions from "../components/NoteActions.vue";
 import QuotaRetry from "../components/QuotaRetry.vue";
 import Attachments from "../components/Attachments.vue";
+import SaveFeedback from "../components/SaveFeedback.vue";
 import { markdown, plain } from "../lib/markdown.js";
 import { user } from "../lib/session.js";
 
@@ -60,8 +61,14 @@ const note = ref("");
 const sendBack = ref("");
 const posting = ref(false);
 const editing = ref(false);
+const editButton = ref(null);
+const saveButton = ref(null);
+const saveError = ref("");
+const saveNotice = ref("");
 const KEEP_DELAY = "keep_delay";
+const MAX_BRIEF = 4000;
 const edit = ref({ title: "", brief: "", priority: "next", status: "queued" });
+let originalBrief = "";
 
 let socket = null;
 let refreshTimer = null;
@@ -173,9 +180,11 @@ async function loadAttachments() {
 }
 
 function resetEdit() {
+  // Match the textarea's newline normalization without rewriting an unchanged stored brief.
+  originalBrief = (duty.value.brief || "").replace(/\r\n?/g, "\n");
   edit.value = {
     title: duty.value.title,
-    brief: duty.value.brief,
+    brief: originalBrief,
     priority: duty.value.eligible_at != null && duty.value.priority !== "delayed" ? KEEP_DELAY : duty.value.priority,
     agent_options: duty.value.agent_options?.map((o) => ({ ...o })) ?? null,
     status: duty.value.status,
@@ -192,7 +201,13 @@ function removedOn(at) {
 
 function startEdit() {
   resetEdit();
+  saveError.value = saveNotice.value = "";
   editing.value = true;
+}
+
+function cancelEdit() {
+  saveError.value = "";
+  editing.value = false;
 }
 
 function scheduleRefresh() {
@@ -238,16 +253,18 @@ async function reloadChanged() {
 
 /** Run a write, then reload — unless the write already told us everything that changed,
  *  in which case `reload: false` and the handler has updated what it needs to. */
-async function act(fn, message, { reload = true } = {}) {
+async function act(fn, message, { reload = true, feedback = { error, notice } } = {}) {
   posting.value = true;
   error.value = "";
   notice.value = "";
+  saveError.value = "";
+  saveNotice.value = "";
   try {
     await fn();
-    notice.value = message || "";
+    feedback.notice.value = message || "";
     if (reload) await reloadChanged();
   } catch (err) {
-    error.value = err.message;
+    feedback.error.value = err.message;
   } finally {
     posting.value = false;
   }
@@ -288,13 +305,23 @@ const addNote = () =>
     { reload: false },
   );
 
-const saveEdits = () =>
-  act(async () => {
+async function saveEdits() {
+  await act(async () => {
     if (edit.value.agent_options?.length === 0) throw new Error("Add a model combination, or use board defaults.");
-    const { priority, ...fields } = edit.value;
+    const { brief, priority, ...fields } = edit.value;
+    if (brief !== originalBrief) {
+      if (brief.trim().length > MAX_BRIEF) throw new Error(`Shorten the brief to ${MAX_BRIEF.toLocaleString("en-US")} characters or fewer before saving.`);
+      fields.brief = brief;
+    }
     await api("/duty/update", { duty_id: props.dutyId, ...fields, ...(priority === KEEP_DELAY ? {} : { priority }) });
     editing.value = false;
-  }, "Saved.");
+  }, "Saved.", { feedback: { error: saveError, notice: saveNotice } });
+  await nextTick();
+  // Disabling or replacing the submit button can drop keyboard focus during the save.
+  if (document.activeElement === document.body) {
+    (editing.value ? saveButton.value : editButton.value)?.focus({ preventScroll: true });
+  }
+}
 
 /** Calling it off ends it as failed, keeping the record. Anything working on it stops. */
 async function cancelDuty() {
@@ -328,6 +355,7 @@ watch(
     loading.value = true;
     editing.value = false;
     notice.value = answer.value = note.value = sendBack.value = "";
+    saveError.value = saveNotice.value = "";
     olderCursor.value = null;
     load();
     connect();
@@ -408,20 +436,18 @@ onUnmounted(() => {
           <h2>{{ duty.kind === "note" ? "Note" : "Brief" }}</h2>
           <span v-if="!editing" class="row">
             <button v-if="canCancel" type="button" class="btn danger" :disabled="posting" @click="cancelDuty">Cancel duty</button>
-            <button type="button" class="btn" @click="startEdit">Edit</button>
+            <button ref="editButton" type="button" class="btn" @click="startEdit">Edit</button>
           </span>
         </div>
 
-        <div v-if="!editing" class="md" v-html="markdown(duty.brief)"></div>
-
-        <form v-else class="stack" @submit.prevent="saveEdits">
+        <form v-if="editing" class="stack" @submit.prevent="saveEdits">
           <div class="field">
             <label for="e-title">Title</label>
             <input id="e-title" v-model="edit.title" required maxlength="200" />
           </div>
           <div class="field">
             <label for="e-brief">Brief</label>
-            <textarea id="e-brief" v-model="edit.brief" required maxlength="4000" rows="7"></textarea>
+            <textarea id="e-brief" v-model="edit.brief" required rows="7"></textarea>
           </div>
           <DutyAgentPriority v-if="duty.kind !== 'note'" v-model="edit.agent_options" :runner="boardRunner" :machines="machines" id-prefix="edit-duty-models" :disabled="posting" />
           <p v-if="duty.status === 'active'" class="hint">Model changes apply when the next agent session starts.</p>
@@ -452,12 +478,14 @@ onUnmounted(() => {
             <p v-if="duty.status === 'done'" class="hint">It is done already, so a new choice counts from now.</p>
           </div>
           <div class="row">
-            <button class="primary" type="submit" :disabled="posting">Save</button>
-            <button type="button" :disabled="posting" @click="editing = false">Cancel</button>
+            <button ref="saveButton" class="primary" type="submit" :disabled="posting">Save</button>
+            <button type="button" :disabled="posting" @click="cancelEdit">Cancel</button>
             <span class="spacer"></span>
             <button v-if="canDelete" class="danger" type="button" :disabled="posting" @click="remove">Delete</button>
           </div>
         </form>
+        <SaveFeedback :error="saveError" :message="saveNotice" />
+        <div v-if="!editing" class="md" v-html="markdown(duty.brief)"></div>
       </div>
 
       <p v-if="duty.eligible_at != null || duty.priority === 'delayed'" class="hint">
