@@ -11,8 +11,8 @@
 //
 // It creates a throwaway project and deletes it at the end.
 //
-// It also creates THREE end-user accounts and does not delete them — nothing in this API
-// can, and deleting a user is a control-plane action needing a key this script has no
+// It creates three end-user accounts, plus a full board's members on the emulator. Deleting users
+// is a control-plane action needing a key this script has no
 // business holding. On a laptop they vanish with the emulator's data directory. Anywhere
 // else they are real accounts that accumulate one set per run, so `npm run smoke` is a
 // development tool and the warning below says so at the moment it would matter.
@@ -24,6 +24,7 @@
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { ROUTE_PATHS } from "../functions/src/index.js";
+import { MAX_MEMBERS } from "../functions/src/members.js";
 import { socketTarget } from "../app/src/lib/livesocket.js";
 
 const PKG_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
@@ -440,6 +441,37 @@ async function main() {
     told,
   );
   mySocket.close();
+
+  if (LOCAL) {
+    const noticeBoard = `${projectId}-notices`;
+    await call("/projects/create", { project_id: noticeBoard, name: "Full notification board" }, human);
+    const recipients = [];
+    try {
+      const people = [human];
+      for (let i = 0; i < MAX_MEMBERS; i++) {
+        const email = `${noticeBoard}-${i}@example.test`;
+        const { id_token } = await authCall("/signup", { email, name: `Member ${i + 1}`, password: "correct-horse-battery-staple" });
+        await call("/board/members/add", { project_id: noticeBoard, email }, human);
+        people.push(id_token);
+      }
+      for (const person of people) {
+        const minted = await call("/live/me", {}, person);
+        recipients.push({ channel: minted.channels[0], socket: await openSocket(minted) });
+      }
+      const { token } = await call("/tokens/mint", { project_id: noticeBoard, name: "Watch readings", default_agent_id: "watcher" }, human);
+      const { duty_id } = await call("/duty/enqueue", { project_id: noticeBoard, title: "Check readings", brief: "Summarize the readings." }, human);
+      await call("/duty/claim", { duty_id }, token);
+      await call("/duty/checkpoint", { duty_id, kind: "question", message: "Which readings?", set_status: "needs_decision" }, token);
+      const frames = await Promise.all(recipients.map(({ channel, socket }) =>
+        socket.next(f => f.channel === channel && f.data?.t === "needs_you" && f.data.duty_id === duty_id)));
+      const received = frames.filter(Boolean).length;
+      check("Needs you reaches the owner and every member on a full board with no push subscriptions",
+        received === MAX_MEMBERS + 1, `${received}/${MAX_MEMBERS + 1} received the live event`);
+    } finally {
+      for (const { socket } of recipients) socket.close();
+      await call("/projects/delete", { project_id: noticeBoard, confirm: noticeBoard }, human);
+    }
+  }
 
   poll = await call("/duty/poll", { agent_id: "alpha" }, agent);
   check("parking frees the agent", poll.active_duty === null, poll.active_duty);

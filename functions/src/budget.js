@@ -55,7 +55,15 @@ export function meterRun(env) {
       return metered.get(name);
     },
   });
-  return { env: meteredEnv, budget: { used: () => calls, left: () => RUN_CALLS - calls } };
+  return {
+    env: meteredEnv,
+    budget: {
+      used: () => calls,
+      left: () => RUN_CALLS - calls,
+      // Reserve external fetches before launching work that may outlive its timeout.
+      countFetches: (count) => { calls += count; },
+    },
+  };
 }
 
 /**

@@ -13,6 +13,8 @@ import { RUN_CALLS, RUN_RESERVE, meterRun } from "../functions/src/budget.js";
 import { sha256Hex } from "../functions/src/ids.js";
 import { DUTY_LOCKS } from "../functions/src/duty-write.js";
 import { notifyNeedsYou } from "../functions/src/notify.js";
+import { makeStore } from "../functions/src/store.js";
+import { makeVapidKeys } from "../functions/src/webpush.js";
 import { interleaveStoreCall, testStore } from "./test-store.mjs";
 
 const owner = { kind: "human", uid: "owner", name: "Owner" };
@@ -289,30 +291,79 @@ const scheduleRuns = await (async () => {
   }
 })();
 
-// A skipped schedule may notify people after its write. Its fan-out shares the run's budget.
-{
-  const sent = [];
-  const queries = [];
-  let left = RUN_RESERVE + 1;
-  const ctx = {
-    caller: { kind: "agent" },
-    cfg: { channelInstance: "live" },
-    budget: { left: () => left },
-    env: { channel: { publish: async (_, channel) => { left--; sent.push(channel); } } },
-    store: { query: async collection => {
-      left--;
-      queries.push(collection);
-      return { rows: collection === "memberships" ? [{ uid: "member" }] : [] };
-    } },
+// A skipped schedule may notify people after its write. Its live events and optional push work
+// share the run's budget, including on a full board.
+const fanoutCalls = await (async () => {
+  const t = testStore();
+  const project = { key: "board", owner_uid: owner.uid, name: "Board" };
+  const people = [owner.uid, ...Array.from({ length: 25 }, (_, i) => `member-${String(i + 1).padStart(2, "0")}`)];
+  const channels = people.map(uid => `user.${uid}`);
+  for (const uid of people.slice(1)) await t.store.putOne("memberships", uid, { project_id: project.key, uid });
+
+  async function notify(available, failedLookup) {
+    const p = platform(t);
+    const sent = [];
+    const lookups = [];
+    const publish = p.env.channel.publish;
+    p.env.channel.publish = async (target, channel, payload) => {
+      await publish(target, channel, payload);
+      assert.equal(payload.t, "needs_you");
+      sent.push(channel);
+    };
+    const query = p.env.datastore.query;
+    p.env.datastore.query = async (target, collection, request) => {
+      const result = await query(target, collection, request);
+      if (collection === "push_subscriptions") {
+        const uid = request.where[0].value;
+        lookups.push(uid);
+        if (uid === failedLookup) throw new Error("test subscription lookup failed");
+      }
+      return result;
+    };
+    const { env, budget } = meterRun(p.env);
+    const ctx = { caller: { kind: "agent" }, cfg: { channelInstance: "live" }, env, budget, store: makeStore(env, "test") };
+    const alreadySpent = RUN_CALLS - available;
+    budget.countFetches(alreadySpent);
+    await notifyNeedsYou(ctx, project, { key: "duty", title: "Skipped" }, "Keep running?");
+    assert.ok(budget.left() >= RUN_RESERVE);
+    return { sent, lookups, calls: budget.used() - alreadySpent };
+  }
+
+  const full = await notify(RUN_CALLS);
+  assert.deepEqual(full, { sent: channels, lookups: people, calls: 53 });
+  assert.deepEqual(await notify(RUN_RESERVE + 1), { sent: [], lookups: [], calls: 0 });
+  assert.deepEqual(await notify(RUN_RESERVE + 6), { sent: channels.slice(0, 5), lookups: [], calls: 6 });
+  assert.deepEqual(await notify(RUN_RESERVE + 27), { sent: channels, lookups: [], calls: 27 });
+  assert.deepEqual(await notify(RUN_RESERVE + 30), { sent: channels, lookups: people.slice(0, 3), calls: 30 });
+
+  const keys = await makeVapidKeys();
+  await t.store.putOne("settings", "webpush", keys);
+  for (const uid of people.slice(0, 3)) {
+    await t.store.putOne("push_subscriptions", uid, {
+      uid, endpoint: `https://fcm.googleapis.com/fcm/send/${uid}`, p256dh: keys.public_key,
+      auth: Buffer.alloc(16, 1).toString("base64url"),
+    });
+  }
+  const pushes = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, request) => {
+    assert.equal(request.method, "POST");
+    pushes.push(new URL(url).pathname.split("/").at(-1));
+    return new Response(null, { status: 410 });
   };
-  const notify = () => notifyNeedsYou(ctx, { key: "board", owner_uid: owner.uid, name: "Board" }, { key: "duty", title: "Skipped" }, "Keep running?");
-  await notify();
-  assert.deepEqual(queries, []);
-  left = RUN_RESERVE + 30;
-  await notify();
-  assert.deepEqual(sent, ["user.owner"]);
-  assert.deepEqual(queries, ["memberships", "push_subscriptions"]);
-}
+  try {
+    // The live events and lookups leave four calls, too few for a cold key and a push.
+    assert.deepEqual(await notify(RUN_RESERVE + 57), { sent: channels, lookups: people, calls: 53 });
+    assert.deepEqual(pushes, []);
+    // Five calls cover one existing key read and two pushes whose subscriptions are gone.
+    assert.deepEqual(await notify(RUN_RESERVE + 58, people[3]), { sent: channels, lookups: people, calls: 58 });
+    assert.deepEqual(pushes.sort(), people.slice(0, 2).sort());
+    assert.deepEqual([...t.table("push_subscriptions").keys()], [people[2]]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  return full.calls;
+})();
 
 // A finish that lets fifty notes go, the first ten with 4,001 entries in their threads, through the request
 // that ends the duty: it judges what it can afford and leaves the rest to the clock, which removes them
@@ -459,6 +510,7 @@ console.log(
     `A busy minute in ${busy.length} runs (${busy.map((r) => r.calls).join(", ")}); ` +
     `with long threads to delete, ${long.length} runs (${long.map((r) => r.calls).join(", ")}). ` +
     `31 due schedules and one conflicting edit: ${scheduleRuns.join(", ")} calls across two ticks. ` +
+    `Needs you reached all 26 people with zero push devices in ${fanoutCalls} calls. ` +
     `A finish from fifty notes, ten with long threads: ${fifty.finish} calls, ${fifty.started} notes started, the rest in ${fifty.runs.length} clock runs (${fifty.runs.join(", ")}). ` +
     `A person deleting a 50,000-entry thread: ${deleted.map((a) => `${a.status} in ${a.calls} calls`).join(", ")}. ` +
     `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}. ` +

@@ -21,6 +21,8 @@ export const userChannel = (uid) => `user.${uid}`;
 
 /** Devices one person may have push on. A phone, a laptop, a work machine — with room to spare. */
 const MAX_DEVICES = 10;
+const VAPID_CALLS = 3; // Read, create, and read back the key on a cold start.
+const PUSH_CALLS = 2; // One fetch and a possible deletion per device.
 
 /** How long a push waits for its push service before the request that caused it moves on. */
 const PUSH_TIMEOUT_MS = 4000;
@@ -106,7 +108,8 @@ export async function pushUnsubscribe(ctx, body) {
 export async function pushTest(ctx) {
   const caller = requireHuman(ctx.caller);
   const payload = { t: "test", title: "DutyBoard", body: "Notifications work on this device.", url: "#/" };
-  const [pushed] = await Promise.all([pushTo(ctx, caller.uid, payload, "test"), liveTo(ctx, caller.uid, payload)]);
+  const push = pushSubscriptions(ctx, caller.uid).then(rows => pushTo(ctx, rows, payload, "test"));
+  const [pushed] = await Promise.all([push, liveTo(ctx, caller.uid, payload)]);
   return { ok: true, ...pushed };
 }
 
@@ -130,13 +133,17 @@ async function liveTo(ctx, uid, payload) {
   }
 }
 
-/** Push to every device `uid` has on. Forgets subscriptions their push service says are gone. */
-async function pushTo(ctx, uid, payload, topic) {
+async function pushSubscriptions(ctx, uid) {
   const { rows } = await ctx.store.query("push_subscriptions", {
     where: [{ field: "uid", op: "=", value: uid }],
     limit: MAX_DEVICES,
   });
-  if (!rows.length) return { devices: 0, delivered: 0 };
+  return rows;
+}
+
+/** Send what fits and forget any subscriptions their push service says are gone. */
+async function pushTo(ctx, rows, payload, topic) {
+  if (!rows.length || !canAfford(ctx, VAPID_CALLS + PUSH_CALLS)) return { devices: rows.length, delivered: 0 };
   let keys;
   try {
     keys = await vapidKeys(ctx);
@@ -144,16 +151,17 @@ async function pushTo(ctx, uid, payload, topic) {
     console.log("push unavailable (ignored):", err && err.message);
     return { devices: rows.length, delivered: 0 };
   }
+  const count = affordable(ctx, PUSH_CALLS, rows.length);
+  ctx.budget?.countFetches(count);
   const subject = ctx.cfg.consoleUrl || "https://github.com/altlimit/dutyboard";
   let delivered = 0;
   await Promise.all(
-    rows.map(async (row) => {
-      const sub = row;
+    rows.slice(0, count).map(async (sub) => {
       try {
         const res = await withTimeout(sendPush(sub, payload, keys, { subject, topic }), PUSH_TIMEOUT_MS);
         if (res.ok) delivered++;
-        else if (res.gone) await ctx.store.delete("push_subscriptions", [row.key]);
-        else console.log(`push to a device of ${uid} answered ${res.status}`);
+        else if (res.gone) await ctx.store.delete("push_subscriptions", [sub.key]);
+        else console.log(`push service answered ${res.status}`);
       } catch (err) {
         // A push service being slow, or this function not being allowed to reach it, must not fail the
         // write that parked the duty.
@@ -195,9 +203,18 @@ export async function notifyNeedsYou(ctx, project, duty, question) {
       duty_id: duty.key,
       url: `#/b/${encodeURIComponent(project.key)}/d/${encodeURIComponent(duty.key)}`,
     };
-    // One live event, one device query, VAPID read/create/read, and a send and delete per device.
-    const recipients = affordable(ctx, 5 + 2 * MAX_DEVICES, uids.size);
-    await Promise.all([...uids].slice(0, recipients).map((uid) => Promise.all([liveTo(ctx, uid, payload), pushTo(ctx, uid, payload, duty.key)])));
+    // Finish the live sends first so optional push work cannot consume their budget.
+    const people = [...uids];
+    const liveCount = affordable(ctx, 1, people.length);
+    await Promise.all(people.slice(0, liveCount).map(uid => liveTo(ctx, uid, payload)));
+    const lookupCount = affordable(ctx, 1, people.length);
+    const subscriptions = await Promise.allSettled(people.slice(0, lookupCount).map(uid => pushSubscriptions(ctx, uid)));
+    const devices = subscriptions.flatMap(result => {
+      if (result.status === "fulfilled") return result.value;
+      console.log("reading push subscriptions failed (ignored):", result.reason?.message);
+      return [];
+    });
+    await pushTo(ctx, devices, payload, duty.key);
   } catch (err) {
     console.log("notifying failed (ignored):", err && err.message);
   }
