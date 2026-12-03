@@ -269,7 +269,8 @@ export const query = (collection, req = {}, { signal } = {}) => authed("POST", `
 
 /** Grouped counts, scoped by the same row rules as a query — so the board can say how many
  *  duties a column really holds without reading them. */
-export const aggregate = (collection, req = {}) => authed("POST", `${dsCol(collection)}/aggregate`, { body: req });
+export const aggregate = (collection, req = {}, { signal } = {}) =>
+  authed("POST", `${dsCol(collection)}/aggregate`, { body: req, signal });
 
 /** Point-read by key. Only rows you may read come back. */
 export const getDocs = (collection, keys, { signal } = {}) =>

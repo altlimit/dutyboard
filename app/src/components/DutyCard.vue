@@ -9,11 +9,14 @@ import { plain } from "../lib/markdown.js";
 import { user } from "../lib/session.js";
 import { useOpenDuty } from "../lib/useDutyPanel.js";
 
-defineEmits(["changed"]);
+defineEmits(["change-priority"]);
 const props = defineProps({
   duty: { type: Object, required: true },
   projectId: { type: String, required: true },
   activity: { type: Object, default: null }, // { machine, state, detail } while a machine works it
+  priorityTarget: { type: String, default: null },
+  priorityDisabled: { type: Boolean, default: false },
+  priorityError: { type: String, default: "" },
 });
 const clock = useClock();
 const now = computed(() => (props.duty.status === "active" && props.activity ? activityLine(props.activity) : ""));
@@ -21,6 +24,7 @@ const now = computed(() => (props.duty.status === "active" && props.activity ? a
 const d = computed(() => props.duty);
 // Normal priorities need no extra badge; delays explain why a queued duty waits.
 const showPriority = computed(() => ["immediate_blocker", "delayed"].includes(d.value.priority));
+const priorityAction = computed(() => `Move to ${priorityLabel(props.priorityTarget)}`);
 
 // On a board with a team: which role has this duty. The board page provides the team; a card shown
 // anywhere else simply has no role to name.
@@ -37,7 +41,7 @@ const role = computed(() => {
 <template>
   <article class="duty">
     <router-link v-slot="{ href, navigate }" custom :to="{ name: 'duty', params: { projectId, dutyId: d.key } }">
-    <a :href="href" style="display: block; color: inherit; text-decoration: none" @click="openDuty($event, projectId, d.key, navigate)">
+    <a class="duty__link" :href="href" @click="openDuty($event, projectId, d.key, navigate)">
       <span class="duty__title">{{ d.title }}</span>
 
       <span class="duty__meta">
@@ -75,6 +79,18 @@ const role = computed(() => {
       </span>
     </a>
     </router-link>
+    <button
+      v-if="priorityTarget"
+      type="button"
+      class="duty__priority-action"
+      :aria-label="priorityAction"
+      :title="priorityAction"
+      :aria-disabled="priorityDisabled || undefined"
+      @click="$emit('change-priority', d.key, priorityTarget, $event.currentTarget)"
+    >
+      <span aria-hidden="true">{{ priorityTarget === "next" ? "↑" : "↓" }}</span>
+    </button>
+    <p v-if="priorityError" class="duty__priority-error notice notice--error" role="alert">{{ priorityError }}</p>
     <QuotaRetry v-if="d.status === 'active'" :activity="activity" :project-id="projectId" :owner-uid="d.owner_uid" />
   </article>
 </template>

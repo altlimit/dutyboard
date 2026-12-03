@@ -114,6 +114,8 @@ const { reading, closeDuty } = useDutyPanel({ projectId });
 // Files that did not make it onto a duty that did. Kept apart from `error` because it needs
 // a link to the duty — the duty exists, and that page is where to try again.
 const attachFailed = ref(null); // { dutyId, title, lines: string[] }
+const savingPriority = ref(false);
+const priorityFailure = ref(null);
 
 // The phone layout's current column. `picked` stays null until someone chooses, so the
 // default can follow the board (see `focusColumn`) without overriding a real choice.
@@ -138,7 +140,7 @@ resetColumns();
 /** `{key, data, created, updated}` from the wire, flattened into one object. */
 const flat = (doc) => ({ ...doc.data, key: String(doc.key) });
 
-async function loadColumn(status, { append = false } = {}) {
+async function loadColumn(status, { append = false, signal } = {}) {
   const col = columns.value[status];
   // A refresh re-reads as deep as the column already goes. Re-reading one page instead
   // would collapse a column someone had expanded, every time any agent did anything.
@@ -153,7 +155,7 @@ async function loadColumn(status, { append = false } = {}) {
       order: columnOrder(status),
       limit,
       cursor: append ? col.cursor || undefined : undefined,
-    });
+    }, { signal });
     const rows = (res.documents || []).map(flat);
     col.rows = append ? [...col.rows, ...rows] : rows;
     // A full page means there may be another. Saying so is the point: a column silently
@@ -224,10 +226,10 @@ function bucketLive(rows) {
  *
  *  Once it is paged, `keys` matters: refreshing every live column on every event would put
  *  the six-query cost back, on exactly the boards that could least afford it. */
-async function loadLive(keys) {
+async function loadLive(keys, signal) {
   if (paged.value) {
     const cols = keys && keys.size ? LIVE_STATUSES.filter((k) => keys.has(k)) : LIVE_STATUSES;
-    await Promise.all(cols.map((k) => loadColumn(k)));
+    await Promise.all(cols.map((k) => loadColumn(k, { signal })));
     return;
   }
   const res = await query("duties", {
@@ -237,11 +239,11 @@ async function loadLive(keys) {
     ],
     order: [{ field: "updated_at", dir: "desc" }],
     limit: WORKING_SET,
-  });
+  }, { signal });
   const rows = (res.documents || []).map(flat);
   if (rows.length >= WORKING_SET) {
     paged.value = true;
-    await Promise.all(LIVE_STATUSES.map((k) => loadColumn(k)));
+    await Promise.all(LIVE_STATUSES.map((k) => loadColumn(k, { signal })));
     return;
   }
   bucketLive(rows);
@@ -256,15 +258,15 @@ async function loadLive(keys) {
  * `agents` is separate because only a transition touches an agent row — claiming, or
  * parking a duty releases whoever held it — and enqueueing never does.
  */
-async function refresh(keys, { agents = true } = {}) {
+async function refresh(keys, { agents = true, signal } = {}) {
   error.value = "";
   const all = !keys || !keys.size;
   const jobs = [];
-  if (all || [...keys].some((k) => k !== "done")) jobs.push(loadLive(all ? null : keys));
-  if (all || keys.has("done")) jobs.push(loadColumn("done"));
+  if (all || [...keys].some((k) => k !== "done")) jobs.push(loadLive(all ? null : keys, signal));
+  if (all || keys.has("done")) jobs.push(loadColumn("done", { signal }));
   if (agents) jobs.push(loadAgents());
   await Promise.all(jobs);
-  await loadTotals();
+  await loadTotals(signal);
 }
 
 /**
@@ -276,7 +278,7 @@ async function refresh(keys, { agents = true } = {}) {
  * a second query would be waste. `done` is always truncated by design, so this is also how
  * a board says how much it has finished.
  */
-async function loadTotals() {
+async function loadTotals(signal) {
   const truncated = STATUS_COLUMNS.some((c) => columns.value[c.key].cursor);
   if (!truncated) {
     for (const c of STATUS_COLUMNS) columns.value[c.key].total = null;
@@ -287,7 +289,7 @@ async function loadTotals() {
       where: [{ field: "project_id", op: "=", value: props.projectId }],
       group: ["status"],
       metrics: [{ fn: "count", as: "n" }],
-    });
+    }, { signal });
     const byStatus = Object.fromEntries((res.groups || []).map((g) => [g.group.status, g.metrics.n]));
     for (const c of STATUS_COLUMNS) columns.value[c.key].total = byStatus[c.key] ?? 0;
   } catch {
@@ -430,6 +432,38 @@ function onChanged(duty) {
 }
 useDutyWrites({ changed: onChanged, deleted: onDeleted });
 
+async function changeQueuedPriority(dutyId, priority, button) {
+  if (savingPriority.value || columns.value.queued.loading) return;
+  const boardId = props.projectId;
+  const column = button.closest(".column");
+  savingPriority.value = true;
+  priorityFailure.value = null;
+  const signal = AbortSignal.timeout(15_000);
+  try {
+    await api("/duty/update", { duty_id: dutyId, priority }, { signal });
+  } catch (err) {
+    priorityFailure.value = { dutyId, message: `Could not change priority. ${err.message}` };
+    savingPriority.value = false;
+    return;
+  }
+  const restoreFocus = document.activeElement === button;
+  try {
+    // The subscription drops this tab's echo. Re-read at the existing depth so the
+    // scheduler's order also determines which cards belong on a loaded page.
+    if (props.projectId === boardId) await refresh(new Set(["queued"]), { agents: false, signal });
+  } catch (err) {
+    error.value = err.message;
+  } finally {
+    savingPriority.value = false;
+  }
+  await nextTick();
+  // Reordering can detach the focused button or move its card past the loaded page.
+  if (restoreFocus && document.activeElement === document.body && column.isConnected) {
+    const target = button.isConnected ? button : column.querySelector(".column__more");
+    target?.focus();
+  }
+}
+
 /** A duty the form filed: say so if some of its files did not make it, and show it in its column. */
 async function onAdded({ duty_id, title, failed }) {
   attachFailed.value = failed.length ? { dutyId: duty_id, title, lines: failed } : null;
@@ -565,8 +599,10 @@ onUnmounted(() => {
         :state="columns[col.key]"
         :project-id="projectId"
         :activity="activity"
+        :saving-priority="savingPriority"
+        :priority-failure="priorityFailure"
         @more="loadColumn($event, { append: true })"
-        @changed="refresh(new Set([$event, 'queued']), { agents: false })"
+        @change-priority="changeQueuedPriority"
       />
     </div>
 
@@ -597,9 +633,11 @@ onUnmounted(() => {
         :state="columns[focusColumn]"
         :project-id="projectId"
         :activity="activity"
+        :saving-priority="savingPriority"
+        :priority-failure="priorityFailure"
         standalone
         @more="loadColumn($event, { append: true })"
-        @changed="refresh(new Set([$event, 'queued']), { agents: false })"
+        @change-priority="changeQueuedPriority"
       />
     </template>
   </div>

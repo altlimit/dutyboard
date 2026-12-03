@@ -603,6 +603,23 @@ input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--
   box-shadow: var(--shadow);
 }
 .duty:hover { border-color: var(--border-strong); }
+.duty:has(> .duty__priority-action) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.35rem;
+}
+.duty__link { display: block; color: inherit; text-decoration: none; }
+.duty__priority-action {
+  align-self: end;
+  justify-content: center;
+  inline-size: 2rem;
+  min-height: 2rem;
+  padding: 0;
+  color: var(--text-dim);
+  line-height: 1;
+}
+.duty__priority-action[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
+.duty__priority-error { grid-column: 1 / -1; margin: 0; font-size: 0.85rem; overflow-wrap: anywhere; }
 .duty__title { font-weight: 560; line-height: 1.35; margin-bottom: 0.3rem; display: block; overflow-wrap: anywhere; }
 .duty__meta { display: flex; gap: 0.35rem; align-items: center; flex-wrap: wrap; font-size: 0.8rem; color: var(--text-dim); }
 .duty__ask {
@@ -829,6 +846,7 @@ th { font-size: 0.85rem; color: var(--text-dim); font-weight: 600; }
   h1 { font-size: 1.3rem; }
   .panel, .card { padding: 0.85rem; }
   .duty { padding: 0.8rem 0.85rem; }
+  .duty__priority-action { inline-size: 2.75rem; min-height: 2.75rem; padding: 0; }
 }
 
 /* Deliberately NOT `html { overflow-x: hidden }`. It would paper over a sideways scroll

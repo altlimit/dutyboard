@@ -3,6 +3,7 @@
 // desktop or the only one on a phone. Two layouts rendering the same list from two copies
 // of the markup is how they drift.
 import { computed } from "vue";
+import { queuedPriorityTarget } from "../lib/duties.js";
 import DutyCard from "./DutyCard.vue";
 
 const props = defineProps({
@@ -14,9 +15,12 @@ const props = defineProps({
   standalone: { type: Boolean, default: false },
   // What machines say they are doing, by duty — shown on the cards they are working.
   activity: { type: Object, default: () => ({}) },
+  savingPriority: { type: Boolean, default: false },
+  priorityFailure: { type: Object, default: null },
 });
 
-defineEmits(["more", "changed"]);
+const emit = defineEmits(["more", "change-priority"]);
+const priorityDisabled = computed(() => props.savingPriority || props.state.loading);
 
 /** A cursor is the only thing that means "there is more". Every row fetched is on screen,
  *  so this button always costs a request and always brings something back. */
@@ -35,14 +39,22 @@ const more = computed(() => !!props.state.cursor);
 
     <ul class="column__list">
       <li v-for="duty in state.rows" :key="duty.key">
-        <DutyCard :duty="duty" :project-id="projectId" :activity="activity[duty.key]" @changed="$emit('changed', col.key)" />
+        <DutyCard
+          :duty="duty"
+          :project-id="projectId"
+          :activity="activity[duty.key]"
+          :priority-target="queuedPriorityTarget(duty)"
+          :priority-disabled="priorityDisabled"
+          :priority-error="priorityFailure?.dutyId === duty.key ? priorityFailure.message : ''"
+          @change-priority="(...args) => emit('change-priority', ...args)"
+        />
       </li>
     </ul>
 
     <p v-if="state.loading && !state.rows.length" class="muted small column__note" role="status">Loading…</p>
     <p v-else-if="!state.rows.length" class="muted small column__note">Nothing here.</p>
 
-    <button v-if="more" type="button" class="column__more" :disabled="state.loading" @click="$emit('more', col.key)">
+    <button v-if="more" type="button" class="column__more" :disabled="state.loading || (col.key === 'queued' && savingPriority)" @click="$emit('more', col.key)">
       {{ state.loading ? "Loading…" : "Show more" }}
     </button>
   </section>

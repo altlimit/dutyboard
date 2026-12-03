@@ -119,6 +119,13 @@ const LABELS = {
 export const statusLabel = (s) => LABELS[s] || s;
 export const priorityLabel = (p) => (PRIORITIES.find((x) => x.key === p) || { label: p }).label;
 
+export function queuedPriorityTarget(duty) {
+  if (duty.status !== "queued" || duty.eligible_at != null) return null;
+  if (duty.priority === "backlog") return "next";
+  if (duty.priority === "next") return "backlog";
+  return null;
+}
+
 /**
  * Who a duty came from, as the person looking at it should read it — "from you", "from Ada",
  * "from an agent", or "from ci (API)" for one filed through a token by software outside the board.
