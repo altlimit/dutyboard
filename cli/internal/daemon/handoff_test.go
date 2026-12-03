@@ -12,6 +12,7 @@ import (
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/readiness"
+	"github.com/altlimit/dutyboard/cli/internal/state"
 	"github.com/altlimit/dutyboard/cli/internal/worktree"
 )
 
@@ -165,4 +166,96 @@ func TestHandingWorkToAReviewer(t *testing.T) {
 	if args, refusal := hand("qa"); refusal != "" || args["checks"] != nil {
 		t.Fatalf("no test command: %q %#v", refusal, args)
 	}
+}
+
+func TestReportHandoffRequiresUnchangedRepositories(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	gitIn(t, root, "init", "--quiet", "-b", "main", repo)
+	gitIn(t, repo, "commit", "--quiet", "--allow-empty", "-m", "start")
+	other := filepath.Join(root, "other")
+	gitIn(t, root, "clone", "--quiet", repo, other)
+	wt := &worktree.Manager{Root: filepath.Join(root, "worktrees")}
+	profile := &board.Profile{TestCommand: "echo baseline-suite-is-red; exit 1", Repos: []board.Repo{{Name: "other", DefaultBranch: "main"}}}
+	d := &Daemon{
+		opt: Options{Config: &state.Config{ProjectsRoot: root}}, wt: wt,
+		views: map[string]board.BoardView{"b": {Profile: profile}}, log: log.New(io.Discard, "", 0),
+	}
+	spec := worktree.Spec{Repo: repo, Board: "b", DutyID: "d1"}
+	path, _, err := wt.Ensure(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &Run{Board: "b", DutyID: "d1", Kind: "work", Spec: spec, team: softwareTeam("engineer")}
+	hand := func(wantRefusal string) {
+		t.Helper()
+		args := map[string]any{"to_role": "qa"}
+		refusal := d.beforeHandoff(ctx, run, args)
+		if wantRefusal == "" && refusal != "" || !strings.Contains(refusal, wantRefusal) {
+			t.Fatalf("handoff refusal = %q, want %q", refusal, wantRefusal)
+		}
+		if args["checks"] != nil {
+			t.Fatalf("unexpected test pass attestation: %v", args["checks"])
+		}
+	}
+
+	const red = "tests (`echo baseline-suite-is-red; exit 1`) fail"
+	hand(red) // ordinary work must still pass, even with no commits
+	run.Report = true
+	hand("")
+	gitIn(t, repo, "commit", "--quiet", "--allow-empty", "-m", "main advances without the duty")
+	hand("")
+	run.Spec.Base = "missing-base"
+	hand(red)
+	run.Spec.Base = ""
+	if err := os.WriteFile(filepath.Join(path, "draft.txt"), []byte("draft\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hand("not committed")
+	if err := os.Remove(filepath.Join(path, "draft.txt")); err != nil {
+		t.Fatal(err)
+	}
+	index := gitIn(t, path, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	goodIndex, err := os.ReadFile(index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(index, []byte("corrupt index"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hand(red)
+	if err := os.WriteFile(index, goodIndex, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run.markOpen("other")
+	otherRepos := profile.Repos
+	profile.Repos = nil
+	hand(red)
+	profile.Repos = otherRepos
+	hand(red) // the second worktree is missing
+	otherSpec := worktree.Spec{Repo: other, Board: "b", DutyID: "d1", Name: "other"}
+	otherPath, _, err := wt.Ensure(ctx, otherSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hand("")
+	gitIn(t, otherPath, "config", "status.showUntrackedFiles", "no")
+	otherDraft := filepath.Join(otherPath, "draft.txt")
+	if err := os.WriteFile(otherDraft, []byte("draft\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hand(red)
+	if err := os.Remove(otherDraft); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, otherPath, "commit", "--quiet", "--allow-empty", "-m", "duty commit in the other repository")
+	hand(red)
+	gitIn(t, otherPath, "reset", "--quiet", "--hard", "HEAD^")
+	gitIn(t, path, "commit", "--quiet", "--allow-empty", "-m", "duty commit in the main repository")
+	hand(red)
 }

@@ -519,9 +519,10 @@ func tail(s string, n int) string {
 
 // Handing is what a duty's worktree holds at the moment one role passes it to the next.
 type Handing struct {
-	Dirty   string   // `git status --porcelain`: what is not committed, "" when clean
-	Commit  string   // HEAD
-	Changed []string // every file the duty has changed against where it started, committed or not
+	Dirty     string   // `git status --porcelain`: what is not committed, "" when clean
+	Commit    string   // HEAD
+	Changed   []string // every file the duty has changed against where it started, committed or not
+	Unchanged bool     // clean, with no commits ahead of the base branch
 }
 
 // Handing reads the state of a duty's worktree for a handoff.
@@ -530,9 +531,9 @@ func (m *Manager) Handing(ctx context.Context, s Spec) (Handing, error) {
 	if !m.Exists(s) {
 		return Handing{}, fmt.Errorf("duty %s has no worktree", s.DutyID)
 	}
-	var h Handing
-	h.Dirty, _ = git(ctx, path, "status", "--porcelain")
-	h.Commit, _ = git(ctx, path, "rev-parse", "HEAD")
+	dirty, statusErr := git(ctx, path, "status", "--porcelain", "--untracked-files=normal")
+	commit, _ := git(ctx, path, "rev-parse", "HEAD")
+	h := Handing{Dirty: dirty, Commit: commit}
 	remote := Remote(ctx, s.Repo)
 	base := s.Base
 	if base == "" {
@@ -543,6 +544,7 @@ func (m *Manager) Handing(ctx context.Context, s Spec) (Handing, error) {
 	}
 	// Against the point the duty's branch left the base, so what others landed since is not counted.
 	if fork, err := git(ctx, path, "merge-base", base, "HEAD"); err == nil && fork != "" {
+		h.Unchanged = statusErr == nil && h.Dirty == "" && h.Commit == fork
 		if out, err := git(ctx, path, "diff", "--name-only", fork); err == nil && out != "" {
 			h.Changed = strings.Split(out, "\n")
 		}

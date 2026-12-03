@@ -45,6 +45,7 @@ type Run struct {
 	Token                             string
 	Spec                              worktree.Spec
 	Worktree                          string
+	Report                            bool // the claimed duty produces a report
 	// Files is a duty worked in a folder of its own, with no repository: on a board of one-off tasks,
 	// or on one that runs an account through its MCP servers (Service).
 	Files   bool
@@ -167,7 +168,7 @@ func (r *Run) landedCommit(repo string) string {
 // launch starts a session for a claimed (or already held) duty.
 func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.Duty, resuming bool) {
 	rctx, cancel := context.WithCancel(ctx)
-	run := &Run{Board: boardID, DutyID: duty.ID, Agent: agent, Kind: duty.Kind, Title: duty.Title, Token: randomHex(24), cancel: cancel, team: duty.Team,
+	run := &Run{Board: boardID, DutyID: duty.ID, Agent: agent, Kind: duty.Kind, Title: duty.Title, Token: randomHex(24), cancel: cancel, team: duty.Team, Report: duty.Report,
 		SecretsDir: state.Path("run", "secrets", randomHex(12))}
 	// A claim hands over the notes so far. A duty resumed after this daemon was stopped may have more,
 	// written while nothing was listening.

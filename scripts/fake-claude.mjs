@@ -217,6 +217,7 @@ const tools = listedTools.map((t) => t.name);
 const dutyId = (prompt.match(/`(duty_[0-9A-Z]+)`/) || [])[1];
 const title = (prompt.match(/^# (?!The project|Working|Tools|From)(.+)$/m) || [])[1] || "";
 const instructions = (codex ? config.developer_instructions : cursor || antigravity ? topPrompt.slice(0, Math.max(cursorSplit, 0)) : opt("--append-system-prompt")) || "";
+const role = (instructions.match(/^# Your role: (.+)$/m) || [])[1] || "";
 record({
   event: "start", dutyId, title, resumed, session, tools,
   reportPrompt: prompt.includes("**This duty is a report.**"),
@@ -288,7 +289,17 @@ if (/write this project's rules/.test(prompt)) {
   finish("rules");
 }
 
-if (title.includes("[report]")) {
+if (title.includes("[report]") && !role) {
+  if (!tools.includes("duty_integrate")) {
+    writeFileSync(join("out", "evidence.txt"), "Evidence for the report.\n");
+    const completed = await tool("duty_complete", {
+      duty_id: dutyId,
+      outcome_summary: "a".repeat(4000),
+      ...(title.includes("[mark-on-complete]") ? { report: true } : {}),
+    });
+    record({ event: "report", dutyId, completeError: completed.isError ? completed.text : null });
+    finish("reported with evidence");
+  }
   const integrated = await tool("duty_integrate");
   const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "README is present. Verified it in the worktree." });
   record({ event: "report", dutyId, integrate: integrated.data, completeError: completed.isError ? completed.text : null });
@@ -335,8 +346,6 @@ if (/draft this board's team/.test(prompt)) {
   finish("roster");
 }
 
-// A duty on a board with a team: work as the role the system prompt names.
-const role = (instructions.match(/^# Your role: (.+)$/m) || [])[1] || "";
 // FAKE_CLAUDE_THINK, for a demo: work through what this role would do — read, change, check — for
 // that many seconds, reporting each step as Claude Code does when it starts a command or calls a tool.
 // The daemon turns each into the duty's "now" line, so the office can be watched doing things.
@@ -392,6 +401,7 @@ if (role) {
   };
 
   if (instructions.includes("**You read this duty first.**")) {
+    if (title.includes("[report]")) await handOn(builder(), "Check the baseline suite and report what it says.");
     if (title.includes("[trivial]")) {
       writeFileSync(`trivial-${dutyId}.txt`, "fixed by the role that read it first\n");
       git("add", "-A");
@@ -405,6 +415,10 @@ if (role) {
   }
 
   if (instructions.includes("**You do not land or complete this duty.**")) {
+    if (title.includes("[report]")) {
+      record({ ...seen, event: "team-report", seesRedSuite: instructions.includes("baseline-suite-is-red"), ahead: git("log", "--format=%s", "origin/main..HEAD"), dirty: git("status", "--porcelain") });
+      await handOn(reviewer(), "The baseline suite fails. It printed baseline-suite-is-red.");
+    }
     // A builder. Landing its own work must be refused, whether or not the tools were offered.
     const landed = await tool("duty_integrate");
     const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "trying to finish my own work" });
@@ -436,6 +450,12 @@ if (role) {
   }
 
   if (instructions.includes("**You are the check before this counts.**")) {
+    if (title.includes("[report]")) {
+      const integrated = await tool("duty_integrate");
+      const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "The baseline suite fails. It printed baseline-suite-is-red." });
+      record({ ...seen, event: "team-review", integrate: integrated.data, completeError: completed.isError ? completed.text : null });
+      finish("reviewed the report");
+    }
     // A reviewer, in the worktree the builder left: the builder's commit is here, and not yet on main.
     const built = existsSync(`built-${dutyId}.txt`);
     const fixed = existsSync(`fix-${dutyId}.txt`);

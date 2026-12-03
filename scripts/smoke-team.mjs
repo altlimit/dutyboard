@@ -370,6 +370,19 @@ async function main() {
     check("a roster duty drafts a team and hands it in", !!drafted && rosterEvent && rosterEvent.offered && !rosterEvent.submitError && !rosterEvent.completeError && rosterEvent.sawTeam === 5, rosterEvent);
     const pending = await call("/board/roster", { project_id: boardId }, human);
     check("which changes nothing until its owner accepts", pending.roles.length === 5 && pending.draft && pending.draft.roles.length === 3 && pending.draft.note === "A desk, a doer and a lead.", { roles: pending.roles.length, draft: pending.draft });
+
+    const beforeReport = sh("git", ["--git-dir", remote, "rev-parse", "main"], work);
+    const redCommand = "echo baseline-suite-is-red; exit 1";
+    await call("/projects/profile", { project_id: boardId, profile: { test_command: redCommand } }, human);
+    const report = await call("/duty/enqueue", { project_id: boardId, title: "[report] Check the baseline suite", brief: "Report why the suite fails. Change nothing.", report: true }, human);
+    const handoff = await until("report handoff", () => teamEvents(report.duty_id).find((e) => e.handedTo === "qa"), 30_000);
+    const builderReport = teamEvents(report.duty_id).find((e) => e.event === "team-report");
+    check("the report reaches review with a red baseline, a clean worktree and no commits", handoff?.handoffStatus === "queued" && !handoff.handoffError && builderReport?.role === "Engineer" && builderReport.seesRedSuite && !builderReport.ahead && !builderReport.dirty, { handoff, builderReport });
+    const reviewedReport = handoff && !handoff.handoffError && await until("report review", () => teamEvents(report.duty_id).find((e) => e.event === "team-review"), 30_000);
+    const savedReport = await get(report.duty_id);
+    check("QA completes the report with a no-op and without a test pass attestation", reviewedReport?.role === "QA" && reviewedReport.integrate?.no_op === true && !reviewedReport.checksPassed && !reviewedReport.completeError && savedReport.status === "done" && savedReport.outcome_summary === "The baseline suite fails. It printed baseline-suite-is-red.", { reviewedReport, status: savedReport.status });
+    check("the reviewed report leaves main at the same commit", sh("git", ["--git-dir", remote, "rev-parse", "main"], work) === beforeReport);
+
     const accepted = await call("/board/roster/accept", { project_id: boardId }, human);
     check("and is the team once they do", accepted.in_force && accepted.roles.map((r) => r.id).join() === "desk,doer,lead", accepted);
   } finally {

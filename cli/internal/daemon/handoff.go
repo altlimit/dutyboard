@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/worktree"
 )
 
@@ -22,7 +23,7 @@ func proposesTeam(kind string) bool { return kind == "roster" || kind == "retro"
 // must pass on it here, first: a reviewer is the expensive session, and waking one to find the
 // suite red wastes it. The builder fixes what fails in the same session, which still has the context.
 // When they pass, the reviewer is told so, with the commit, and need not run them again — landing runs
-// them once more after the rebase.
+// them once more after the rebase. A report with no repository changes may be about a failing baseline.
 //
 // Whatever role is handing on, the board is told which model did the work, so the reviewer can be a
 // different one, and whether the change touched one of the board's sensitive paths.
@@ -56,8 +57,12 @@ func (d *Daemon) beforeHandoff(ctx context.Context, run *Run, args map[string]an
 	if h.Dirty != "" {
 		return "not handed on: the worktree has changes that are not committed, and the reviewer reviews what is committed. Commit what belongs to this duty (and discard what does not), then hand it on again:\n" + clip(run.mask(h.Dirty), 1500)
 	}
+	v := d.view(run.Board)
+	if run.Report && h.Unchanged && d.otherReposUnchanged(ctx, run, v) {
+		return ""
+	}
 	command := ""
-	if p := d.view(run.Board).Profile; p != nil {
+	if p := v.Profile; p != nil {
 		command = p.TestCommand
 	}
 	if command == "" {
@@ -77,6 +82,21 @@ func (d *Daemon) beforeHandoff(ctx context.Context, run *Run, args map[string]an
 	}
 	args["checks"] = map[string]any{"passed": true, "command": command, "commit": h.Commit}
 	return ""
+}
+
+func (d *Daemon) otherReposUnchanged(ctx context.Context, run *Run, v board.BoardView) bool {
+	for _, name := range run.openRepos() {
+		repo, ok := findRepo(v, name)
+		if !ok {
+			return false
+		}
+		spec := d.repoSpec(ctx, run.Board, run.DutyID, repo)
+		h, err := d.wt.Handing(ctx, spec)
+		if err != nil || !h.Unchanged {
+			return false
+		}
+	}
+	return true
 }
 
 // prepared runs the board's prep command in a worktree made without it (see routesOnly), when a

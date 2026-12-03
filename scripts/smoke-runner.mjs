@@ -550,6 +550,18 @@ async function main() {
     await until("task folder removed", () => !existsSync(join(worktreesRoot, errands, task.duty_id)), 10_000);
     check("its folder is gone once it is done", !existsSync(join(worktreesRoot, errands, task.duty_id)));
 
+    for (const filedAsReport of [true, false]) {
+      const title = filedAsReport ? "[report] Report with evidence" : "[report] [mark-on-complete] Report with evidence";
+      const filed = await call("/duty/enqueue", { project_id: errands, title, brief: "Submit the full summary and its evidence.", report: filedAsReport }, human);
+      const event = await until("files report finished", () => events(log).find((e) => e.event === "report" && e.dutyId === filed.duty_id), 30_000);
+      const saved = await get(filed.duty_id);
+      check(`${title} keeps the full 4000-character summary`, event && !event.completeError && saved.status === "done" && saved.report === true && saved.outcome_summary === "a".repeat(4000), { status: saved.status, length: saved.outcome_summary?.length, error: event?.completeError });
+      const evidence = (await call("/duty/attachments", { duty_id: filed.duty_id }, human)).attachments;
+      const evidenceBody = evidence[0]?.url ? await fetch(evidence[0].url).then((r) => r.text()) : null;
+      check(`${title} attaches the evidence once`, evidence.length === 1 && evidence[0].name === "evidence.txt" && evidenceBody === "Evidence for the report.\n", { names: evidence.map((f) => f.name), evidenceBody });
+      if (saved.status !== "done") await call("/duty/cancel", { duty_id: filed.duty_id }, human);
+    }
+
     // --- deploying to altengine through the daemon -------------------------------
     await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "altengine", altengine_instances: ["runner-fns"] } } }, human);
     await sleep(3000); // the daemon reloads the profile from the board event

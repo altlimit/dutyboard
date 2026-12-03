@@ -207,7 +207,9 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 		if err != nil {
 			return toolText(msg.ID, "the files in out/ could not all be attached, so the duty is not complete yet: "+err.Error(), true), nil
 		}
-		if len(names) > 0 {
+		markedReport, _ := p.Arguments["report"].(bool)
+		// Attachment names already appear beside the report. Keep its entire summary budget for findings.
+		if len(names) > 0 && !s.run.Report && !markedReport {
 			summary, _ := p.Arguments["outcome_summary"].(string)
 			p.Arguments["outcome_summary"] = strings.TrimSpace(summary + "\n\nAttached: " + strings.Join(names, ", "))
 		}
