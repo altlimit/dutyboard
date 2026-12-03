@@ -245,6 +245,7 @@ async function main() {
     const doneEvent = await until("done event", () => events(log).find((e) => e.event === "done" && e.dutyId === hello.duty_id), 10_000);
     const startEvent = events(log).find((e) => e.event === "start" && e.dutyId === hello.duty_id);
     check("on its own branch, in its own folder", startEvent?.branch === `duty/${hello.duty_id}` && startEvent.cwd.endsWith(join("_worktrees", boardId, hello.duty_id)), startEvent);
+    check("ordinary work receives no report instructions", startEvent?.reportPrompt === false);
     check(
       "outside the daemon's home, which nothing in its environment names: it reaches the daemon at the bridge",
       !startEvent?.cwd.startsWith(home) && startEvent?.homeVar === null && /^127\.0\.0\.1:\d+$/.test(startEvent?.bridge || ""),
@@ -323,6 +324,15 @@ async function main() {
     const sessionFolderGone = await until("file secrets folder removed", () => !!filePath && !existsSync(dirname(dirname(filePath))), 10_000);
     check("and so is the session's folder for file secrets, once its duty is done", !!sessionFolderGone);
     check("its worktree is gone once it is done", !worktrees().includes(hello.duty_id), worktrees());
+
+    const beforeReport = sh("git", ["--git-dir", remote, "rev-parse", "main"]);
+    const report = await call("/duty/enqueue", { project_id: boardId, title: "[report] Check README", brief: "Check whether README exists.", report: true }, human);
+    const reportEvent = await until("report finished", () => events(log).find((e) => e.event === "report" && e.dutyId === report.duty_id));
+    const reportStart = events(log).find((e) => e.event === "start" && e.dutyId === report.duty_id);
+    check("the flag on a claim reaches the agent's report prompt", reportStart?.reportPrompt === true);
+    check("a repository report integrates as a no-op", reportEvent?.integrate?.no_op === true && sh("git", ["--git-dir", remote, "rev-parse", "main"]) === beforeReport, reportEvent);
+    const completedReport = await get(report.duty_id);
+    check("the report finishes with its findings as the outcome", completedReport.status === "done" && completedReport.report === true && completedReport.outcome_summary === "README is present. Verified it in the worktree.", completedReport);
 
     // The same seal helper as the console, from an owner to a real machine.
     const backstopValue = "wrap1234";

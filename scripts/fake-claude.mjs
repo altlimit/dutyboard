@@ -219,6 +219,7 @@ const title = (prompt.match(/^# (?!The project|Working|Tools|From)(.+)$/m) || []
 const instructions = (codex ? config.developer_instructions : cursor || antigravity ? topPrompt.slice(0, Math.max(cursorSplit, 0)) : opt("--append-system-prompt")) || "";
 record({
   event: "start", dutyId, title, resumed, session, tools,
+  reportPrompt: prompt.includes("**This duty is a report.**"),
   mcpAssigned: initialized.result?.instructions?.includes(dutyId) && initialized.result.instructions.includes("do not poll"),
   mcpReview: initialized.result?.instructions?.includes("NOTE REVIEW ONLY"),
   linkedOperations: listedTools.find(t => t.name === "board_call")?.inputSchema?.properties?.operation?.enum,
@@ -285,6 +286,13 @@ if (/write this project's rules/.test(prompt)) {
   const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Drafted the rules." });
   record({ event: "rules", submitError: submitted.isError ? submitted.text : null, integrate: integrated.data, completeError: completed.isError ? completed.text : null });
   finish("rules");
+}
+
+if (title.includes("[report]")) {
+  const integrated = await tool("duty_integrate");
+  const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "README is present. Verified it in the worktree." });
+  record({ event: "report", dutyId, integrate: integrated.data, completeError: completed.isError ? completed.text : null });
+  finish("reported");
 }
 
 if (title.includes("[all-quota]") && !existsSync("quota-recovered.txt")) finish("usage limit reached", 1);

@@ -154,6 +154,73 @@ func TestEveryKindRenders(t *testing.T) {
 	}
 }
 
+func TestReportDutyPrompt(t *testing.T) {
+	const summary = "call `duty_complete` with the report as `outcome_summary`"
+	const integrate = "call `duty_integrate` with a clean worktree"
+	const attach = "Attach anything longer with `duty_attach`."
+	const output = "Put anything longer in `out/`"
+	const handoff = "`duty_handoff` to the reviewer with the report summary"
+	for _, tc := range []struct {
+		name string
+		in   Input
+		want []string
+		omit []string
+	}{
+		{name: "repository", want: []string{attach, integrate, summary}, omit: []string{output, handoff}},
+		{name: "files", in: Input{Files: &Files{}}, want: []string{output, summary}, omit: []string{attach, integrate, handoff}},
+		{name: "service", in: Input{Files: &Files{Service: true}}, want: []string{output, summary}, omit: []string{attach, integrate, handoff}},
+		{name: "engineer", in: Input{Duty: board.Duty{Team: teamAs("engineer")}}, want: []string{attach, handoff}, omit: []string{output, integrate, summary}},
+		{name: "routing", in: Input{Slim: true, Duty: board.Duty{Team: teamAs("duty-officer")}}, want: []string{attach, integrate, summary}, omit: []string{output, handoff}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := tc.in
+			in.Duty.Kind = "work"
+			const report = "**This duty is a report.**"
+			const systemReport = "Follow the report's finishing instructions in the duty brief."
+			ordinary, err := Duty(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sys, err := System(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(ordinary, report) || strings.Contains(sys, systemReport) {
+				t.Fatal("ordinary work received report instructions")
+			}
+
+			in.Duty.Report = true
+			out, err := Duty(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sys, err = System(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(sys, systemReport) || strings.Contains(sys, "- When your work is done:") || strings.Contains(sys, "- When the work is done") {
+				t.Error("the system prompt should defer report completion to the duty brief")
+			}
+			for _, want := range append(tc.want,
+				report,
+				"outcome summary is what people read in Unread reports",
+				"Lead with the answer, then give the evidence, within 4000 characters",
+				"Change nothing in the project",
+				"File any findings as the brief allows",
+			) {
+				if !strings.Contains(out, want) {
+					t.Errorf("report prompt lacks %q:\n%s", want, out)
+				}
+			}
+			for _, omit := range append(tc.omit, "When it is done:", "commit,") {
+				if strings.Contains(out, omit) {
+					t.Errorf("report prompt includes %q:\n%s", omit, out)
+				}
+			}
+		})
+	}
+}
+
 func TestNoteReviewAndApprovedWorkCarrySource(t *testing.T) {
 	in := Input{Duty: board.Duty{ID: "review", Kind: "note_review", Title: "Review note", SourceNoteID: "note_1"}, Rules: "Keep private material private."}
 	sys, err := System(in)

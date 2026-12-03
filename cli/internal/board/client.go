@@ -641,6 +641,7 @@ type Duty struct {
 	Brief            string        `json:"brief"`
 	Priority         string        `json:"priority"`
 	Kind             string        `json:"kind"`
+	Report           bool          `json:"report,omitempty"`
 	Status           string        `json:"status"`
 	AssignedAgentID  string        `json:"assigned_agent_id"`
 	OutcomeSummary   string        `json:"outcome_summary"`

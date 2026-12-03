@@ -80,19 +80,29 @@ People have written on this duty. Their notes are part of the brief, and a newer
 The files that came with it are in `in/`: {{join .Files.Inputs ", "}}.
 {{- end}}
 {{- if .Files.Missing}} {{.Files.Missing}} more were still being uploaded when it started and are not there; if the task needs them, ask on the board.{{end}}
-
-{{if .MustHandOff}}When it is done: check it in the account, then `duty_handoff` to the reviewer. Then stop.{{else}}When it is done: check it in the account, then `duty_complete` with an outcome summary naming what changed there. Then stop.{{end}}
 {{- else if .Files}}
 
 {{if .Files.Inputs}}The files that came with it are in `in/`: {{join .Files.Inputs ", "}}.{{else}}No files came with it.{{end}}
 {{- if .Files.Missing}} {{.Files.Missing}} more were still being uploaded when it started and are not there; if the task needs them, ask on the board.{{end}}
-
-{{if .MustHandOff}}When it is done: put what it produces in `out/`, check it, then `duty_handoff` to the reviewer. Then stop.{{else}}When it is done: put what it produces in `out/`, check it, then `duty_complete` with a specific outcome summary. Then stop.{{end}}
-{{- else}}
-{{- if .Duty.AttachmentCount}}
+{{- else if .Duty.AttachmentCount}}
 
 This duty has {{.Duty.AttachmentCount}} attachment(s). Read them with `duty_attachments` before anything else.
 {{- end}}
+{{- if .Duty.Report}}
+
+**This duty is a report.** Its outcome summary is what people read in Unread reports.
+Lead with the answer, then give the evidence, within 4000 characters.
+{{if .Files}}Put anything longer in `out/` so it is attached on completion.{{else}}Attach anything longer with `duty_attach`.{{end}}
+Change nothing in the project. File any findings as the brief allows.
+
+Verify your findings, then {{if .MustHandOff}}`duty_handoff` to the reviewer with the report summary{{else}}{{if not .Files}}call `duty_integrate` with a clean worktree, which integrates as a no-op, then {{end}}call `duty_complete` with the report as `outcome_summary`{{end}}. Then stop.
+{{- else if and .Files .Files.Service}}
+
+{{if .MustHandOff}}When it is done: check it in the account, then `duty_handoff` to the reviewer. Then stop.{{else}}When it is done: check it in the account, then `duty_complete` with an outcome summary naming what changed there. Then stop.{{end}}
+{{- else if .Files}}
+
+{{if .MustHandOff}}When it is done: put what it produces in `out/`, check it, then `duty_handoff` to the reviewer. Then stop.{{else}}When it is done: put what it produces in `out/`, check it, then `duty_complete` with a specific outcome summary. Then stop.{{end}}
+{{- else}}
 
 {{if .MustHandOff}}When it is done: verify it, commit, then `duty_handoff` to the reviewer. Then stop.{{else if and .Duty.Team .Duty.Team.Role.Intake}}Hand it to the role that should work it with `duty_handoff`, or — only if it is trivial and safe — do it, verify it, commit, `duty_integrate`, then `duty_complete`. Then stop.{{else}}When it is done: verify it, commit, `duty_integrate`, then `duty_complete` with a specific outcome summary. Then stop.{{end}}
 {{- end}}
