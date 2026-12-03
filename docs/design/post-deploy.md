@@ -9,6 +9,13 @@ file in the same commit.
 It builds on [deploy-watch.md](deploy-watch.md), whose four pieces are queued and not built yet.
 That design leaves one hook for this one: `d.deployOutcome(run, repo, outcome)`.
 
+The planned [parent–child delivery](parent-child-delivery.md) protocol adds a strict
+exclusion: private child contributions are never landings, never enter a deploy wait,
+and never start a watcher, dispatch or deploy tool. Only the parent's combined landing
+uses the flow below. Its daemon slice builds after `duty_01M8VP1G844GJVQ3DQ1PJ4ZK30`
+and adds this guard before complete interception; legacy blocker/split links keep their
+current behavior. This is a future contract, not a claim that grouping is implemented.
+
 ## Goal
 
 The owner: *"I do want to wake the agent after deploy, so the duty itself is not done after deploy.
