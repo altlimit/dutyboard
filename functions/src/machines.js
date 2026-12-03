@@ -28,7 +28,7 @@ import { requireHuman, requireMachine, resolveProject, memberKey, linkKey } from
 import { liveConfigured, mintMachineLive, machinesPresent, publishMachine } from "./live.js";
 import { olderRelease } from "./version.js";
 import { deliveryMachineMatches, deliveryView, machineDeliveryReady, requestDeliveryProtocol } from "./delivery.js";
-import { runnableDuties, dutyRunnerTooOld, MAX_OPEN_DUTIES, activeDuties, seedDuty, stripMeta, blockBehindSetup, notesReviewDue, runDueNoteReviews } from "./duties.js";
+import { pollQueue, dutyRunnerTooOld, MAX_OPEN_DUTIES, activeDuties, seedDuty, stripMeta, blockBehindSetup, notesReviewDue, runDueNoteReviews } from "./duties.js";
 import { writeDutyOps } from "./duty-write.js";
 import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl, boardSecretName, SECRET_KINDS, stampProfile } from "./profile.js";
 import { createProjectFor } from "./projects.js";
@@ -963,6 +963,33 @@ export async function pollMachine(ctx, body) {
   const links = await myLinks(ctx);
   const projects = await ctx.store.getMany("projects", links.map((l) => l.project_id));
 
+  const now = Date.now();
+  // Read mandatory board state before spending the shared budget on optional scheduling.
+  const snapshots = await Promise.all(
+    links.map(async (l) => {
+      const project = projects.get(l.project_id);
+      if (!project || runnerTooOld(ctx, project, caller.machineRow.name)) return null;
+      const [active, machines, roster, upcoming] = await Promise.all([
+        activeDuties(ctx, project.key),
+        // Whether anyone else could resume this machine's parked work — which decides whether that
+        // work is worth snapshotting to the repository's remote when it parks.
+        ctx.store.countAtMost("machine_links", [{ field: "project_id", op: "=", value: project.key }], MAX_LINKS_PER_BOARD),
+        // On a board with a team, a duty's role decides which of this machine's combinations work it.
+        hasRoster(project) ? rosterInForce(ctx, project.key) : null,
+        ctx.store.query("duties", {
+          where: [
+            { field: "project_id", op: "=", value: project.key },
+            { field: "status", op: "=", value: "queued" },
+            { field: "eligible_at", op: ">", value: now },
+          ],
+          order: [{ field: "eligible_at", dir: "asc" }],
+          limit: 1,
+        }),
+      ]);
+      return { project, active, machines, roster, upcoming };
+    }),
+  );
+  const requests = await openRequests(ctx, [caller.machineId]);
   // Recurring duties, in case nothing else is watching the clock. The function's own cron is what
   // normally files these, and a deployment provisioned before recurring duties existed has none
   // until it is provisioned again — so a polling machine files what is due on the boards it works.
@@ -979,65 +1006,53 @@ export async function pollMachine(ctx, body) {
     if (notesReviewDue(project, Date.now())) await runDueNoteReviews(ctx, { project }).catch(() => ({}));
   }
 
-  const now = Date.now();
-  const boards = await Promise.all(
-    links.map(async (l) => {
-      const project = projects.get(l.project_id);
-      if (!project || runnerTooOld(ctx, project, caller.machineRow.name)) return null;
-      const [active, runnable, machines, roster, upcoming] = await Promise.all([
-        activeDuties(ctx, project.key),
-        runnableDuties(ctx, project.key, caller.agentPrefix, limit, project, now, deliveryReady),
-        // Whether anyone else could resume this machine's parked work — which decides whether that
-        // work is worth snapshotting to the repository's remote when it parks.
-        ctx.store.countAtMost("machine_links", [{ field: "project_id", op: "=", value: project.key }], MAX_LINKS_PER_BOARD),
-        // On a board with a team, a duty's role decides which of this machine's combinations work it.
-        hasRoster(project) ? rosterInForce(ctx, project.key) : null,
-        ctx.store.query("duties", {
-          where: [
-            { field: "project_id", op: "=", value: project.key },
-            { field: "status", op: "=", value: "queued" },
-            { field: "eligible_at", op: ">", value: now },
-          ],
-          order: [{ field: "eligible_at", dir: "asc" }],
-          limit: 1,
-        }),
-      ]);
-      const role = (d) => (roleFor(roster, d) || {}).id || null;
-      const mine = (d) => d.assigned_agent_id === caller.agentPrefix || (d.assigned_agent_id || "").startsWith(caller.agentPrefix + "/");
-      return {
-        project_id: project.key,
-        name: project.name,
-        next_eligible_at: upcoming.rows[0]?.eligible_at ?? null,
-        parallel: (project.runner && project.runner.parallel) || null,
-        machines,
-        rules_version: project.rules_version || 0,
-        active: active.map((d) => ({ duty_id: d.key, agent_id: d.assigned_agent_id, kind: d.kind || "work", agent_options: dutyOptions(ctx, roster, d), role: role(d), mine: mine(d) && !dutyRunnerTooOld(ctx, d) && deliveryMachineMatches(ctx, d, deliveryReady) })),
-        runnable: runnable.map((d) => ({
-          duty_id: d.key,
-          agent_options: dutyOptions(ctx, roster, d),
-          role: role(d),
-          risk: d.risk || "normal",
-          title: d.title,
-          priority: d.priority,
-          delay_seconds: d.delay_seconds ?? null,
-          eligible_at: d.eligible_at ?? null,
-          kind: d.kind || "work",
-          ...deliveryView(d),
-          reserved: !!d.reserved_for,
-          resumes: !!(d.affinity && d.affinity.machine_id === caller.machineId),
-        })),
-      };
-    }),
-  );
+  const available = snapshots.filter(Boolean);
+  const presence = new Map();
+  // A busy machine may have more boards than one run can fully scan. Rotate which
+  // board gets the first look while keeping the reply in its usual link order.
+  const start = Math.floor(now / 60000) % (available.length || 1);
+  const ordered = [...available.slice(start), ...available.slice(0, start)];
+  for (const board of ordered) {
+    board.queue = await pollQueue(ctx, board.project, caller.agentPrefix, limit, now, deliveryReady, presence);
+  }
+  for (const board of ordered) {
+    if (!board.queue.rows.length) board.queue.rows = await board.queue.retry(board.active.length > 0);
+  }
+  const boards = available.map(({ project, active, machines, roster, upcoming, queue }) => {
+    const role = (d) => (roleFor(roster, d) || {}).id || null;
+    const mine = (d) => d.assigned_agent_id === caller.agentPrefix || (d.assigned_agent_id || "").startsWith(caller.agentPrefix + "/");
+    return {
+      project_id: project.key,
+      name: project.name,
+      next_eligible_at: upcoming.rows[0]?.eligible_at ?? null,
+      parallel: (project.runner && project.runner.parallel) || null,
+      machines,
+      rules_version: project.rules_version || 0,
+      active: active.map((d) => ({ duty_id: d.key, agent_id: d.assigned_agent_id, kind: d.kind || "work", agent_options: dutyOptions(ctx, roster, d), role: role(d), mine: mine(d) && !dutyRunnerTooOld(ctx, d) && deliveryMachineMatches(ctx, d, deliveryReady) })),
+      runnable: queue.rows.map((d) => ({
+        duty_id: d.key,
+        agent_options: dutyOptions(ctx, roster, d),
+        role: role(d),
+        risk: d.risk || "normal",
+        title: d.title,
+        priority: d.priority,
+        delay_seconds: d.delay_seconds ?? null,
+        eligible_at: d.eligible_at ?? null,
+        kind: d.kind || "work",
+        ...deliveryView(d),
+        reserved: !!d.reserved_for,
+        resumes: !!(d.affinity && d.affinity.machine_id === caller.machineId),
+      })),
+    };
+  });
 
-  const requests = await openRequests(ctx, [caller.machineId]);
   return {
     machine_id: caller.machineId,
     server_now: now,
     paused: !!caller.machineRow.paused,
     quota_retries: caller.machineRow.quota_retries || {},
     agent_options: enabledAgentOptions(caller.machineRow.agent_options),
-    boards: boards.filter(Boolean),
+    boards,
     requests: requests.map(requestView),
   };
 }

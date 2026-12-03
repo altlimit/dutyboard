@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dutyId } from "../functions/src/ids.js";
 import { sealSecrets } from "../app/src/lib/seal.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -469,12 +470,46 @@ async function main() {
     check("in the same conversation", resumedStart?.session === firstSession, { first: firstSession, resumed: resumedStart?.session });
     check("and the same folder: the file it left there landed too", sh("git", ["--git-dir", remote, "show", "main:half-done.txt"]).includes("colour"));
 
+    await call("/projects/profile", { project_id: boardId, runner: { parallel: 2 } }, human);
     const idleRetry = await call("/duty/enqueue", { project_id: boardId, title: "[idle-retry] Resume unfinished work", brief: "Keep the draft." }, human);
+    await until("plain park on an empty board", async () => (await get(idleRetry.duty_id)).status === "blocked");
+    const pollBoard = async () => (await call("/machine/poll", {}, paired.machine_key)).boards.find(b => b.project_id === boardId);
+    check("the first empty poll leaves a fresh plain park blocked", !(await pollBoard()).runnable.length && (await get(idleRetry.duty_id)).status === "blocked");
+    const prerequisite = await call("/duty/enqueue", { project_id: boardId, title: "[hold-for-test] Piece one", brief: "Wait for the fixture." }, human);
+    await until("first piece running", () => events(log).some(e => e.event === "holding" && e.dutyId === prerequisite.duty_id));
+    const sibling = await call("/duty/enqueue", { project_id: boardId, title: "[idle-retry] Piece two", brief: "Park while piece one runs." }, human);
+    check("the sibling parks from the second lane", !!await until("sibling parked", async () => (await get(sibling.duty_id)).status === "blocked"));
+    // Seed the sibling chain as rows from before plain parks recorded their timestamp.
+    const stamp = Date.now();
+    const legacyPieces = [1, 2].map(n => ({
+      key: dutyId(),
+      data: { project_id: boardId, owner_uid: signup.user.uid,
+        title: n === 1 ? "[hold-for-test] Legacy prerequisite" : "Legacy dependent", brief: "Finish this piece.",
+        priority: "backlog", prio_rank: 2, status: "blocked", created_at: stamp + n, updated_at: stamp },
+    }));
+    const seeded = await fetch(`${BASE}/v1/datastore/${process.env.DUTYBOARD_DATASTORE || "dutyboard"}/ns/_default/col/duties/documents`, {
+      method: "POST", headers: { authorization: "Bearer dev", "content-type": "application/json" },
+      body: JSON.stringify({ documents: legacyPieces }),
+    });
+    if (!seeded.ok) throw new Error(`seeding legacy sibling chain returned ${seeded.status}`);
+    const busy = await pollBoard();
+    check("a free second lane leaves legacy parks blocked while a prerequisite is active",
+      busy.parallel === 2 && busy.active.some(d => d.duty_id === prerequisite.duty_id) && !busy.runnable.length);
+    const release = id => writeFileSync(join(worktreesRoot, boardId, id, "release-fixture"), "continue");
+    release(prerequisite.duty_id);
     const retried = await until("plain park resumes on an idle board", async () => (await get(idleRetry.duty_id)).status === "done", 60_000);
     const retryStarts = events(log).filter(e => e.event === "start" && e.dutyId === idleRetry.duty_id);
     check("an idle retry finishes in its original session with its draft intact",
       retried && retryStarts.length === 2 && retryStarts[1].resumed && retryStarts[1].session === retryStarts[0].session &&
-      sh("git", ["--git-dir", remote, "show", "main:idle-retry.txt"]) === idleRetry.duty_id);
+      sh("git", ["--git-dir", remote, "show", `main:idle-retry-${idleRetry.duty_id}.txt`]) === idleRetry.duty_id);
+
+    check("the sibling resumes after its prerequisite lands", !!await until("sibling finished", async () => (await get(sibling.duty_id)).status === "done"));
+    await until("legacy prerequisite running", () => events(log).some(e => e.event === "holding" && e.dutyId === legacyPieces[0].key));
+    check("a chained legacy dependent waits through the first legacy piece's session",
+      !(await pollBoard()).runnable.length && (await get(legacyPieces[1].key)).status === "blocked");
+    release(legacyPieces[0].key);
+    check("the next drain runs the legacy dependent", !!await until("legacy chain finished", async () => (await get(legacyPieces[1].key)).status === "done"));
+    await call("/projects/profile", { project_id: boardId, runner: { parallel: 1 } }, human);
 
     // --- keeps stopping ---------------------------------------------------------
     const crash = await call("/duty/enqueue", { project_id: boardId, title: "[crash] Fall over", brief: "Every session dies." }, human);

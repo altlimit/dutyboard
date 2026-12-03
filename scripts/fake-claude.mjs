@@ -18,7 +18,7 @@
 // worktree, then lands it or, for a [bounce] duty, sends it back once.
 
 import { spawn, spawnSync, execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -493,8 +493,15 @@ if (title.includes("[slow]")) {
   record({ event: "slow-end", dutyId });
   finish("slow");
 }
+if (title.includes("[hold-for-test]")) {
+  record({ event: "holding", dutyId });
+  const deadline = Date.now() + 60_000;
+  while (!existsSync("release-fixture") && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
+  if (!existsSync("release-fixture")) finish("fixture timed out", 1);
+  unlinkSync("release-fixture");
+}
 if (title.includes("[idle-retry]") && !resumed) {
-  writeFileSync("idle-retry.txt", dutyId);
+  writeFileSync(`idle-retry-${dutyId}.txt`, dutyId);
   const parked = await tool("duty_checkpoint", { duty_id: dutyId, set_status: "blocked", message: "Try once the queue drains." });
   finish("blocked", parked.isError ? 1 : 0);
 }

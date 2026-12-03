@@ -152,9 +152,8 @@ const EXCLUSIVE_KINDS = new Set(["setup", "rules"]);
  */
 const AFFINITY_GRACE_MS = 30 * 60 * 1000;
 
-/** Reserved and parked duties are filtered after the query, so it reads a little further than
- *  asked. Both are rare — one setup duty per linked machine, a handful of parked ones. */
-const RUNNABLE_OVERFETCH = 20;
+/** Bounded index pages for long queues and parked backlogs. */
+const SCHEDULER_PAGE = 100;
 
 /** Active duties a claim reads to find a free lane. Far above any `parallel` a board may set. */
 const MAX_ACTIVE_READ = 50;
@@ -219,7 +218,7 @@ const FREES_AGENT = new Set(["needs_decision", "blocked", "done", "failed", "que
  * (`/duty/deployed`) or the function's clock wakes it at `wake_at`. Every other change of its status
  * ends the wait, so a report that comes after a person has moved it is refused.
  */
-const NOT_WAITING = Object.freeze({ waiting_on: null, waiting_for: null, wake_at: null, waiting_rev: null });
+const NOT_WAITING = Object.freeze({ waiting_on: null, waiting_for: null, wake_at: null, waiting_rev: null, parked_at: null });
 /** And a duty its session stops working: the report a wake left (`deploy_report`) was for that session. */
 export const PARKED = Object.freeze({ ...NOT_WAITING, deploy_report: null });
 const hasRecordedWait = duty => !!(duty.waiting_on || duty.waiting_for);
@@ -283,7 +282,7 @@ export async function pollDuties(ctx, body) {
     }
   }
 
-  const rows = await runnableDuties(ctx, project.key, agentId, limit, project, Date.now(), ready);
+  const rows = await runnableDuties(ctx, project.key, agentId, limit, project, Date.now(), ready, !!active);
   return {
     project_id: project.key,
     active_duty: active && deliveryMachineMatches(ctx, active, ready) ? briefOf(active, { full: true }) : null,
@@ -299,77 +298,110 @@ export async function pollDuties(ctx, body) {
  * machine that is still around to resume it. Poll and claim apply the same rules through
  * `claimBlocker`, so nothing is offered that the claim would then refuse.
  */
-export async function runnableDuties(ctx, projectKey, agentId, limit, project = null, now = Date.now(), deliveryReady = false) {
-  const teamed = hasRoster(project || (await ctx.store.get("projects", projectKey)));
-  const settingUp = await hasUnfinished(ctx, projectKey, [{ field: "kind", op: "=", value: "setup" }]);
-  let blockers;
-  const queued = await readLane("queued", limit);
-  if (queued.length) return queued;
-
-  // One previously parked duty may take the next turn. Claim still acquires the holder
-  // and lane, and rechecks machine eligibility and delivery state against current rows.
-  const [parked] = await readLane("blocked", 1);
-  if (!parked) return [];
-  try {
-    // A legacy link can outlive a manual completion. Guard that blocker's revision
-    // as well, so reopening it during the poll wins over a stale observation.
-    const ops = parked.blocked_by
-      ? [...putDuty(blockers.get(parked.blocked_by), {}), ...releaseBlocker(parked, now)]
-      : putDuty(parked, { status: "queued", idle_retried: true, updated_at: now });
-    await writeDutyOps(ctx, ops);
-  } catch (err) {
-    if (!err.details?.concurrent_write) throw err;
-    return readLane("queued", limit);
-  }
-  await ctx.publish(projectKey, parked.key, { t: "duty", id: parked.key, status: "queued" });
-  // Another poll may already have claimed it, or higher priority work may have arrived.
-  return readLane("queued", limit);
-
-  async function readLane(status, count) {
-    const eligible = [];
-    let cursor = null;
-    let scanned = 0;
-    do {
-      const page = await ctx.store.query("duties", {
-        where: [
-          { field: "project_id", op: "=", value: projectKey },
-          { field: "status", op: "=", value: status },
-        ],
-        order: [
-          { field: "prio_rank", dir: "asc" },
-          { field: "created_at", dir: "asc" },
-        ],
-        limit: Math.min(count + RUNNABLE_OVERFETCH, MAX_OPEN_DUTIES - scanned),
-        ...(cursor ? { cursor } : {}),
-      });
-      if (status === "blocked") {
-        blockers = await ctx.store.getMany("duties", [...new Set(page.rows.map(row => row.blocked_by).filter(Boolean))]);
-      }
-      const candidates = page.rows.filter((duty) =>
-        (status === "queued" || idleRetryDue(duty, blockers, now)) &&
-        deliveryMachineMatches(ctx, duty, deliveryReady));
-      const roots = await ctx.store.getMany("duties", [...new Set(candidates.map((duty) => duty.delivery_parent_id).filter(Boolean))]);
-      const present = await presenceFor(ctx, candidates);
-      eligible.push(...candidates.filter((duty) =>
-        (!duty.delivery_parent_id || deliveryChildRunnable(duty, roots.get(duty.delivery_parent_id))) &&
-        !claimBlocker(ctx, duty, agentId, present, now, teamed) && (!settingUp || duty.kind === "setup")));
-      cursor = page.cursor;
-      scanned += page.rows.length;
-      // Model-specific duties for other machines must not hide later runnable work.
-    } while (cursor && eligible.length < count && scanned < MAX_OPEN_DUTIES);
-    return firstThingsFirst(eligible).slice(0, count);
-  }
+export async function runnableDuties(ctx, projectKey, agentId, limit, project = null, now = Date.now(), deliveryReady = false, held = false) {
+  const queue = await pollQueue(ctx, project || await ctx.store.get("projects", projectKey), agentId, limit, now, deliveryReady);
+  return queue.rows.length || held ? queue.rows : queue.retry();
 }
 
-// Legacy plain parks have no retry marker. After their first idle turn, allow at
-// least an hour from their next park before spending another session on the same wait.
-function idleRetryDue(duty, blockers, now) {
-  if (hasRecordedWait(duty)) return false;
-  if (duty.blocked_by) {
-    const blocker = blockers.get(duty.blocked_by);
-    return blocker?.project_id === duty.project_id && (blocker.status === "done" || blocker.status === "failed");
+// Machine polls read every ordinary queue before spending the remaining request budget on parks.
+export async function pollQueue(ctx, project, agentId, limit, now, deliveryReady, presence = new Map()) {
+  const projectKey = project.key;
+  const teamed = hasRoster(project);
+  if (!canAfford(ctx, 1)) return { rows: [], retry: async () => [] };
+  const settingUp = await hasUnfinished(ctx, projectKey, [{ field: "kind", op: "=", value: "setup" }]);
+  const where = status => [
+    { field: "project_id", op: "=", value: projectKey },
+    { field: "status", op: "=", value: status },
+  ];
+
+  function laneReader(status) {
+    let cursor = null;
+    let scanned = 0;
+    let exhausted = false;
+    return async () => {
+      if (exhausted || scanned >= MAX_OPEN_DUTIES || !canAfford(ctx, 4)) return null;
+      const page = await ctx.store.query("duties", {
+        where: where(status),
+        order: [{ field: "prio_rank", dir: "asc" }, { field: "created_at", dir: "asc" }],
+        limit: Math.min(status === "queued" && !cursor ? limit + 20 : SCHEDULER_PAGE, MAX_OPEN_DUTIES - scanned),
+        ...(cursor ? { cursor } : {}),
+      });
+      scanned += page.rows.length;
+      cursor = page.cursor;
+      exhausted = !cursor;
+      return page;
+    };
   }
-  return !duty.idle_retried || now >= duty.updated_at + HOUR_MS;
+
+  async function eligible(rows) {
+    const candidates = rows.filter(duty => deliveryMachineMatches(ctx, duty, deliveryReady) && (!settingUp || duty.kind === "setup"));
+    const machineIds = foreignMachines(ctx, candidates).filter(id => !presence.has(id));
+    if (!canAfford(ctx, machineIds.length + 1)) return null;
+    for (const [id, online] of await machinesPresent(ctx, machineIds)) presence.set(id, online);
+    const roots = await ctx.store.getMany("duties", [...new Set(candidates.map(duty => duty.delivery_parent_id).filter(Boolean))]);
+    const matches = candidates.filter(duty => !claimBlocker(ctx, duty, agentId, presence, now, teamed) &&
+      (!duty.delivery_parent_id || deliveryChildRunnable(duty, roots.get(duty.delivery_parent_id))));
+    return firstThingsFirst(matches).map(duty => ({ duty, root: roots.get(duty.delivery_parent_id) }));
+  }
+
+  async function readQueued() {
+    const matches = [];
+    let drained = false;
+    const nextPage = laneReader("queued");
+    for (let page = await nextPage(); page; page = await nextPage()) {
+      const found = await eligible(page.rows);
+      if (!found) break;
+      matches.push(...found.map(match => match.duty));
+      drained = !page.cursor;
+      if (matches.length >= limit) break;
+    }
+    return { rows: firstThingsFirst(matches).slice(0, limit), drained };
+  }
+
+  const queue = await readQueued();
+  async function retry(active) {
+    if (!queue.drained || !canAfford(ctx, 5)) return [];
+    const busy = active ?? (await ctx.store.countAtMost("duties", where("active"), 1) > 0);
+    const lastFinish = project.last_duty_finished_at || 0;
+    const nextPage = laneReader("blocked");
+    for (let page = await nextPage(); page; page = await nextPage()) {
+      const parked = page.rows.filter(duty => !hasRecordedWait(duty));
+      const blockers = await ctx.store.getMany("duties", [...new Set(parked.map(duty => duty.blocked_by).filter(Boolean))]);
+      const due = parked.filter(duty => {
+        if (!duty.blocked_by) return !busy && (!duty.parked_at || now >= duty.parked_at + HOUR_MS || lastFinish > duty.parked_at);
+        const blocker = blockers.get(duty.blocked_by);
+        return blocker?.project_id === projectKey && (blocker.status === "done" || blocker.status === "failed");
+      });
+      const matches = await eligible(due);
+      if (!matches) return [];
+      if (!matches.length) continue;
+      const { duty, root } = matches[0];
+      const blocker = blockers.get(duty.blocked_by);
+      // A claim can move the previous retry from queued to active during the blocked scan.
+      // Check in that order so a handover between the two reads cannot look like an idle board.
+      if (!blocker) {
+        const current = await readQueued();
+        if (current.rows.length || !current.drained) return current.rows;
+        if (!canAfford(ctx, 1) || await ctx.store.countAtMost("duties", where("active"), 1)) return [];
+      }
+      if (!canAfford(ctx, 14)) return []; // guarded write, conflict reads and webhook publication
+      const ops = blocker ? releaseBlocker(duty, now) : putDuty(duty, {
+        ...NOT_WAITING, status: "queued", holder: null, lane: null, updated_at: now,
+      });
+      if (blocker) ops.push(...putDuty(blocker, {}));
+      if (root && root.key !== blocker?.key) ops.push(...putDuty(root, {}));
+      try {
+        await writeDutyOps(ctx, ops);
+      } catch (err) {
+        if (!err.details?.concurrent_write) throw err;
+        return (await readQueued()).rows;
+      }
+      await ctx.publish(projectKey, duty.key, { t: "duty", id: duty.key, status: "queued" });
+      return (await readQueued()).rows;
+    }
+    return [];
+  }
+  return { rows: queue.rows, retry };
 }
 
 async function hasUnfinished(ctx, projectKey, where) {
@@ -485,11 +517,9 @@ export async function activeDuties(ctx, projectKey) {
   return rows;
 }
 
-/** Presence for every machine some other caller's parked duty is waiting on — one ask per machine. */
-async function presenceFor(ctx, duties) {
-  const mine = ctx.caller.machineId;
-  const waiting = duties.filter((d) => d.affinity && d.affinity.machine_id !== mine).map((d) => d.affinity.machine_id);
-  return waiting.length ? machinesPresent(ctx, waiting) : new Map();
+function foreignMachines(ctx, duties) {
+  return [...new Set(duties.map(duty => duty.affinity?.machine_id)
+    .filter(id => id && id !== ctx.caller.machineId))];
 }
 
 export function dutyRunnerTooOld(ctx, duty) {
@@ -1103,7 +1133,7 @@ export async function claimDuty(ctx, body) {
   // The board row carries how many duties may be active at once, which rules are current and whether
   // it has a team — all of which a claim needs and `projectOfDuty` deliberately does not read.
   const board = await ctx.store.get("projects", project.key);
-  const blocker = claimBlocker(ctx, duty, agentId, await presenceFor(ctx, [duty]), now, hasRoster(board));
+  const blocker = claimBlocker(ctx, duty, agentId, await machinesPresent(ctx, foreignMachines(ctx, [duty])), now, hasRoster(board));
   if (blocker) throw conflict(blocker, { eligible_at: duty.eligible_at ?? null, reserved_for: duty.reserved_for || null, affinity: duty.affinity || null });
   if (duty.kind !== "setup" && (await hasUnfinished(ctx, project.key, [{ field: "kind", op: "=", value: "setup" }]))) {
     // Worded like the exclusive refusal below, which a daemon already reads as "the board is busy".
@@ -1800,7 +1830,7 @@ export const notesReviewDue = (project, now) => project.notes_auto_due_at > 0 &&
 export async function runDueNoteReviews(ctx, { now = Date.now(), project = null, limit = AUTO_REVIEW_BOARDS } = {}) {
   let boards;
   if (project) {
-    boards = notesReviewDue(project, now) ? [project] : [];
+    boards = canAfford(ctx, AUTO_REVIEW_CALLS) && notesReviewDue(project, now) ? [project] : [];
   } else {
     // A board the run cannot afford stays due, and is the first in line for the next.
     const take = affordable(ctx, AUTO_REVIEW_CALLS, limit);
@@ -2513,6 +2543,7 @@ export async function checkpointDuty(ctx, body) {
     state = setStatus;
     // Leaving `active` releases the holder slot, in the same write that changes the status.
     const next = { ...stripMeta(duty), ...(setStatus === "active" ? NOT_WAITING : PARKED), status: setStatus, updated_at: now };
+    if (setStatus === "blocked") next.parked_at = now;
     if (setStatus !== "active") {
       next.holder = null;
       next.lane = null;
@@ -3088,7 +3119,7 @@ ${clip(summary, 3960)}`;
   // finished or failed: a failed setup must not hold the board for ever.
   const waiting = await unblockWaiting(ctx, duty, now, ops, parent);
 
-  await writeDutyOps(ctx, ops);
+  await writeFinishedDuty(ctx, project.key, now, ops);
   await ctx.publish(project.key, duty.key, {
     t: "duty",
     id: duty.key,
@@ -3864,6 +3895,7 @@ export async function reopenDuty(ctx, body) {
     }),
     ...putDuty(duty, {
       status: "queued",
+      ...NOT_WAITING,
       delivery_started: false,
       ...(contribution ? { delivery_contribution: contribution } : {}),
       ...(duty.delivery_group ? { delivery_reopened: true } : {}),
@@ -4019,7 +4051,10 @@ export async function updateDuty(ctx, body) {
       next.holder = null;
       next.lane = null;
     }
-    if (next.status !== duty.status) Object.assign(next, next.status === "active" ? NOT_WAITING : PARKED);
+    if (next.status !== duty.status) {
+      Object.assign(next, next.status === "active" ? NOT_WAITING : PARKED);
+      if (next.status === "blocked") next.parked_at = now;
+    }
     if (next.status === "done" || next.status === "failed") Object.assign(next, { affinity: null, pending_outcome: null, deploy_report: null });
     if (next.status !== duty.status) next.finished_at = next.status === "done" || next.status === "failed" ? now : null;
   }
@@ -4055,6 +4090,7 @@ export async function updateDuty(ctx, body) {
 
   // A note through its guard (note-write.js): what this edit changed, onto the note as it is now.
   if (duty.kind === "note") await changeNote(ctx, duty.key, () => editsOf(duty, next));
+  else if (isTerminal && !wasTerminal) await writeFinishedDuty(ctx, project.key, now, [...putDuty(duty, next), ...ops]);
   else await writeDutyOps(ctx, [...putDuty(duty, next), ...ops]);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: next.status });
 
@@ -4275,6 +4311,15 @@ export async function sweepExpiredDuties(ctx, now = Date.now(), limit = EXPIRE_P
 
 export const FINISHES_KEPT_MS = 90 * DAY_MS;
 const FINISHES_SWEPT_PER_TICK = 100;
+
+// A single board timestamp survives a duty being reopened or deleted. Competing
+// finishes merge with board edits and cannot move the clock backwards.
+async function writeFinishedDuty(ctx, projectKey, now, ops) {
+  const board = await writeDutyOps(ctx, ops, () => writeBoard(ctx, projectKey, row => ({
+    set: { last_duty_finished_at: Math.max(now, row.last_duty_finished_at || 0) }, ops,
+  })));
+  if (!board) throw conflict("the board was removed before this duty finished");
+}
 
 /**
  * The row that counts one finish. Keyed by the duty and how many times it has been reopened, so a

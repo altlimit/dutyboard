@@ -1291,6 +1291,10 @@ async function main() {
     await call("/duty/claim", { duty_id: ordinary, agent_id: lane1 }, mkey, onBoard);
     await park(ordinary, lane1, "needs_decision");
     await call("/duty/enqueue", { project_id, title: "Later", brief: "Delayed work", priority: "delayed", delay_seconds: 3600 }, human);
+    const beforeProgress = await call("/duty/poll", { agent_id: lane1 }, mkey, onBoard);
+    check("a fresh park waits on an unchanged empty board", !beforeProgress.runnable_duties.length && await status(plain) === "blocked");
+    const progress = await file("Completed prerequisite", "next");
+    await call("/duty/update", { duty_id: progress, status: "done" }, human);
     const [machine, agentPoll] = await Promise.all([
       call("/machine/poll", {}, mkey), call("/duty/poll", { agent_id: lane1 }, mkey, onBoard),
     ]);

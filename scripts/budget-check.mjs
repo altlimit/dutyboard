@@ -25,7 +25,7 @@ const OLD = Date.now() - 100 * 24 * 3600e3;
  * refused, as the platform stops a run at its next call. A person's token is any bearer that is not a
  * project token: the auth service vouches for the board's owner.
  */
-function platform(t) {
+function platform(t, { occupancy = 0 } = {}) {
   const count = { calls: 0, by: {} };
   const service = (name, methods) =>
     Object.fromEntries(
@@ -53,7 +53,7 @@ function platform(t) {
       delete: async (_, c, keys) => ({ deleted: await t.store.delete(c, keys) }),
       createIndex: async (_, c, fields) => t.store.ensureUniqueIndex(c, fields),
     }),
-    channel: service("channel", { publish: async () => ({}), token: async () => ({ token: "x" }), presence: async () => ({}) }),
+    channel: service("channel", { publish: async () => ({}), token: async () => ({ token: "x" }), presence: async () => ({ occupancy }) }),
     search: service("search", { index: async () => ({}), delete: async () => ({}), search: async () => ({ hits: [] }) }),
     blob: service("blob", { delete: async () => ({}) }),
     tasks: service("tasks", { add: async () => [{}] }),
@@ -574,3 +574,49 @@ console.log(
   }
   console.log("Delivery retention passed at the 500-call cron boundary with an expiry backlog and eventual cleanup.");
 }
+
+// The complete machine request shares one budget and presence cache across all linked boards.
+async function busyMachinePoll(boards, parked, affinityCount, legacyTail = false) {
+  const t = testStore();
+  const p = platform(t, { occupancy: 1 });
+  const token = "dbm_busy_poll";
+  await t.store.putOne("machines", sha256Hex(token), { machine_id: "mine", owner_uid: "owner", agent_prefix: "mine", cli_version: "2.39.0" });
+  for (let n = 0; n < boards; n++) {
+    const project_id = `board-${n}`;
+    await t.store.putOne("projects", project_id, { owner_uid: "owner" });
+    await t.store.putOne("machine_links", project_id + ":mine", { project_id, machine_id: "mine", owner_uid: "owner" });
+    for (let i = 0; i < parked; i++) {
+      await t.store.putOne("duties", `${n}-park-${i}`, {
+        project_id, status: "blocked", prio_rank: 1, created_at: i,
+        ...(legacyTail && i === parked - 1 ? {} : affinityCount ? { affinity: { machine_id: `foreign-${i % affinityCount}` } } : { blocked_by: `block-${n}-${i}` }),
+      });
+    }
+  }
+  const result = await run(p, "/machine/poll", { token });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.boards.length, boards);
+  if (legacyTail) {
+    const remaining = () => [...t.table("duties").values()].filter(d => !d.affinity && d.status === "blocked").length;
+    assert.ok(remaining() < boards && remaining() > 0, "one poll makes partial progress");
+    for (let n = 0; remaining() && n < boards; n++) {
+      const before = remaining();
+      const next = await run(p, "/machine/poll", { token });
+      assert.equal(next.status, 200);
+      assert.ok(next.calls <= RUN_CALLS - RUN_RESERVE);
+      assert.ok(remaining() < before, "an earlier board's queued retry leaves room for the next board");
+    }
+    assert.equal(remaining(), 0);
+  } else {
+    assert.ok(result.body.boards.every(board => !board.runnable.length));
+  }
+  assert.ok(result.calls <= RUN_CALLS - RUN_RESERVE, `poll used ${result.calls}`);
+  // Five 100-row blocked pages per board, one batched blocker lookup per page,
+  // plus the ordinary board snapshot and queue reads.
+  if (!affinityCount) assert.ok(result.calls <= 20 * boards, "bounded blocker pages for every board");
+  if (!legacyTail && affinityCount && affinityCount <= 20) assert.equal(p.count.by.channel, affinityCount);
+  console.log(`Machine poll: ${boards} boards × ${parked} parks, ${affinityCount} foreign machines, ${result.calls} calls.`);
+}
+await busyMachinePoll(12, 450, 0);
+await busyMachinePoll(4, 498, 20);
+await busyMachinePoll(4, 498, 498);
+await busyMachinePoll(25, 498, 20, true);

@@ -25,6 +25,8 @@ The product gap is a way to record one or more **already-filed** siblings as pre
 
 ## Scheduler behavior after the fix
 
-An agent or machine poll that finds no queued duty eligible for that caller can promote one plain blocked duty. Existing parks qualify on the first idle poll. Queue priority, reservations, affinity, setup and delivery eligibility still apply. If the duty parks again, it can get another idle turn after an hour without updates to the parked row. A human decision, deploy wait or child wait uses its own resolution path.
+A plain blocked duty gets another turn when the board has no active duties and the polling caller has no eligible queued work. Priority, reservations, affinity, setup and delivery eligibility still apply. An agent already holding a duty cannot promote a park by polling.
 
-Finishing or failing a recorded blocker also wakes its dependents when a person changes its status by hand. An idle poll can recover an older link to a terminal blocker. A duty resumed from a prose-only checkpoint must still check the prerequisites in its brief.
+Parks created before this change qualify on the first idle poll. A new park qualifies after another duty finishes on the board, or after one hour from the park if nothing finishes. Each new park starts its own clock. Editing the title or brief preserves that clock. The scheduler promotes one duty through the normal queue and claim path. Human decisions, deploys and delivery groups waiting for children retain their own wake conditions.
+
+Finishing or failing a recorded blocker also wakes its dependents when a person changes its status by hand. A poll with no eligible queued work can recover an older link to a terminal blocker. A duty resumed from a prose-only checkpoint must still check the prerequisites in its brief.
