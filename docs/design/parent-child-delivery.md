@@ -212,9 +212,11 @@ seals per group. Settlement for each reserved operation uses its existing histor
 
 `/duty/claim`, `/duty/poll` and `/machine/poll` require explicit `delivery_protocol: 1`
 to claim or offer grouped work. Send it with grouped enqueue, wait, handoff, status
-checkpoints, completion, failure and deployment calls. `duty_children` is a read and
-takes no protocol field. It returns `{parent_id, parent, counts, children, cursor}`.
-The parent and counts are null when the group is unavailable. `duty_get` exposes
+checkpoints, completion, failure and deployment calls. Send it with `/duty/notes`
+alongside the current holder's `agent_id` to acknowledge new notes, and with `/duty/usage`
+alongside `duty_id` and `ms` to record the bound machine's usage, including after its
+session ends. `duty_children` is a read and takes no protocol field. It returns
+`{parent_id, parent, counts, children, cursor}`. The parent and counts are null when the group is unavailable. `duty_get` exposes
 `delivery_heads`, `delivery_pending`, `delivery_seal` and `delivery_result` on a
 parent. A child reports `delivery_parent_available` and its detailed contribution
 receipt. The counts are `total`, `terminal`, `integrated`, `no_changes`, `excluded`, and
@@ -240,8 +242,14 @@ children in one transaction.
 Completed child rows have no expiry deadline during retention. Terminal parent closure
 starts each completed child's configured expiry period. Reopening a child requires its
 owner and invalidates its current completion receipt while preserving the latest prior
-accepted receipt. Reopen a delivered parent as corrective work or file a fresh duty if
-a canceled group needs more work.
+accepted receipt. Handing an acknowledged child to another role also resets its current
+receipt to pending while the accumulator retains its commits. The server keeps one prior
+receipt under `previous`, including after a fresh acknowledgment. A fresh reservation and
+acknowledgment are required before completion.
+Begin and seal use the roster currently in force, including when the claim predates it.
+Child row edits contend with seal. They require an open group with no pending
+reservation for that child. Reopen a delivered parent as corrective work. File a fresh duty if a
+canceled group needs more work.
 
 ## Lifecycle and local Git protocol
 

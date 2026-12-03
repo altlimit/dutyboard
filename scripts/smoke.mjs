@@ -1978,11 +1978,15 @@ async function main() {
     const { duty_id: root } = await call("/duty/enqueue", { project_id, title: "Deliver the whole", brief: "Combine two children." }, human);
     const route = "/duty/delivery/";
     const protocol = { delivery_protocol: 1 };
+    const deliveryReady = { key: "parent_child_delivery_v1", label: "Delivery test", state: "ok" };
+    const meterMachine = await pair(human, "Delivery usage test");
+    await call("/machine/link", { project_id, setup: false }, meterMachine.machine_key);
+    await call("/machine/readiness", { items: [deliveryReady] }, meterMachine.machine_key);
     await machineCall("/duty/claim", { duty_id: root, agent_id: lane1 });
     const seed = { name: "_main", head: "1".repeat(40) };
     const prepare = { duty_id: root, agent_id: lane1, ...protocol, generation: 0, operation_id: "prepare", unpublished: true, repos: [seed] };
     check("delivery prepare requires advertised readiness", (await machineCall(route + "prepare", prepare, true)).status === 409);
-    await call("/machine/readiness", { items: [claudeReady, keeps, { key: "parent_child_delivery_v1", label: "Delivery test", state: "ok" }] }, mkey);
+    await call("/machine/readiness", { items: [claudeReady, keeps, deliveryReady] }, mkey);
     const prepared = await machineCall(route + "prepare", prepare);
     check("delivery prepare pins generation and protocol", prepared.generation === 0 && prepared.delivery_protocol === 1 && prepared.phase === "open", prepared);
     const children = [];
@@ -2005,6 +2009,28 @@ async function main() {
       check("a downgraded runner cannot claim with stale readiness", (await machineCall("/duty/claim", { duty_id: child, agent_id: lane2 }, true)).status === 409);
       await machineCall("/duty/claim", { duty_id: child, agent_id: lane2, ...protocol });
       const begin = { duty_id: child, agent_id: lane2, ...protocol, generation: index, operation_id: `contribution-${index}` };
+      if (index === 0) {
+        await call("/board/roster/set", { project_id, preset: "software" }, human);
+        const staleRole = await machineCall(route + "begin", begin, true);
+        check("delivery begin checks a team enabled during the active claim", staleRole.status === 409 &&
+          /reviewer/.test(staleRole.json.error?.message), staleRole);
+        await call("/board/roster/set", { project_id, off: true }, human);
+
+        const message = "Please address this requirement before reserving the delivery.";
+        await call("/duty/checkpoint", { duty_id: child, kind: "note", message }, human);
+        const { token } = await call("/tokens/mint", { project_id, name: "Delivery reviewer notes test" }, human);
+        const notes = { duty_id: child, agent_id: lane2, ...protocol };
+        const fakeReview = await call("/duty/notes", notes, token, { expectStatus: true });
+        const thread = await call("/duty/thread", { duty_id: child }, token);
+        check("generic credentials can read the thread without acknowledging the bound holder's notes",
+          fakeReview.status === 403 && thread.entries.some((entry) => entry.message === message), fakeReview);
+        const unread = await machineCall(route + "begin", begin, true);
+        check("delivery begin shows the bound holder the unread note", unread.status === 409 &&
+          unread.json.error?.message.includes(message), unread);
+        const wrongMachine = await call("/duty/usage", { duty_id: child, ms: 60_000, ...protocol },
+          meterMachine.machine_key, { board: project_id, expectStatus: true });
+        check("another linked machine cannot consume a grouped child's work allowance", wrongMachine.status === 403, wrongMachine);
+      }
       await machineCall(route + "begin", begin);
       const ackBody = { ...begin, no_changes: true, repos: [] };
       const ack = await machineCall(route + "ack", ackBody);
@@ -2012,14 +2038,63 @@ async function main() {
         isDeepStrictEqual(await machineCall(route + "ack", ackBody), ack), ack);
       check("delivery children cannot wait for deployment", (await machineCall("/duty/deploying", { ...begin, outcome_summary: "No child deploy." }, true)).status === 409);
       await machineCall("/duty/complete", { duty_id: child, agent_id: lane2, ...protocol, outcome_summary: "No change needed." });
+      if (index === 0) {
+        const usage = await machineCall("/duty/usage", { duty_id: child, ms: 60_000, ...protocol });
+        check("the bound machine can report usage after finishing a grouped child", usage.sessions === 1 && usage.ms === 60_000, usage);
+      }
     }
     await machineCall("/duty/claim", { duty_id: root, agent_id: lane1, ...protocol });
     const seal = { ...prepare, generation: 2, operation_id: "seal" };
+    await call("/board/roster/set", { project_id, preset: "software" }, human);
+    const staleRole = await machineCall(route + "seal", seal, true);
+    check("delivery seal checks a team enabled during the active claim", staleRole.status === 409 &&
+      /reviewer/.test(staleRole.json.error?.message), staleRole);
+    const handoff = (duty_id, agent_id, to_role) =>
+      machineCall("/duty/handoff", { duty_id, agent_id, ...protocol, to_role, note: "Continue with the combined work." });
+    await handoff(root, lane1, "qa");
+    await machineCall("/duty/claim", { duty_id: root, agent_id: lane1, ...protocol });
     await machineCall(route + "seal", seal);
+    const edit = await call("/duty/update", { duty_id: children[0], brief: "New requirements." }, human, { expectStatus: true });
+    check("a sealed parent freezes child edits", edit.status === 409 && /frozen/.test(edit.json.error?.message), edit);
     const result = await machineCall(route + "result", { ...seal, repos: [{ ...seed, mode: "no_changes" }] });
     check("only the parent records delivery", result.phase === "delivered" && result.generation === 2, result);
     await machineCall("/duty/complete", { duty_id: root, agent_id: lane1, ...protocol, outcome_summary: "Verified all pieces." });
+    const { duty_id: secondRoot } = await call("/duty/enqueue", {
+      project_id, title: "Review the corrected group", brief: "Review its child's corrective work.",
+    }, human);
+    await machineCall("/duty/claim", { duty_id: secondRoot, agent_id: lane1, ...protocol });
+    await machineCall(route + "prepare", { ...prepare, duty_id: secondRoot });
+    const { duty_id: revised } = await machineCall("/duty/enqueue", {
+      title: "Review this child", brief: "Return it once for correction.", agent_id: lane1, ...protocol,
+      role: "qa", delivery_parent_id: secondRoot,
+    });
+    await machineCall("/duty/wait-children", { duty_id: secondRoot, agent_id: lane1, ...protocol, message: "Review the child." });
+    const claimRevised = () => machineCall("/duty/claim", { duty_id: revised, agent_id: lane2, ...protocol });
+    await claimRevised();
+    const original = { duty_id: revised, agent_id: lane2, ...protocol, generation: 0, operation_id: "original" };
+    await machineCall(route + "begin", original);
+    const included = { name: seed.name, head: "2".repeat(40), base: seed.head };
+    await machineCall(route + "ack", { ...original, no_changes: false, repos: [included] });
+    await handoff(revised, lane2, "engineer");
+    await claimRevised();
+    await handoff(revised, lane2, "qa");
+    await claimRevised();
+    const completeRevised = { duty_id: revised, agent_id: lane2, ...protocol, outcome_summary: "Verified the correction." };
+    const staleReceipt = await machineCall("/duty/complete", completeRevised, true);
+    const childDetail = (await call("/duty/get", { duty_id: revised }, human)).duty;
+    check("QA send-back keeps the old receipt as history and requires a new receipt",
+      staleReceipt.status === 409 && childDetail.delivery_contribution.state === "pending" &&
+      childDetail.delivery_contribution.previous?.operation_id === "original", staleReceipt);
+    const correction = { ...original, generation: 1, operation_id: "correction" };
+    await machineCall(route + "begin", correction);
+    await machineCall(route + "ack", { ...correction, no_changes: true, repos: [] });
+    await machineCall("/duty/complete", completeRevised);
+    const receipt = (await call("/duty/get", { duty_id: revised }, human)).duty.delivery_contribution;
+    check("the fresh review preserves the prior receipt", receipt.operation_id === "correction" &&
+      receipt.previous?.operation_id === "original", receipt);
+    await call("/duty/cancel", { duty_id: secondRoot, reason: "The correction passed." }, human);
     await call("/projects/delete", { project_id, confirm: project_id }, human);
+    await call("/machines/revoke", { machine_id: meterMachine.machine_id }, human);
     await call("/machine/readiness", { items: [claudeReady, keeps] }, mkey);
   }
 

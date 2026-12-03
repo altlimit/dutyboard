@@ -2,8 +2,8 @@
 import assert from "node:assert/strict";
 import {
   cancelDuty, checkpointDuty, claimDuty, completeDuty, deleteDuty, deployedDuty, deployingDuty, deliveryOperation,
-  enqueueDuty, excludeDeliveryChild, failDuty, getDuty, handoffDuty, listDeliveryChildren, pollDuties, reopenDuty,
-  resolveDuty, updateDuty, waitDeliveryChildren,
+  enqueueDuty, excludeDeliveryChild, failDuty, getDuty, handoffDuty, listDeliveryChildren, listThread, newNotes, pollDuties,
+  reopenDuty, reportUsage, resolveDuty, updateDuty, waitDeliveryChildren,
 } from "../functions/src/duties.js";
 import { callLinkedBoard, handleMcp } from "../functions/src/mcp.js";
 import { setBoardAccess } from "../functions/src/board-access.js";
@@ -582,5 +582,168 @@ for (const competing of ["reopen", "cancel"]) {
   assert.equal(submitted.delivery_heads, undefined);
   assert.equal(submitted.delivery_pending, undefined);
   await refuse(404, () => getDuty(f.ctx(submit), { duty_id: child }), /not found/);
+}
+// Work handed back after acknowledgment must go through a new reservation and review.
+{
+  const f = await fixture();
+  await setRoster(f.ctx(owner), { project_id: board, preset: "software" });
+  const root = await f.root();
+  const child = await f.child(root, { role: "qa" });
+  const sibling = await f.child(root);
+  await f.wait(root);
+  await f.claim(child);
+  const original = wire(child, "m1/2", 0, "firstReview");
+  await f.op("begin", original);
+  await refuse(409, () => updateDuty(f.ctx(owner), { duty_id: child, brief: "New scope." }), /settle this child's pending contribution/);
+  const ack = { ...original, no_changes: false, repos: [{ ...contributed, base: seed.head }] };
+  await f.op("ack", ack);
+  const accepted = f.row(child).delivery_contribution;
+  const sendBack = () => handoffDuty(f.ctx(), { ...request(child, "m1/2"), to_role: "engineer", note: "Revise the change." });
+  const raced = await race(f, (op) => op.key === child && op.data?.role === "engineer",
+    sendBack, () => cancel(f, sibling));
+  assert.equal(raced.error?.details?.concurrent_write, true);
+  assert.deepEqual(f.row(child).delivery_contribution, accepted);
+  assert.equal(f.row(root).delivery_group.counts.integrated, 1);
+  assert.equal(f.row(root).delivery_group.counts.failed, 1);
+
+  await sendBack();
+  assert.deepEqual(f.row(child).delivery_contribution, { state: "pending", previous: accepted });
+  assert.equal(f.row(root).delivery_group.counts.integrated, 0);
+  assert.deepEqual(f.row(root).delivery_group.heads, [contributed]);
+  await excludeDeliveryChild(f.ctx(owner), { duty_id: sibling, reason: "No work required." });
+  await f.claim(child);
+  await handoffDuty(f.ctx(), { ...request(child, "m1/2"), to_role: "qa", note: "Correction ready for review." });
+  await f.claim(child);
+  await refuse(409, () => f.finish(child), /acknowledged delivery receipt/);
+  assert.deepEqual(await f.op("ack", ack), reply(child, root, 1, "firstReview"));
+  await refuse(409, () => f.finish(child), /acknowledged delivery receipt/);
+  assert.equal(f.row(root).waiting_on, "children");
+
+  const correction = wire(child, "m1/2", 1, "newReview");
+  const corrected = { name: "_main", head: "3".repeat(40), base: contributed.head };
+  assert.deepEqual(await f.op("begin", correction), { ...reply(child, root, 1, "newReview"), reserved_generation: 2 });
+  assert.deepEqual(await f.op("ack", { ...correction, no_changes: false, repos: [corrected] }), reply(child, root, 2, "newReview"));
+  assert.deepEqual(f.row(child).delivery_contribution.previous, accepted);
+  await sendBack();
+  const pendingAgain = f.row(child).delivery_contribution;
+  assert.equal(pendingAgain.previous.operation_id, "newReview");
+  assert.equal(pendingAgain.previous.previous, undefined);
+  await f.claim(child);
+  await handoffDuty(f.ctx(), { ...request(child, "m1/2"), to_role: "qa", note: "The follow-up is ready." });
+  await f.claim(child);
+  await f.noChange(child, root, 2, "followUpReview");
+  await f.finish(child);
+  assert.equal(f.row(child).delivery_contribution.operation_id, "followUpReview");
+  assert.equal(f.row(child).delivery_contribution.previous.operation_id, "newReview");
+  assert.equal(f.row(root).delivery_group.counts.integrated, 0);
+  assert.equal(f.row(root).delivery_group.counts.no_changes, 1);
+  assert.equal(f.row(root).status, "queued");
+}
+
+{
+  const f = await fixture();
+  const root = await f.root();
+  const child = await f.child(root);
+  await f.wait(root);
+  await f.claim(child);
+  const requestNotes = request(child, "m1/2");
+  const note = "Review the new condition before reserving changes.";
+  const addNote = (duty_id, message) => checkpointDuty(f.ctx(owner), { duty_id, message, kind: "note" });
+  await addNote(child, note);
+  const seen = f.row(child).notes_seen_at;
+  await refuse(403, () => newNotes(f.ctx(agent), requestNotes), /machine/);
+  await refuse(403, () => newNotes(f.ctx(desktop), request(child, "m2/2")), /another machine/);
+  await refuse(409, () => newNotes(f.ctx(), { duty_id: child, agent_id: "m1/2" }), /protocol/);
+  await refuse(409, () => newNotes(f.ctx(), request(child, "m1/3")), /holding/);
+  assert.ok((await listThread(f.ctx(agent), { duty_id: child })).entries.some((entry) => entry.message === note));
+  assert.equal(f.row(child).notes_seen_at, seen);
+  await refuse(409, () => f.op("begin", wire(child, "m1/2", 0, "reviewNote")), /Review the new condition/);
+  await addNote(child, "A second condition.");
+  const delivered = await newNotes(f.ctx(), requestNotes);
+  assert.equal(delivered.notes[0].message, "A second condition.");
+  assert.deepEqual(await newNotes(f.ctx(), requestNotes), { notes: [] });
+
+  const usage = { duty_id: child, ms: 60_000, ...protocol };
+  await refuse(403, () => reportUsage(f.ctx(desktop), usage), /another machine/);
+  await refuse(409, () => reportUsage(f.ctx(), { duty_id: child, ms: usage.ms }), /protocol/);
+  assert.equal(f.table("duty_usage").get(child), undefined);
+  await f.noChange(child, root, 0, "reviewAfterNotes");
+  await f.finish(child);
+  assert.deepEqual(await reportUsage(f.ctx(), usage), { ok: true, duty_id: child, ms: 60_000, sessions: 1 });
+  await refuse(403, () => reportUsage(f.ctx(desktop), usage), /another machine/);
+  assert.equal(f.table("duty_usage").get(child).sessions, 1);
+
+  const standalone = await f.file();
+  await claimDuty(f.ctx(), { duty_id: standalone, agent_id: "m1/2" });
+  await addNote(standalone, "Current standalone note.");
+  const legacy = await newNotes(f.ctx(agent), { duty_id: standalone, agent_id: "m1/2" });
+  assert.equal(legacy.notes[0].message, "Current standalone note.");
+  assert.equal((await reportUsage(f.ctx(), { duty_id: standalone, ms: 60_000 })).sessions, 1);
+}
+
+{
+  const f = await fixture();
+  const root = await f.root(false);
+  await checkpointDuty(f.ctx(owner), { duty_id: root, kind: "note", message: "Still unread." });
+  const seen = f.row(root).notes_seen_at;
+  const raced = await interleaveStoreCall(f.store, "query", (collection, query) =>
+    collection === "threads" && query.where.some((filter) => filter.field === "duty_id" && filter.value === root),
+  () => newNotes(f.ctx(agent), { duty_id: root, agent_id: "m1/1" }),
+  () => f.op("prepare", seedBody(root)));
+  assert.equal(raced.error?.status, 409);
+  assert.match(raced.error.message, /joined a delivery group/);
+  assert.equal(f.row(root).notes_seen_at, seen);
+  assert.equal((await newNotes(f.ctx(), request(root))).notes[0].message, "Still unread.");
+}
+
+for (const action of ["begin", "seal"]) {
+  const f = await fixture();
+  const root = await f.root();
+  const child = await f.child(root);
+  await f.wait(root);
+  await f.claim(child);
+  if (action === "seal") {
+    await f.noChange(child, root, 0);
+    await f.finish(child);
+    await f.claim(root, "m1/1");
+  }
+  const body = action === "begin" ? wire(child, "m1/2", 0, "beginWithNewTeam")
+    : { ...wire(root, "m1/1", 1, "sealWithNewTeam"), repos: [seed] };
+  assert.equal(f.row(body.duty_id).role, null);
+  await setRoster(f.ctx(owner), { project_id: board, preset: "software" });
+  await refuse(409, () => f.op(action, body), /reviewer must accept/);
+  assert.equal(f.row(root).delivery_group.pending, null);
+  assert.equal(f.row(root).delivery_group.seal, null);
+  await handoffDuty(f.ctx(), { ...request(body.duty_id, body.agent_id), to_role: "qa", note: "Review this with the new team." });
+  await f.claim(body.duty_id, body.agent_id);
+  assert.equal((await f.op(action, body)).ok, true);
+}
+
+// An edit and a seal contend even though they write different duty rows.
+{
+  const f = await fixture();
+  const root = await f.root();
+  const child = await f.child(root);
+  await f.wait(root);
+  await f.claim(child);
+  await f.noChange(child, root, 0);
+  await f.finish(child);
+  await f.claim(root, "m1/1");
+  const edit = () => updateDuty(f.ctx(owner), { duty_id: child, brief: "Revised requirements." });
+  const seal = { ...wire(root, "m1/1", 1, "sealReview"), repos: [seed] };
+  const original = f.row(child).brief;
+  const sealWins = await race(f, (op) => op.key === child && op.data?.brief === "Revised requirements.",
+    edit, () => f.op("seal", seal));
+  assert.equal(sealWins.error?.details?.concurrent_write, true);
+  await refuse(409, edit, /frozen/);
+  assert.equal(f.row(child).brief, original);
+
+  await f.op("unseal", { ...seal, unpublished: true });
+  const editWins = await race(f, (op) => op.key === root && op.data?.delivery_group?.phase === "sealed",
+    () => f.op("seal", { ...seal, operation_id: "sealAgain" }), edit);
+  assert.equal(editWins.error?.details?.concurrent_write, true);
+  assert.equal(f.row(child).brief, "Revised requirements.");
+  assert.equal(f.row(root).delivery_group.phase, "open");
+  assert.equal(f.row(root).delivery_group.seal, null);
 }
 console.log("Delivery protocol 1 passed: machine, role and board gates, exact receipts and replay, bounded membership and paging, terminal/reopen behavior and guarded races.");

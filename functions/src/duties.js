@@ -557,8 +557,13 @@ function releaseFromChildren(now) {
   };
 }
 
-async function childTransition(ctx, duty, next, ops, now) {
-  const root = await deliveryRootOf(ctx, duty);
+function pendingDeliveryContribution(duty) {
+  const { previous, ...current } = duty.delivery_contribution;
+  const receipt = acceptedContribution(duty) ? current : previous;
+  return { state: "pending", ...(receipt ? { previous: receipt } : {}) };
+}
+
+function childTransition(root, duty, next, ops, now) {
   const group = root.delivery_group;
   mutableDelivery(duty, group);
   const counts = changeDeliveryCounts(group.counts, duty, next);
@@ -656,7 +661,7 @@ export async function excludeDeliveryChild(ctx, body) {
       kind: "checkpoint", message: reason, metadata: { delivery_contribution: "excluded" }, created_at: now,
     }),
   ];
-  const parent = await childTransition(ctx, child, { ...child, ...next }, ops, now);
+  const parent = childTransition(await deliveryRootOf(ctx, child), child, { ...child, ...next }, ops, now);
   await writeDutyOps(ctx, ops);
   await publishDelivery(ctx, project.key, { id: child.key });
   await publishDelivery(ctx, project.key, parent);
@@ -778,7 +783,7 @@ function deliveryReply(action, dutyId, rootId, operationId, generation) {
 }
 
 async function reviewDelivery(ctx, project, duty) {
-  const roster = duty.role ? await rosterInForce(ctx, project.key) : null;
+  const roster = await rosterInForce(ctx, project.key);
   const role = roleFor(roster, duty);
   refuseUnreviewed(roster, role);
   if (roster?.roles.some((candidate) => candidate.reviews) && !role?.reviews) {
@@ -830,19 +835,20 @@ function changeContribution(root, duty, group, id, action, receipt, now) {
   group.pending = null;
   if (action === "abort") return {};
 
-  const previous = new Map(group.heads.map(({ name, head }) => [name, head]));
+  const bases = new Map(group.heads.map(({ name, head }) => [name, head]));
   const changed = receipt.repos.some(({ base, head }) => base !== head);
-  if (receipt.repos.some(({ name, base }) => !previous.has(name) || (previous.get(name) && previous.get(name) !== base)) ||
+  if (receipt.repos.some(({ name, base }) => !bases.has(name) || (bases.get(name) && bases.get(name) !== base)) ||
       receipt.no_changes === changed) {
     throw conflict("the contribution must match the current repository seeds and its no_changes flag");
   }
   const heads = new Map(receipt.repos.map(({ name, head }) => [name, head]));
   group.heads = group.heads.map((repo) => heads.has(repo.name) ? { ...repo, head: heads.get(repo.name) } : repo);
   group.generation++;
+  const { previous } = duty.delivery_contribution;
   return {
     delivery_contribution: {
       state: receipt.no_changes ? "no_changes" : "integrated", generation: group.generation,
-      operation_id: id, repos: receipt.repos, at: now,
+      operation_id: id, repos: receipt.repos, at: now, ...(previous ? { previous } : {}),
     },
     updated_at: now,
   };
@@ -2576,9 +2582,13 @@ export async function handoffDuty(ctx, body) {
   const status = question ? "needs_decision" : "queued";
   const base = RANK[duty.priority] ?? RANK.next;
 
+  // The next holder may revise the work. Retain the receipt as evidence and let the
+  // next reviewer attest to the accumulated work again.
+  const contribution = deliveryRoot && acceptedContribution(duty) ? pendingDeliveryContribution(duty) : null;
   const next = {
     ...stripMeta(duty),
     ...PARKED,
+    ...(contribution ? { delivery_contribution: contribution } : {}),
     status,
     role: to.id,
     handoff: { from: from.id, from_name: from.name, to: to.id, note, sent_back: sentBack, at: now, ...(workedWith ? { worked_with: workedWith } : {}), ...(checks ? { checks } : {}) },
@@ -2596,7 +2606,6 @@ export async function handoffDuty(ctx, body) {
   };
   const ops = [
     ...putDuty(duty, next),
-    ...(deliveryRoot ? putDuty(deliveryRoot, {}) : []),
     putOp("threads", threadId(), {
       duty_id: duty.key,
       project_id: project.key,
@@ -2640,7 +2649,10 @@ export async function handoffDuty(ctx, body) {
   const agent = await ctx.store.get("agents", aKey);
   if (agent && agent.active_duty_id === duty.key) ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
 
+  const parent = contribution ? childTransition(deliveryRoot, duty, next, ops, now) : null;
+  if (deliveryRoot && !parent) ops.push(...putDuty(deliveryRoot, {}));
   await writeDutyOps(ctx, ops);
+  if (parent) await publishDelivery(ctx, project.key, parent);
   await ctx.publish(project.key, duty.key, {
     t: "duty",
     id: duty.key,
@@ -2755,7 +2767,8 @@ async function withinBudget(ctx, duty, board, project, now, deliveryRoot) {
 }
 
 /**
- * `POST /duty/usage` — `{ duty_id, ms }`. A machine says how long a session it ran on a duty lasted.
+ * `POST /duty/usage` — `{ duty_id, ms, delivery_protocol? }`. A machine reports how long its session lasted.
+ * A grouped duty stays bound to the same machine after the session ends.
  *
  * Time is kept in a row of its own. Its write shares the duty revision so a late report cannot
  * recreate usage after the duty is removed.
@@ -2764,6 +2777,7 @@ export async function reportUsage(ctx, body) {
   if (!ctx.caller.machineId) throw forbidden("only the machine that ran a session reports its time");
   const duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
+  if (deliveryMember(duty)) await requireDeliveryMachine(ctx, body, duty);
   const ms = intIn(body.ms, "ms", 0, 24 * 60 * 60 * 1000, 0);
   const row = await ctx.store.get("duty_usage", duty.key);
   const next = { project_id: project.key, owner_uid: project.owner_uid, duty_id: duty.key, ms: ((row && row.ms) || 0) + ms, sessions: ((row && row.sessions) || 0) + 1, updated_at: Date.now() };
@@ -3015,7 +3029,7 @@ ${clip(summary, 3960)}`;
   const groupEvents = grouped && !duty.delivery_parent_id
     ? await closeDeliveryGroup(ctx, duty, summary, finished, ops, now) : [];
   const deliveryParent = duty.delivery_parent_id
-    ? await childTransition(ctx, duty, { ...duty, ...finished }, ops, now) : null;
+    ? childTransition(await deliveryRootOf(ctx, duty), duty, { ...duty, ...finished }, ops, now) : null;
   ops.push(...putDuty(duty, finished));
 
   const holder = agentId || duty.assigned_agent_id;
@@ -3707,20 +3721,23 @@ async function markNotesSeen(ctx, duty, notes) {
   const current = await ctx.store.get("duties", duty.key);
   if (!current || current.status !== "active" || current.assigned_agent_id !== duty.assigned_agent_id || current.claimed_at !== duty.claimed_at) return;
   if ((current.notes_seen_at || 0) >= seen) return;
+  if (deliveryMember(current) && !deliveryMember(duty)) {
+    throw conflict("the duty joined a delivery group while its notes were being read; try again");
+  }
   await writeDutyOps(ctx, putDuty(current, { notes_seen_at: seen }));
 }
 
 /**
- * `POST /duty/notes` — `{ duty_id }`. What people have written on a duty since the session working it
- * was last shown, which counts as showing it: the machine holding the duty hands these to the session
- * while it works, so "also do X" changes the work in progress instead of waiting for its finish to be
- * refused. Empty when there is nothing new.
+ * `POST /duty/notes` — `{ duty_id, agent_id, delivery_protocol? }`. Read and acknowledge
+ * new notes for the active session. The bound machine forwards them to the agent
+ * while it works. Empty when there is nothing new.
  */
 export async function newNotes(ctx, body) {
   requireAgent(ctx.caller);
   const agentId = agentIdFrom(ctx, body, { required: true });
   const duty = await loadDuty(ctx, body.duty_id);
   await projectOfDuty(ctx.caller, duty, ctx.store);
+  if (deliveryMember(duty)) await requireDeliveryMachine(ctx, body, duty);
   if (duty.status !== "active" || duty.assigned_agent_id !== agentId) {
     throw conflict(`duty '${duty.key}' is not one you are holding`, { status: duty.status });
   }
@@ -3796,11 +3813,7 @@ export async function reopenDuty(ctx, body) {
   const usage = await ctx.store.get("duty_usage", duty.key);
   const usedMs = (usage && usage.ms) || 0;
 
-  const contribution = duty.delivery_parent_id ? {
-    state: "pending",
-    ...(acceptedContribution(duty) ? { previous: duty.delivery_contribution }
-      : duty.delivery_contribution.previous ? { previous: duty.delivery_contribution.previous } : {}),
-  } : null;
+  const contribution = duty.delivery_parent_id ? pendingDeliveryContribution(duty) : null;
   const ops = [
     putOp("threads", threadId(), {
       duty_id: duty.key,
@@ -3855,7 +3868,7 @@ export async function reopenDuty(ctx, body) {
   }
 
   const parent = contribution
-    ? await childTransition(ctx, duty, { ...duty, status: "queued", delivery_contribution: contribution }, ops, now) : null;
+    ? childTransition(await deliveryRootOf(ctx, duty), duty, { ...duty, status: "queued", delivery_contribution: contribution }, ops, now) : null;
   await writeDutyOps(ctx, ops);
   if (parent) await publishDelivery(ctx, project.key, parent);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "queued" });
@@ -3981,6 +3994,11 @@ export async function updateDuty(ctx, body) {
   }
 
   const ops = [];
+  if (duty.delivery_parent_id) {
+    const root = await deliveryRootOf(ctx, duty);
+    mutableDelivery(duty, root.delivery_group);
+    ops.push(...putDuty(root, {}));
+  }
   // Marked done by hand is still work done. Moved to failed by hand is a person calling it off,
   // which is what a cancellation is, and is not counted.
   if (next.status === "done" && duty.status !== "done") ops.push(finishOp(project, duty, "done", now));
