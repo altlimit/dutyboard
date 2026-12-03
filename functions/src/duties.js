@@ -222,6 +222,7 @@ const FREES_AGENT = new Set(["needs_decision", "blocked", "done", "failed", "que
 const NOT_WAITING = Object.freeze({ waiting_on: null, waiting_for: null, wake_at: null, waiting_rev: null });
 /** And a duty its session stops working: the report a wake left (`deploy_report`) was for that session. */
 export const PARKED = Object.freeze({ ...NOT_WAITING, deploy_report: null });
+const hasRecordedWait = duty => !!(duty.waiting_on || duty.waiting_for);
 const waitingForDeploy = (duty) => duty.status === "blocked" && duty.waiting_on === "deploy";
 
 /** Kept for the calling machine, which has the duty's worktree and its conversation (see claimBlocker). */
@@ -301,33 +302,74 @@ export async function pollDuties(ctx, body) {
 export async function runnableDuties(ctx, projectKey, agentId, limit, project = null, now = Date.now(), deliveryReady = false) {
   const teamed = hasRoster(project || (await ctx.store.get("projects", projectKey)));
   const settingUp = await hasUnfinished(ctx, projectKey, [{ field: "kind", op: "=", value: "setup" }]);
-  const eligible = [];
-  let cursor = null;
-  let scanned = 0;
-  do {
-    const page = await ctx.store.query("duties", {
-      where: [
-        { field: "project_id", op: "=", value: projectKey },
-        { field: "status", op: "=", value: "queued" },
-      ],
-      order: [
-        { field: "prio_rank", dir: "asc" },
-        { field: "created_at", dir: "asc" },
-      ],
-      limit: Math.min(limit + RUNNABLE_OVERFETCH, MAX_OPEN_DUTIES - scanned),
-      ...(cursor ? { cursor } : {}),
-    });
-    const candidates = page.rows.filter((duty) => deliveryMachineMatches(ctx, duty, deliveryReady));
-    const roots = await ctx.store.getMany("duties", [...new Set(candidates.map((duty) => duty.delivery_parent_id).filter(Boolean))]);
-    const present = await presenceFor(ctx, candidates);
-    eligible.push(...candidates.filter((duty) =>
-      (!duty.delivery_parent_id || deliveryChildRunnable(duty, roots.get(duty.delivery_parent_id))) &&
-      !claimBlocker(ctx, duty, agentId, present, now, teamed) && (!settingUp || duty.kind === "setup")));
-    cursor = page.cursor;
-    scanned += page.rows.length;
-    // Model-specific duties for other machines must not hide later runnable work.
-  } while (cursor && eligible.length < limit && scanned < MAX_OPEN_DUTIES);
-  return firstThingsFirst(eligible).slice(0, limit);
+  let blockers;
+  const queued = await readLane("queued", limit);
+  if (queued.length) return queued;
+
+  // One previously parked duty may take the next turn. Claim still acquires the holder
+  // and lane, and rechecks machine eligibility and delivery state against current rows.
+  const [parked] = await readLane("blocked", 1);
+  if (!parked) return [];
+  try {
+    // A legacy link can outlive a manual completion. Guard that blocker's revision
+    // as well, so reopening it during the poll wins over a stale observation.
+    const ops = parked.blocked_by
+      ? [...putDuty(blockers.get(parked.blocked_by), {}), ...releaseBlocker(parked, now)]
+      : putDuty(parked, { status: "queued", idle_retried: true, updated_at: now });
+    await writeDutyOps(ctx, ops);
+  } catch (err) {
+    if (!err.details?.concurrent_write) throw err;
+    return readLane("queued", limit);
+  }
+  await ctx.publish(projectKey, parked.key, { t: "duty", id: parked.key, status: "queued" });
+  // Another poll may already have claimed it, or higher priority work may have arrived.
+  return readLane("queued", limit);
+
+  async function readLane(status, count) {
+    const eligible = [];
+    let cursor = null;
+    let scanned = 0;
+    do {
+      const page = await ctx.store.query("duties", {
+        where: [
+          { field: "project_id", op: "=", value: projectKey },
+          { field: "status", op: "=", value: status },
+        ],
+        order: [
+          { field: "prio_rank", dir: "asc" },
+          { field: "created_at", dir: "asc" },
+        ],
+        limit: Math.min(count + RUNNABLE_OVERFETCH, MAX_OPEN_DUTIES - scanned),
+        ...(cursor ? { cursor } : {}),
+      });
+      if (status === "blocked") {
+        blockers = await ctx.store.getMany("duties", [...new Set(page.rows.map(row => row.blocked_by).filter(Boolean))]);
+      }
+      const candidates = page.rows.filter((duty) =>
+        (status === "queued" || idleRetryDue(duty, blockers, now)) &&
+        deliveryMachineMatches(ctx, duty, deliveryReady));
+      const roots = await ctx.store.getMany("duties", [...new Set(candidates.map((duty) => duty.delivery_parent_id).filter(Boolean))]);
+      const present = await presenceFor(ctx, candidates);
+      eligible.push(...candidates.filter((duty) =>
+        (!duty.delivery_parent_id || deliveryChildRunnable(duty, roots.get(duty.delivery_parent_id))) &&
+        !claimBlocker(ctx, duty, agentId, present, now, teamed) && (!settingUp || duty.kind === "setup")));
+      cursor = page.cursor;
+      scanned += page.rows.length;
+      // Model-specific duties for other machines must not hide later runnable work.
+    } while (cursor && eligible.length < count && scanned < MAX_OPEN_DUTIES);
+    return firstThingsFirst(eligible).slice(0, count);
+  }
+}
+
+// Legacy plain parks have no retry marker. After their first idle turn, allow at
+// least an hour from their next park before spending another session on the same wait.
+function idleRetryDue(duty, blockers, now) {
+  if (hasRecordedWait(duty)) return false;
+  if (duty.blocked_by) {
+    const blocker = blockers.get(duty.blocked_by);
+    return blocker?.project_id === duty.project_id && (blocker.status === "done" || blocker.status === "failed");
+  }
+  return !duty.idle_retried || now >= duty.updated_at + HOUR_MS;
 }
 
 async function hasUnfinished(ctx, projectKey, where) {
@@ -394,6 +436,13 @@ export async function blockBehindSetup(ctx, project, setup, machineName, now = D
   return { ops, events };
 }
 
+function releaseBlocker(duty, now) {
+  return putDuty(duty, {
+    ...NOT_WAITING, status: "queued", priority: "immediate_blocker", prio_rank: RANK.immediate_blocker,
+    blocked_by: null, holder: null, lane: null, updated_at: now,
+  });
+}
+
 /** Everything blocked behind `duty`, put back at the front of the queue, as ops. Answers their ids. */
 async function unblockWaiting(ctx, duty, now, ops, except = null) {
   const { rows } = await ctx.store.query("duties", {
@@ -404,21 +453,8 @@ async function unblockWaiting(ctx, duty, now, ops, except = null) {
     ],
     limit: MAX_ACTIVE_READ,
   });
-  const waitingDuties = rows.filter((row) => row.key !== except);
-  for (const waiting of waitingDuties) {
-    ops.push(
-      ...putDuty(waiting, {
-        ...NOT_WAITING,
-        status: "queued",
-        priority: "immediate_blocker",
-        prio_rank: RANK.immediate_blocker,
-        blocked_by: null,
-        holder: null,
-        lane: null,
-        updated_at: now,
-      }),
-    );
-  }
+  const waitingDuties = rows.filter((row) => row.key !== except && !hasRecordedWait(row));
+  for (const waiting of waitingDuties) ops.push(...releaseBlocker(waiting, now));
   return waitingDuties.map((r) => r.key);
 }
 
@@ -4013,17 +4049,21 @@ export async function updateDuty(ctx, body) {
     }
   }
 
+  const wasTerminal = duty.status === "done" || duty.status === "failed";
+  const isTerminal = next.status === "done" || next.status === "failed";
+  const waiting = isTerminal && !wasTerminal ? await unblockWaiting(ctx, duty, now, ops) : [];
+
   // A note through its guard (note-write.js): what this edit changed, onto the note as it is now.
   if (duty.kind === "note") await changeNote(ctx, duty.key, () => editsOf(duty, next));
   else await writeDutyOps(ctx, [...putDuty(duty, next), ...ops]);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: next.status });
 
+  for (const id of waiting) await ctx.publish(project.key, id, { t: "duty", id, status: "queued" });
+
   // The status dropdown can also move a duty out of `done`, without a note and without
   // meaning to — `/duty/reopen` is the path that says why, but this one exists and has to
   // leave the same world behind it. A duty that is no longer finished must not still be in
   // the index of finished work.
-  const wasTerminal = duty.status === "done" || duty.status === "failed";
-  const isTerminal = next.status === "done" || next.status === "failed";
   if (wasTerminal && !isTerminal) await unindexDuties(ctx, [duty.key]);
   // Finished by hand is finished: the notes it came from go as they would on duty_complete.
   if (isTerminal && next.status !== duty.status) await removeFinishedSourceNotes(ctx, project.key, duty, next.status);
@@ -4341,20 +4381,9 @@ export async function loadDuty(ctx, id) {
 async function unblockParent(ctx, duty, now, ops) {
   if (!duty.parent_id) return null;
   const parent = await ctx.store.get("duties", duty.parent_id);
-  if (!parent || parent.project_id !== duty.project_id || waitingForChildren(parent) ||
+  if (!parent || parent.project_id !== duty.project_id || hasRecordedWait(parent) ||
       parent.status !== "blocked" || parent.blocked_by !== duty.key) return null;
-  ops.push(
-    ...putDuty(parent, {
-      ...NOT_WAITING,
-      status: "queued",
-      priority: "immediate_blocker",
-      prio_rank: RANK.immediate_blocker,
-      blocked_by: null,
-      holder: null,
-      lane: null,
-      updated_at: now,
-    }),
-  );
+  ops.push(...releaseBlocker(parent, now));
   return parent.key;
 }
 

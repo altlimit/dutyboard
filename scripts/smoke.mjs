@@ -1270,6 +1270,79 @@ async function main() {
 
   const lane1 = `${prefix}/1`;
   const lane2 = `${prefix}/2`;
+  {
+    const project_id = `idle-${Date.now().toString(36)}`;
+    const { rules_duty_id } = await call("/projects/create", { name: "Idle retry", project_id, profile: { repo_url: "https://github.com/example/idle.git" } }, human);
+    await call("/duty/update", { duty_id: rules_duty_id, status: "done" }, human);
+    await call("/machine/link", { project_id, setup: false }, mkey);
+    const onBoard = { board: project_id };
+    const file = async (title, priority) => (await call("/duty/enqueue", { project_id, title, brief: title, priority }, human)).duty_id;
+    const status = async id => (await call("/duty/get", { duty_id: id }, human)).duty.status;
+    const park = async (id, agent_id, set_status) => call("/duty/checkpoint", {
+      duty_id: id, agent_id, set_status, affinity: true, message: "Check again after other work",
+    }, mkey, onBoard);
+    const plain = await file("Plain park", "next");
+    const ordinary = await file("Ordinary work", "backlog");
+    await call("/duty/claim", { duty_id: plain, agent_id: lane1 }, mkey, onBoard);
+    await park(plain, lane1, "blocked");
+    const ordinaryPoll = await call("/duty/poll", { agent_id: lane1 }, mkey, onBoard);
+    check("runnable backlog precedes a higher-priority plain park",
+      ordinaryPoll.runnable_duties[0]?.id === ordinary && await status(plain) === "blocked", ordinaryPoll);
+    await call("/duty/claim", { duty_id: ordinary, agent_id: lane1 }, mkey, onBoard);
+    await park(ordinary, lane1, "needs_decision");
+    await call("/duty/enqueue", { project_id, title: "Later", brief: "Delayed work", priority: "delayed", delay_seconds: 3600 }, human);
+    const [machine, agentPoll] = await Promise.all([
+      call("/machine/poll", {}, mkey), call("/duty/poll", { agent_id: lane1 }, mkey, onBoard),
+    ]);
+    const offered = machine.boards.find(b => b.project_id === project_id)?.runnable;
+    check("both poll paths offer the same queued retry and keep its machine affinity",
+      offered?.length === 1 && offered[0].duty_id === plain && offered[0].resumes &&
+      agentPoll.runnable_duties[0]?.id === plain && await status(plain) === "queued", offered);
+    const lanes = [lane1, lane2];
+    const claims = await Promise.all(lanes.map(agent_id => call("/duty/claim", { duty_id: plain, agent_id }, mkey,
+      { ...onBoard, expectStatus: true })));
+    check("exactly one agent reclaims the parked duty", claims.map(r => r.status).sort().join() === "200,409", claims);
+    const winner = lanes[claims.findIndex(r => r.status === 200)];
+    await park(plain, winner, "blocked");
+    const idle = await call("/duty/poll", { agent_id: winner }, mkey, onBoard);
+    check("an immediate second park stays blocked and the decision stays with its owner",
+      !idle.runnable_duties.length && await status(plain) === "blocked" && await status(ordinary) === "needs_decision");
+    await call("/duty/update", { duty_id: plain, status: "queued" }, human);
+    await call("/duty/claim", { duty_id: plain, agent_id: winner }, mkey, onBoard);
+    const blocker = await call("/duty/enqueue", { title: "Linked blocker", brief: "Dependency", priority: "immediate_blocker",
+      spawned_by: plain, agent_id: winner }, mkey, onBoard);
+    await call("/duty/claim", { duty_id: blocker.duty_id, agent_id: winner }, mkey, onBoard);
+    await call("/duty/poll", { agent_id: winner }, mkey, onBoard);
+    check("idle poll preserves an unfinished linked blocker", await status(plain) === "blocked");
+    await call("/duty/update", { duty_id: blocker.duty_id, status: "done" }, human);
+    const woke = (await call("/duty/get", { duty_id: plain }, human)).duty;
+    check("finishing a blocker by hand wakes its dependent", woke.status === "queued" && !woke.blocked_by && woke.priority === "immediate_blocker", woke);
+    if (LOCAL) {
+      await call("/duty/update", { duty_id: plain, status: "done" }, human);
+      // Two open duties already exist. Seed the remaining 498 as old rows, with
+      // the only eligible park at the end of the blocked lane on a full board.
+      const { owner_uid } = await dsGet("duties", plain, human);
+      const documents = Array.from({ length: 498 }, (_, index) => ({
+        key: `${project_id}-old-${index}`,
+        data: { project_id, owner_uid, title: "Old park", brief: "Resume", status: "blocked",
+          priority: "next", prio_rank: 1, created_at: index + 1, updated_at: index + 1,
+          ...(index < 497 ? { waiting_on: "deploy" } : {}) },
+      }));
+      for (let i = 0; i < documents.length; i += 50) {
+        const seeded = await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/duties/documents`, {
+          method: "POST", headers: { "content-type": "application/json", authorization: "Bearer dev" },
+          body: JSON.stringify({ documents: documents.slice(i, i + 50) }),
+        });
+        if (!seeded.ok) throw new Error(`seeding old parked duties returned ${seeded.status}`);
+      }
+      const legacy = documents.at(-1).key;
+      const full = await call("/duty/poll", { limit: 1, agent_id: winner }, mkey, onBoard);
+      check("an idle poll finds the legacy park at the end of a full board",
+        full.runnable_duties[0]?.id === legacy && await status(legacy) === "queued", full);
+    }
+    await call("/projects/delete", { project_id, confirm: project_id }, human);
+  }
+
   const signsAsAlpha = await call("/duty/poll", { agent_id: "alpha" }, mkey, { expectStatus: true, board: mBoard });
   check("a machine cannot sign as someone else's agent", signsAsAlpha.status === 403, signsAsAlpha.json);
 
@@ -1971,9 +2044,10 @@ async function main() {
   if (LOCAL) {
     const project_id = `smoke-delivery-${Date.now().toString(36)}`;
     const machineCall = (path, args, expectStatus) => call(path, args, mkey, { board: project_id, expectStatus });
-    await call("/projects/create", {
+    const { rules_duty_id } = await call("/projects/create", {
       name: "Grouped delivery", project_id, profile: { repo_url: "https://github.com/example/delivery.git" }, runner: { parallel: 2 },
     }, human);
+    await call("/duty/update", { duty_id: rules_duty_id, status: "done" }, human);
     await call("/machine/link", { project_id, setup: false }, mkey);
     const { duty_id: root } = await call("/duty/enqueue", { project_id, title: "Deliver the whole", brief: "Combine two children." }, human);
     const route = "/duty/delivery/";
@@ -2008,6 +2082,11 @@ async function main() {
     for (const [index, child] of children.entries()) {
       check("a downgraded runner cannot claim with stale readiness", (await machineCall("/duty/claim", { duty_id: child, agent_id: lane2 }, true)).status === 409);
       await machineCall("/duty/claim", { duty_id: child, agent_id: lane2, ...protocol });
+      if (index === children.length - 1) {
+        const idle = await machineCall("/duty/poll", { agent_id: lane1, ...protocol });
+        check("an idle delivery-capable poll preserves the parent wait",
+          !idle.runnable_duties.length && (await call("/duty/get", { duty_id: root }, human)).duty.waiting_on === "children");
+      }
       const begin = { duty_id: child, agent_id: lane2, ...protocol, generation: index, operation_id: `contribution-${index}` };
       if (index === 0) {
         await call("/board/roster/set", { project_id, preset: "software" }, human);
@@ -2105,7 +2184,8 @@ async function main() {
   // for the machine alone. On a board of its own, with a team, so the finish's work for a split duty shows.
   {
     const deployPid = `smoke-deploys-${Date.now().toString(36)}`;
-    await call("/projects/create", { name: "Deploys", project_id: deployPid, profile: { type: "webapp", repo_url: "https://github.com/example/deploys.git" }, runner: { parallel: 1 }, roster: "auto" }, human);
+    const { rules_duty_id } = await call("/projects/create", { name: "Deploys", project_id: deployPid, profile: { type: "webapp", repo_url: "https://github.com/example/deploys.git" }, runner: { parallel: 1 }, roster: "auto" }, human);
+    await call("/duty/update", { duty_id: rules_duty_id, status: "done" }, human);
     await call("/machine/link", { project_id: deployPid, setup: false }, mkey);
     await call(
       "/projects/profile",
@@ -2129,10 +2209,11 @@ async function main() {
     const notTheMachine = await call("/duty/deploying", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "New hero." }, deployAgent, { expectStatus: true });
     check("only a machine holds a duty for its deploy", notTheMachine.status === 403, notTheMachine);
     const holding = await call("/duty/deploying", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "New hero.", waiting_for: "deploy.yml for 3f2a9c1b7d4e" }, mkey, onDeploys);
+    const deployPoll = await call("/duty/poll", { agent_id: lane1 }, mkey, onDeploys);
     const heldRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
     check(
       "a machine holds a duty whose work is deploying: blocked, waiting, kept for it, not done",
-      holding.status === "blocked" && heldRow.status === "blocked" && heldRow.waiting_on === "deploy" && heldRow.pending_outcome === "New hero." &&
+      !deployPoll.runnable_duties.length && holding.status === "blocked" && heldRow.status === "blocked" && heldRow.waiting_on === "deploy" && heldRow.pending_outcome === "New hero." &&
         heldRow.wake_at === holding.wake_at && heldRow.affinity?.machine_id === paired.machine_id && !heldRow.outcome_summary,
       heldRow,
     );

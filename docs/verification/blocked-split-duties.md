@@ -22,3 +22,9 @@ All eight records had a `split_from` design reference and empty `blocked_by`, `p
 When an agent holding ordinary work files a **new** immediate blocker, `enqueueDuty` records its ID in the held duty's `blocked_by`. At completion, `unblockParent` checks the matching parent link and `unblockWaiting` finds other blocked rows on the board that reference the finishing duty. This explains why even a completed prerequisite wakes none of these eight. The console's manual status change goes through the human-only `/duty/update` handler.
 
 The product gap is a way to record one or more **already-filed** siblings as prerequisites and wake their dependent after all have succeeded. Reusing an enqueue `external_ref` returns the existing filing before the blocker-linking step. Delivery-group waits cover the group's own children. Neither operation attaches a prerequisite to these ordinary split duties.
+
+## Scheduler behavior after the fix
+
+An agent or machine poll that finds no queued duty eligible for that caller can promote one plain blocked duty. Existing parks qualify on the first idle poll. Queue priority, reservations, affinity, setup and delivery eligibility still apply. If the duty parks again, it can get another idle turn after an hour without updates to the parked row. A human decision, deploy wait or child wait uses its own resolution path.
+
+Finishing or failing a recorded blocker also wakes its dependents when a person changes its status by hand. An idle poll can recover an older link to a terminal blocker. A duty resumed from a prose-only checkpoint must still check the prerequisites in its brief.

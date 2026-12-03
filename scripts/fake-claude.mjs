@@ -493,6 +493,11 @@ if (title.includes("[slow]")) {
   record({ event: "slow-end", dutyId });
   finish("slow");
 }
+if (title.includes("[idle-retry]") && !resumed) {
+  writeFileSync("idle-retry.txt", dutyId);
+  const parked = await tool("duty_checkpoint", { duty_id: dutyId, set_status: "blocked", message: "Try once the queue drains." });
+  finish("blocked", parked.isError ? 1 : 0);
+}
 if (title.includes("[park]") && !resumed) {
   const parked = await tool("duty_checkpoint", { duty_id: dutyId, kind: "question", message: "Blue or green?", suggested_options: ["blue", "green"], set_status: "needs_decision" });
   writeFileSync("half-done.txt", "started, waiting on a colour\n");

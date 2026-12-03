@@ -469,6 +469,13 @@ async function main() {
     check("in the same conversation", resumedStart?.session === firstSession, { first: firstSession, resumed: resumedStart?.session });
     check("and the same folder: the file it left there landed too", sh("git", ["--git-dir", remote, "show", "main:half-done.txt"]).includes("colour"));
 
+    const idleRetry = await call("/duty/enqueue", { project_id: boardId, title: "[idle-retry] Resume unfinished work", brief: "Keep the draft." }, human);
+    const retried = await until("plain park resumes on an idle board", async () => (await get(idleRetry.duty_id)).status === "done", 60_000);
+    const retryStarts = events(log).filter(e => e.event === "start" && e.dutyId === idleRetry.duty_id);
+    check("an idle retry finishes in its original session with its draft intact",
+      retried && retryStarts.length === 2 && retryStarts[1].resumed && retryStarts[1].session === retryStarts[0].session &&
+      sh("git", ["--git-dir", remote, "show", "main:idle-retry.txt"]) === idleRetry.duty_id);
+
     // --- keeps stopping ---------------------------------------------------------
     const crash = await call("/duty/enqueue", { project_id: boardId, title: "[crash] Fall over", brief: "Every session dies." }, human);
     const gaveUp = await until("crash parked", async () => {
