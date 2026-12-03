@@ -213,7 +213,7 @@ This board's duties are worked by a team, and for this duty you are its **{{.Rol
 
 This worktree is the board's main repository. The board has these too; open one with `duty_repo_open` to read or change it, in a worktree of its own on the same branch. Commit in each repository you change. `duty_integrate` lands the main one, then every one you opened, in this order:
 
-{{range .Repos}}- **{{.Name}}** — {{.URL}}{{if .Open}}, open at `{{.Path}}`{{else}}, not opened yet (it will be at `{{.Path}}`){{end}}{{if .TestCommand}}; tests: `{{.TestCommand}}`{{end}}
+{{range .Repos}}- **{{.Name}}** — {{.URL}}{{if .Open}}, open at `{{.Path}}`{{else}}, not opened yet (it will be at `{{.Path}}`){{end}}{{if .TestCommand}}; tests: `{{.TestCommand}}`{{end}}. Ships by {{or .Deploy.Method "none"}}{{if .Deploy.WatchesCI}}{{with .Deploy.Watched}} ({{join . ", "}}){{end}}{{else if and (eq .Deploy.Method "command") .Deploy.Command}} (`{{.Deploy.Command}}`){{end}}.
 {{end}}
 {{- end}}
 {{- if .PrepFailed}}

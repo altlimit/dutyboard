@@ -242,9 +242,10 @@ type Repo struct {
 	DefaultBranch string           `json:"default_branch"`
 	TestCommand   string           `json:"test_command"`
 	Worktree      WorktreeSettings `json:"worktree"`
+	Deploy        Deploy           `json:"deploy"`
 }
 
-// Deploy is how a board's project ships.
+// Deploy is how a repository ships.
 type Deploy struct {
 	Method     string   `json:"method"`
 	Workflow   string   `json:"workflow"`
@@ -257,6 +258,11 @@ type Deploy struct {
 	// AltengineInstances are names a board allowed before targets had a kind: either kind of deploy.
 	AltengineInstances []string          `json:"altengine_instances"`
 	AltengineTargets   []AltengineTarget `json:"altengine_targets"`
+}
+
+// WatchesCI reports whether the daemon should watch CI after a push.
+func (d Deploy) WatchesCI() bool {
+	return d.Method == "ci" || d.Method == "ci-dispatch"
 }
 
 // Watched returns the workflow files to follow, including on boards with the legacy field only.

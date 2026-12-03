@@ -782,3 +782,47 @@ func TestSystemNamesWatchedWorkflows(t *testing.T) {
 		})
 	}
 }
+
+func TestRepositoryDeployPrompts(t *testing.T) {
+	in := Input{
+		Duty:     board.Duty{Kind: "setup"},
+		Detected: "Main deploy evidence",
+		Repos: []Repo{
+			{Name: "tools", Open: true, Path: "/w/tools", Detected: "Tools deploy evidence",
+				Deploy: board.Deploy{Method: "ci", Workflows: []string{"binary.yml", "docs.yml"}}},
+			{Name: "site", Deploy: board.Deploy{Method: "command", Command: "npm run publish"}},
+			{Name: "old"},
+		},
+	}
+	system, err := System(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"open at `/w/tools`. Ships by ci (binary.yml, docs.yml).",
+		"Ships by command (`npm run publish`).",
+		"Ships by none.",
+	} {
+		if !strings.Contains(system, want) {
+			t.Errorf("system prompt lacks %q", want)
+		}
+	}
+	for _, fresh := range []bool{false, true} {
+		in.Fresh = fresh
+		task, err := Duty(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"how the main repository ships",
+			"workflow filenames in `workflows`",
+			"its `test_command`, `worktree` and `deploy` under `repos`",
+			"- Main repository — Main deploy evidence.",
+			"- `tools` — Tools deploy evidence.",
+		} {
+			if !strings.Contains(task, want) {
+				t.Errorf("setup (fresh = %t) prompt lacks %q", fresh, want)
+			}
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
+	"github.com/altlimit/dutyboard/cli/internal/deploy"
 	"github.com/altlimit/dutyboard/cli/internal/prompt"
 	"github.com/altlimit/dutyboard/cli/internal/state"
 	"github.com/altlimit/dutyboard/cli/internal/worktree"
@@ -127,10 +128,15 @@ func (d *Daemon) repoPlaceholders(ctx context.Context, run *Run, v board.BoardVi
 func (d *Daemon) promptRepos(ctx context.Context, run *Run, v board.BoardView) []prompt.Repo {
 	var out []prompt.Repo
 	for _, r := range boardRepos(v) {
-		out = append(out, prompt.Repo{
-			Name: r.Name, URL: r.RepoURL, Path: d.wt.PathOf(d.repoSpec(ctx, run.Board, run.DutyID, r)),
-			Open: run.isOpen(r.Name), TestCommand: r.TestCommand,
-		})
+		spec := d.repoSpec(ctx, run.Board, run.DutyID, r)
+		repo := prompt.Repo{
+			Name: r.Name, URL: r.RepoURL, Path: d.wt.PathOf(spec),
+			Open: run.isOpen(r.Name), TestCommand: r.TestCommand, Deploy: r.Deploy,
+		}
+		if run.Kind == "setup" && repo.Open {
+			repo.Detected = deploy.Detect(repo.Path, deployBase(ctx, spec)).Describe()
+		}
+		out = append(out, repo)
 	}
 	return out
 }

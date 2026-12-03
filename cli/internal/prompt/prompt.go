@@ -135,4 +135,6 @@ type Repo struct {
 	Path        string // where the duty's worktree of it is, once opened
 	Open        bool
 	TestCommand string
+	Deploy      board.Deploy
+	Detected    string // the daemon's reading of this repository's CI, for setup
 }

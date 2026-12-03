@@ -12,12 +12,8 @@ A starting point to confirm against the repository, not a list to install from:
 
 {{.Hints}}
 {{- end}}
-{{- if .Detected}}
 
-# What the daemon read from .github/workflows
-
-{{.Detected}}. Confirm it against what the workflow actually runs before recording `deploy`.
-{{- end}}
+{{template "detected-deploy" .}}
 
 # {{.Duty.Title}}
 

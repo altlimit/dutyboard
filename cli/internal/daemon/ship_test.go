@@ -175,7 +175,8 @@ func TestDeploymentReports(t *testing.T) {
 				if fix["title"] != "Fix the failed deploy of 0123456789ab ("+name+")" ||
 					fix["external_ref"] != fmt.Sprintf("deploy-failed:%d", result.ID) ||
 					fix["priority"] != "immediate_blocker" || fix["spawned_by"] != run.DutyID ||
-					!strings.Contains(fix["brief"], name+" finished failure") {
+					!strings.Contains(fix["brief"], name+" finished failure") ||
+					strings.Contains(fix["brief"], "duty_repo_open") {
 					t.Fatalf("unexpected fix for %s: %v", name, fix)
 				}
 			}
@@ -236,13 +237,190 @@ func TestWatchDeploymentPrerequisites(t *testing.T) {
 			srv := httptest.NewServer(fake)
 			defer srv.Close()
 			d := &Daemon{api: board.New(srv.URL, "key"), log: log.New(io.Discard, "", 0)}
-			d.watchDeploy(t.Context(), &Run{Board: "b", DutyID: "duty_ci"}, board.BoardView{Profile: tc.profile}, worktree.Spec{}, tc.commit)
+			run := &Run{Board: "b", DutyID: "duty_ci", Spec: worktree.Spec{Repo: t.TempDir()}, landed: map[string]string{"": tc.commit}}
+			d.watchDeploy(t.Context(), run, board.BoardView{Profile: tc.profile}, deploy.Options{})
 			d.wg.Wait()
 			notes, fixes := fake.reports()
 			if !slices.Equal(notes, tc.want) || len(fixes) != 0 {
 				t.Fatalf("notes = %q, fixes = %v; want %q and no fixes", notes, fixes, tc.want)
 			}
 		})
+	}
+}
+
+func TestWatchOtherRepository(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // FailedLog must not query GitHub for the fixture run.
+	const label = "0123456789ab in `tools`"
+	unrelated := shipRun("release.yml", 55, "completed", "failure")
+	for _, tc := range []struct {
+		name, method, commit string
+		runs                 []deploy.Run
+		jobs                 []deploy.Job
+		wantNote             string
+		wantFix              bool
+	}{
+		{name: "failed", method: "ci", commit: landedSHA, wantFix: true,
+			runs:     []deploy.Run{shipRun("tools.yml", 42, "completed", "failure")},
+			wantNote: "tools.yml failed for " + label + " (https://github.com/owner/repo/actions/runs/42). Filed duty_fix_1 to fix it."},
+		{name: "no deploy ran", method: "ci", commit: landedSHA, runs: []deploy.Run{unrelated},
+			wantNote: "Nothing to deploy for " + label + ": tools.yml did not start for this commit."},
+		{name: "stale skipped", method: "ci", commit: landedSHA,
+			runs:     []deploy.Run{shipRun("tools.yml", 42, "completed", "success")},
+			jobs:     []deploy.Job{{Name: "publish", Conclusion: "skipped"}, {Name: "deploy", Conclusion: "skipped"}},
+			wantNote: "Not deployed: tools.yml passed for " + label + " but skipped publish, deploy — usually because a newer commit superseded this one. https://github.com/owner/repo/actions/runs/42"},
+		{name: "none", method: "none", commit: landedSHA},
+		{name: "command", method: "command", commit: landedSHA},
+		{name: "no landing", method: "ci"},
+		{name: "no clone", method: "ci", commit: landedSHA,
+			wantNote: "Did not see tools.yml finish for " + label + ": the repository has no clone on this machine."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &shipBoard{}
+			srv := httptest.NewServer(fake)
+			defer srv.Close()
+			d, run := redactionDaemon(t, srv.URL, io.Discard)
+			if tc.name != "no clone" {
+				d.workspaces[workspaceKey(run.Board, "tools")] = t.TempDir()
+			}
+			if tc.commit != "" {
+				run.landed = map[string]string{"tools": tc.commit}
+			}
+			d.github = shipGitHub{
+				list: func(repo, commit string) ([]deploy.Run, error) {
+					if tc.wantNote == "" || repo == "" || commit != landedSHA {
+						t.Errorf("unexpected GitHub call for %q in %q", commit, repo)
+						return nil, errors.New("unexpected GitHub call")
+					}
+					return tc.runs, nil
+				},
+				jobs: map[int64][]deploy.Job{42: tc.jobs},
+			}
+			view := board.BoardView{Profile: &board.Profile{
+				Deploy: board.Deploy{Method: "none"},
+				Repos: []board.Repo{{Name: "tools", Deploy: board.Deploy{
+					Method: tc.method, Workflows: []string{"tools.yml"},
+				}}},
+			}}
+			d.watchDeploy(t.Context(), run, view, deploy.Options{
+				Poll: 2 * time.Millisecond, Grace: 15 * time.Millisecond, Late: 40 * time.Millisecond, Within: time.Second,
+			})
+			d.wg.Wait()
+
+			notes, fixes := fake.reports()
+			var want []string
+			if tc.wantNote != "" {
+				want = []string{tc.wantNote}
+			}
+			if !slices.Equal(notes, want) || (len(fixes) != 0) != tc.wantFix {
+				t.Fatalf("notes = %q, fixes = %v; want %q, want fix = %t", notes, fixes, want, tc.wantFix)
+			}
+			if tc.wantFix {
+				if len(fixes) != 1 {
+					t.Fatalf("wanted one fix, got %v", fixes)
+				}
+				fix := fixes[0]
+				if fix["title"] != "Fix the failed deploy of "+label+" (tools.yml)" ||
+					fix["external_ref"] != "deploy-failed:42" ||
+					!strings.Contains(fix["brief"], "tools.yml finished failure for "+label) ||
+					!strings.Contains(fix["brief"], "Open `tools` with `duty_repo_open`") {
+					t.Fatalf("unexpected fix: %v", fix)
+				}
+			}
+		})
+	}
+}
+
+func TestWatchOtherRepositoryWithoutMainGitHubAccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the gh transport double is a POSIX shell script")
+	}
+	root := t.TempDir()
+	main, tools := filepath.Join(root, "main"), filepath.Join(root, "tools")
+	for _, clone := range []string{main, tools} {
+		if err := os.Mkdir(clone, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", root)
+	const toolsCommit = "abcdef0123456789abcdef0123456789abcdef01"
+	script := `#!/bin/sh
+case "${PWD##*/}:$*" in
+  'main:auth status') exit 1 ;;
+  'tools:auth status') : > authenticated ;;
+  'tools:workflow run tools.yml --ref tools-base')
+    [ -f authenticated ] || exit 1
+    : > dispatched
+    ;;
+  'tools:api repos/{owner}/{repo}/actions/runs?head_sha=` + toolsCommit + `&per_page=100')
+    [ -f dispatched ] || exit 1
+    printf '%s\n' '{"total_count":1,"workflow_runs":[{"id":42,"path":".github/workflows/tools.yml","status":"completed","conclusion":"success","event":"workflow_dispatch","html_url":"https://example.test/run/42"}]}'
+    ;;
+  'tools:api repos/{owner}/{repo}/actions/runs/42/jobs?filter=latest&per_page=100')
+    printf '%s\n' '{"total_count":1,"jobs":[{"name":"publish","conclusion":"success"}]}'
+    ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(root, "gh"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fake := &shipBoard{}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	d, run := redactionDaemon(t, srv.URL, io.Discard)
+	run.Spec = worktree.Spec{Repo: main, Base: "main"}
+	run.landed = map[string]string{"": landedSHA, "tools": toolsCommit}
+	d.workspaces[workspaceKey(run.Board, "tools")] = tools
+	view := board.BoardView{Profile: &board.Profile{
+		Deploy: board.Deploy{Method: "ci", Workflow: "release.yml"},
+		Repos: []board.Repo{{Name: "tools", DefaultBranch: "tools-base",
+			Deploy: board.Deploy{Method: "ci-dispatch", Workflows: []string{"tools.yml"}}}},
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	d.watchDeploy(ctx, run, view, deploy.Options{})
+	d.wg.Wait()
+	notes, fixes := fake.reports()
+	slices.Sort(notes)
+	want := []string{
+		"CI (release.yml) deploys 0123456789ab; not watched, because the GitHub CLI (gh) is not installed or not signed in on this machine.",
+		"Deployed: tools.yml passed for abcdef012345 in `tools` — https://example.test/run/42",
+	}
+	if !slices.Equal(notes, want) || len(fixes) != 0 {
+		t.Fatalf("notes = %q, fixes = %v; want %q and no fixes", notes, fixes, want)
+	}
+}
+
+func TestSetupDetectsDeploysInOpenedRepositories(t *testing.T) {
+	d, run := redactionDaemon(t, "http://localhost", io.Discard)
+	view := board.BoardView{Profile: &board.Profile{Repos: []board.Repo{
+		{Name: "tools", DefaultBranch: "tools-base"},
+		{Name: "closed", DefaultBranch: "tools-base"},
+	}}}
+	for _, dir := range d.repoPlaceholders(t.Context(), run, view) {
+		workflows := filepath.Join(dir, ".github", "workflows")
+		if err := os.MkdirAll(workflows, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := []byte("on:\n  push:\n    branches: [tools-base]\njobs:\n  publish: {}\n")
+		for _, file := range []string{"binary.yml", "docs.yml"} {
+			if err := os.WriteFile(filepath.Join(workflows, file), body, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	run.markOpen("tools")
+	for _, repo := range d.promptRepos(t.Context(), run, view) {
+		if repo.Detected != "" {
+			t.Fatalf("work duty received setup evidence for %s: %s", repo.Name, repo.Detected)
+		}
+	}
+	run.Kind = "setup"
+	repos := d.promptRepos(t.Context(), run, view)
+	if len(repos) != 2 ||
+		!strings.Contains(repos[0].Detected, "Pushes to tools-base can deploy through `binary.yml`, `docs.yml`") ||
+		repos[1].Detected != "" {
+		t.Fatalf("setup evidence should name both workflows in the opened repository: %+v", repos)
 	}
 }
 
@@ -273,7 +451,8 @@ func TestIntegrationKeepsLandedCommitsAcrossRetriesAndRestart(t *testing.T) {
 	profile := &board.Profile{
 		DefaultBranch: "main",
 		Deploy:        board.Deploy{Method: "ci", Workflow: "release.yml"},
-		Repos:         []board.Repo{{Name: "tools", DefaultBranch: "main", TestCommand: "exit 1"}},
+		Repos: []board.Repo{{Name: "tools", DefaultBranch: "main", TestCommand: "exit 1",
+			Deploy: board.Deploy{Method: "ci", Workflows: []string{"tools.yml"}}}},
 	}
 	view := board.BoardView{ProjectID: run.Board, Profile: profile}
 	d.views[run.Board] = view
@@ -354,7 +533,9 @@ func TestIntegrationKeepsLandedCommitsAcrossRetriesAndRestart(t *testing.T) {
 		t.Fatalf("branch integration replaced a pushed commit: %+v, ok = %t", branch, ok)
 	}
 
-	for _, restored := range []*Run{run, {Board: run.Board, DutyID: run.DutyID, Agent: run.Agent}} {
+	// The duty still belongs to the tools clone it opened if the configured clone has changed.
+	d.workspaces[workspaceKey(run.Board, "tools")] = t.TempDir()
+	for _, restored := range []*Run{run, {Board: run.Board, DutyID: run.DutyID, Agent: run.Agent, Spec: run.Spec}} {
 		if restored != run {
 			rec := restored.loadRecord()
 			if rec.Session != stale.Session || restored.landedCommit("") != first.Commit || restored.landedCommit("tools") != toolsCommit {
@@ -362,18 +543,25 @@ func TestIntegrationKeepsLandedCommitsAcrossRetriesAndRestart(t *testing.T) {
 			}
 		}
 		d.github = shipGitHub{list: func(repo, commit string) ([]deploy.Run, error) {
-			if repo != main || commit != first.Commit {
-				t.Errorf("watched %s in %s; want %s in %s", commit, repo, first.Commit, main)
+			switch {
+			case repo == main && commit == first.Commit:
+				return []deploy.Run{shipRun("release.yml", 42, "completed", "success")}, nil
+			case repo == tools && commit == toolsCommit:
+				return []deploy.Run{shipRun("tools.yml", 43, "completed", "success")}, nil
+			default:
+				t.Errorf("watched unexpected commit %s in %s", commit, repo)
+				return nil, errors.New("wrong repository or commit")
 			}
-			return []deploy.Run{shipRun("release.yml", 42, "completed", "success")}, nil
 		}}
-		d.watchDeploy(ctx, restored, view, run.Spec, restored.landedCommit(""))
+		d.watchDeploy(ctx, restored, view, deploy.Options{Grace: 50 * time.Millisecond, Within: time.Second})
 		d.wg.Wait()
 	}
 	notes, fixes := fake.reports()
-	want := fmt.Sprintf("Deployed: release.yml passed for %.12s — https://github.com/owner/repo/actions/runs/42", first.Commit)
-	if !slices.Equal(notes, []string{want, want}) || len(fixes) != 0 {
-		t.Fatalf("notes = %q, fixes = %v; want two %q, no fixes", notes, fixes, want)
+	mainNote := fmt.Sprintf("Deployed: release.yml passed for %.12s — https://github.com/owner/repo/actions/runs/42", first.Commit)
+	toolsNote := fmt.Sprintf("Deployed: tools.yml passed for %.12s in `tools` — https://github.com/owner/repo/actions/runs/43", toolsCommit)
+	slices.Sort(notes)
+	if want := []string{mainNote, mainNote, toolsNote, toolsNote}; !slices.Equal(notes, want) || len(fixes) != 0 {
+		t.Fatalf("notes = %q, fixes = %v; want %q and no fixes", notes, fixes, want)
 	}
 	if err := state.SaveRunRecord(run.DutyID, nil); err != nil {
 		t.Fatal(err)

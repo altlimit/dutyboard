@@ -3,8 +3,9 @@
 package deploy
 
 import (
+	"io/fs"
 	"os"
-	"path/filepath"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -15,10 +16,11 @@ import (
 // Detection is the daemon's reading of a repository's workflows. It is handed to the setup session
 // to confirm or correct — the session can read the scripts a workflow calls, which this cannot.
 type Detection struct {
-	Method   string   `json:"method"` // ci, ci-dispatch, or none
-	Workflow string   `json:"workflow,omitempty"`
-	Branch   string   `json:"branch,omitempty"`
-	Evidence []string `json:"evidence,omitempty"`
+	Method    string   `json:"method"` // ci, ci-dispatch, or none
+	Workflow  string   `json:"workflow,omitempty"`
+	Workflows []string `json:"workflows,omitempty"`
+	Branch    string   `json:"branch,omitempty"`
+	Evidence  []string `json:"evidence,omitempty"`
 }
 
 // deployWords are what a deploy step usually says somewhere in its name, action or command.
@@ -41,22 +43,30 @@ type workflowJob struct {
 
 // Detect reads repo/.github/workflows. base is the branch work lands on.
 func Detect(repo, base string) Detection {
-	dir := filepath.Join(repo, ".github", "workflows")
-	entries, err := os.ReadDir(dir)
+	const dir = ".github/workflows"
+	missing := Detection{Method: "none", Evidence: []string{"no .github/workflows"}}
+	// A workflow symlink in the checkout must never make setup read outside the repository.
+	root, err := os.OpenRoot(repo)
 	if err != nil {
-		return Detection{Method: "none", Evidence: []string{"no .github/workflows"}}
+		return missing
 	}
-	var names []string
-	for _, e := range entries {
-		if n := e.Name(); strings.HasSuffix(n, ".yml") || strings.HasSuffix(n, ".yaml") {
-			names = append(names, n)
-		}
+	defer root.Close()
+	tree := root.FS()
+	entries, err := fs.ReadDir(tree, dir)
+	if err != nil {
+		return missing
 	}
-	sort.Strings(names)
 
+	ci := Detection{Method: "ci", Branch: base, Evidence: []string{"runs on push to " + base}}
 	var dispatch *Detection
-	for _, name := range names {
-		b, err := os.ReadFile(filepath.Join(dir, name))
+	for _, entry := range entries {
+		name := entry.Name()
+		switch path.Ext(name) {
+		case ".yml", ".yaml":
+		default:
+			continue
+		}
+		b, err := fs.ReadFile(tree, path.Join(dir, name))
 		if err != nil {
 			continue
 		}
@@ -71,10 +81,16 @@ func Detect(repo, base string) Detection {
 		push, branchOK, manual := triggers(&wf.On, base)
 		switch {
 		case push && branchOK:
-			return Detection{Method: "ci", Workflow: name, Branch: base, Evidence: append([]string{"runs on push to " + base}, evidence...)}
+			ci.Workflows = append(ci.Workflows, name)
+			ci.Evidence = append(ci.Evidence, name+": "+strings.Join(evidence, "; "))
 		case manual && dispatch == nil:
-			dispatch = &Detection{Method: "ci-dispatch", Workflow: name, Branch: base, Evidence: append([]string{"runs only when dispatched"}, evidence...)}
+			dispatch = &Detection{Method: "ci-dispatch", Workflow: name, Workflows: []string{name}, Branch: base,
+				Evidence: append([]string{"runs only when dispatched"}, evidence...)}
 		}
+	}
+	if len(ci.Workflows) > 0 {
+		ci.Workflow = ci.Workflows[0]
+		return ci
 	}
 	if dispatch != nil {
 		return *dispatch
@@ -204,7 +220,7 @@ func firstLine(s string) string {
 func (d Detection) Describe() string {
 	switch d.Method {
 	case "ci":
-		return "`" + d.Workflow + "` deploys on every push to " + d.Branch + " (" + strings.Join(d.Evidence[1:], "; ") + ")"
+		return "Pushes to " + d.Branch + " can deploy through `" + strings.Join(d.Workflows, "`, `") + "` (" + strings.Join(d.Evidence[1:], "; ") + ")"
 	case "ci-dispatch":
 		return "`" + d.Workflow + "` deploys, but only when dispatched (" + strings.Join(d.Evidence[1:], "; ") + ")"
 	default:

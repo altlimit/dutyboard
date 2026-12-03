@@ -1,11 +1,39 @@
 package readiness
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
 )
+
+func TestGitHubCLIRequiredForAnyRepository(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	view := func(id, main string, others ...string) board.BoardView {
+		profile := &board.Profile{Deploy: board.Deploy{Method: main}}
+		for _, method := range others {
+			profile.Repos = append(profile.Repos, board.Repo{Deploy: board.Deploy{Method: method}})
+		}
+		return board.BoardView{ProjectID: id, Profile: profile}
+	}
+	report := Check(t.Context(), []board.BoardView{
+		view("secondary-ci", "", "command", "ci", "ci-dispatch"),
+		view("secondary-dispatch", "none", "ci-dispatch"),
+		view("main-ci", "ci", "ci"),
+		view("without-ci", "command", "command", "none", ""),
+	}, nil)
+	for _, item := range report.Items {
+		if item.Key != "gh" {
+			continue
+		}
+		if want := []string{"secondary-ci", "secondary-dispatch", "main-ci"}; !item.Needed || !slices.Equal(item.Boards, want) {
+			t.Fatalf("GitHub CLI readiness: %+v; want needed for %v", item, want)
+		}
+		return
+	}
+	t.Fatal("GitHub CLI readiness missing")
+}
 
 func TestAgentItem(t *testing.T) {
 	yes, no := true, false

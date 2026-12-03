@@ -3,6 +3,9 @@ package deploy
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -56,6 +59,44 @@ jobs:
 			if got.Method != c.want || got.Workflow != c.workflow {
 				t.Fatalf("got %+v, want %s %s", got, c.want, c.workflow)
 			}
+			if c.want == "none" && (len(got.Workflows) != 0 || got.Describe() != "no workflow that deploys was found") {
+				t.Fatalf("found workflows in %+v", got)
+			}
 		})
+	}
+}
+
+func TestDetectAllPushDeploys(t *testing.T) {
+	const job = "\njobs:\n  publish:\n    steps:\n      - run: ./publish.sh\n"
+	repo := repoWith(t, map[string]string{
+		"release.yaml": "on: [push, workflow_dispatch]" + job,
+		"site.yml":     "on:\n  push:\n    branches: [stable]" + job,
+		"manual.yml":   "on: workflow_dispatch" + job,
+		"other.yml":    "on:\n  push:\n    branches: [main]" + job,
+		"invalid.yml":  "on: [",
+	})
+	got := Detect(repo, "stable")
+	if got.Method != "ci" || got.Workflow != "release.yaml" ||
+		!slices.Equal(got.Workflows, []string{"release.yaml", "site.yml"}) {
+		t.Fatalf("detected %+v, want both push deploys in filename order", got)
+	}
+	if line := got.Describe(); !strings.Contains(line, "Pushes to stable can deploy through `release.yaml`, `site.yml`") ||
+		strings.Contains(line, "manual.yml") || strings.Contains(line, "other.yml") {
+		t.Fatalf("wrong description: %q", line)
+	}
+}
+
+func TestDetectDoesNotReadOutsideCheckout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating a symlink may require elevated privileges on Windows")
+	}
+	outside := repoWith(t, map[string]string{"publish.yml": "on: push\njobs:\n  publish: {}\n"})
+	repo := repoWith(t, map[string]string{"test.yml": "on: push\njobs:\n  test: {}\n"})
+	if err := os.Symlink(filepath.Join(outside, ".github", "workflows", "publish.yml"),
+		filepath.Join(repo, ".github", "workflows", "publish.yml")); err != nil {
+		t.Fatal(err)
+	}
+	if got := Detect(repo, "main"); got.Method != "none" {
+		t.Fatalf("detected a workflow outside the checkout: %+v", got)
 	}
 }

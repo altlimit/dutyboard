@@ -411,10 +411,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			in.Hints = hints.For(kind)
 		}
 		if run.Kind == "setup" && !run.Files {
-			base := spec.Base
-			if base == "" {
-				base = worktree.DefaultBranch(dctx, spec.Repo, worktree.Remote(dctx, spec.Repo))
-			}
+			base := deployBase(dctx, spec)
 			in.Detected = deploy.Detect(path, base).Describe()
 			// Read from what the duty started from, not the worktree: a resumed session that has
 			// already built part of the first version is still building it.
@@ -496,6 +493,9 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 
 		switch fresh.Status {
 		case "done", "failed":
+			if fresh.Status == "done" {
+				d.watchDeploy(dctx, run, v, deploy.Options{})
+			}
 			res := run.integration()
 			keepBranch := res != nil && res.Mode == worktree.ModeBranch && !res.NoOp
 			d.removeWork(dctx, run, v, keepBranch)
@@ -503,9 +503,6 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			d.log.Printf("%s: %s %q", run.Board, fresh.Status, fresh.Title)
 			if run.byBoard.Load() {
 				d.noteRemoved(dctx, run, true)
-			}
-			if fresh.Status == "done" {
-				d.watchDeploy(dctx, run, v, spec, run.landedCommit(""))
 			}
 			return
 		case "active":

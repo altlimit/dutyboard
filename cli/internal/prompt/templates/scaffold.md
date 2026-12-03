@@ -16,6 +16,8 @@ Your duty is `{{.Duty.ID}}`: **this project is new — build its first version, 
 {{.Hints}}
 {{- end}}
 
+{{template "detected-deploy" .}}
+
 # {{.Duty.Title}}
 
 {{.Duty.Brief}}

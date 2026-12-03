@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -142,7 +143,8 @@ func Check(ctx context.Context, linked []board.BoardView, enabled []board.AgentO
 		if b.Profile == nil {
 			continue
 		}
-		if b.Profile.Git.Mode == "pr" || b.Profile.Deploy.Method == "ci" || b.Profile.Deploy.Method == "ci-dispatch" {
+		if b.Profile.Git.Mode == "pr" || b.Profile.Deploy.WatchesCI() ||
+			slices.ContainsFunc(b.Profile.Repos, func(r board.Repo) bool { return r.Deploy.WatchesCI() }) {
 			gh.Boards = append(gh.Boards, b.ProjectID)
 		}
 		if !b.Folder() && b.Profile.Git.AuthorName == "" {
