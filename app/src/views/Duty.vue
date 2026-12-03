@@ -4,7 +4,7 @@ import DutyAgentPriority from "../components/DutyAgentPriority.vue";
 import BoardNav from "../components/BoardNav.vue";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { announceDutyWrite } from "../lib/useDutyPanel.js";
+import { announceDutyWrite, useDutyWrites } from "../lib/useDutyPanel.js";
 import { api, getDocs, query, subscribeLive } from "../lib/altengine.js";
 import { dutyRoleId, roleNameFromId, duration } from "../lib/team.js";
 import { useClock } from "../lib/useClock.js";
@@ -72,6 +72,8 @@ let originalBrief = "";
 
 let socket = null;
 let refreshTimer = null;
+let dutyRead = 0;
+let displayedRead = 0;
 
 const flat = (doc) => ({ ...doc.data, key: String(doc.key) });
 
@@ -100,7 +102,15 @@ const options = computed(() => {
   return [];
 });
 
+function applyDutyRead(read, apply) {
+  // A refresh can finish while an older read is still waiting for a response.
+  if (read < displayedRead) return;
+  displayedRead = read;
+  apply();
+}
+
 async function load() {
+  const read = ++dutyRead;
   error.value = "";
   try {
     const [dutyRes, threadRes, boardRes, usageRes] = await Promise.all([
@@ -115,33 +125,38 @@ async function load() {
       // DutyBoard too old to keep it simply has none.
       getDocs("duty_usage", [props.dutyId]).catch(() => null),
     ]);
-    usage.value = ((usageRes && usageRes.documents) || []).map(flat)[0] || null;
-    boardRunner.value = boardRes.runner || null;
-    boardRoster.value = boardRes.roster || null;
-    duty.value = (dutyRes.documents || []).map(flat)[0] || null;
-    const ids = duty.value?.source_note_ids || (duty.value?.source_note_id ? [duty.value.source_note_id] : []);
+    const nextDuty = (dutyRes.documents || []).map(flat)[0] || null;
+    applyDutyRead(read, () => {
+      usage.value = ((usageRes && usageRes.documents) || []).map(flat)[0] || null;
+      boardRunner.value = boardRes.runner || null;
+      boardRoster.value = boardRes.roster || null;
+      duty.value = nextDuty;
+    });
+    const ids = nextDuty?.source_note_ids || (nextDuty?.source_note_id ? [nextDuty.source_note_id] : []);
     const sources = [];
     for (let i = 0; i < ids.length; i += 100) {
       const res = await getDocs("duties", ids.slice(i, i + 100));
       sources.push(...(res.documents || []).map(flat));
     }
-    sourceNotes.value = ids.map(id => ({ id, title: sources.find(n => n.key === id)?.title || "Deleted or unavailable note", exists: sources.some(n => n.key === id) }));
-    // Only when the duty says there is something to list. The count is maintained with the
-    // rows, so an empty duty costs nothing — and listing mints a signed URL per file, which
-    // is not work to do on the chance that someone attached one.
-    loadAttachments();
-    const rows = (threadRes.documents || []).map(flat);
-    entries.value = rows;
-    // A full page means there may be another. Only then is there anything to offer —
-    // a "show more" over rows already in memory hides them for no reason.
-    olderCursor.value = rows.length === PAGE ? threadRes.cursor || null : null;
-    // Only reset the edit form when it is not open: a live refresh landing mid-sentence
-    // must not overwrite what someone is typing.
-    if (duty.value && !editing.value) resetEdit();
+    applyDutyRead(read, () => {
+      sourceNotes.value = ids.map(id => ({ id, title: sources.find(n => n.key === id)?.title || "Deleted or unavailable note", exists: sources.some(n => n.key === id) }));
+      // Only when the duty says there is something to list. The count is maintained with the
+      // rows, so an empty duty costs nothing — and listing mints a signed URL per file, which
+      // is not work to do on the chance that someone attached one.
+      loadAttachments(read);
+      const rows = (threadRes.documents || []).map(flat);
+      entries.value = rows;
+      // A full page means there may be another. Only then is there anything to offer —
+      // a "show more" over rows already in memory hides them for no reason.
+      olderCursor.value = rows.length === PAGE ? threadRes.cursor || null : null;
+      // Only reset the edit form when it is not open: a live refresh landing mid-sentence
+      // must not overwrite what someone is typing.
+      if (duty.value && !editing.value) resetEdit();
+    });
   } catch (err) {
-    error.value = err.message;
+    applyDutyRead(read, () => { error.value = err.message; });
   } finally {
-    loading.value = false;
+    applyDutyRead(read, () => { loading.value = false; });
   }
 }
 
@@ -166,16 +181,16 @@ async function loadOlder() {
   }
 }
 
-async function loadAttachments() {
+async function loadAttachments(read) {
   if (!duty.value || !duty.value.attachment_count) {
     attachments.value = [];
     return;
   }
   try {
     const res = await api("/duty/attachments", { duty_id: props.dutyId });
-    attachments.value = res.attachments || [];
+    applyDutyRead(read, () => { attachments.value = res.attachments || []; });
   } catch (err) {
-    error.value = err.message;
+    applyDutyRead(read, () => { error.value = err.message; });
   }
 }
 
@@ -250,6 +265,14 @@ async function reloadChanged() {
   await load();
   if (duty.value) announceDutyWrite("changed", duty.value);
 }
+
+// Live subscriptions skip this tab's writes. A reopened view can hear the previous visit here.
+useDutyWrites({
+  changed(updated) {
+    // The sender has already read this exact row.
+    if (updated.key === props.dutyId && updated !== duty.value) scheduleRefresh();
+  },
+});
 
 /** Run a write, then reload — unless the write already told us everything that changed,
  *  in which case `reload: false` and the handler has updated what it needs to. */

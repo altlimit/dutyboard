@@ -56,6 +56,14 @@ try {
     };
     const updateResponse = () => page.waitForResponse(r => r.url().endsWith("/duty/update"));
     const focused = control => control.evaluate(el => el === document.activeElement);
+    const readsDuty = (req, id) => req.url().endsWith("/col/duties/documents/get") && req.postDataJSON().keys.includes(id);
+    async function expectNoRead(id, message) {
+      const request = await page.waitForRequest(req => readsDuty(req, id), { timeout: 1200 }).catch(err => {
+        if (err.name !== "TimeoutError") throw err;
+        return null;
+      });
+      assert.equal(request === null, true, message);
+    }
 
     for (const embedded of [true, false]) {
       const label = `${embedded ? "Drawer" : "Standalone"} at ${width}px`;
@@ -109,11 +117,14 @@ try {
       }
       await scope.getByLabel("Priority", { exact: true }).selectOption("backlog");
       await scrollToSave();
+      const refreshed = page.waitForResponse(res => readsDuty(res.request(), id));
       const updated = updateResponse();
       await save.press("Enter");
       const result = await updated;
       assert.equal(result.status(), 200, label);
       assert.equal(Object.hasOwn(result.request().postDataJSON(), "brief"), false, label);
+      await (await refreshed).finished();
+      await expectNoRead(id, `${label}: its own write announcement does not repeat the read`);
       await visibleFeedback("status", "Saved.");
       assert.ok(await scroll() > 200, `${label}: save preserves the reading position`);
       assert.equal(await focused(edit), true, `${label}: focus returns to Edit when the form closes`);
@@ -183,7 +194,8 @@ try {
     assert.equal(await page.locator(".save-feedback--visible").count(), 0);
     console.log(`Drawer at ${width}px: a write finishing after close updates the board.`);
 
-    const queued = async title => (await api("/duty/enqueue", { project_id: board, title, brief: "Original brief." })).duty_id;
+    const originalBrief = "Original brief.";
+    const queued = async title => (await api("/duty/enqueue", { project_id: board, title, brief: originalBrief })).duty_id;
     const dutyPath = id => `${boardPath}/d/${id}`;
     const heading = title => page.getByRole("heading", { name: title, exact: true });
     const edit = page.getByRole("button", { name: "Edit", exact: true });
@@ -192,8 +204,30 @@ try {
     const feedback = page.locator(".save-feedback--visible");
     const navigate = id => page.evaluate(path => { location.hash = path; }, dutyPath(id));
 
-    for (const [status, revisit] of [[200, false], [409, false], [200, true]]) {
-      const label = `Standalone at ${width}px, delayed ${status}, ${revisit ? "new visit to A" : "Back to B"}`;
+    // Hold one browser fetch after the server answers, so the initial read contains the old row.
+    const holdInitialRead = (id, fail) => page.evaluate(({ id, fail }) => {
+      const fetch = window.fetch;
+      window.fetch = async (url, options) => {
+        if (!url.endsWith("/col/duties/documents/get") || !JSON.parse(options.body).keys.includes(id)) {
+          return fetch(url, options);
+        }
+        window.fetch = fetch;
+        const response = await fetch(url, options);
+        return new Promise(resolve => {
+          window.releaseDutyRead = () => {
+            delete window.releaseDutyRead;
+            resolve(fail ? new Response("Late duty read failed.", { status: 500 }) : response);
+          };
+        });
+      };
+    }, { id, fail });
+    const afterPaint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const cases = [
+      [200, "B"], [409, "B"], [200, "A reader"], [200, "A editor"],
+      [200, "A loading"], [200, "A loading error"],
+    ];
+    for (const [status, destination] of cases) {
+      const label = `Standalone at ${width}px, delayed ${status}, ${destination}`;
       const titleA = `${label}: A`;
       const titleB = `${label}: B`;
       const dutyA = await queued(titleA);
@@ -204,6 +238,8 @@ try {
       await heading(titleA).waitFor();
       await edit.click();
       const submitted = "Save this on the first visit to A.";
+      const savedTitle = `${titleA} saved`;
+      await page.getByLabel("Title", { exact: true }).fill(savedTitle);
       await brief.fill(submitted);
       const pending = page.waitForRequest(r => r.url().endsWith("/duty/update"));
       const settled = updateResponse();
@@ -215,32 +251,65 @@ try {
       }, { times: 1 });
 
       const draft = "Keep this draft and the cursor in its brief.";
+      const delayedRead = destination.startsWith("A loading");
       try {
         await save.click();
         assert.equal((await pending).postDataJSON().duty_id, dutyA);
         await page.goBack();
         await heading(titleB).waitFor();
-        if (revisit) {
+        if (delayedRead) {
+          await holdInitialRead(dutyA, destination === "A loading error");
+          await navigate(dutyA);
+          await page.waitForFunction(() => typeof window.releaseDutyRead === "function");
+        } else if (destination !== "B") {
           await navigate(dutyA);
           await heading(titleA).waitFor();
+          await page.getByText(originalBrief, { exact: true }).waitFor();
         }
-        await edit.click();
-        await brief.fill(draft);
+        if (delayedRead) {
+          await page.getByText("Loading…", { exact: true }).waitFor();
+        } else if (destination === "A reader") {
+          await edit.focus();
+        } else {
+          await edit.click();
+          await brief.fill(draft);
+        }
       } finally {
         release.resolve();
       }
       const result = await settled;
       assert.equal(result.status(), status, label);
       await result.finished();
+      if (destination === "B" && status === 200) {
+        await expectNoRead(dutyB, `${label}: a write to A does not refresh B`);
+      }
+      if (destination !== "B") await heading(savedTitle).waitFor();
+      if (delayedRead) {
+        await page.evaluate(() => window.releaseDutyRead());
+        await afterPaint();
+        assert.equal(await page.getByText(submitted, { exact: true }).count(), 1, `${label}: the late read cannot restore the stale brief`);
+        assert.equal(await page.getByRole("alert").filter({ hasText: /500/ }).count(), 0, `${label}: the late read cannot show an error`);
+        console.log(`${label}: the delayed initial read leaves the refreshed brief in place.`);
+        continue;
+      }
+      if (destination === "A reader") {
+        await page.getByText(submitted, { exact: true }).waitFor();
+        assert.equal(await page.getByText(originalBrief, { exact: true }).count(), 0, label);
+        assert.equal(await focused(edit), true, `${label}: the read refresh keeps focus`);
+        assert.equal(await feedback.count(), 0, `${label}: the old response cannot show feedback`);
+        assert.equal((await getDuty(dutyA)).brief, submitted);
+        console.log(`${label}: the reopened read view shows the saved brief.`);
+        continue;
+      }
       // Flush the response's UI updates before checking for unwanted feedback or focus changes.
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await afterPaint();
       assert.equal(await brief.count(), 1, `${label}: the draft stays open`);
       assert.equal(await brief.inputValue(), draft, label);
       assert.equal(await feedback.count(), 0, `${label}: the old response cannot show feedback`);
       assert.equal(await focused(brief), true, `${label}: the old response cannot move focus`);
       assert.equal(await save.isEnabled(), true, `${label}: the new editor is ready to save`);
-      assert.equal((await getDuty(dutyA)).brief, status === 200 ? submitted : "Original brief.");
-      assert.equal((await getDuty(dutyB)).brief, "Original brief.");
+      assert.equal((await getDuty(dutyA)).brief, status === 200 ? submitted : originalBrief);
+      assert.equal((await getDuty(dutyB)).brief, originalBrief);
       console.log(`${label}: the active editor keeps its draft, feedback and focus.`);
     }
     assert.deepEqual(errors, []);
