@@ -309,19 +309,40 @@ function deployDraft(deploy) {
   const files = workflows ?? (workflow ? [workflow] : []);
   return {
     deploy_method: method || "none",
-    deploy_workflows: files.join(", "),
-    deploy_original_workflows: [...files],
+    deploy_workflows: files.map((file) => file.replace(/[\\,]/g, (char) => `\\${char}`)).join(", "),
     deploy_command: command || "",
   };
 }
 
+function readWorkflowFiles(text) {
+  const files = [];
+  let file = "";
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    const next = text[i + 1];
+    if (char === "\\" && (next === "," || next === "\\")) {
+      file += next;
+      i++;
+    } else if (char === ",") {
+      files.push(file);
+      file = "";
+    } else {
+      file += char;
+    }
+  }
+  files.push(file);
+  return files.map((entry) => entry.trim()).filter(Boolean);
+}
+
 export function repoDraft(repo = {}) {
+  const deploy = deployDraft(repo.deploy);
   return {
     name: repo.name || "",
     repo_url: repo.repo_url || "",
     default_branch: repo.default_branch || "",
     test_command: repo.test_command || "",
-    ...deployDraft(repo.deploy),
+    ...deploy,
+    savedDeployMethod: deploy.deploy_method,
   };
 }
 
@@ -397,17 +418,11 @@ export function requestNewRepo(api, projectId, d) {
   });
 }
 
-function deployPayload(d) {
+function deployPayload(d, keepInactive = false) {
   const method = d.deploy_method;
-  let workflows = [];
-  if (method === "ci" || method === "ci-dispatch") {
-    // A stored filename can contain a comma. Keep the original boundaries until the text is edited.
-    const original = d.deploy_original_workflows;
-    workflows = d.deploy_workflows === original.join(", ")
-      ? [...original]
-      : d.deploy_workflows.split(",").map((file) => file.trim()).filter(Boolean);
-  }
-  return { method, workflows, command: method === "command" ? d.deploy_command.trim() : "" };
+  const workflows = keepInactive || method === "ci" || method === "ci-dispatch" ? readWorkflowFiles(d.deploy_workflows) : [];
+  const command = keepInactive || method === "command" ? d.deploy_command.trim() : "";
+  return { method, workflows, command };
 }
 
 /** What the function takes back. Only fields the form edits — setup's discoveries are left alone. */
@@ -437,7 +452,8 @@ export function profilePayload(d) {
       deploy,
       // Replaced whole on the function, so always the complete list.
       mcp_servers: (d.mcp_servers || []).map(mcpServerPayload),
-      // Also replaced whole; each keeps the worktree preparation setup recorded for it, by name.
+      // The server keeps preparation by name unless it is supplied. A new row starts fresh even
+      // when it reuses a name whose removal is being saved in the same request.
       repos: (d.repos || [])
         .filter((r) => !r.pending || !noRepo(d.workspace))
         .map((r) => ({
@@ -445,7 +461,8 @@ export function profilePayload(d) {
           repo_url: r.repo_url.trim(),
           default_branch: r.default_branch.trim(),
           test_command: r.test_command.trim(),
-          deploy: deployPayload(r),
+          deploy: deployPayload(r, r.deploy_method === r.savedDeployMethod),
+          ...(r.pending ? { worktree: {} } : {}),
         })),
       git: {
         mode: d.git_mode,

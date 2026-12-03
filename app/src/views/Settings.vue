@@ -69,6 +69,10 @@ let reposRead = readDraft.repos;
 
 /** Which tab saves a field of the form: the MCP servers and Notes tabs have their own, the Project tab the rest. */
 const sectionOf = (field) => (field === "mcp_servers" ? "mcp" : field.startsWith("notes_") ? "notes" : "project");
+// The main deploy settings are sent as one object. Keep the whole draft if any of it has been edited.
+const isMainDeployField = (field) => field.startsWith("deploy_");
+const mainDeployOf = (draft) => Object.fromEntries(Object.entries(draft).filter(([field]) => isMainDeployField(field)));
+let mainDeployRead = mainDeployOf(readDraft);
 /** Notes settings alone do not make a board one a machine works; a runner, or anything else in the profile, does. */
 const setUp = (p, runner) => !!runner || Object.keys(p || {}).some((k) => k !== "notes" && k !== "updated_at");
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -84,14 +88,22 @@ function takeProfile({ profile: p, runner }, { saved = "" } = {}) {
   if (saved !== "all" && stampOf({ profile: p }) < profileStamp.value) return;
   const fresh = profileDraft(p, runner);
   const draft = profile.value;
-  const keep = (k) => same(draft[k], fresh[k]) || (saved !== "all" && sectionOf(k) !== saved && !same(draft[k], readDraft[k]));
+  const mainDeployEdited = !same(mainDeployOf(draft), mainDeployRead);
+  const edited = (k) => isMainDeployField(k) ? mainDeployEdited : !same(draft[k], readDraft[k]);
+  const keep = (k) => same(draft[k], fresh[k]) || (saved !== "all" && sectionOf(k) !== saved && edited(k));
   profile.value = Object.fromEntries(Object.keys(fresh).map((k) => [k, keep(k) ? draft[k] : fresh[k]]));
   // Servers being edited here stay measured against the list they were made from, not this one: what
   // changed in between was someone else's, and is not this page's to undo.
   if (same(profile.value.mcp_servers, fresh.mcp_servers)) mcpRead = (p && p.mcp_servers) || [];
-  // The repository editor mutates fields in place. Keep the snapshot separate from its rows.
-  readDraft = { ...fresh, repos: fresh.repos.map((repo) => ({ ...repo })) };
+  // The repository and target editors mutate their rows in place.
+  readDraft = {
+    ...fresh,
+    repos: fresh.repos.map((repo) => ({ ...repo })),
+    deploy_targets: fresh.deploy_targets.map((target) => ({ ...target })),
+  };
   if (same(profile.value.repos, readDraft.repos)) reposRead = readDraft.repos;
+  const freshDeploy = mainDeployOf(readDraft);
+  if (same(mainDeployOf(profile.value), freshDeploy)) mainDeployRead = freshDeploy;
   mainRepoSaved.value = !!fresh.repo_url;
   profileStamp.value = stampOf({ profile: p });
   hasProfile.value = setUp(p, runner);
@@ -124,6 +136,10 @@ async function saveProject() {
   if (!profileForm.value.validateRepos()) return;
   if (!same(reposRead, readDraft.repos)) {
     error.value = "Repositories changed elsewhere while you were editing them. Review the latest repositories after reloading Settings.";
+    return;
+  }
+  if (!same(mainDeployRead, mainDeployOf(readDraft))) {
+    error.value = "Main repository deploy settings changed elsewhere while you were editing them. Review the latest settings after reloading Settings.";
     return;
   }
   busy.value = true;

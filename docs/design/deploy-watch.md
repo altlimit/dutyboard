@@ -292,7 +292,9 @@ In `ProfileForm.vue`, "Workflow file" becomes "Workflow files", one input, comma
 Stack: placeholder `deploy.yml, release.yml`, hint *"Each is followed after a duty lands. One that
 does not start for a commit is left out. A machine on an older dutyboard follows only the first."*
 `profileDraft` reads `workflows`, else `[workflow]`; `profilePayload` sends both `workflows` and
-`workflow` (the first).
+`workflow` (the first). In the input, write a literal comma as `\,` and a literal backslash as
+`\\`. The console displays saved filenames with those escapes, so appending a file does not split
+an existing filename.
 
 ### Repositories
 

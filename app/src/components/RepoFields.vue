@@ -136,6 +136,7 @@ defineExpose({ focusField });
           <p :id="`${idPrefix}-wf-hint`" class="hint">
             Each is followed after a duty lands. One that does not start for a commit is left out.
             {{ main ? "A machine on an older dutyboard follows only the first." : "Machines need an updated dutyboard to follow this repository." }}
+            Use <code>\,</code> for a comma in a filename and <code>\\</code> for a backslash.
           </p>
         </div>
         <div v-if="repo.deploy_method === 'command'" class="field">

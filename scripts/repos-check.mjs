@@ -17,7 +17,10 @@ const multi = profileDraft({
   repos: [
     { name: "cli", repo_url: "git@github.com:example/cli.git", deploy: { method: "ci", workflows: ["cli.yml"] } },
     { name: "worker", repo_url: "https://github.com/example/worker.git", deploy: { method: "command", command: " npm run deploy " } },
-    { name: "docs", repo_url: "https://github.com/example/docs.git" },
+    {
+      name: "docs", repo_url: "https://github.com/example/docs.git",
+      deploy: { method: "none", workflows: ["docs.yml"], command: "npm run deploy" },
+    },
   ],
 });
 assert.equal(multi.deploy_workflows, "release.yml, deploy.yml");
@@ -31,15 +34,39 @@ assert.deepEqual(deployFields(profile.deploy), {
 assert.deepEqual(profile.repos.map((repo) => repo.deploy), [
   { method: "ci", workflows: ["cli.yml", "publish.yml"], command: "" },
   { method: "command", workflows: [], command: "npm run deploy" },
-  { method: "none", workflows: [], command: "" },
+  { method: "none", workflows: ["docs.yml"], command: "npm run deploy" },
 ]);
+multi.repos[0].deploy_method = "command";
+multi.repos[0].deploy_command = "npm run publish";
+assert.deepEqual(profilePayload(multi).profile.repos[0].deploy, {
+  method: "command", workflows: [], command: "npm run publish",
+}, "switching methods clears fields belonging to the previous method");
+multi.repos[0].deploy_method = "ci";
+multi.repos[0].deploy_command = "";
 
 const cleared = profileDraft({ deploy: { method: "ci", workflows: [], workflow: "old.yml" } });
 assert.equal(cleared.deploy_workflows, "");
 assert.equal(profilePayload(cleared).profile.deploy.workflow, "");
 
 const withComma = profileDraft({ deploy: { method: "ci", workflow: "deploy,beta.yml" } });
-assert.deepEqual(profilePayload(withComma).profile.deploy.workflows, ["deploy,beta.yml"], "a saved filename containing a comma survives an untouched draft");
+assert.equal(withComma.deploy_workflows, String.raw`deploy\,beta.yml`);
+withComma.deploy_workflows += ", release.yml";
+assert.deepEqual(deployFields(profilePayload(withComma).profile.deploy), {
+  method: "ci", workflows: ["deploy,beta.yml", "release.yml"], workflow: "deploy,beta.yml", command: "",
+});
+const escapedFiles = [String.raw`folder\deploy.yml`, String.raw`test\,beta.yml`, "one,two,three.yml"];
+const escaped = profileDraft({ deploy: { method: "ci", workflows: escapedFiles } });
+assert.deepEqual(profilePayload(escaped).profile.deploy.workflows, escapedFiles);
+
+const replaced = profileDraft({
+  repos: [{
+    name: "cli", repo_url: "https://github.com/old/cli.git",
+    worktree: { prep: "npm ci", cache: ["node_modules"] },
+  }],
+});
+assert.equal("worktree" in profilePayload(replaced).profile.repos[0], false, "saved rows retain setup by name");
+replaced.repos = [{ ...repoDraft({ name: "cli", repo_url: "https://github.com/new/cli.git" }), pending: true }];
+assert.deepEqual(profilePayload(replaced).profile.repos[0].worktree, {}, "a replacement starts with fresh preparation");
 
 const taken = new Set(["project-cli", "project-cli-2", "x".repeat(32)]);
 assert.equal(repoNameFromUrl("git@github.com:you/Project.CLI.git", new Set()), "project-cli");

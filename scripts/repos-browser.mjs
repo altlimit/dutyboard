@@ -30,12 +30,15 @@ const api = (path, body) => post(new URL(`/fn/dutyboard/board${path}`, base), bo
 const settings = (id) => `${site}/#/b/${id}/settings?tab=project`;
 const mainUrl = "https://github.com/example/main.git";
 const cliUrl = "git@github.com:example/Project.CLI.git";
+const legacyFile = "deploy,beta.yml";
+const escapedLegacyFile = String.raw`deploy\,beta.yml`;
+const projectSaved = (page) => page.getByRole("status").filter({ hasText: "Saved. Machines working this board use it from their next duty." });
 
 async function seedLegacy(projectId) {
   await api("/projects/create", {
     project_id: projectId,
     name: "Repository settings",
-    profile: { repo_url: mainUrl, deploy: { method: "ci", workflow: "deploy.yml" } },
+    profile: { repo_url: mainUrl, deploy: { method: "ci", workflow: legacyFile } },
   });
   // The current API always fills both workflow fields. Seed a row from before that API.
   const { documents: [{ key, data }] } = await post(`${documents}/get`, { keys: [projectId] }, "dev");
@@ -60,6 +63,18 @@ async function addByKeyboard(add, url) {
   await checkFocus(url);
 }
 
+async function refreshViaNotes(page) {
+  await page.getByRole("tab", { name: "Notes", exact: true }).click();
+  await page.locator("#panel-notes").getByRole("button", { name: "Save", exact: true }).click();
+  await page.getByRole("status").filter({ hasText: "Saved. Duties are suggested from notes when someone asks." }).waitFor();
+  await page.getByRole("tab", { name: "Project", exact: true }).click();
+}
+
+async function reopenSettings(page, board) {
+  await page.goto("about:blank");
+  await page.goto(settings(board));
+}
+
 async function settingsFlow(page, board) {
   await page.goto(settings(board));
   await page.getByLabel("Email", { exact: true }).fill(email);
@@ -71,7 +86,7 @@ async function settingsFlow(page, board) {
   const row = (i) => panel.locator(`.repo-fields:has(#set-repo-${i}-repo-title)`);
   const save = panel.getByRole("button", { name: "Save", exact: true });
   const add = panel.getByRole("button", { name: "Add a repository" });
-  const saved = page.getByRole("status").filter({ hasText: "Saved. Machines working this board use it from their next duty." });
+  const saved = projectSaved(page);
   const read = async () => (await api("/board/profile", { project_id: board })).profile;
   const writes = [];
   page.on("request", (req) => {
@@ -82,11 +97,17 @@ async function settingsFlow(page, board) {
   assert.equal(await main.getByLabel("Repository URL").count(), 0);
   await main.getByRole("button", { name: "Edit Main repository" }).click();
   const workflows = main.getByLabel("Workflow files");
-  assert.equal(await workflows.inputValue(), "deploy.yml");
+  assert.equal(await workflows.inputValue(), escapedLegacyFile);
   await save.click();
   await saved.waitFor();
-  assert.deepEqual((await read()).deploy.workflows, ["deploy.yml"]);
-  assert.equal(writes.at(-1).profile.deploy.workflow, "deploy.yml");
+  assert.deepEqual((await read()).deploy.workflows, [legacyFile]);
+  assert.equal(writes.at(-1).profile.deploy.workflow, legacyFile);
+  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await workflows.fill(`${await workflows.inputValue()}, release.yml`);
+  await save.click();
+  await saved.waitFor();
+  assert.deepEqual((await read()).deploy.workflows, [legacyFile, "release.yml"]);
+  assert.equal((await read()).deploy.workflow, legacyFile);
 
   const first = row(0);
   const firstUrl = first.getByLabel("Repository URL");
@@ -141,7 +162,7 @@ async function settingsFlow(page, board) {
   await page.getByRole("alert").filter({ hasText: "cannot start with '-'" }).waitFor();
   assert.equal(await workflows.inputValue(), "release.yml, -bad.yml");
   assert.equal(await secondName.inputValue(), "docs");
-  assert.deepEqual((await read()).deploy.workflows, ["deploy.yml"]);
+  assert.deepEqual((await read()).deploy.workflows, [legacyFile, "release.yml"]);
   await page.getByRole("button", { name: "Dismiss notification" }).click();
   await workflows.fill("release.yml, deploy.yml");
   await save.click();
@@ -220,7 +241,7 @@ async function settingsFlow(page, board) {
 
   // A newer profile can arrive while a repository is still being edited. The live refresh or a
   // save on another Settings tab must retain the draft without letting its whole list undo the update.
-  await page.reload();
+  await reopenSettings(page, board);
   await first.getByText(cliUrl).waitFor();
   await first.getByRole("button", { name: "Edit project-cli" }).click();
   const editedBranch = first.getByLabel("Main branch");
@@ -235,10 +256,7 @@ async function settingsFlow(page, board) {
     updated_at: before.updated_at,
     profile: { repos: [{ ...before.repos[0], deploy: remoteDeploy }] },
   });
-  await page.getByRole("tab", { name: "Notes", exact: true }).click();
-  await page.locator("#panel-notes").getByRole("button", { name: "Save", exact: true }).click();
-  await page.getByRole("status").filter({ hasText: "Saved. Duties are suggested from notes when someone asks." }).waitFor();
-  await page.getByRole("tab", { name: "Project", exact: true }).click();
+  await refreshViaNotes(page);
   assert.equal(await secondUrl.inputValue(), draftUrl);
   assert.equal(await editedBranch.inputValue(), "my-branch");
   const beforeConflict = writes.length;
@@ -247,6 +265,85 @@ async function settingsFlow(page, board) {
   assert.equal(await secondUrl.inputValue(), draftUrl);
   assert.equal(writes.length, beforeConflict);
   assert.deepEqual((await read()).repos.map((repo) => repo.deploy), [remoteDeploy]);
+}
+
+async function mainDeployConflict(page, board) {
+  await reopenSettings(page, board);
+  const editMain = (tab) => tab.getByRole("button", { name: "Edit Main repository" }).click();
+  const main = (tab) => tab.getByRole("group", { name: "Main repository", exact: true });
+  const save = (tab) => tab.locator("#panel-project").getByRole("button", { name: "Save", exact: true }).click();
+  const read = async () => (await api("/board/profile", { project_id: board })).profile.deploy;
+  await editMain(page);
+  const workflows = main(page).getByLabel("Workflow files");
+  await workflows.fill("mine.yml, release.yml");
+
+  const other = await page.context().newPage();
+  other.setDefaultTimeout(6000);
+  try {
+    await other.goto(settings(board));
+    await editMain(other);
+    await main(other).getByLabel("Ships by").selectOption("ci-dispatch");
+    await main(other).getByLabel("Workflow files").fill("theirs.yml, release.yml");
+    await save(other);
+    await projectSaved(other).waitFor();
+    const saved = await read();
+    assert.equal(saved.method, "ci-dispatch");
+    assert.deepEqual(saved.workflows, ["theirs.yml", "release.yml"]);
+
+    await refreshViaNotes(page);
+    assert.equal(await workflows.inputValue(), "mine.yml, release.yml");
+    assert.equal(await main(page).getByLabel("Ships by").inputValue(), "ci");
+    await save(page);
+    await page.getByRole("alert").filter({ hasText: "Main repository deploy settings changed elsewhere" }).waitFor();
+    assert.equal(await workflows.inputValue(), "mine.yml, release.yml");
+    assert.deepEqual(await read(), saved);
+  } finally {
+    await other.close();
+  }
+}
+
+async function replacementFlow(page, board) {
+  const query = { project_id: board };
+  const read = async () => (await api("/board/profile", query)).profile;
+  const current = await read();
+  const deploy = { method: "none", workflows: ["docs.yml"], command: "npm run deploy" };
+  const worktree = { prep: "npm ci", prep_inputs: ["package-lock.json"], cache: ["node_modules"], copy: [".env"] };
+  await api("/projects/profile", {
+    ...query,
+    updated_at: current.updated_at,
+    profile: { repos: [{ ...current.repos[0], test_command: "npm test", deploy, worktree }] },
+  });
+  await reopenSettings(page, board);
+  const panel = page.locator("#panel-project");
+  const save = panel.getByRole("button", { name: "Save", exact: true });
+  const saved = projectSaved(page);
+  const repo = panel.getByRole("group", { name: "project-cli", exact: true });
+  await repo.getByText(cliUrl).waitFor();
+  await panel.locator("#set-desc").fill("Changed only About.");
+  await save.click();
+  await saved.waitFor();
+  const untouched = (await read()).repos[0];
+  assert.deepEqual(untouched.deploy, deploy);
+  assert.deepEqual(untouched.worktree, worktree);
+  await page.getByRole("button", { name: "Dismiss notification" }).click();
+
+  const dialog = page.waitForEvent("dialog");
+  await Promise.all([
+    repo.getByRole("button", { name: "Remove project-cli" }).click(),
+    dialog.then((confirmation) => confirmation.accept()),
+  ]);
+  await panel.getByRole("button", { name: "Add a repository" }).click();
+  const replacementUrl = "https://github.com/replacement/Project.CLI.git";
+  await panel.getByRole("group", { name: "New repository", exact: true }).getByLabel("Repository URL").fill(replacementUrl);
+  assert.equal(await repo.getByLabel("Folder name").inputValue(), "project-cli");
+  assert.equal((await read()).repos[0].repo_url, cliUrl, "replacement waits for the one Save");
+  await save.click();
+  await saved.waitFor();
+  const [replacement] = (await read()).repos;
+  assert.equal(replacement.repo_url, replacementUrl);
+  assert.equal(replacement.test_command, "");
+  assert.deepEqual(replacement.worktree, { prep: "", prep_inputs: [], cache: [], copy: [] });
+  assert.deepEqual(replacement.deploy, { method: "none", workflows: [], command: "" });
 }
 
 async function memberFlow(page, board, member) {
@@ -292,6 +389,24 @@ async function createFlow(page, board) {
   assert.deepEqual(profile.repos.map((repo) => repo.name), ["project-cli"]);
 }
 
+async function createFilesFlow(page, board) {
+  await page.goto("about:blank");
+  await page.goto(`${site}/#/boards`);
+  await page.getByRole("button", { name: "New board" }).click();
+  const form = page.getByRole("dialog", { name: "New board" });
+  await form.getByLabel("Name", { exact: true }).fill("Files-only board");
+  await form.getByLabel("Board id").fill(board);
+  await form.getByRole("button", { name: "Add a repository" }).click();
+  await form.getByText("Not saved yet").waitFor();
+  await form.getByRole("radio", { name: /^One-off tasks/ }).check();
+  await form.getByRole("button", { name: "Create board" }).click();
+  await page.waitForURL(`**/#/b/${board}/settings?created=runner`);
+  const { profile } = await api("/board/profile", { project_id: board });
+  assert.equal(profile.workspace, "files");
+  assert.equal(profile.repo_url, "");
+  assert.deepEqual(profile.repos, []);
+}
+
 const browser = await chromium.launch({ headless: true });
 try {
   const member = { email: `repos-member-${randomUUID()}@dutyboard.test`, name: "Repository member", password: "local-repository-member" };
@@ -301,6 +416,7 @@ try {
       const id = randomUUID().replaceAll("-", "").slice(0, 16);
       const board = `repos-${id}`;
       const created = `repos-new-${id}`;
+      const files = `repos-files-${id}`;
       await seedLegacy(board);
       const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
       try {
@@ -313,7 +429,10 @@ try {
         page.on("pageerror", (error) => errors.push(error.message));
         await settingsFlow(page, board);
         assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+        await mainDeployConflict(page, board);
+        await replacementFlow(page, board);
         await createFlow(page, created);
+        await createFilesFlow(page, files);
         const memberContext = await browser.newContext({ viewport: { width, height: 900 } });
         try {
           const memberPage = await memberContext.newPage();
@@ -329,6 +448,7 @@ try {
         await api("/projects/delete", { project_id: board, confirm: board });
       }
       await api("/projects/delete", { project_id: created, confirm: created });
+      await api("/projects/delete", { project_id: files, confirm: files });
       console.log(`  ✓ ${width}px ${theme}`);
     }
   }
