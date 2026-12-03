@@ -116,6 +116,10 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 // secretFilesDir is the run's folder for file secrets, made for a session that may be given them on a
 // board that declares any, so that a sandboxed agent can be let write there; "" otherwise.
 func (d *Daemon) secretFilesDir(run *Run, v board.BoardView) (string, error) {
+	return d.makeSecretFilesDir(run, v, os.MkdirAll)
+}
+
+func (d *Daemon) makeSecretFilesDir(run *Run, v board.BoardView, mkdirAll func(string, os.FileMode) error) (string, error) {
 	if run.SecretsDir == "" || !usesSecrets(run.Kind) || len(v.DeclaredSecrets()) == 0 {
 		return "", nil
 	}
@@ -126,7 +130,7 @@ func (d *Daemon) secretFilesDir(run *Run, v board.BoardView) (string, error) {
 	if d.tokens[run.Token] != run {
 		return "", errSecretRunEnded
 	}
-	if err := os.MkdirAll(run.SecretsDir, 0o700); err != nil {
+	if err := mkdirAll(run.SecretsDir, 0o700); err != nil {
 		d.log.Printf("%s: making the folder for file secrets: %v", run.Board, err)
 		return "", errors.New("this machine could not make a private folder for file secrets — its log says why")
 	}

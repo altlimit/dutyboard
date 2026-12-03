@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
@@ -254,6 +255,69 @@ func TestAnOverlappingSecretRequestCannotRecreateTheEndedRunsFolder(t *testing.T
 	}
 	if _, err := os.Stat(run.SecretsDir); !os.IsNotExist(err) {
 		t.Fatalf("the ended run's folder was recreated: %v", err)
+	}
+}
+
+func TestSecretDirectoryCreationIsAtomicWithRunTeardown(t *testing.T) {
+	d, _ := grantingDaemon(t)
+	run := d.tokens["tok-work"]
+	v := d.view(run.Board)
+	if _, err := d.secretFilesDir(run, v); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	creating, resume := make(chan struct{}), make(chan struct{})
+	created := make(chan error, 1)
+	go func() {
+		_, err := d.makeSecretFilesDir(run, v, func(path string, mode os.FileMode) error {
+			close(creating)
+			select {
+			case <-resume:
+				return os.MkdirAll(path, mode)
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		created <- err
+	}()
+	select {
+	case <-creating:
+	case <-ctx.Done():
+		t.Fatal("the request did not reach directory creation")
+	}
+
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		// Try the same lock as endRun while the request is paused just before MkdirAll. If
+		// teardown can proceed, let it remove the folder before the request resumes.
+		if d.mu.TryLock() {
+			d.mu.Unlock()
+			d.endRun(run)
+			close(resume)
+			return
+		}
+		close(resume)
+		d.endRun(run)
+	}()
+
+	select {
+	case err := <-created:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the request did not finish creating the directory")
+	}
+	select {
+	case <-ended:
+	case <-ctx.Done():
+		t.Fatal("run teardown did not finish")
+	}
+	if _, err := os.Stat(run.SecretsDir); !os.IsNotExist(err) {
+		t.Fatalf("directory creation raced with teardown and left the run's folder behind: %v", err)
 	}
 }
 
