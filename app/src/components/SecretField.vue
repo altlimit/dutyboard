@@ -126,7 +126,7 @@ function pick(event) {
       <template v-if="!scheme"> — exactly what you type, so include the scheme if the server wants one.</template>
     </p>
     <p v-else-if="secret.as" :id="`${id}-hint`" class="hint" :class="{ secretfield__error: problem }" style="margin: 0.25rem 0 0">
-      {{ problem || (file ? "8 to 16384 characters, kept exactly as given; read on this computer, never uploaded." : "8 to 8192 characters, one line.") }}
+      {{ problem || (file ? "8 to 16384 characters. Surrounding whitespace is kept and excluded from the minimum." : "8 to 8192 characters, one line.") }}
     </p>
   </div>
 </template>

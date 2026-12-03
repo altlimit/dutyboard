@@ -479,7 +479,7 @@ try {
     assert.equal(await box("travel").isDisabled(), true);
     assert.ok(await npmRow.getByText("travel — offline").isVisible());
     await npmField.fill("short");
-    await npmRow.getByText("At least 8 characters.").waitFor();
+    await npmRow.getByText(/At least 8 characters/).waitFor();
     assert.equal(await npmRow.getByRole("button", { name: "Send to 2 machines" }).isDisabled(), true);
     // A paste past the limit is kept whole and refused, never cut short to a credential that is not the one given.
     await npmField.fill("");
@@ -522,9 +522,25 @@ try {
     const picker = gcpRow.locator("input[type=file]");
     await picker.setInputFiles({ name: "key.bin", mimeType: "application/octet-stream", buffer: Buffer.from([0xff, 0xfe, 0x00, 0x81, 0x41, 0x42, 0x43, 0x44, 0x45]) });
     await gcpRow.getByText("key.bin is not text. Only text files can be kept.").waitFor();
-    const keyFile = '{\n  "type": "service_account",\n  "private_key": "-----BEGIN PRIVATE KEY-----\\nabc\\n-----END PRIVATE KEY-----\\n"\n}\n';
-    await picker.setInputFiles({ name: "key.json", mimeType: "application/json", buffer: Buffer.from(keyFile) });
-    await gcpRow.getByText(`Read key.json: ${[...keyFile].length} characters.`).waitFor();
+    const beforeFiles = sent.length;
+    const fileSubmit = gcpRow.getByRole("button", { name: "Send to 2 machines" });
+    for (const [name, fileValue, problem] of [
+      ["short.txt", "qa12345\n", /At least 8 characters/],
+      ["whitespace.txt", " \t\n \t\n \t", /At least 8 characters/],
+      ["nul.txt", "qa12345\0\n", /NUL/],
+    ]) {
+      await picker.setInputFiles({ name, mimeType: "text/plain", buffer: Buffer.from(fileValue) });
+      await gcpRow.getByText(`Read ${name}: ${fileValue.length} characters.`).waitFor();
+      await gcpRow.getByText(problem).waitFor();
+      assert.equal(await gcpField.inputValue(), fileValue, "the draft retains the original bytes");
+      assert.equal(await gcpField.getAttribute("aria-invalid"), "true");
+      assert.equal(await fileSubmit.isDisabled(), true);
+      assert.equal(sent.length, beforeFiles, "no request was sent");
+      assert.ok(await gcpRow.getByText("laptop: missing").isVisible());
+    }
+    const keyFile = "qa123456\n";
+    await picker.setInputFiles({ name: "key.txt", mimeType: "text/plain", buffer: Buffer.from(keyFile) });
+    await gcpRow.getByText(`Read key.txt: ${[...keyFile].length} characters.`).waitFor();
     assert.equal(await gcpField.inputValue(), keyFile, "kept exactly as on disk");
     assert.equal(await picker.inputValue(), "", "the page keeps no hold on the file");
     state.refuse["m-desk"] = "desk is already storing secrets — wait for it to finish";
@@ -605,11 +621,17 @@ try {
     // NPM_TOKEN and three MCP secrets; X-Extra, saved above and removed unsaved, is still missing.
     await lpanel.getByText("4 of 5 set on laptop").waitFor();
     await lpanel.getByRole("button", { name: "Replace NPM_TOKEN" }).click();
-    await lpanel.getByLabel(`New value for NPM_TOKEN, ${board}`).fill("npm-secret-789");
+    const machineValue = lpanel.getByLabel(`New value for NPM_TOKEN, ${board}`);
+    await machineValue.fill(" qa12345 ");
     await lpanel.getByRole("button", { name: "Replace GITHUB_TOKEN" }).click();
     await lpanel.getByLabel(`New value for GITHUB_TOKEN, ${board} gh`).fill("gh-token-1");
     const before4 = sent.length;
-    await lpanel.getByRole("button", { name: "Send 2 to laptop" }).click();
+    const sendBoth = lpanel.getByRole("button", { name: "Send 2 to laptop" });
+    await lpanel.getByText(/At least 8 characters/).waitFor();
+    assert.equal(await sendBoth.isDisabled(), true);
+    assert.equal(await machineValue.inputValue(), " qa12345 ");
+    await machineValue.fill("npm-secret-789");
+    await sendBoth.click();
     await page.getByText("Sent to laptop, encrypted").waitFor();
     const both = sent.slice(before4);
     assert.deepEqual(both.map(x => x.body.kind), ["mcp_secrets", "board_secrets"]);

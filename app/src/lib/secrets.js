@@ -152,7 +152,10 @@ export function boardSecretValueError(as, value) {
   const v = boardSecretValue(as, value);
   const max = as === "file" ? 16384 : 8192;
   const length = [...v].length;
-  if (length < 8) return "At least 8 characters.";
+  if (v.includes("\0")) return "Remove NUL characters.";
+  // Match Go's strings.TrimSpace in the masker. Keep these characters in the file we send.
+  const trimmed = v.match(/\P{White_Space}(?:.*\P{White_Space})?/su)?.[0] ?? "";
+  if ([...trimmed].length < 8) return "At least 8 characters after trimming surrounding whitespace.";
   if (length > max) return `At most ${max} characters; this is ${length}.`;
   if (as !== "file" && /[\r\n]/.test(v)) return "One line. For a value of several lines, make the secret a file.";
   // A lone surrogate is not text: the machine would store something other than what was typed.

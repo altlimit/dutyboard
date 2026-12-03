@@ -390,11 +390,12 @@ func boardSecretsItem(linked []board.BoardView) (Item, bool) {
 		it.Boards = append(it.Boards, b.ProjectID)
 		for _, s := range declared {
 			v, _ := state.Credential(state.BoardSecret(b.ProjectID, s.Name))
-			if v == "" {
+			set := s.CheckValue(v) == nil
+			if !set {
 				missing = append(missing, b.ProjectID+" "+s.Name)
 			}
 			if len(it.BoardSecrets) < maxBoardSecretStates {
-				it.BoardSecrets = append(it.BoardSecrets, BoardSecretState{Board: b.ProjectID, Name: s.Name, As: s.As, Set: v != ""})
+				it.BoardSecrets = append(it.BoardSecrets, BoardSecretState{Board: b.ProjectID, Name: s.Name, As: s.As, Set: set})
 			}
 		}
 	}

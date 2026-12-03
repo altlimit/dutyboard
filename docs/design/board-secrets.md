@@ -209,9 +209,11 @@ prefix or tail for display. This keeps a diagnostic limit from exposing part of 
 - **On a machine**: `state.SetCredential(state.BoardSecret(board, name), value)` — the keyring, or
   `credentials.json`. Names stored are also listed in `secrets.json` (0600, names only), because a
   keyring cannot be listed and pruning needs to know what is there.
-  - `env` values: one line, 8 to 8192 characters. `file` values: 8 to 16384 characters, any lines.
-    Both must be text (valid UTF-8): `credentials.json` would quietly change other bytes. Characters
-    are counted, not bytes.
+  - `env` values hold up to 8192 characters on one line. `file` values hold up to 16384 characters
+    across any number of lines. Both must be UTF-8 text without NUL characters. The minimum is eight
+    characters after trimming surrounding whitespace for the length check. File contents are kept as
+    given. The daemon treats an older value that fails validation as missing when reporting readiness
+    or granting secrets. The owner can replace it on the machine.
   - The daemon reads a profile's secrets through `BoardView.DeclaredSecrets`: each name once, `as`
     empty read as `env`, and a name that breaks the rules above or an `as` it does not know skipped —
     the same rules as the function, so a board that let one through still cannot set `PATH` here.

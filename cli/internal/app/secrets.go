@@ -31,15 +31,16 @@ func SetBoardSecrets(ctx context.Context, u *ui.UI) error {
 		return err
 	}
 	type secret struct {
-		board string
-		spec  board.BoardSecret
-		set   bool
+		board  string
+		spec   board.BoardSecret
+		stored bool
+		usable bool
 	}
 	var all []*secret
 	for _, b := range boards {
 		for _, s := range b.DeclaredSecrets() {
 			v, _ := state.Credential(state.BoardSecret(b.ProjectID, s.Name))
-			all = append(all, &secret{board: b.ProjectID, spec: s, set: v != ""})
+			all = append(all, &secret{board: b.ProjectID, spec: s, stored: v != "", usable: s.CheckValue(v) == nil})
 		}
 	}
 	if len(all) == 0 {
@@ -66,11 +67,10 @@ func SetBoardSecrets(ctx context.Context, u *ui.UI) error {
 			switch {
 			case typed == "":
 				return nil
-			case typed == "-" && x.set:
+			case typed == "-" && x.stored:
 				if err := state.DeleteBoardSecret(x.board, x.spec.Name); err != nil {
 					return fmt.Errorf("removing %s: %w", x.spec.Name, err)
 				}
-				x.set = false
 				u.OK("removed %s for %s", x.spec.Name, x.board)
 				return nil
 			case typed == "-":
@@ -87,7 +87,6 @@ func SetBoardSecrets(ctx context.Context, u *ui.UI) error {
 			if err := state.SetBoardSecret(x.board, x.spec.Name, value); err != nil {
 				return fmt.Errorf("storing %s: %w", x.spec.Name, err)
 			}
-			x.set = true
 			u.OK("stored %s for %s", x.spec.Name, x.board)
 			return nil
 		}
@@ -97,11 +96,15 @@ func SetBoardSecrets(ctx context.Context, u *ui.UI) error {
 	// board names a new secret asks only for that one.
 	var kept []*secret
 	for _, x := range all {
-		if x.set {
+		if x.usable {
 			kept = append(kept, x)
 			continue
 		}
-		if err := ask(x, "not set — Enter skips it"); err != nil {
+		question := "not set — Enter skips it"
+		if x.stored {
+			question = "needs replacement — Enter skips it, - removes it"
+		}
+		if err := ask(x, question); err != nil {
 			return err
 		}
 	}

@@ -27,7 +27,7 @@ func usesSecrets(kind string) bool {
 // Secrets answers `dutyboard with-secrets` (docs/design/board-secrets.md): the values of names for one
 // command of the session holding runToken, and every value of its board, with the token, to mask in
 // what that command prints. Only for a live work or setup session, only names its own board declares,
-// and only when this machine has a value for every one. A refusal names names, never a value.
+// and only when this machine has a usable value for every one. A refusal names names, never a value.
 func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*localmcp.Grant, error) {
 	d.mu.Lock()
 	run := d.tokens[runToken]
@@ -56,11 +56,16 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 	// A board secret is labelled by its name. An MCP server's is labelled server/NAME, which no board
 	// secret's name can be, so looking a name up here finds only the board's own.
 	values := map[string]string{}
+	var grant localmcp.Grant
 	for _, s := range all {
+		// Keep the daemon's existing masks for legacy values, but leave those values out of the grant.
+		if spec, ok := declared[s.Label]; ok && spec.CheckValue(s.Value) != nil {
+			continue
+		}
 		values[s.Label] = s.Value
+		grant.Mask = append(grant.Mask, localmcp.Masked{Label: s.Label, Value: s.Value})
 	}
 
-	var grant localmcp.Grant
 	var unknown, unset, given []string
 	asked := map[string]bool{}
 	for _, name := range names {
@@ -95,9 +100,6 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 			return nil, errors.New("this machine could not make a private folder for file secrets — its log says why")
 		}
 		break
-	}
-	for _, s := range all {
-		grant.Mask = append(grant.Mask, localmcp.Masked{Label: s.Label, Value: s.Value})
 	}
 	grant.Mask = append(grant.Mask, localmcp.Masked{Label: runTokenLabel, Value: run.Token})
 	d.log.Printf("%s: gave %s to a command of %q", run.Board, strings.Join(given, ", "), clip(run.mask(run.Title), 60))
@@ -166,7 +168,7 @@ func setPromptSecrets(in *prompt.Input, exe string) {
 func promptSecrets(v board.BoardView) []prompt.Secret {
 	var out []prompt.Secret
 	for _, s := range v.DeclaredSecrets() {
-		out = append(out, prompt.Secret{Name: s.Name, As: s.As, Note: s.Note, Set: hasBoardSecret(v.ProjectID, s.Name)})
+		out = append(out, prompt.Secret{Name: s.Name, As: s.As, Note: s.Note, Set: hasUsableBoardSecret(v.ProjectID, s)})
 	}
 	return out
 }

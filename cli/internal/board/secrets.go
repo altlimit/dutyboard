@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/altlimit/dutyboard/cli/internal/redact"
 )
 
 // How a session is given a board secret: the value in an environment variable, or the path of a
@@ -14,10 +16,8 @@ const (
 	SecretFile = "file"
 )
 
-// The values a board secret can take. Below the floor, a value cannot be told apart from ordinary text
-// when a session's output is masked; above the ceilings it is a mistake, or more than a keyring holds.
+// The ceilings keep values within what a keyring can hold.
 const (
-	MinSecretChars     = 8
 	MaxEnvSecretChars  = 8192
 	MaxFileSecretChars = 16384
 )
@@ -118,11 +118,14 @@ func (s BoardSecret) CheckValue(value string) error {
 	case !utf8.ValidString(value):
 		// Where there is no keyring it is kept in a JSON file, which would quietly change such bytes.
 		return fmt.Errorf("%s is not text — encode a binary file first, as base64 for instance", s.Name)
-	case n < MinSecretChars:
-		return fmt.Errorf("%s is shorter than %d characters, too short to be told apart from ordinary text", s.Name, MinSecretChars)
+	case strings.ContainsRune(value, 0):
+		// Shell command substitution can drop these bytes from a file it reads.
+		return fmt.Errorf("remove NUL characters from %s", s.Name)
+	case utf8.RuneCountInString(strings.TrimSpace(value)) < redact.MinChars:
+		return fmt.Errorf("%s is shorter than %d characters after trimming surrounding whitespace", s.Name, redact.MinChars)
 	case s.As == SecretFile && n > MaxFileSecretChars:
 		return fmt.Errorf("%s is longer than %d characters", s.Name, MaxFileSecretChars)
-	case s.As != SecretFile && (n > MaxEnvSecretChars || strings.ContainsAny(value, "\x00\r\n")):
+	case s.As != SecretFile && (n > MaxEnvSecretChars || strings.ContainsAny(value, "\r\n")):
 		return fmt.Errorf("%s must be one line of at most %d characters — a value of several lines needs the secret to be a file", s.Name, MaxEnvSecretChars)
 	}
 	return nil

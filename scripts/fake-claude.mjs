@@ -515,8 +515,8 @@ const withSecrets = (...argv) => {
 if (title.includes("[secret-backstops]")) {
   // Synthetic fixture only: inject one value and deliberately send it down the paths the daemon guards.
   const name = "secret-probe.txt";
-  const given = withSecrets("BACKSTOP_TOKEN", "--", "sh", "-c", 'echo "echoed=$BACKSTOP_TOKEN"; printf "%s\n" "$BACKSTOP_TOKEN" > secret-probe.txt');
-  if (given.code !== 0) finish("the fixture could not use BACKSTOP_TOKEN", 1);
+  const given = withSecrets("BACKSTOP_FILE", "--", "sh", "-c", 'value=$(cat "$BACKSTOP_FILE") || exit; printf "echoed=%s\n" "$value"; printf "%s\n" "$value" > secret-probe.txt');
+  if (given.code !== 0) finish("the fixture could not use BACKSTOP_FILE", 1);
   const value = readFileSync(name, "utf8").trim();
   const helper = mcpServers.helper.env.HELPER_TOKEN;
   say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "trace " + value } }] } });
@@ -530,11 +530,11 @@ if (title.includes("[secret-backstops]")) {
   const commit = git("rev-parse", "HEAD");
   const integrated = await tool("duty_integrate");
   record({
-    event: "secret-backstops", dutyId, echoMasked: given.stdout === "echoed=[secret:BACKSTOP_TOKEN]\n",
+    event: "secret-backstops", dutyId, echoMasked: given.stdout === "echoed=[secret:BACKSTOP_FILE]\n",
     checkpointMasked: checkpoint.result?.content?.some((part) => part.text.includes("masked a secret value")),
-    attachmentRefused: inline.isError && inline.text.includes("[secret:BACKSTOP_TOKEN]"),
+    attachmentRefused: inline.isError && inline.text.includes("[secret:BACKSTOP_FILE]"),
     integrationRefused: integrated.isError && integrated.text.includes(commit) &&
-      integrated.text.includes('"secret-probe.txt" line 1 contains [secret:BACKSTOP_TOKEN]') && !integrated.text.includes(value),
+      integrated.text.includes('"secret-probe.txt" line 1 contains [secret:BACKSTOP_FILE]') && !integrated.text.includes(value),
   });
   say({ type: "result", is_error: true, result: "probe " + value, permission_denials: [{ tool_name: "Bash", tool_input: { command: "trace " + helper } }] });
   finish("probe " + value); // three stops attach the last daemon-masked log and park the duty
@@ -543,6 +543,7 @@ const secrets = instructions.includes("# Secrets on this board")
   ? {
       given: withSecrets("SMOKE_TOKEN", "--", "sh", "-c", 'echo "token=$SMOKE_TOKEN"'),
       file: withSecrets("SMOKE_FILE", "--", "sh", "-c", 'cat "$SMOKE_FILE"; echo "path=$SMOKE_FILE"'),
+      legacy: withSecrets("LEGACY_FILE", "--", "sh", "-c", 'printf "%s" "$(cat "$LEGACY_FILE")"'),
       refused: withSecrets("NOPE", "--", "sh", "-c", "echo ran"),
     }
   : null;

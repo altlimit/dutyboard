@@ -345,7 +345,7 @@ func (d *Daemon) relistBoardSecrets(links []board.BoardView, stored []state.Stor
 			if listed[secretKey{b.ProjectID, s.Name}] {
 				continue
 			}
-			if !hasBoardSecret(b.ProjectID, s.Name) {
+			if val, _ := state.Credential(state.BoardSecret(b.ProjectID, s.Name)); val == "" {
 				continue
 			}
 			if err := state.IndexBoardSecret(b.ProjectID, s.Name); err != nil {
@@ -355,10 +355,10 @@ func (d *Daemon) relistBoardSecrets(links []board.BoardView, stored []state.Stor
 	}
 }
 
-// hasBoardSecret reports whether this machine keeps a value for a board's secret.
-func hasBoardSecret(boardID, name string) bool {
-	v, _ := state.Credential(state.BoardSecret(boardID, name))
-	return v != ""
+// hasUsableBoardSecret is used for notices and prompts. Refused legacy values stay indexed for pruning.
+func hasUsableBoardSecret(boardID string, s board.BoardSecret) bool {
+	v, _ := state.Credential(state.BoardSecret(boardID, s.Name))
+	return s.CheckValue(v) == nil
 }
 
 // boardSecretsNotice says which of a board's secrets this machine has no value for. The board is still
@@ -366,7 +366,7 @@ func hasBoardSecret(boardID, name string) bool {
 func boardSecretsNotice(v board.BoardView) string {
 	var unset []string
 	for _, s := range v.DeclaredSecrets() {
-		if !hasBoardSecret(v.ProjectID, s.Name) {
+		if !hasUsableBoardSecret(v.ProjectID, s) {
 			unset = append(unset, s.Name)
 		}
 	}
@@ -386,8 +386,8 @@ type secretValue struct {
 
 // boardSecretValues are every secret value this machine keeps for a board: its own secrets, labelled
 // by name, and its MCP servers', labelled server/name. Only names the board declares now: a value it
-// stopped naming is not handed to a session. What `with-secrets` gives and masks, and what the
-// daemon's backstops mask, come from here (docs/design/board-secrets.md).
+// stopped naming is not handed to a session. This includes legacy values for the daemon's backstops.
+// `with-secrets` checks the board's own values before sending them in a grant.
 func boardSecretValues(v board.BoardView) []secretValue {
 	if v.Profile == nil {
 		return nil

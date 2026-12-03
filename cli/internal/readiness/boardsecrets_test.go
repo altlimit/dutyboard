@@ -21,6 +21,9 @@ func TestBoardSecretsItemListsSetAndMissingByNameOnly(t *testing.T) {
 	if err := state.SetBoardSecret("shop", "NPM_TOKEN", "npm_secretvalue1"); err != nil {
 		t.Fatal(err)
 	}
+	if err := state.SetBoardSecret("shop", "SIGNING_KEY", "old1234\n"); err != nil {
+		t.Fatal(err)
+	}
 	linked := []board.BoardView{
 		secretsBoard("shop", board.BoardSecret{Name: "NPM_TOKEN"}, board.BoardSecret{Name: "SIGNING_KEY", As: board.SecretFile}),
 		secretsBoard("blog"),
@@ -43,11 +46,11 @@ func TestBoardSecretsItemListsSetAndMissingByNameOnly(t *testing.T) {
 	}
 	// The MCP fields an older board validates stay empty, so it cannot refuse the report over them.
 	body, _ := json.Marshal(it)
-	if strings.Contains(string(body), "secretvalue") || strings.Contains(string(body), `"secrets"`) || strings.Contains(string(body), `"stored"`) {
+	if strings.Contains(string(body), "secretvalue") || strings.Contains(string(body), "old1234") || strings.Contains(string(body), `"secrets"`) || strings.Contains(string(body), `"stored"`) {
 		t.Fatalf("report = %s", body)
 	}
 
-	if err := state.SetBoardSecret("shop", "SIGNING_KEY", "-----BEGIN KEY-----\nabc\n-----END KEY-----\n"); err != nil {
+	if err := state.SetBoardSecret("shop", "SIGNING_KEY", "new12345\n"); err != nil {
 		t.Fatal(err)
 	}
 	if it, _ := boardSecretsItem(linked); it.State != OK || it.Fix != "" || !it.BoardSecrets[1].Set {

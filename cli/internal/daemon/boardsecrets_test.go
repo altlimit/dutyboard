@@ -158,7 +158,7 @@ func TestBoardSecretsSealedInTheConsoleAreStoredAndReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const token, pem = "npm_firstvalue123", "-----BEGIN KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END KEY-----\n"
+	const token, pem = "npm_firstvalue123", "abcd1234\n"
 	f.set([]board.BoardView{shop}, board.Request{RequestID: "req_1", Kind: "board_secrets", Status: "running",
 		Input: sealFor(t, boardSecretValue{"shop", "NPM_TOKEN", token}, boardSecretValue{"shop", "SIGNING_KEY", pem})})
 	d.workSecrets(ctx, board.Request{RequestID: "req_1", Kind: "board_secrets"})
@@ -186,7 +186,7 @@ func TestBoardSecretsSealedInTheConsoleAreStoredAndReplaced(t *testing.T) {
 		t.Fatalf("after replacing, NPM_TOKEN is %q", got)
 	}
 
-	for _, value := range []string{token, rotated, "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"} {
+	for _, value := range []string{token, rotated, strings.TrimSpace(pem)} {
 		if strings.Contains(f.everythingSent(), value) {
 			t.Fatalf("a value was sent to the board")
 		}
@@ -239,6 +239,10 @@ func TestBoardSecretsToStoreRefusals(t *testing.T) {
 		"another board's name":       {envelope(boardSecretValue{"blog", "NPM_TOKEN", "value-12345"}), "declares NPM_TOKEN for blog"},
 		"a board with no profile":    {envelope(boardSecretValue{"no-profile", "NPM_TOKEN", "value-12345"}), "declares NPM_TOKEN for no-profile"},
 		"a short value":              {envelope(boardSecretValue{"shop", "NPM_TOKEN", "x7q2zk"}), "shorter than 8"},
+		"a padded short env value":   {envelope(boardSecretValue{"shop", "NPM_TOKEN", " x7q2zkk "}), "shorter than 8"},
+		"a padded short file":        {envelope(boardSecretValue{"shop", "CERT", "x7q2zkk\n"}), "shorter than 8"},
+		"a whitespace-only file":     {envelope(boardSecretValue{"shop", "CERT", " \t\r\n \t\r\n"}), "shorter than 8"},
+		"a file with a NUL":          {envelope(boardSecretValue{"shop", "CERT", "x7q2zkk\x00\n"}), "NUL"},
 		"an over-long value":         {envelope(boardSecretValue{"shop", "NPM_TOKEN", long}), "one line of at most 8192"},
 		"several lines in env":       {envelope(boardSecretValue{"shop", "NPM_TOKEN", "first-line\nsecond-line"}), "one line"},
 		"an over-long file":          {envelope(boardSecretValue{"shop", "CERT", strings.Repeat("c", board.MaxFileSecretChars+1)}), "longer than 16384"},
@@ -346,8 +350,8 @@ func TestAValueSecretsJSONLostIsListedAgainAndCanBeForgotten(t *testing.T) {
 	f := &secretsBoardServer{}
 	d, _ := secretsDaemon(t, f)
 	ctx := context.Background()
-	// Kept, but not listed: what a write racing another process's leaves.
-	if err := state.SetCredential(state.BoardSecret("shop", "NPM_TOKEN"), "npm_unlisted123"); err != nil {
+	// A legacy value is still eligible for cleanup even when it has lost its index entry.
+	if err := state.SetCredential(state.BoardSecret("shop", "NPM_TOKEN"), " old1234 "); err != nil {
 		t.Fatal(err)
 	}
 	f.set([]board.BoardView{declaring("shop", board.BoardSecret{Name: "NPM_TOKEN"})})

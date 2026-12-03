@@ -163,6 +163,46 @@ func TestSessionsAreToldWhichSecretsThisMachineHas(t *testing.T) {
 	}
 }
 
+func TestLegacyPaddedSecretIsWithheldUntilReplaced(t *testing.T) {
+	d, _ := grantingDaemon(t)
+	const padded = "old1234\n"
+	if err := state.SetBoardSecret("shop", "SIGNING_KEY", padded); err != nil {
+		t.Fatal(err)
+	}
+	v := d.views["shop"]
+	if promptSecrets(v)[1].Set || !strings.Contains(boardSecretsNotice(v), "SIGNING_KEY") {
+		t.Fatal("reported the legacy value as usable")
+	}
+	ctx := context.Background()
+	grant, err := d.Secrets(ctx, "tok-work", []string{"NPM_TOKEN", "SIGNING_KEY"})
+	if grant != nil || err == nil || !strings.Contains(err.Error(), "no value for SIGNING_KEY") {
+		t.Fatal("the mixed grant should be refused in full")
+	}
+	grant, err = d.Secrets(ctx, "tok-work", []string{"NPM_TOKEN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range grant.Mask {
+		if entry.Label == "SIGNING_KEY" {
+			t.Fatal("the legacy value was sent in another secret's grant")
+		}
+	}
+	if got := d.tokens["tok-work"].mask(padded); got != "[secret:SIGNING_KEY]" {
+		t.Fatal("the daemon lost its existing mask for the untrimmed legacy value")
+	}
+	if got := boardSecret(t, "shop", "SIGNING_KEY"); got != padded {
+		t.Fatal("the refusal should leave the stored bytes intact")
+	}
+	const replacement = "new12345\n"
+	if err := state.SetBoardSecret("shop", "SIGNING_KEY", replacement); err != nil {
+		t.Fatal(err)
+	}
+	grant, err = d.Secrets(ctx, "tok-work", []string{"SIGNING_KEY"})
+	if err != nil || len(grant.Secrets) != 1 || grant.Secrets[0].Value != replacement {
+		t.Fatal("the active session should receive the replacement with its newline")
+	}
+}
+
 func TestFileSecretsAreGivenInTheRunsOwnFolder(t *testing.T) {
 	d, _ := grantingDaemon(t)
 	run := d.tokens["tok-work"]

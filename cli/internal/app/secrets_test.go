@@ -163,6 +163,36 @@ func TestSetBoardSecretsKeepsWhatIsSetUnlessAsked(t *testing.T) {
 	}
 }
 
+func TestSetBoardSecretsReplacesLegacyPaddedFiles(t *testing.T) {
+	pairedWith(t, []board.BoardView{{ProjectID: "shop", Linked: true, Profile: &board.Profile{Secrets: []board.BoardSecret{{Name: "CERT", As: board.SecretFile}}}}})
+	const padded, valid = "old1234\n", "new12345\n"
+	if err := state.SetBoardSecret("shop", "CERT", padded); err != nil {
+		t.Fatal(err)
+	}
+	scratch := t.TempDir()
+	path := filepath.Join(scratch, "secret.txt")
+	if err := os.WriteFile(path, []byte("bad1234\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &scripted{answers: []string{"@" + path, ""}}
+	if err := SetBoardSecrets(context.Background(), ui.NewRemote(s)); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.asked) != 2 || !strings.Contains(s.asked[0], "needs replacement") || kept(t, "CERT") != padded {
+		t.Fatal("the local CLI should prompt for a replacement and keep the stored value on refusal")
+	}
+	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s = &scripted{answers: []string{"@" + path}}
+	if err := SetBoardSecrets(context.Background(), ui.NewRemote(s)); err != nil {
+		t.Fatal(err)
+	}
+	if kept(t, "CERT") != valid {
+		t.Fatal("the local CLI should keep the replacement with its newline")
+	}
+}
+
 func TestSetBoardSecretsNeedsAPerson(t *testing.T) {
 	err := SetBoardSecrets(context.Background(), &ui.UI{Out: io.Discard})
 	if err == nil || !strings.Contains(err.Error(), "run it in a terminal") {
