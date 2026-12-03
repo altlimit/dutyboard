@@ -1,12 +1,15 @@
 # Secrets and more: combined acceptance check
 
 Duty: `duty_01M8XEC3H8MWGY582NG4F2KV8R`.
-Baseline: landed `7dd3d178aaa3d101f280583a3783d31e42e7ea19`.
+Initial baseline: landed `7dd3d178aaa3d101f280583a3783d31e42e7ea19`.
+Final baseline: landed `0e8cf78a29102204d01ed8ec865dfcf1eb92c41d`.
 Checked on 2026-12-03, using the registered Node, npm, Go, emulator and Playwright tools.
 
-**Acceptance is blocked by the minimum-length disclosure below.** The normal user journey works,
-but the validation and masking boundaries do not agree for a short file value with padding.
-No product code was changed during this check.
+**Combined acceptance passes after the minimum-length disclosure was corrected.** The six pieces
+deliver readable status, encrypted entry, board-scoped command use and accidental-disclosure
+backstops together. The initial finding and its reproduction are retained below. Its correction
+was filed as `duty_01M8XFN80A39T7S4MTJN0JME9T` and landed as `0e8cf78`.
+This acceptance duty changes only this report, not product code.
 
 ## What was exercised together
 
@@ -36,9 +39,36 @@ No product code was changed during this check.
   values were masked in checkpoints, session logs, attached logs and daemon diagnostics; inline
   attachments and Git commits containing them were refused.
 
-## Blocking finding: padding satisfies validation but not masking
+## Verification after the correction
 
-Reproduced with a synthetic value, through the real browser, function, daemon and session wrapper:
+- Read the complete correction and rebased this report onto the landed result. Validation now
+  excludes surrounding whitespace from the minimum and rejects NULs. The daemon checks stored
+  values before granting them, including values included only for masking; unsafe legacy values
+  remain available for replacement and cleanup but are reported missing.
+- Re-ran the full registered suite successfully on the final checkout, including the desktop
+  TypeScript build, Go tests/vet and Windows cross-build/vet. Re-ran the browser suite at both
+  widths in both themes: `secrets-browser: ok`.
+- Repeated the composed real-browser → function → daemon → command test using a fresh local
+  emulator at `127.0.0.1:9392`. The browser refused the exact `qa12345\n` reproduction,
+  whitespace-only content, Unicode padding and NUL content without sending a request. Drafts
+  retained their original bytes and the machine had no stored value for the rejected name.
+- A valid eight-character file plus newline reached the real machine unchanged, showed green
+  status, and was masked after shell command substitution removed the newline. Direct sealed
+  requests for invalid replacements failed without changing that stored file. A pre-existing
+  padded short value was refused when a session requested it.
+- Rechecked set, replace, reload, ciphertext-only requests, removal and actual machine pruning.
+  Three real sessions confirmed masked checkpoints, session logs, attached logs and daemon
+  diagnostics, plus refusal of raw inline attachments and secret-bearing commits.
+  The composed runner suite finished with **145 checks passed, zero failures**, in addition to
+  the real-console assertions. Its daemon, Vite and fresh emulator were stopped by the supervisor.
+- Evidence is under ignored `dist/verification/resume-*`. The initial resumed runner attempt
+  failed during setup while `/tmp` was exhausted; the successful repeat used `/var/tmp` scratch
+  and the fresh emulator. The full suite also used `/var/tmp` build scratch.
+
+## Resolved finding: padding satisfied validation but not masking
+
+Reproduced on the initial baseline with a synthetic value, through the real browser, function,
+daemon and session wrapper:
 
 1. In board settings → Secrets, add `QA_SHORT_FILE`, given as a file.
 2. Paste seven characters followed by a newline: `qa12345\n` (eight characters total).
@@ -54,24 +84,24 @@ Reproduced with a synthetic value, through the real browser, function, daemon an
    a duty checkpoint between ordinary words also returns a persisted, unmasked checkpoint.
    This happened in all three real sessions of the probe.
 
-`app/src/lib/secrets.js:151` and `cli/internal/board/secrets.go:111` count all characters toward
+On that baseline, `app/src/lib/secrets.js:151` and `cli/internal/board/secrets.go:111` counted all characters toward
 an eight-character minimum. `cli/internal/redact/redact.go:85` trims whitespace when constructing
 matches but excludes a trimmed value below eight characters. Ordinary shell substitution removes
 a trailing newline, so the accepted file value has a common representation the masker cannot match.
 The same mismatch can arise for padded values accepted by the local CLI.
 
-The fix must align accepted values with what can be masked. Reject padding-only/too-short meaningful
-values consistently at the console and daemon/CLI boundaries, or provide another explicit safe
-policy. Preserve valid file bytes; do not silently trim files. Existing stored values must also be
-considered before granting them. Add regression coverage that fails on this baseline, including the
+The correction aligns acceptance with masking at the console and daemon/CLI boundaries, preserves
+valid file bytes and withholds unsafe existing values. Its regression coverage includes the
 console/sealed-store path, a real wrapper command using command substitution, and board-write
-protection. Do not lower the general masking floor and accidentally redact ordinary short words.
+protection. The general masking floor remains unchanged so ordinary short words are not censored.
 
 ## Separate observation and limits
 
 - A 390 px resize of a real board with pending rules produced a 495 px document. The off-screen
   Rules tab's accessibility text appeared outside the scrolling tab strip. Filed as note
   `duty_01M8XFE5AF8T30BSPBBPGJBWE1`; the secret cards fit, and this is not the data-path blocker.
+- Machines need the corrected CLI daemon for legacy-value protection. Upgrade the board and run
+  `alt update altlimit/dutyboard && dutyboard --service` on each machine as documented in the README.
 - Linux execution and Windows compilation were verified; native Windows keyring, signals and
   installer behavior were not exercised. Hosted upgrades/releases were not triggered or observed.
 - Throwaway harnesses, logs and screenshots remain under ignored `dist/verification/` in the
