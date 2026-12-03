@@ -1510,7 +1510,7 @@ function linkedDuties(ctx, read) {
  * request, the stream goes on from there: once a `take` that ran out of budget answers, `use` has been
  * handed every row up to it.
  */
-function linkStream(ctx, spend, collection, fields, projectKey, [first, last], limit, from) {
+function linkStream(ctx, spend, collection, fields, projectKey, [first], limit, from) {
   const [field] = fields;
   let rows = [];
   let at = 0;
@@ -1531,8 +1531,9 @@ function linkStream(ctx, spend, collection, fields, projectKey, [first, last], l
         const page = await ctx.store.query(collection, {
           where: [
             { field: "project_id", op: "=", value: projectKey },
+            // Hosted sorted queries allow one inequality. take() stops at the first key
+            // beyond the requested note, so the query only needs the lower bound.
             { field, op: ">=", value: first },
-            { field, op: "<=", value: last },
           ],
           order: fields.map((f) => ({ field: f, dir: "asc" })),
           limit,

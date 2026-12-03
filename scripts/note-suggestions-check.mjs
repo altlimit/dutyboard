@@ -333,6 +333,14 @@ console.log("Files: one removed twice at once is counted out once, and a recount
 // --- notes from before the record ------------------------------------------------------------------
 {
   const b = await board("legacy");
+  // Hosted altengine rejects a sorted query with two inequality predicates, even on one field.
+  // The emulator and the in-memory store both accept it.
+  const query = b.t.store.query;
+  b.t.store.query = (collection, request) => {
+    const ranges = request.where.filter(({ op }) => ["<", "<=", ">", ">=", "!="].includes(op));
+    assert.ok(!request.order?.length || ranges.length <= 1, `${collection}: sorted queries allow one range predicate`);
+    return query(collection, request);
+  };
   await b.legacyNote("old-linked", 1);
   await b.legacyNote("old-secondary", 2);
   await b.legacyNote("old-cleared", 3, { suggestion_round: "r2", suggestions_cleared_at: 50 });

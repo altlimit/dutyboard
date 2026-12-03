@@ -2304,6 +2304,11 @@ async function main() {
   const linksPid = `smoke-links-${Date.now()}`;
   await call("/projects/create", { name: "Note links", project_id: linksPid }, human);
   const linksAgent = (await call("/tokens/mint", { project_id: linksPid, name: "links agent", default_agent_id: "reader" }, human)).token;
+  const restNotes = cursor => call("/note/list", { project_id: linksPid, cursor }, human);
+  const toolNotes = async cursor => (await rpc("tools/call", { name: "note_list", arguments: { cursor } }, 1, linksAgent)).result.structuredContent;
+  const emptyNotes = { notes: [], cursor: null, review: null };
+  check("REST lists an empty notes board", isDeepStrictEqual(await restNotes(), emptyNotes));
+  check("MCP lists an empty notes board", isDeepStrictEqual(await toolNotes(), emptyNotes));
   const linkNotes = [];
   for (const title of ["Export", "Import", "Later"]) linkNotes.push((await call("/note/create", { project_id: linksPid, title, brief: title }, human)).duty_id);
   const linkFlags = async () => Object.fromEntries((await call("/note/list", { project_id: linksPid }, human)).notes.map((n) => [n.id, n.has_suggestions]));
@@ -2392,7 +2397,10 @@ async function main() {
     const pages = [];
     let cursor;
     do {
-      const page = await call("/note/list", { project_id: linksPid, cursor }, human);
+      // Let each transport encounter unrecorded notes first on one page.
+      const [read, compare] = pages.length ? [restNotes, toolNotes] : [toolNotes, restNotes];
+      const page = await read(cursor);
+      check("REST and MCP return the same notes, flags, review and cursor", isDeepStrictEqual(page, await compare(cursor)));
       pages.push(page.notes);
       cursor = page.cursor;
     } while (cursor);
