@@ -70,10 +70,13 @@ assert.equal(deployOf(null, { method: "ci", workflows: [`${"a".repeat(196)}.yml`
 refused(null, { deploy: { method: "ci", workflows: ["deploy.yml\nrelease.yml"] } }, "without control characters");
 refused(null, { deploy: { method: "ci", workflows: ["deploy\u0000.yml"] } }, "without control characters");
 refused(null, { deploy: { method: "ci", workflows: ["deploy\u009b.yml"] } }, "without control characters");
+refused(null, { deploy: { method: "ci", workflows: ["deploy.yml\t"] } }, "without control characters");
+assert.deepEqual(deployOf(null, { method: "ci", workflows: ["  deploy \u00a0site.yml  "] }).workflows, ["deploy \u00a0site.yml"]);
 refused(null, { deploy: { method: "ci", workflows: [7] } }, "must be a string");
 refused(null, { deploy: { method: "ci", workflows: "deploy.yml" } }, "must be an array");
 refused(null, { deploy: { method: "ci", workflow: "-x" } }, "'profile.deploy.workflow' cannot start with '-'");
 refused(null, { deploy: { method: "ci", workflow: "a\rb.yml" } }, "'profile.deploy.workflow' must be a workflow file name");
+refused(null, { deploy: { method: "ci", workflow: "\n" } }, "'profile.deploy.workflow' must be a workflow file name");
 refused(null, { deploy: { method: "ci", workflow: "a".repeat(201) } }, "'profile.deploy.workflow' must be at most 200 characters");
 refused(stored, { deploy: { method: "ci", workflow: "-x" } }, "cannot start with '-'");
 console.log("Deploy workflows passed: the four merge rules, an older client keeping a list of two, and every refused entry.");

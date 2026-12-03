@@ -22,6 +22,7 @@
 // sign-up route.
 
 import { readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { ROUTE_PATHS } from "../functions/src/index.js";
 import { socketTarget } from "../app/src/lib/livesocket.js";
 
@@ -1254,6 +1255,33 @@ async function main() {
       (await deployRefused({ deploy: { method: "ci", workflows: ["a.yml", "a.yml"] } })) === 400 &&
       (await deployRefused({ repos: [{ ...cliRepo, deploy: { method: "altengine" } }] })) === 400,
   );
+  const beforeControlWrites = (await call("/board/profile", { project_id: mBoard }, human)).profile;
+  const changedRepos = [{ ...cliRepo, deploy: { method: "ci", workflows: ["changed-release.yml"] } }, siteRepo];
+  for (const [label, filename] of [
+    ["NUL", "a\u0000.yml"],
+    ["newline", "a\nb.yml"],
+    ["U+001F", "a\u001f.yml"],
+    ["DEL", "a\u007f.yml"],
+    ["U+0080", "a\u0080.yml"],
+    ["U+009B", "a\u009b.yml"],
+    ["U+009F", "a\u009f.yml"],
+    ["trailing newline", "a.yml\n"],
+  ]) {
+    const invalidEdits = [
+      ["deploy.workflows", { deploy: { method: "ci", workflows: [filename] }, repos: changedRepos }],
+      ["deploy.workflow", { deploy: { method: "ci", workflow: filename }, repos: changedRepos }],
+      ["repos[0].deploy.workflows", {
+        deploy: { method: "ci", workflows: ["changed-site.yml"] },
+        repos: [{ ...cliRepo, deploy: { method: "ci", workflows: [filename] } }, siteRepo],
+      }],
+    ];
+    for (const [field, profile] of invalidEdits) {
+      const status = await deployRefused(profile);
+      const after = (await call("/board/profile", { project_id: mBoard }, human)).profile;
+      const unchanged = isDeepStrictEqual(after, beforeControlWrites);
+      check(`${field} rejects ${label} and preserves the saved profile`, status === 400 && unchanged, { status, unchanged });
+    }
+  }
   const badTarget = await call("/projects/profile", { project_id: mBoard, profile: { deploy: { method: "altengine", altengine_targets: [{ kind: "database", instance: "x" }] } } }, human, { expectStatus: true });
   check("a deploy target is a static site or a functions instance", badTarget.status === 400, badTarget.json);
   await call(

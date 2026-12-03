@@ -136,7 +136,8 @@ export const MAX_WORKFLOWS = 5;
  */
 function workflowFile(v, field, { required = true } = {}) {
   const w = str(v, field, { required, max: 200 });
-  if (/\p{Cc}/u.test(w)) throw badRequest(`'${field}' must be a workflow file name, without control characters`);
+  // Check the original input so trimming cannot hide controls. Altengine 0.2.23 needs explicit ranges.
+  if (/[\x00-\x1f\x7f-\x9f]/.test(v ?? "")) throw badRequest(`'${field}' must be a workflow file name, without control characters`);
   if (w.startsWith("-")) throw badRequest(`'${field}' cannot start with '-': name the workflow file, like 'deploy.yml'`);
   return w;
 }
