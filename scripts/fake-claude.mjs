@@ -512,6 +512,33 @@ const withSecrets = (...argv) => {
   const r = spawnSync(server.command, ["with-secrets", ...argv], { encoding: "utf8" });
   return { code: r.status, stdout: r.stdout, stderr: r.stderr };
 };
+if (title.includes("[secret-backstops]")) {
+  // Synthetic fixture only: inject one value and deliberately send it down the paths the daemon guards.
+  const name = "secret-probe.txt";
+  const given = withSecrets("BACKSTOP_TOKEN", "--", "sh", "-c", 'echo "echoed=$BACKSTOP_TOKEN"; printf "%s\n" "$BACKSTOP_TOKEN" > secret-probe.txt');
+  if (given.code !== 0) finish("the fixture could not use BACKSTOP_TOKEN", 1);
+  const value = readFileSync(name, "utf8").trim();
+  const helper = mcpServers.helper.env.HELPER_TOKEN;
+  say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command: "trace " + value } }] } });
+  const checkpoint = await rpc("tools/call", {
+    name: "duty_checkpoint",
+    arguments: { duty_id: dutyId, message: "probe " + value + " " + helper, kind: "checkpoint" },
+  });
+  const inline = await tool("duty_attach", { duty_id: dutyId, name: "refuse.txt", content_base64: Buffer.from("probe: " + value).toString("base64") });
+  git("add", name);
+  if (git("diff", "--cached", "--name-only")) git("commit", "--quiet", "-m", "probe a secret refusal");
+  const commit = git("rev-parse", "HEAD");
+  const integrated = await tool("duty_integrate");
+  record({
+    event: "secret-backstops", dutyId, echoMasked: given.stdout === "echoed=[secret:BACKSTOP_TOKEN]\n",
+    checkpointMasked: checkpoint.result?.content?.some((part) => part.text.includes("masked a secret value")),
+    attachmentRefused: inline.isError && inline.text.includes("[secret:BACKSTOP_TOKEN]"),
+    integrationRefused: integrated.isError && integrated.text.includes(commit) &&
+      integrated.text.includes('"secret-probe.txt" line 1 contains [secret:BACKSTOP_TOKEN]') && !integrated.text.includes(value),
+  });
+  say({ type: "result", is_error: true, result: "probe " + value, permission_denials: [{ tool_name: "Bash", tool_input: { command: "trace " + helper } }] });
+  finish("probe " + value); // three stops attach the last daemon-masked log and park the duty
+}
 const secrets = instructions.includes("# Secrets on this board")
   ? {
       given: withSecrets("SMOKE_TOKEN", "--", "sh", "-c", 'echo "token=$SMOKE_TOKEN"'),

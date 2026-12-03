@@ -23,6 +23,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sealSecrets } from "../app/src/lib/seal.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BASE = (process.env.ALTENGINE_URL || "http://127.0.0.1:9191").replace(/\/+$/, "");
@@ -134,7 +135,7 @@ async function main() {
           { name: "helper", command: "node", args: ["-e", "0"], env: { HELPER_MODE: "smoke" }, secrets: ["HELPER_TOKEN"], tools: ["ping"], note: "A helper for the smoke test" },
           { name: "absent", url: "https://mcp.example.com/mcp", secrets: ["Authorization"], note: "Nobody set its secret here" },
         ],
-        secrets: [{ name: "SMOKE_TOKEN", note: "A board secret for the smoke test" }, { name: "SMOKE_FILE", as: "file" }],
+        secrets: [{ name: "SMOKE_TOKEN", note: "A board secret for the smoke test" }, { name: "SMOKE_FILE", as: "file" }, { name: "BACKSTOP_TOKEN" }],
       },
       runner: { parallel: 1, agent: "claude-code" },
     },
@@ -152,12 +153,13 @@ async function main() {
   // `dutyboard --mcp-secrets` and `dutyboard --secrets` would.
   const boardSecretValue = "smoke-board-value-4f2a9c";
   const boardSecretFile = "smoke file secret, line one\nand its second line\n";
+  const helperSecretValue = "smoke-helper-value-4f2a9c";
   writeFileSync(
     join(home, "credentials.json"),
     JSON.stringify({
       "machine-key": paired.machine_key,
       "altengine-key": "dev",
-      [`mcp:${boardId}:helper:HELPER_TOKEN`]: "s3cret",
+      [`mcp:${boardId}:helper:HELPER_TOKEN`]: helperSecretValue,
       [`secret:${boardId}:SMOKE_TOKEN`]: boardSecretValue,
       [`secret:${boardId}:SMOKE_FILE`]: boardSecretFile,
     }),
@@ -259,7 +261,7 @@ async function main() {
     check("the session is not offered duty_claim, and is offered duty_integrate", startEvent && !startEvent.tools.includes("duty_claim") && startEvent.tools.includes("duty_integrate"), startEvent?.tools);
     check(
       "it is connected to the board's MCP server, with this machine's secret and the board's settings",
-      startEvent?.mcp?.helper?.command === "node" && startEvent.mcp.helper.env?.HELPER_TOKEN === "s3cret" && startEvent.mcp.helper.env?.HELPER_MODE === "smoke",
+      startEvent?.mcp?.helper?.command === "node" && startEvent.mcp.helper.env?.HELPER_TOKEN === helperSecretValue && startEvent.mcp.helper.env?.HELPER_MODE === "smoke",
       startEvent?.mcp,
     );
     check("and only to the servers the board names", startEvent?.strictMCP === true && !startEvent.mcp.absent, Object.keys(startEvent?.mcp || {}));
@@ -309,6 +311,49 @@ async function main() {
     const sessionFolderGone = await until("file secrets folder removed", () => !!filePath && !existsSync(dirname(dirname(filePath))), 10_000);
     check("and so is the session's folder for file secrets, once its duty is done", !!sessionFolderGone);
     check("its worktree is gone once it is done", !worktrees().includes(hello.duty_id), worktrees());
+
+    // The same seal helper as the console, from an owner to a real machine.
+    const backstopValue = "smoke-newly-sealed-value-42";
+    const machine = await until("sealing key and secrets readiness", async () => {
+      const m = (await call("/machines/list", {}, human)).machines.find((m) => m.machine_id === paired.machine_id);
+      return m?.seal_key && m.readiness?.items?.some((it) => it.key === "board_secrets") ? m : null;
+    }, 20_000);
+    if (!machine) throw new Error("the emulator machine did not report a sealing key");
+    const sealed = await sealSecrets(machine.seal_key, [{ board: boardId, name: "BACKSTOP_TOKEN", value: backstopValue }]);
+    const requested = await call("/machine/request", { machine_id: paired.machine_id, kind: "board_secrets", sealed, seal_key: machine.seal_key }, human);
+    const settled = await until("sealed board secret stored", async () => {
+      const { request } = await call("/machine/request/get", { request_id: requested.request.request_id }, human);
+      return ["done", "failed"].includes(request.status) ? request : null;
+    }, 30_000);
+    const credentials = JSON.parse(readFileSync(join(home, "credentials.json"), "utf8"));
+    check("the sealed board secret reaches the machine's credential store", settled?.status === "done" && credentials[`secret:${boardId}:BACKSTOP_TOKEN`] === backstopValue && !sealed.includes(backstopValue));
+    if (settled?.status !== "done") throw new Error("the sealed secret was not stored");
+
+    const probe = await call("/duty/enqueue", { project_id: boardId, title: "[secret-backstops] Check session redaction", brief: "Exercise the daemon's secret backstops." }, human);
+    const probeDuty = await until("redaction probe parked", async () => {
+      const duty = await get(probe.duty_id);
+      return duty.status === "needs_decision" ? duty : null;
+    }, 30_000);
+    const probes = events(log).filter((e) => e.event === "secret-backstops" && e.dutyId === probe.duty_id);
+    const marker = "[secret:BACKSTOP_TOKEN]";
+    const helperMarker = "[secret:helper/HELPER_TOKEN]";
+    const clean = (text) => !text.includes(backstopValue) && !text.includes(helperSecretValue);
+    check("the wrapper masks an executed command's output", probes.length === 3 && probes.every((e) => e.echoMasked));
+    check("the bridge tells the agent about masking and refuses the raw inline attachment", probes.length === 3 && probes.every((e) => e.checkpointMasked && e.attachmentRefused));
+    check("integration names the refused commit and file, and main never receives it",
+      probes.length === 3 && probes.every((e) => e.integrationRefused) && !sh("git", ["--git-dir", remote, "ls-tree", "--name-only", "main"]).split("\n").includes("secret-probe.txt"));
+    const probeThread = JSON.stringify((await call("/duty/thread", { duty_id: probe.duty_id }, human)).entries);
+    check("the thread contains masked checkpoint and park text", !!probeDuty && clean(probeThread) && probeThread.includes("probe " + marker + " " + helperMarker) && probeDuty.last_question?.includes(marker));
+    const logsDir = join(home, "logs", boardId, probe.duty_id);
+    const logs = existsSync(logsDir) ? readdirSync(logsDir).filter((f) => f.endsWith(".jsonl")).map((f) => readFileSync(join(logsDir, f), "utf8")) : [];
+    check("each daemon session log masks board and MCP values", logs.length === 3 && logs.every((text) => clean(text) && text.includes(marker) && text.includes(helperMarker)));
+    const attachments = (await call("/duty/attachments", { duty_id: probe.duty_id }, human)).attachments;
+    const artifact = attachments.find((a) => a.name === "session-log.jsonl");
+    const attachment = artifact?.url ? await fetch(artifact.url, { signal: AbortSignal.timeout(10_000) }) : null;
+    const attachedLog = attachment?.ok ? await attachment.text() : "";
+    check("the only attachment is the same masked session log", attachments.length === 1 && clean(attachedLog) && attachedLog.includes(marker) && attachedLog.includes(helperMarker));
+    check("the daemon log masks activity, the last outcome and MCP tool denials", clean(daemonOut) && daemonOut.includes("trace " + marker) && daemonOut.includes("probe " + marker) && daemonOut.includes("trace " + helperMarker));
+    if (probeDuty) await call("/duty/delete", { duty_id: probe.duty_id, confirm: probe.duty_id }, human);
 
     // No change event is published at expiry: the daemon must wake itself, not wait for fallback.
     const retry = await call("/duty/enqueue", { project_id: boardId, title: "One-time delayed retry", brief: "Finish this retry once.", priority: "delayed", delay_seconds: 4 }, human);
@@ -548,7 +593,7 @@ async function main() {
     );
     check(
       "connected to DutyBoard and the board's MCP server, secrets passed through its environment",
-      !!codexStart?.mcp?.dutyboard?.env?.DUTYBOARD_RUN_TOKEN && codexStart.mcp.helper?.env?.HELPER_TOKEN === "s3cret" && codexStart.mcp.helper.enabled_tools?.[0] === "ping",
+      !!codexStart?.mcp?.dutyboard?.env?.DUTYBOARD_RUN_TOKEN && codexStart.mcp.helper?.env?.HELPER_TOKEN === helperSecretValue && codexStart.mcp.helper.enabled_tools?.[0] === "ping",
       codexStart?.mcp,
     );
     check("and given the same instructions", /\*\*helper\*\* — A helper for the smoke test/.test(codexStart?.instructions || ""));
@@ -572,7 +617,7 @@ async function main() {
     check("once it is installed, Cursor works the board's duties", !!cursorParked && cursorStart?.agent === "cursor", cursorStart?.agent);
     check(
       "connected to DutyBoard and the board's MCP server, from the worktree's .cursor/mcp.json with secrets by envFile",
-      !!cursorStart?.mcp?.dutyboard?.env?.DUTYBOARD_RUN_TOKEN && cursorStart.mcp.helper?.env?.HELPER_TOKEN === "s3cret" && cursorStart.mcp.helper.enabledTools?.[0] === "ping",
+      !!cursorStart?.mcp?.dutyboard?.env?.DUTYBOARD_RUN_TOKEN && cursorStart.mcp.helper?.env?.HELPER_TOKEN === helperSecretValue && cursorStart.mcp.helper.enabledTools?.[0] === "ping",
       cursorStart?.mcp,
     );
     check("and given the instructions at the top of its prompt", /\*\*helper\*\* — A helper for the smoke test/.test(cursorStart?.instructions || ""));

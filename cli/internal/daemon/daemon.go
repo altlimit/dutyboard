@@ -59,12 +59,13 @@ type Options struct {
 
 // Daemon is one machine's worker.
 type Daemon struct {
-	opt   Options
-	api   *board.Client
-	wt    *worktree.Manager
-	tools *tools.Registry
-	log   *log.Logger
-	exe   string
+	opt       Options
+	api       *board.Client
+	wt        *worktree.Manager
+	tools     *tools.Registry
+	log       *log.Logger
+	logOutput *daemonLog
+	exe       string
 	// bridge is the local MCP bridge's address, which every session is given (localmcp.BridgeEnv). Set
 	// in Run before any session starts.
 	bridge string
@@ -80,6 +81,7 @@ type Daemon struct {
 	views        map[string]board.BoardView // board → profile and runner
 	runs         map[string]*Run            // duty → session in flight
 	tokens       map[string]*Run            // run token → session
+	secretValues map[string][]secretValue   // latest credentials of each linked board
 	locks        map[string]*worktree.Lock  // board → integration lock
 	rules        map[string]rulesEntry
 	polled       map[string]board.PollBoard
@@ -151,7 +153,8 @@ func New(opt Options) (*Daemon, error) {
 	// Sent on every call, so the board shows the version this machine is running rather than the
 	// one it first paired with.
 	api.Version = opt.Version
-	logger := log.New(opt.Out, "", log.LstdFlags)
+	logOutput := &daemonLog{out: opt.Out}
+	logger := log.New(logOutput, "", log.LstdFlags)
 	accepted := map[string]bool{}
 	for _, id := range opt.Accepted {
 		accepted[id] = true
@@ -163,6 +166,7 @@ func New(opt Options) (*Daemon, error) {
 		moveDue:     true,
 		tools:       reg,
 		log:         logger,
+		logOutput:   logOutput,
 		exe:         exe,
 		workspaces:  map[string]string{},
 		views:       map[string]board.BoardView{},
@@ -372,7 +376,16 @@ func (d *Daemon) refresh(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	values := make(map[string][]secretValue, len(me.Links))
+	for _, l := range me.Links {
+		values[l.ProjectID] = boardSecretValues(l)
+	}
 	d.mu.Lock()
+	d.secretValues = values
+	for _, run := range d.runs {
+		run.redactions.add(values[run.Board]...)
+	}
+	d.rebuildLogMask()
 	d.me = me
 	d.workspaces = map[string]string{}
 	for _, w := range ws {

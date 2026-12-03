@@ -103,7 +103,7 @@ func TestUsageLimitIsLiveStatusNotAThreadNote(t *testing.T) {
 	}
 
 	// The next session's choice is shown beside its activity, which replaces Detail as it works.
-	run.setFallback(fellBack(limited, board.AgentOption{Agent: "codex"}))
+	run.setFallback(run.fellBack(limited, board.AgentOption{Agent: "codex"}))
 	run.set("working", "reading files")
 	d.report(context.Background(), run.Board)
 	f.mu.Lock()
@@ -115,7 +115,7 @@ func TestUsageLimitIsLiveStatusNotAThreadNote(t *testing.T) {
 
 func TestFallbackFitsTheServerLimit(t *testing.T) {
 	long := board.AgentOption{Agent: "claude-code", Model: strings.Repeat("m", 160)}
-	if got := fellBack(long, long); utf8.RuneCountInString(got) > 300 {
+	if got := (&Run{}).fellBack(long, long); utf8.RuneCountInString(got) > 300 {
 		t.Fatalf("fallback is %d characters; /machine/state refuses more than 300", utf8.RuneCountInString(got))
 	}
 }

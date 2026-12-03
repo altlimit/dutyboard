@@ -96,7 +96,7 @@ func (c Claude) Run(ctx context.Context, j Job) Outcome {
 	}
 	j.Env = claudeEnv(j.Env)
 	j.Sandbox = j.Sandbox.with(claudeState(j)...)
-	return runProcess(ctx, j, claudeBinary(), args, nil, &claudeStream{dir: j.Dir, last: time.Now()})
+	return runProcess(ctx, j, claudeBinary(), args, nil, &claudeStream{dir: j.Dir, last: time.Now(), mask: j.MaskActivity})
 }
 
 // claudeState is what Claude Code writes as it works: its conversations, settings and refreshed
@@ -311,13 +311,14 @@ func HookReply(event, text string) []byte {
 var limitText = regexp.MustCompile(`(?i)usage limit reached(?:\|(\d{9,}))?`)
 
 type claudeStream struct {
+	mask func(string) string
 	dir  string
 	last time.Time // when an activity was last said, for "Thinking"
 }
 
 func (s *claudeStream) Read(line []byte, out *Outcome) string {
 	readClaudeEvent(line, out)
-	if a := claudeActivity(line, s.dir); a != "" {
+	if a := claudeActivity(line, s.dir, s.mask); a != "" {
 		s.last = time.Now()
 		return a
 	}
@@ -384,7 +385,7 @@ func claudeThinking(line []byte) bool {
 
 // claudeActivity is the line a person reads for one stream event: what the agent just started
 // doing, or "" for an event that is not the start of something. Paths are shown relative to dir.
-func claudeActivity(line []byte, dir string) string {
+func claudeActivity(line []byte, dir string, mask func(string) string) string {
 	var ev struct {
 		Type    string `json:"type"`
 		Message struct {
@@ -401,14 +402,14 @@ func claudeActivity(line []byte, dir string) string {
 	last := ""
 	for _, c := range ev.Message.Content {
 		if c.Type == "tool_use" {
-			last = describeClaudeTool(c.Name, c.Input, dir)
+			last = describeClaudeTool(c.Name, c.Input, dir, mask)
 		}
 	}
 	return last
 }
 
-func describeClaudeTool(name string, in map[string]any, dir string) string {
-	str := func(k string) string { s, _ := in[k].(string); return strings.TrimSpace(s) }
+func describeClaudeTool(name string, in map[string]any, dir string, mask func(string) string) string {
+	str := func(k string) string { s, _ := in[k].(string); return activityText(mask, s) }
 	rel := func(p string) string {
 		if p == "" {
 			return ""

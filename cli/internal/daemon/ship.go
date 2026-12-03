@@ -39,7 +39,7 @@ func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, s
 	go func() {
 		defer d.wg.Done()
 		note := func(msg string) {
-			if err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "note", msg, "", false); err != nil {
+			if err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "note", run.mask(msg), "", false); err != nil {
 				d.log.Printf("noting the deploy on %s: %v", run.DutyID, err)
 			}
 		}
@@ -83,7 +83,7 @@ func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, s
 			workflow, orDefault(result.Conclusion, result.Status), short, run.Title, result.URL, logTail)
 		id, err := d.api.Enqueue(ctx, run.Board, map[string]any{
 			"title":      "Fix the failed deploy of " + short,
-			"brief":      clip(brief, 3900),
+			"brief":      clip(run.mask(brief), 3900),
 			"priority":   "immediate_blocker",
 			"spawned_by": run.DutyID,
 			"agent_id":   run.Agent,

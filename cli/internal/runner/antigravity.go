@@ -152,7 +152,7 @@ func (a Antigravity) Run(ctx context.Context, j Job) Outcome {
 	defer restore()
 	// Where Antigravity keeps its settings, conversations and sign-in.
 	j.Sandbox = j.Sandbox.with(j.homePaths(".gemini")...)
-	return runProcess(ctx, j, antigravityBinary(), antigravityArgs(j), antigravityInput(j), &antigravityStream{dir: j.Dir, step: -1})
+	return runProcess(ctx, j, antigravityBinary(), antigravityArgs(j), antigravityInput(j), &antigravityStream{dir: j.Dir, step: -1, mask: j.MaskActivity})
 }
 
 const antigravitySessionPrefix = "antigravity:"
@@ -341,6 +341,7 @@ func writeAntigravityMCP(ctx context.Context, j Job) (func(), error) {
 var antigravityLimit = regexp.MustCompile(`(?i)\b429\b|resource_exhausted|quota|rate limit|usage limit`)
 
 type antigravityStream struct {
+	mask func(string) string
 	dir  string
 	step int // the tool step last described, so its later updates are not described again
 }
@@ -393,7 +394,7 @@ func (s *antigravityStream) Read(line []byte, out *Outcome) string {
 			return ""
 		}
 		s.step = st.Index
-		return describeAntigravityTool(st.Tool.Name, st.Tool.Parameters, s.dir)
+		return describeAntigravityTool(st.Tool.Name, st.Tool.Parameters, s.dir, s.mask)
 	case ev.Event == "result" && ev.Result != nil:
 		r := ev.Result
 		out.IsError = r.Status != "SUCCESS"
@@ -411,11 +412,11 @@ func (s *antigravityStream) Read(line []byte, out *Outcome) string {
 	return ""
 }
 
-func describeAntigravityTool(name string, params map[string]any, dir string) string {
+func describeAntigravityTool(name string, params map[string]any, dir string, mask func(string) string) string {
 	str := func(keys ...string) string {
 		for _, k := range keys {
 			if v, ok := params[k].(string); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
+				return activityText(mask, v)
 			}
 		}
 		return ""

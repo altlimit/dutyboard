@@ -1,12 +1,13 @@
 package board
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
+	"path"
 	"strings"
 )
 
@@ -74,45 +75,34 @@ func (c *Client) Download(ctx context.Context, a Attachment, path string) error 
 	return os.Rename(tmp, path)
 }
 
-// inlineLimit is the most the board stores from an inline upload; anything larger is PUT to storage.
-const inlineLimit = 2 << 20
+// Attachment limits match functions/src/attachments.js. Larger files go through signed storage.
+const (
+	InlineAttachmentLimit = 2 << 20
+	AttachmentLimit       = 50 << 20
+)
 
-// AttachFile puts the file at path on a duty, named name.
-func (c *Client) AttachFile(ctx context.Context, board, dutyID, agentID, name, path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if info.Size() == 0 {
+// AttachFile puts the caller's checked bytes on a duty, using inline or signed storage by size.
+func (c *Client) AttachFile(ctx context.Context, board, dutyID, agentID, name string, data []byte) error {
+	if len(data) == 0 {
 		return fmt.Errorf("%s is empty", name)
 	}
-	contentType := contentTypeOf(path)
-	if info.Size() <= inlineLimit {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		return c.Attach(ctx, board, dutyID, agentID, name, contentType, b)
+	contentType := contentTypeOf(name, data)
+	if len(data) <= InlineAttachmentLimit {
+		return c.Attach(ctx, board, dutyID, agentID, name, contentType, data)
 	}
 	var minted struct {
 		UploadURL       string            `json:"upload_url"`
 		RequiredHeaders map[string]string `json:"required_headers"`
 	}
 	if err := c.Call(ctx, "/duty/attach", board, map[string]any{
-		"duty_id": dutyID, "agent_id": agentID, "name": name, "content_type": contentType, "size": info.Size(),
+		"duty_id": dutyID, "agent_id": agentID, "name": name, "content_type": contentType, "size": len(data),
 	}, &minted); err != nil {
 		return err
 	}
-	f, err := os.Open(path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, minted.UploadURL, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, minted.UploadURL, f)
-	if err != nil {
-		return err
-	}
-	req.ContentLength = info.Size()
 	for k, v := range minted.RequiredHeaders {
 		req.Header.Set(k, v)
 	}
@@ -132,19 +122,12 @@ func (c *Client) AttachFile(ctx context.Context, board, dutyID, agentID, name, p
 }
 
 // contentTypeOf names a file's type from its first bytes, and its extension where those say little.
-func contentTypeOf(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return "application/octet-stream"
-	}
-	defer f.Close()
-	head := make([]byte, 512)
-	n, _ := io.ReadFull(f, head)
-	sniffed := http.DetectContentType(head[:n])
+func contentTypeOf(name string, data []byte) string {
+	sniffed := http.DetectContentType(data)
 	if sniffed != "application/octet-stream" && !strings.HasPrefix(sniffed, "text/plain") {
 		return sniffed
 	}
-	switch strings.ToLower(filepath.Ext(path)) {
+	switch strings.ToLower(path.Ext(name)) {
 	case ".md":
 		return "text/markdown; charset=utf-8"
 	case ".csv":

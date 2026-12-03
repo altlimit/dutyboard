@@ -231,11 +231,17 @@ func percentEncode(value, keep, space, hex string) string {
 
 // String is s with every value masked.
 func (m *Masker) String(s string) string {
+	if m.Empty() {
+		return s
+	}
 	return string(m.Bytes([]byte(s)))
 }
 
 // Bytes is b with every value masked. b itself is not changed.
 func (m *Masker) Bytes(b []byte) []byte {
+	if m.Empty() {
+		return b
+	}
 	matches := m.find(b)
 	if len(matches) == 0 {
 		return b
@@ -245,11 +251,22 @@ func (m *Masker) Bytes(b []byte) []byte {
 
 // Contains reports the label of the first value found in s.
 func (m *Masker) Contains(s string) (label string, found bool) {
-	matches := m.find([]byte(s))
-	if len(matches) == 0 {
-		return "", false
+	return m.ContainsBytes([]byte(s))
+}
+
+// Empty reports whether there are any forms to match. A nil masker is empty.
+func (m *Masker) Empty() bool { return m == nil || m.longest == 0 }
+
+// ContainsBytes returns the first match without collecting matches in the rest of b.
+func (m *Masker) ContainsBytes(b []byte) (label string, found bool) {
+	if !m.Empty() {
+		for i := range b {
+			if f, ok := m.longestAt(b[i:]); ok {
+				return f.label, true
+			}
+		}
 	}
-	return matches[0].label, true
+	return "", false
 }
 
 // match is a stretch of text to replace, and the label of the longest form found in it.

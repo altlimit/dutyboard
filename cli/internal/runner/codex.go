@@ -103,7 +103,7 @@ func (c Codex) Run(ctx context.Context, j Job) Outcome {
 	args, env := codexArgs(j)
 	j.Env = append(append([]string{}, j.Env...), env...)
 	j.Sandbox = j.Sandbox.with(codexState(j)...)
-	return runProcess(ctx, j, bin, args, stdin, &codexStream{dir: j.Dir})
+	return runProcess(ctx, j, bin, args, stdin, &codexStream{dir: j.Dir, mask: j.MaskActivity})
 }
 
 // codexState is where Codex keeps its conversations, logs and sign-in, which it writes as it works.
@@ -282,7 +282,8 @@ func lastLine(s string) string {
 var codexLimit = regexp.MustCompile(`(?i)usage limit|rate limit reached`)
 
 type codexStream struct {
-	dir string
+	mask func(string) string
+	dir  string
 }
 
 // Read handles `codex exec --json` events: thread.started (the session id), item.started and
@@ -329,7 +330,7 @@ func (s *codexStream) Read(line []byte, out *Outcome) string {
 			}
 		}
 	case "item.started":
-		return describeCodexItem(ev.Item, s.dir)
+		return describeCodexItem(ev.Item, s.dir, s.mask)
 	}
 	return ""
 }
@@ -340,8 +341,8 @@ func kind(item map[string]any) string {
 	return strings.ToLower(strings.ReplaceAll(t, "_", ""))
 }
 
-func describeCodexItem(item map[string]any, dir string) string {
-	str := func(k string) string { s, _ := item[k].(string); return strings.TrimSpace(s) }
+func describeCodexItem(item map[string]any, dir string, mask func(string) string) string {
+	str := func(k string) string { s, _ := item[k].(string); return activityText(mask, s) }
 	switch kind(item) {
 	case "commandexecution":
 		cmd := str("command")
@@ -357,6 +358,7 @@ func describeCodexItem(item map[string]any, dir string) string {
 		for _, c := range changes {
 			if m, ok := c.(map[string]any); ok {
 				if p, _ := m["path"].(string); p != "" {
+					p = activityText(mask, p)
 					if r, err := filepath.Rel(dir, p); err == nil && !strings.HasPrefix(r, "..") {
 						p = filepath.ToSlash(r)
 					}

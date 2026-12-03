@@ -97,6 +97,16 @@ browser to a key only that machine holds, so the board carries them without bein
 them. See the README's
 "Running agents on your machine": https://github.com/altlimit/dutyboard
 
+**Board secrets** give commands a board-scoped credential as an environment variable or a
+temporary file. Declare names under **Settings → Secrets** and set the value for each machine there
+or on the machine with `dutyboard --secrets`. In a daemon-started work or setup session use
+`dutyboard with-secrets NAME -- command`. The wrapper masks the command's output. The daemon masks
+known board and MCP values in logs, status and board writes, and refuses to send inline attachments,
+files returned from `out/`, commits and snapshots containing them. Masking catches accidents. A
+session can deliberately leak any value it can use. Other processes under the same OS user can
+access the credential store. Direct network transfers bypass masking, including a session's upload
+to a signed URL from `duty_attach` with `size`. Give each board narrow, revocable credentials.
+
 Under **Machines → Available agents and models**, enable agent/model/effort combinations and
 save their priority order. Boards inherit each machine's order by default; **Settings → How
 agents run on it → Override for this board** selects a board-specific order from enabled

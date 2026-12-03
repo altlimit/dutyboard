@@ -20,7 +20,7 @@ func TestActivity(t *testing.T) {
 		`{"type":"result","result":"done"}`: "",
 	}
 	for line, want := range cases {
-		if got := claudeActivity([]byte(line), dir); got != want {
+		if got := claudeActivity([]byte(line), dir, nil); got != want {
 			t.Errorf("Activity(%s) = %q, want %q", line, got, want)
 		}
 	}

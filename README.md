@@ -862,6 +862,33 @@ a machine cannot start, because a secret is not set there or its command is not 
 out of that machine's sessions and named on the Machines page. Editing the list is the owner's, like
 every other part of the profile that makes a machine run something.
 
+## Board secrets for commands
+
+Board owners declare a name, usage note and delivery type under **Settings → Secrets**. Each
+machine that works the board keeps its own value in its OS keyring or, where unavailable, in
+its private credentials file. Use **Set** or **Replace** in the console to send the value
+encrypted to your machines, or run `dutyboard --secrets` on a machine. Enter `@path` to read a
+value from a file or `-` to remove it.
+
+```bash
+dutyboard with-secrets API_TOKEN -- ./fetch-data
+dutyboard with-secrets SIGNING_KEY -- sh -c 'sign-tool --key "$SIGNING_KEY"'
+```
+
+In a daemon-started work or setup session, the wrapper gives that command the board's environment
+variable or the path to a temporary file and masks values in its output. The daemon also masks
+known board and MCP secret values in its logs, live status and board writes. It refuses inline
+attachments, files returned from `out/`, commits and parked snapshots containing a known value.
+The masker matches common encodings and values of at least eight characters.
+
+Masking catches accidents. A session that sets out to disclose a value can send any credential it
+can use. Give each board narrow, revocable credentials. Other processes running as the same OS user
+can access the machine's credential store. Direct network transfers bypass the masker, including a
+file the session uploads to the signed URL from `duty_attach` with `size`.
+
+Upgrade the board from the deploy link and update each machine with
+`alt update altlimit/dutyboard && dutyboard --service`.
+
 ## A team on a board
 
 A board can be worked by a **team** instead of by one agent per duty: named roles that a duty passes

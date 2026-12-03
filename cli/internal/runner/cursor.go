@@ -91,7 +91,7 @@ func (c Cursor) Run(ctx context.Context, j Job) Outcome {
 	defer restore()
 	// Where Cursor's CLI keeps its settings, conversations and sign-in.
 	j.Sandbox = j.Sandbox.with(j.homePaths(".cursor", filepath.Join(".config", "cursor"))...)
-	return runProcess(ctx, j, cursorBinary(), cursorArgs(j), nil, &cursorStream{dir: j.Dir})
+	return runProcess(ctx, j, cursorBinary(), cursorArgs(j), nil, &cursorStream{dir: j.Dir, mask: j.MaskActivity})
 }
 
 const cursorSessionPrefix = "cursor:"
@@ -198,7 +198,8 @@ func writeCursorMCP(ctx context.Context, j Job) (func(), error) {
 var cursorLimit = regexp.MustCompile(`(?i)usage limit|rate limit|out of (fast )?requests|quota`)
 
 type cursorStream struct {
-	dir string
+	mask func(string) string
+	dir  string
 }
 
 // Read handles Cursor's stream-json: system/init (the session id), tool_call started (what it is
@@ -227,13 +228,13 @@ func (s *cursorStream) Read(line []byte, out *Outcome) string {
 		}
 	case "tool_call":
 		if ev.Subtype == "started" {
-			return describeCursorTool(ev.ToolCall, s.dir)
+			return describeCursorTool(ev.ToolCall, s.dir, s.mask)
 		}
 	}
 	return ""
 }
 
-func describeCursorTool(call map[string]json.RawMessage, dir string) string {
+func describeCursorTool(call map[string]json.RawMessage, dir string, mask func(string) string) string {
 	keys := make([]string, 0, len(call))
 	for k := range call {
 		keys = append(keys, k)
@@ -247,7 +248,7 @@ func describeCursorTool(call map[string]json.RawMessage, dir string) string {
 		str := func(names ...string) string {
 			for _, n := range names {
 				if v, ok := body.Args[n].(string); ok && strings.TrimSpace(v) != "" {
-					return strings.TrimSpace(v)
+					return activityText(mask, v)
 				}
 			}
 			return ""

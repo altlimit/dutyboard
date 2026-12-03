@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/altlimit/dutyboard/cli/internal/redact"
 )
 
 // Mode is how finished work reaches the project.
@@ -90,6 +92,8 @@ type IntegrateOptions struct {
 	TestCommand string
 	Title       string // a pull request's title, or a squashed commit's subject
 	Body        string // a pull request's body, or a line at the end of a squashed commit's message
+	CheckedHead string
+	Mask        func() *redact.Masker
 }
 
 // Integrate lands a duty's committed work: on the base branch (push), in a pull request (pr), or on
@@ -124,7 +128,13 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 	if base == "" {
 		base = DefaultBranch(ctx, s.Repo, remote)
 	}
-	head, _ := git(ctx, path, "rev-parse", "HEAD")
+	head, err := commitID(ctx, path, "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	if o.CheckedHead != "" && o.CheckedHead != head {
+		return nil, errors.New("HEAD changed after the secret check; run integration again")
+	}
 	// Those probes answer "" once ctx has ended, which reads as a clean worktree with no remote — and
 	// would report a cancelled integration as work kept on its branch, done.
 	if err := ctx.Err(); err != nil {
@@ -132,6 +142,11 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 	}
 
 	if mode == ModeBranch {
+		if o.Mask != nil {
+			if err := scanSecrets(ctx, path, "refs/heads/"+base, head, o.Mask()); err != nil {
+				return nil, err
+			}
+		}
 		baseHead, _ := git(ctx, path, "rev-parse", base)
 		ahead, _ := git(ctx, path, "rev-list", "--count", base+"..HEAD")
 		if ahead == "0" || head == baseHead {
@@ -150,7 +165,12 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 	}
 
 	if mode == ModePR {
-		return m.openPR(ctx, s, path, remote, base, o)
+		if o.Mask != nil {
+			if err := scanSecrets(ctx, path, target, head, o.Mask()); err != nil {
+				return nil, err
+			}
+		}
+		return m.openPR(ctx, s, path, remote, base, head, o)
 	}
 
 	if err := lock.Acquire(ctx, s.DutyID); err != nil {
@@ -189,7 +209,17 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 				return &Result{OK: true, Mode: mode, NoOp: true, Message: "nothing to integrate: " + target + " already has everything this duty changed"}, nil
 			}
 		}
-		_, err := git(ctx, path, "push", "--quiet", remote, "HEAD:refs/heads/"+base)
+		head, err = commitID(ctx, path, "HEAD")
+		if err != nil {
+			return nil, err
+		}
+		if o.Mask != nil {
+			if err := scanSecrets(ctx, path, target, head, o.Mask()); err != nil {
+				return nil, err
+			}
+		}
+		// Push exactly the object checked above even if HEAD moves while Git is pushing.
+		_, err = git(ctx, path, "--no-replace-objects", "push", "--quiet", "--no-follow-tags", remote, head+":refs/heads/"+base)
 		if err == nil {
 			break
 		}
@@ -202,16 +232,18 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 			return nil, err
 		}
 	}
-	commit, _ := git(ctx, path, "rev-parse", "HEAD")
-	return &Result{OK: true, Mode: mode, Commit: commit, Message: fmt.Sprintf("pushed %.12s to %s", commit, base)}, nil
+	return &Result{OK: true, Mode: mode, Commit: head, Message: fmt.Sprintf("pushed %.12s to %s", head, base)}, nil
 }
 
-func (m *Manager) openPR(ctx context.Context, s Spec, path, remote, base string, o IntegrateOptions) (*Result, error) {
-	if _, err := git(ctx, path, "push", "--quiet", "--force-with-lease", "-u", remote, "HEAD:refs/heads/"+s.Branch()); err != nil {
+func (m *Manager) openPR(ctx context.Context, s Spec, path, remote, base, head string, o IntegrateOptions) (*Result, error) {
+	if _, err := git(ctx, path, "--no-replace-objects", "push", "--quiet", "--no-follow-tags", "--force-with-lease", remote, head+":refs/heads/"+s.Branch()); err != nil {
 		return nil, err
 	}
-	commit, _ := git(ctx, path, "rev-parse", "HEAD")
-	res := &Result{OK: true, Mode: ModePR, Branch: s.Branch(), Commit: commit}
+	// An object ID as the push source cannot set an upstream on its own.
+	if _, err := git(ctx, path, "branch", "--set-upstream-to="+remote+"/"+s.Branch(), s.Branch()); err != nil {
+		m.logf("setting the upstream of %s: %v", s.Branch(), err)
+	}
+	res := &Result{OK: true, Mode: ModePR, Branch: s.Branch(), Commit: head}
 
 	if gh, err := exec.LookPath("gh"); err == nil {
 		title := o.Title

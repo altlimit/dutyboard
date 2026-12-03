@@ -83,6 +83,8 @@ func (d *Daemon) beforeHandoff(ctx context.Context, run *Run, args map[string]an
 // session is about to rely on it: before testing or landing what was built there. It answers what
 // failed, or "".
 func (d *Daemon) prepared(ctx context.Context, run *Run) string {
+	run.repoMu.Lock()
+	defer run.repoMu.Unlock()
 	if run.Files || !run.Spec.PrepLater {
 		return ""
 	}

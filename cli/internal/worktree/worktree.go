@@ -30,6 +30,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/altlimit/dutyboard/cli/internal/redact"
 )
 
 // Spec is everything about one duty's worktree that comes from its board.
@@ -446,11 +448,15 @@ func (m *Manager) Remove(ctx context.Context, s Spec, keepBranch bool) error {
 // Snapshot pushes the worktree's whole state — committed, staged, modified and untracked, minus what
 // .gitignore excludes — to refs/dutyboard/wip/<duty> on the remote, without moving the branch. It is
 // how another machine resumes a parked duty whose folder is on this one.
-func (m *Manager) Snapshot(ctx context.Context, s Spec) error {
+func (m *Manager) Snapshot(ctx context.Context, s Spec, mask *redact.Masker) error {
 	path := m.PathOf(s)
 	remote := Remote(ctx, s.Repo)
 	if remote == "" {
 		return nil
+	}
+	head, err := commitID(ctx, path, "HEAD")
+	if err != nil {
+		return err
 	}
 	index, err := os.CreateTemp("", "dutyboard-index-*")
 	if err != nil {
@@ -459,7 +465,7 @@ func (m *Manager) Snapshot(ctx context.Context, s Spec) error {
 	index.Close()
 	defer os.Remove(index.Name())
 	env := []string{"GIT_INDEX_FILE=" + index.Name()}
-	if _, err := gitEnv(ctx, path, env, "read-tree", "HEAD"); err != nil {
+	if _, err := gitEnv(ctx, path, env, "read-tree", head); err != nil {
 		return err
 	}
 	if _, err := gitEnv(ctx, path, env, "add", "-A"); err != nil {
@@ -472,11 +478,14 @@ func (m *Manager) Snapshot(ctx context.Context, s Spec) error {
 	commit, err := gitEnv(ctx, path, []string{
 		"GIT_AUTHOR_NAME=dutyboard", "GIT_AUTHOR_EMAIL=dutyboard@localhost",
 		"GIT_COMMITTER_NAME=dutyboard", "GIT_COMMITTER_EMAIL=dutyboard@localhost",
-	}, "commit-tree", tree, "-p", "HEAD", "-m", "wip: "+s.DutyID)
+	}, "commit-tree", tree, "-p", head, "-m", "wip: "+s.DutyID)
 	if err != nil {
 		return err
 	}
-	_, err = git(ctx, path, "push", "--quiet", "--force", remote, commit+":refs/dutyboard/wip/"+s.DutyID)
+	if err := scanSecrets(ctx, path, baseRef(ctx, s, remote), commit, mask); err != nil {
+		return fmt.Errorf("checking the snapshot: %w", err)
+	}
+	_, err = git(ctx, path, "--no-replace-objects", "push", "--quiet", "--no-follow-tags", "--force", remote, commit+":refs/dutyboard/wip/"+s.DutyID)
 	return err
 }
 

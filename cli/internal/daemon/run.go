@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,6 +51,8 @@ type Run struct {
 	// SecretsDir is where the session's commands are given file secrets (`dutyboard with-secrets`):
 	// removed when the run ends, so one killed outright leaves nothing behind it.
 	SecretsDir string
+	redactions runRedactions
+	repoMu     sync.Mutex // serializes opening, integrating and snapshotting this duty's worktrees
 
 	mu         sync.Mutex
 	st, det    string
@@ -70,7 +73,7 @@ type Run struct {
 
 func (r *Run) set(s, detail string) {
 	r.mu.Lock()
-	r.st, r.det = s, detail
+	r.st, r.det = s, r.mask(detail)
 	r.mu.Unlock()
 }
 
@@ -91,7 +94,7 @@ func (r *Run) detail() string {
 
 func (r *Run) setFallback(line string) {
 	r.mu.Lock()
-	r.fallback = line
+	r.fallback = r.mask(line)
 	r.mu.Unlock()
 }
 
@@ -153,8 +156,11 @@ func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.
 	// written while nothing was listening.
 	run.notesWaiting.Store(resuming)
 	d.mu.Lock()
+	values := append([]secretValue{{Label: runTokenLabel, Value: run.Token}}, d.secretValues[boardID]...)
+	run.redactions.add(values...)
 	d.runs[duty.ID] = run
 	d.tokens[run.Token] = run
+	d.rebuildLogMask()
 	d.mu.Unlock()
 	d.log.Printf("%s: %s %q as %s", boardID, map[bool]string{true: "resuming", false: "starting"}[resuming], duty.Title, agent)
 	d.report(ctx, boardID)
@@ -180,6 +186,7 @@ func (d *Daemon) endRun(run *Run) {
 	d.mu.Lock()
 	delete(d.runs, run.DutyID)
 	delete(d.tokens, run.Token)
+	d.rebuildLogMask()
 	// Its worktree may be one left in the daemon's home while the session worked in it.
 	d.moveDue = true
 	d.mu.Unlock()
@@ -351,7 +358,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		}
 		v = withChoice(policy, choice)
 		if limitedOn != nil {
-			run.setFallback(fellBack(*limitedOn, choice))
+			run.setFallback(run.fellBack(*limitedOn, choice))
 			limitedOn = nil
 		}
 		var switched bool
@@ -418,12 +425,6 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		if sandboxed {
 			job.Sandbox = d.sessionSandbox(job)
 		}
-		logPath := state.Path("logs", run.Board, run.DutyID, time.Now().Format("20060102-150405.000000000")+".jsonl")
-		_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
-		logFile, _ := os.Create(logPath)
-		if logFile != nil {
-			job.Log = logFile
-		}
 		rec.Repos = run.openRepos()
 		_ = state.SaveRunRecord(run.DutyID, &rec)
 		run.set("working", choice.Agent+" · "+choice.Model+" · "+choice.Effort)
@@ -434,19 +435,25 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			d.park(dctx, run, v, "The runner on this machine could not start this duty: "+err.Error())
 			return
 		}
+		logPath := state.Path("logs", run.Board, run.DutyID, time.Now().Format("20060102-150405.000000000")+".jsonl")
+		closeLog, err := run.logEvents(&job, logPath)
+		if err != nil {
+			d.log.Printf("opening the session log for %s: %v", run.DutyID, err)
+		}
 		started := time.Now()
 		outcome := agent.Run(rctx, job)
 		continuing = false // the conversation the session after this one resumes is this one, in this folder
-		if logFile != nil {
-			logFile.Close()
+		if closeLog != nil {
+			if err := closeLog(); err != nil {
+				d.log.Printf("closing the session log for %s: %v", run.DutyID, err)
+			}
 		}
 		d.reportUsage(dctx, run, time.Since(started))
 		rec.Repos = run.openRepos()
 		if len(outcome.Denied) > 0 {
 			// Refused tools are the runner's business, so they are said here, where its owner looks —
 			// not left to the session to raise as a duty for someone who never configured them.
-			d.log.Printf("%s: %q was refused %d tool call(s): %s — widen the board's allowed tools if the work needs them",
-				run.Board, clip(run.Title, 60), len(outcome.Denied), clip(strings.Join(outcome.Denied, "; "), 400))
+			d.logDenials(run, outcome.Denied)
 		}
 		if outcome.Session != "" {
 			rec.Session = outcome.Session
@@ -503,7 +510,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			}
 			rec.Attempts++
 			_ = state.SaveRunRecord(run.DutyID, &rec)
-			why := describe(outcome)
+			why := run.describe(outcome)
 			d.log.Printf("%s: the session stopped without finishing %q (%s), attempt %d of %d", run.Board, fresh.Title, why, rec.Attempts, maxAttempts)
 			if rec.Attempts >= maxAttempts {
 				d.attachLog(dctx, run, logPath)
@@ -554,8 +561,8 @@ func optionName(o board.AgentOption) string {
 // fellBack is the live line for a duty that went on with another option after one reached its limit.
 // It is clipped under the server's 300-character limit on a run's fallback: two long model ids
 // would otherwise get the whole state report refused.
-func fellBack(limited, next board.AgentOption) string {
-	return clip(optionName(limited)+" at its limit, now on "+optionName(next), 299)
+func (r *Run) fellBack(limited, next board.AgentOption) string {
+	return clip(r.mask(optionName(limited)+" at its limit, now on "+optionName(next)), 299)
 }
 
 // prepareSessions decides which conversation a duty's next session has, in the folder at path: created
@@ -723,7 +730,7 @@ func (d *Daemon) noteRemoved(ctx context.Context, run *Run, stopped bool) {
 			msg = fmt.Sprintf("Could not remove this duty's %s on %s: `%s`.", what, machine, left)
 		}
 	}
-	if err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "note", msg, "", false); err != nil {
+	if err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "note", run.mask(msg), "", false); err != nil {
 		d.log.Printf("noting the clean-up on %s: %v", run.DutyID, err)
 	}
 }
@@ -740,19 +747,25 @@ func (d *Daemon) removeWork(ctx context.Context, run *Run, v board.BoardView, ke
 	d.removeRepos(ctx, run, v, keepBranch)
 }
 
-func describe(o runner.Outcome) string {
+func (r *Run) describe(o runner.Outcome) string {
 	switch {
 	case o.TimedOut:
 		return "it ran past the board's session limit"
 	case o.Err != nil:
-		return o.Err.Error()
+		return r.mask(o.Err.Error())
 	case o.IsError:
-		return "it ended with an error: " + clip(o.Result, 300)
+		return "it ended with an error: " + clip(r.mask(o.Result), 300)
 	case o.Result != "":
-		return "it ended saying: " + clip(o.Result, 300)
+		return "it ended saying: " + clip(r.mask(o.Result), 300)
 	default:
 		return "no reason given"
 	}
+}
+
+func (d *Daemon) logDenials(run *Run, denied []string) {
+	detail := clip(run.mask(strings.Join(denied, "; ")), 400)
+	d.log.Printf("%s: %q was refused %d tool call(s): %s — widen the board's allowed tools if the work needs them",
+		run.Board, clip(run.mask(run.Title), 60), len(denied), detail)
 }
 
 func clip(s string, n int) string {
@@ -783,12 +796,19 @@ func agentName(v board.BoardView) string {
 // job is one session, in terms that are no one agent's: the agent turns it into its command line.
 func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec state.RunRecord, resume bool) runner.Job {
 	servers, _ := d.boardMCPServers(v)
+	var values []secretValue
+	for _, s := range servers {
+		for name, value := range s.Secrets {
+			values = append(values, secretValue{Label: s.Name + "/" + name, Value: value})
+		}
+	}
+	d.extendRunMask(run, values...)
 	j := runner.Job{
 		Dir: path, Prompt: task, Instructions: system, SessionID: rec.Session, Resume: resume,
 		Mark: "DUTYBOARD_RUN_TOKEN=" + run.Token,
 		// Between steps, an agent that runs hooks asks the daemon whether a person wrote on the duty.
 		Hook:       []string{d.exe, "hook"},
-		Name:       clip(run.Title, 80),
+		Name:       clip(run.mask(run.Title), 80),
 		Timeout:    180 * time.Minute,
 		SessionDir: state.Path("run", "sessions", run.Token),
 		// The local bridge is the session's DutyBoard server. The run token in its environment is how
@@ -806,8 +826,9 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 		AddDirs:  d.repoPlaceholders(context.Background(), run, v),
 		// The session's own commands reach the daemon at the bridge, with the run token: nothing in the
 		// session's environment says where the daemon's home is.
-		Inherit: d.withoutHome(os.Environ()),
-		Env:     d.withoutHome(append(d.tools.SessionEnv(d.hidden), "DUTYBOARD_RUN_TOKEN="+run.Token, localmcp.BridgeEnv+"="+d.bridge)),
+		Inherit:      d.withoutHome(os.Environ()),
+		Env:          d.withoutHome(append(d.tools.SessionEnv(d.hidden), "DUTYBOARD_RUN_TOKEN="+run.Token, localmcp.BridgeEnv+"="+d.bridge)),
+		MaskActivity: run.mask,
 	}
 	if r := v.Runner; r != nil {
 		j.NativeEffort = r.UseMachineDefaults || r.Options != nil
@@ -842,13 +863,14 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 		if run.state() != "working" {
 			return // integrating and the like say more than the tool call that started them
 		}
+		line = run.mask(line)
 		run.set("working", clip(line, 280))
 		d.reportSoon(run.Board)
 		// The terminal gets a line now and then, so someone watching it can see the session is alive
 		// without it scrolling every file read past them.
 		if time.Since(loggedAt) >= time.Minute {
 			loggedAt = time.Now()
-			d.log.Printf("%s: %s — %s", run.Board, clip(run.Title, 60), clip(line, 120))
+			d.log.Printf("%s: %s — %s", run.Board, clip(run.mask(run.Title), 60), clip(line, 120))
 		}
 	}
 	return j
@@ -920,7 +942,7 @@ func sameVar(a, b string) bool {
 
 // park puts a question on the duty for a person, and keeps the duty for this machine.
 func (d *Daemon) park(ctx context.Context, run *Run, v board.BoardView, message string) {
-	if err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "question", message, "needs_decision", true); err != nil {
+	if err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "question", run.mask(message), "needs_decision", true); err != nil {
 		d.log.Printf("parking %s: %v", run.DutyID, err)
 	}
 	records, _ := state.RunRecords()
@@ -935,11 +957,13 @@ func (d *Daemon) afterPark(ctx context.Context, run *Run, rec state.RunRecord) {
 	d.mu.Lock()
 	machines := d.polled[run.Board].Machines
 	d.mu.Unlock()
-	if machines > 1 && d.wt.Exists(run.Spec) {
-		if err := d.wt.Snapshot(ctx, run.Spec); err != nil {
-			d.log.Printf("snapshotting %s for another machine: %v", run.DutyID, err)
+	if machines > 1 {
+		run.repoMu.Lock()
+		if d.wt.Exists(run.Spec) {
+			d.snapshotRepo(ctx, run, run.Spec)
+			d.snapshotRepos(ctx, run, d.view(run.Board))
 		}
-		d.snapshotRepos(ctx, run, d.view(run.Board))
+		run.repoMu.Unlock()
 	}
 	d.log.Printf("%s: parked %q; its worktree waits for it", run.Board, run.Title)
 }
@@ -947,13 +971,31 @@ func (d *Daemon) afterPark(ctx context.Context, run *Run, rec state.RunRecord) {
 // attachLog puts the tail of a session's event log on the duty, so the person deciding what to do
 // next can see what happened.
 func (d *Daemon) attachLog(ctx context.Context, run *Run, path string) {
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) == 0 {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		d.log.Printf("reading the session log for %s: %v", run.DutyID, err)
 		return
 	}
 	const max = 1 << 20
-	if len(b) > max {
-		b = b[len(b)-max:]
+	offset := info.Size() - max
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			d.log.Printf("seeking the session log for %s: %v", run.DutyID, err)
+			return
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max))
+	if err != nil {
+		d.log.Printf("reading the session log for %s: %v", run.DutyID, err)
+		return
+	}
+	if len(b) == 0 {
+		return
 	}
 	if err := d.api.Attach(ctx, run.Board, run.DutyID, run.Agent, "session-log.jsonl", "application/jsonl", b); err != nil {
 		d.log.Printf("attaching the session log to %s: %v", run.DutyID, err)

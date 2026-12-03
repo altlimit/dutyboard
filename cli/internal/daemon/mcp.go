@@ -145,13 +145,13 @@ func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMess
 
 	switch msg.Method {
 	case "initialize":
-		reply, err := d.api.RawMCP(ctx, s.board, raw)
+		reply, err := d.forwardMCP(ctx, s, raw)
 		if err != nil || reply == nil || s.run == nil {
 			return reply, err
 		}
 		return sessionInstructions(reply, s)
 	case "tools/list":
-		reply, err := d.api.RawMCP(ctx, s.board, raw)
+		reply, err := d.forwardMCP(ctx, s, raw)
 		if err != nil || reply == nil {
 			return reply, err
 		}
@@ -168,7 +168,7 @@ func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMess
 		// A person who wrote on the duty since the session last looked is heard now, not at the finish.
 		return d.withNotes(ctx, s.run, p.Name, reply), nil
 	default:
-		return d.api.RawMCP(ctx, s.board, raw)
+		return d.forwardMCP(ctx, s, raw)
 	}
 }
 
@@ -191,6 +191,11 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 	}
 	if refusal := guard(s, p.Name, p.Arguments); refusal != "" {
 		return toolText(msg.ID, refusal, true), nil
+	}
+	if s.run != nil {
+		if refusal := inlineAttachmentRefusal(s.run.masker(), p.Name, p.Arguments); refusal != "" {
+			return toolText(msg.ID, refusal, true), nil
+		}
 	}
 	if reply, handled := d.localTool(ctx, s, msg.ID, p.Name, p.Arguments); handled {
 		return reply, nil
@@ -236,7 +241,7 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 	params, _ := json.Marshal(p)
 	msg.Params = params
 	forwarded, _ := json.Marshal(msg)
-	return d.api.RawMCP(ctx, s.board, forwarded)
+	return d.forwardMCP(ctx, s, forwarded)
 }
 
 // guard refuses what a headless session may not do. It answers the refusal as the agent will read it.

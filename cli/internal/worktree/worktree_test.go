@@ -209,7 +209,7 @@ func TestSnapshotResumesOnAnotherMachine(t *testing.T) {
 	must(t, ctx, path, "push", "--quiet", "origin", "duty/duty_S")
 	write(t, filepath.Join(path, "draft.txt"), "not committed yet")
 	write(t, filepath.Join(path, "app.txt"), "edited\n")
-	if err := here.Snapshot(ctx, s); err != nil {
+	if err := here.Snapshot(ctx, s, nil); err != nil {
 		t.Fatal(err)
 	}
 	if must(t, ctx, path, "symbolic-ref", "--short", "HEAD") != "duty/duty_S" || must(t, ctx, path, "status", "--porcelain") == "" {

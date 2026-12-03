@@ -104,6 +104,15 @@ type Job struct {
 	// OnActivity receives a short line each time the agent starts something: "Editing
 	// src/ui/pause.gd", "Running `npm test`". Called from the reading goroutine; keep it cheap.
 	OnActivity func(string)
+	// MaskActivity runs before a tool description shortens or rewrites the session's text.
+	MaskActivity func(string) string
+}
+
+func activityText(mask func(string) string, s string) string {
+	if mask != nil {
+		s = mask(s)
+	}
+	return strings.TrimSpace(s)
 }
 
 // MCPServer is one MCP server a session is connected to: a command the agent starts (stdio), or a

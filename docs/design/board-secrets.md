@@ -179,6 +179,13 @@ token is in it too.
 | `duty_integrate`, for every repository the duty opened | What the duty's commits add, and their messages, are scanned first. A value refuses the integration with commit, path and line, and the secret's name |
 | A parked duty's snapshot pushed for another machine (`afterPark` → `Snapshot`) | Scanned the same way; with a value in it the snapshot is skipped and the duty says so |
 
+The Git check streams the raw diff and the newly referenced blobs and commit objects. It checks
+complete changed blobs to cover binary files and values spanning changed and unchanged lines. An
+existing value in a modified file can therefore block integration. Integration checks every opened
+repository before landing the first one. It checks the immutable object sent to the remote again
+after the rebase, tests and squash. A parked snapshot is checked after Git has built the candidate,
+including untracked files, and before Git sends it.
+
 ## Where values live, and their life
 
 - **On the board**: `profile.secrets`, a list of at most 30 `{ name, as, note }`.
@@ -338,7 +345,7 @@ In this order. Each lands on its own and breaks nothing if the next is late.
 | 2 | senior-engineer | Function: `profile.secrets`, the readiness field, the `board_secrets` request | `functions/`, `scripts/` |
 | 3 | senior-engineer | Daemon: keep, report, rotate and prune board secrets; `dutyboard --secrets` | `cli/` |
 | 4 | senior-engineer | `dutyboard with-secrets`, the masker, the session prompt | `cli/` |
-| 5 | senior-engineer | The daemon's backstops; end-to-end smoke; README | `cli/`, `scripts/`, `README.md` |
+| 5 | senior-engineer | The daemon's backstops; end-to-end smoke; docs | `cli/`, `scripts/`, `README.md`, `site/src/llms.txt` |
 | 6 | engineer | Console: the board's Secrets tab | `app/` |
 
 ## Tests
@@ -382,7 +389,7 @@ In this order. Each lands on its own and breaks nothing if the next is late.
 
 ## Rollout
 
-Pieces 2 and 6 publish a site release each, and 1 another; 3, 4 and 5 a CLI release each (landing on
+Pieces 1, 2, 5 and 6 publish site releases. Pieces 3, 4 and 5 publish CLI releases (landing on
 `main` is publication). Nothing works for a person until **their board is upgraded** from the deploy
 link **and** `dutyboard` is updated on each machine (`alt update altlimit/dutyboard && dutyboard --service`).
 Every piece's outcome says which of the two it needs.

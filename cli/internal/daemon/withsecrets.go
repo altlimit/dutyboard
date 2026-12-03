@@ -85,6 +85,7 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 	if len(unset) > 0 {
 		return nil, fmt.Errorf("this machine has no value for %s — ask on the board for the owner to set it under board settings → Secrets, never for the value itself", strings.Join(unset, ", "))
 	}
+	d.extendRunMask(run, all...)
 
 	for _, s := range grant.Secrets {
 		if s.As != board.SecretFile {
@@ -99,7 +100,7 @@ func (d *Daemon) Secrets(_ context.Context, runToken string, names []string) (*l
 		grant.Mask = append(grant.Mask, localmcp.Masked{Label: s.Label, Value: s.Value})
 	}
 	grant.Mask = append(grant.Mask, localmcp.Masked{Label: runTokenLabel, Value: run.Token})
-	d.log.Printf("%s: gave %s to a command of %q", run.Board, strings.Join(given, ", "), clip(run.Title, 60))
+	d.log.Printf("%s: gave %s to a command of %q", run.Board, strings.Join(given, ", "), clip(run.mask(run.Title), 60))
 	return &grant, nil
 }
 

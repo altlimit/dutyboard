@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -144,6 +145,11 @@ func (d *Daemon) attachOutputs(ctx context.Context, run *Run) ([]string, error) 
 	if len(files) == 0 {
 		return nil, nil
 	}
+	root, err := os.OpenRoot(out)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
 	existing, err := d.api.Attachments(ctx, run.Board, run.DutyID)
 	if err != nil {
 		return nil, fmt.Errorf("listing the duty's files: %w", err)
@@ -156,15 +162,25 @@ func (d *Daemon) attachOutputs(ctx context.Context, run *Run) ([]string, error) 
 	}
 	var names []string
 	for _, p := range files {
-		rel, _ := filepath.Rel(out, p)
-		name := filepath.ToSlash(rel)
-		info, err := os.Stat(p)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return names, err
 		}
-		if before := attached[name]; len(before) != 1 || before[0].Size != info.Size() {
-			if err := d.api.AttachFile(ctx, run.Board, run.DutyID, run.Agent, name, p); err != nil {
-				return names, fmt.Errorf("attaching %s: %w", name, err)
+		rel, _ := filepath.Rel(out, p)
+		name := filepath.ToSlash(rel)
+		data, err := readOutput(root, rel)
+		if err != nil {
+			return names, fmt.Errorf("reading %q: %s", run.mask(name), run.mask(err.Error()))
+		}
+		mask := run.masker()
+		if label, found := mask.Contains(name); found {
+			return names, fmt.Errorf("file name %q contains [secret:%s]", mask.String(name), label)
+		}
+		if label, found := mask.ContainsBytes(data); found {
+			return names, fmt.Errorf("file %q contains [secret:%s]", name, label)
+		}
+		if before := attached[name]; len(before) != 1 || before[0].Size != int64(len(data)) {
+			if err := d.api.AttachFile(ctx, run.Board, run.DutyID, run.Agent, name, data); err != nil {
+				return names, fmt.Errorf("attaching %s: %s", name, run.mask(err.Error()))
 			}
 			// The file changed since an earlier session attached it: the new one replaces it, so the duty
 			// holds one copy of each file — the one the outcome describes.
@@ -177,6 +193,30 @@ func (d *Daemon) attachOutputs(ctx context.Context, run *Run) ([]string, error) 
 		names = append(names, name)
 	}
 	return names, nil
+}
+
+func readOutput(root *os.Root, name string) ([]byte, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("expected a regular file")
+	}
+	if info.Size() > board.AttachmentLimit {
+		return nil, fmt.Errorf("file exceeds the 50 MiB attachment limit")
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// The same bytes are scanned and uploaded, even if the session changes the path while we send.
+	data, err := io.ReadAll(io.LimitReader(f, board.AttachmentLimit+1))
+	if len(data) > board.AttachmentLimit {
+		return nil, fmt.Errorf("file exceeds the 50 MiB attachment limit")
+	}
+	return data, err
 }
 
 // safeFileName is an attachment's name as a file in one folder: no path, nothing a shell or Windows

@@ -77,6 +77,8 @@ func (r *Run) markOpen(name string) {
 // remembers it for the duty, so a resumed session has it again. A failed prep leaves the worktree
 // usable and says what failed.
 func (d *Daemon) openRepo(ctx context.Context, run *Run, v board.BoardView, name string) (path, prepFailed string, err error) {
+	run.repoMu.Lock()
+	defer run.repoMu.Unlock()
 	r, ok := findRepo(v, name)
 	if !ok {
 		names := []string{}
@@ -162,9 +164,24 @@ func (d *Daemon) snapshotRepos(ctx context.Context, run *Run, v board.BoardView)
 		if r, ok := findRepo(v, name); ok {
 			spec := d.repoSpec(ctx, run.Board, run.DutyID, r)
 			if d.wt.Exists(spec) {
-				if err := d.wt.Snapshot(ctx, spec); err != nil {
-					d.log.Printf("snapshotting %s (%s) for another machine: %v", run.DutyID, name, err)
-				}
+				d.snapshotRepo(ctx, run, spec)
+			}
+		}
+	}
+}
+
+func (d *Daemon) snapshotRepo(ctx context.Context, run *Run, spec worktree.Spec) {
+	if err := d.wt.Snapshot(ctx, spec, run.masker()); err != nil {
+		d.log.Printf("snapshotting %s (%s) for another machine: %v", run.DutyID, spec.Name, err)
+		var hit *worktree.SecretInCommit
+		if errors.As(err, &hit) {
+			name := spec.Name
+			if name == "" {
+				name = "main repository"
+			}
+			msg := run.mask(fmt.Sprintf("Skipped the snapshot for %s. %s. Remove the secret before sharing this worktree with another machine.", name, hit))
+			if err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "note", clip(msg, 3900), "", false); err != nil {
+				d.log.Printf("noting the skipped snapshot of %s: %v", run.DutyID, err)
 			}
 		}
 	}
@@ -181,18 +198,17 @@ type RepoResult struct {
 // it again after fixing one carries on where it stopped. Answers the main repository's result and
 // every repository's.
 func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView) (*worktree.Result, []RepoResult, error) {
-	opts := worktree.IntegrateOptions{Mode: modeFor(ctx, v, run.Spec), Title: run.Title, Body: "DutyBoard duty " + run.DutyID}
+	run.repoMu.Lock()
+	defer run.repoMu.Unlock()
+	opts := worktree.IntegrateOptions{Mode: modeFor(ctx, v, run.Spec), Title: run.mask(run.Title), Body: "DutyBoard duty " + run.DutyID, Mask: run.masker}
 	if v.Profile != nil {
 		opts.TestCommand = v.Profile.TestCommand
 	}
-	main, err := d.wt.Integrate(ctx, run.Spec, d.lock(run.Board), opts)
-	if err != nil {
-		return nil, nil, err
+	type integration struct {
+		spec worktree.Spec
+		opts worktree.IntegrateOptions
 	}
-	results := []RepoResult{{Repo: "", Result: main}}
-	if !main.OK {
-		return main, results, nil
-	}
+	repos := []integration{{spec: run.Spec, opts: opts}}
 	for _, r := range boardRepos(v) {
 		if !run.isOpen(r.Name) {
 			continue
@@ -200,14 +216,37 @@ func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView) 
 		spec := d.repoSpec(ctx, run.Board, run.DutyID, r)
 		o := opts
 		o.Mode, o.TestCommand = modeFor(ctx, v, spec), r.TestCommand
-		res, err := d.wt.Integrate(ctx, spec, d.lock(workspaceKey(run.Board, r.Name)), o)
+		repos = append(repos, integration{spec: spec, opts: o})
+	}
+	for i := range repos {
+		repo := &repos[i]
+		head, err := d.wt.CheckSecrets(ctx, repo.spec, run.masker())
 		if err != nil {
-			return main, results, fmt.Errorf("repository %q: %w", r.Name, err)
+			return nil, nil, repoError(repo.spec, err)
 		}
-		results = append(results, RepoResult{Repo: r.Name, Result: res})
+		repo.opts.CheckedHead = head
+	}
+	var main *worktree.Result
+	var results []RepoResult
+	for _, repo := range repos {
+		res, err := d.wt.Integrate(ctx, repo.spec, d.lock(workspaceKey(run.Board, repo.spec.Name)), repo.opts)
+		if err != nil {
+			return main, results, repoError(repo.spec, err)
+		}
+		if main == nil {
+			main = res
+		}
+		results = append(results, RepoResult{Repo: repo.spec.Name, Result: res})
 		if !res.OK {
 			return main, results, nil
 		}
 	}
 	return main, results, nil
+}
+
+func repoError(spec worktree.Spec, err error) error {
+	if spec.Name == "" {
+		return err
+	}
+	return fmt.Errorf("repository %q: %w", spec.Name, err)
 }
