@@ -300,3 +300,51 @@ unread list under `WaitingOnYou` on `/office`. This design leaves that slot free
 Console only. `duty_integrate` lands each piece on `main`, which publishes the site release and
 the hosted console (see the team memory). To roll back, revert the piece's commit. No data, API or
 index changes, so nothing needs migrating.
+
+## Whole-feature acceptance, 2026-12-02
+
+Duty `duty_01M8WP0VNBFMYRFSAPH71NAGHN` exercised the combined landed features at
+`9f2318070597c1571c7992a69286f24dde069b5f`. People can manage the tested duty lifecycle
+from the Office, with one remaining finished-search consistency defect filed below.
+
+The independent browser journey ran at 1280 px/light and 390 px/dark, using a real local
+emulator, the seeded demo account, and a board with the software team:
+
+- Filed a duty with a text attachment from Office and opened it from the intake desk.
+- Reloaded its bookmarked desk and duty drawers, changed its priority, then cancelled it.
+- Verified it left the desk and appeared in Failed with the cancellation reason; found and
+  opened the same duty from finished search.
+- Sent it back with a reason, closed the duty drawer, and verified it returned to the desk
+  and left Failed. The search result inconsistency below was reproduced at both widths.
+- Opened the same duty from the all-boards Office, marked it done, and verified it appeared
+  in both Offices' Out trays.
+- Indexed the manually finished duty using the Office search panel, opened the result,
+  deleted the duty, and verified both the result and Out tray row disappeared.
+- Observed no JavaScript errors or page overflow during this journey; inspected mobile
+  screenshots of the Office and the inconsistent search panel.
+
+The full registered build/check/vet/test command passed, including the desktop TypeScript
+check and Windows compilation. The local API smoke suite passed **425 checks**, including
+owner/member access, outsider REST/MCP calls, submit tokens, search scoping, and attachment
+privacy. No new server routes or data migrations are introduced by these Office pieces:
+their reads retain owner/member grants, writes use the existing authorized duty handlers,
+and displayed Markdown uses the shared renderer. Duty writes commit independently of search;
+an interrupted reindex can be retried, and failed Office reads retain their previous snapshot.
+
+All three existing browser scripts also passed against this combined build:
+`office-desk-browser.mjs`, `office-rooms-browser.mjs`, and `finished-search-browser.mjs`.
+They covered desktop/mobile themes, keyboard and Back/Escape navigation, on-call schedules,
+Retry now, repeated/interrupted answers, empty/missing desks, lazy question reads, room paging,
+overlapping refreshes, errors/timeouts, real search/reindex, and the Duties search regression.
+
+Follow-up **`duty_01M8WVQJAE2SG03T89N5YSVVXV`**: remove reopened duties from finished
+search results in both Office and Duties. Reproduce by cancelling a duty, searching for it
+in Office, opening the hit, using **Send back to the queue**, and closing the duty drawer.
+The panel still says **1 finished duty** while the hit has a **queued** badge and the previous
+cancellation outcome. The desk and Failed room have already reconciled correctly.
+`useFinishedSearch.js` patches the hit's title/status without dropping nonterminal duties.
+The follow-up requires browser regressions for reopening and status editing, terminal-to-terminal
+updates, counts, and focus after the opening search hit disappears.
+
+This acceptance record changes documentation only and triggers neither release workflow.
+Hosted-runtime behavior and production deployment were not exercised by this check.
