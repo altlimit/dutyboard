@@ -103,6 +103,60 @@ async function checkReindexRetry(page, panel, indexButton) {
   assert.equal(await progress.count(), 0);
 }
 
+async function checkRepeatSearch(page, searchBox, duty, title) {
+  const query = "repeatsearch";
+  const heading = (count) => page.getByRole("heading", {
+    name: `${count} finished ${count === 1 ? "duty" : "duties"} matching ${query}`,
+    exact: true,
+  });
+  const hit = page.locator(".hits").getByRole("link", { name: new RegExp(title) });
+  const search = page.getByRole("button", { name: "Search", exact: true });
+  const pending = page.getByRole("button", { name: "…", exact: true });
+  await searchBox.fill(query);
+  await searchBox.press("Enter");
+  await heading(1).waitFor();
+
+  const captured = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route("**/duty/search", async (route) => {
+    const response = route.fetch({ timeout: 8000 });
+    captured.resolve(response.then((res) => res.json()));
+    await release.promise;
+    await route.fulfill({ response: await response });
+  }, { times: 1 });
+  try {
+    const requested = page.waitForRequest((req) => req.url().endsWith("/duty/search"));
+    await search.click();
+    await requested;
+    const snapshot = await captured.promise;
+    assert.deepEqual(snapshot.hits.map((result) => result.title), [title]);
+    await enter(page, hit);
+    await duty.getByRole("button", { name: "Edit", exact: true }).click();
+    await duty.getByLabel("Status", { exact: true }).selectOption("queued");
+    await duty.getByRole("button", { name: "Save", exact: true }).click();
+    await duty.getByText("Queued", { exact: true }).waitFor();
+    await page.goBack();
+    await duty.waitFor({ state: "detached" });
+    await heading(0).waitFor();
+    assert.equal(await pending.isEnabled(), false);
+    await assertFocused(searchBox);
+    await page.keyboard.type("x");
+    assert.equal(await searchBox.inputValue(), query, "the pending search field remains read-only");
+  } finally {
+    release.resolve();
+  }
+  await search.waitFor();
+  assert.equal(await hit.count(), 0, "a response captured before the reopen must preserve the removal");
+  await heading(0).waitFor();
+  await assertFocused(searchBox);
+
+  const freshResponse = page.waitForResponse((res) => res.url().endsWith("/duty/search"));
+  await searchBox.press("Enter");
+  assert.deepEqual((await (await freshResponse).json()).hits, []);
+  await search.waitFor();
+  await heading(0).waitFor();
+}
+
 const browser = await chromium.launch();
 try {
   for (const [width, theme] of [[1280, "light"], [390, "dark"]]) {
@@ -359,6 +413,11 @@ try {
         if (office) {
           await page.keyboard.press("Escape");
           await results.waitFor({ state: "detached" });
+        } else {
+          const repeatedTitle = "repeatsearch finished work";
+          await finish(repeatedTitle);
+          await api("/board/reindex", { project_id: board });
+          await checkRepeatSearch(page, searchBox, duty, repeatedTitle);
         }
       }
 

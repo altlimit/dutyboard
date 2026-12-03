@@ -65,7 +65,7 @@ function openFinished() {
 }
 
 async function closeFinished() {
-  clear({ cancel: true });
+  clear();
   finishedOpen.value = false;
   await nextTick();
   searchBox.value?.focus();

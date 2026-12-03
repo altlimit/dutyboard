@@ -11,6 +11,7 @@ export function useFinishedSearch(projectId) {
   const reindexed = ref(0);
   const error = ref("");
   let session = new AbortController();
+  let pendingChanges = null;
 
   function call(path, body, signal) {
     return api(path, body, { signal: AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT)]) });
@@ -20,31 +21,40 @@ export function useFinishedSearch(projectId) {
     const q = query.value.trim();
     if (!q) return clear();
     const { signal } = session;
+    // A response can already be on its way when a drawer write changes a hit.
+    const changes = new Map();
+    pendingChanges = changes;
     searching.value = true;
     error.value = "";
     try {
       const res = await call("/duty/search", { project_id: projectId.value, query: q, limit: 25 }, signal);
-      hits.value = res.hits || [];
+      if (pendingChanges !== changes) return;
+      hits.value = (res.hits || []).flatMap((hit) => {
+        const change = changes.get(hit.duty_id);
+        return change === null ? [] : [{ ...hit, ...change }];
+      });
       if (reindexCount !== undefined) reindexed.value = reindexCount;
     } catch (err) {
-      if (signal.aborted) return;
+      if (pendingChanges !== changes) return;
       error.value = err.message;
       // Retain the empty result so a failed follow-up search can be retried from the panel.
       if (reindexCount === undefined) hits.value = null;
     } finally {
-      if (!signal.aborted) searching.value = false;
+      if (pendingChanges === changes) {
+        pendingChanges = null;
+        searching.value = false;
+      }
     }
   }
 
-  function clear({ cancel = false } = {}) {
-    if (cancel) {
-      session.abort();
-      session = new AbortController();
-      searching.value = false;
-      reindexing.value = false;
-      reindexed.value = 0;
-      error.value = "";
-    }
+  function clear() {
+    pendingChanges = null;
+    session.abort();
+    session = new AbortController();
+    searching.value = false;
+    reindexing.value = false;
+    reindexed.value = 0;
+    error.value = "";
     query.value = "";
     hits.value = null;
   }
@@ -74,20 +84,26 @@ export function useFinishedSearch(projectId) {
   }
 
   function drop(dutyId) {
+    pendingChanges?.set(dutyId, null);
     if (hits.value) hits.value = hits.value.filter((hit) => hit.duty_id !== dutyId);
   }
 
   function patch(duty) {
     if (duty.status !== "done" && duty.status !== "failed") return drop(duty.key);
+    const change = { title: duty.title, status: duty.status };
+    pendingChanges?.set(duty.key, change);
     if (hits.value) {
       hits.value = hits.value.map((hit) => (
-        hit.duty_id === duty.key ? { ...hit, title: duty.title, status: duty.status } : hit
+        hit.duty_id === duty.key ? { ...hit, ...change } : hit
       ));
     }
   }
 
-  watch(projectId, () => clear({ cancel: true }), { flush: "sync" });
-  onScopeDispose(() => session.abort());
+  watch(projectId, clear, { flush: "sync" });
+  onScopeDispose(() => {
+    pendingChanges = null;
+    session.abort();
+  });
 
   return { query, searching, hits, reindexing, reindexed, error, run, clear, reindex, drop, patch };
 }

@@ -18,7 +18,7 @@ defineExpose({ focus: () => input.value?.focus({ preventScroll: true }) });
       v-model="query"
       type="search"
       placeholder="Search finished work…"
-      :disabled="searching"
+      :readonly="searching"
     />
     <button type="submit" :disabled="searching || !query.trim()">{{ searching ? "…" : "Search" }}</button>
   </form>
