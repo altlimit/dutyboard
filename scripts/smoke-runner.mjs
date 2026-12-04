@@ -577,9 +577,11 @@ async function main() {
     // --- parked behind a duty already on the board (duty_set_blocker) -------------
     const prior = await call("/duty/enqueue", { project_id: boardId, title: "Land the schema", brief: "Not started yet.", priority: "delayed", delay_seconds: 3600 }, human);
     const dependent = await call("/duty/enqueue", { project_id: boardId, title: `[wait-for ${prior.duty_id}] Read the schema`, brief: "Needs the schema first." }, human);
+    // The duty is blocked the moment the link lands; the session writes what it saw only once the
+    // link's reply reaches it. Wait for both, or the log is read before the session has written it.
     const behind = await until("parked behind the other duty", async () => {
       const d = await get(dependent.duty_id);
-      return d.status === "blocked" && d;
+      return d.status === "blocked" && events(log).some((e) => e.event === "waiting" && e.dutyId === dependent.duty_id) && d;
     });
     const waitingEvent = events(log).find((e) => e.event === "waiting" && e.dutyId === dependent.duty_id);
     check("a session parks its duty behind one already on the board", behind?.blocked_by === prior.duty_id && waitingEvent?.listed && !waitingEvent.error, { behind, waitingEvent });
@@ -682,7 +684,8 @@ async function main() {
     await call("/duty/cancel", { duty_id: parkedAway.duty_id }, human);
     const parkedGone = await until("parked worktree removed", () => !worktrees().includes(parkedAway.duty_id), 20_000);
     check("cancelling a parked duty removes the worktree it was keeping", !!parkedGone, worktrees());
-    check("and says that too", !!(await until("removal noted", async () => /Removed this duty's worktree on /.test(await thread(parkedAway.duty_id)), 20_000)));
+    check("and says that too", !!(await until("removal noted", async () => /Removed this duty's worktree on /.test(await thread(parkedAway.duty_id)), 20_000)),
+      daemonOut.split("\n").filter((l) => l.includes(parkedAway.duty_id)).slice(-12).join("\n"));
 
     // --- a board of one-off tasks: files in, files out, no repository ------------
     const errands = `errands-${Date.now().toString(36)}`;
