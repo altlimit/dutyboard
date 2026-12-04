@@ -139,3 +139,20 @@ func TestDeployChecksItem(t *testing.T) {
 		t.Fatalf("the checklist does not say this machine holds duties for their deploy: %+v", report.Items)
 	}
 }
+
+// A machine's report says it guards duty links, holds duties for their deploy and speaks grouped
+// delivery, each a ready item: the board offers a link, a hold or a delivery child only on these.
+func TestTheReportCarriesEveryProtocolItem(t *testing.T) {
+	it := deliveryItem()
+	if it.Key != DeliveryKey || DeliveryKey != "parent_child_delivery_v1" || it.State != OK || it.Needed || it.Label == "" {
+		t.Fatalf("delivery item = %+v", it)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	report := Check(t.Context(), nil, nil)
+	for _, key := range []string{"duty_links", "deploy_checks", DeliveryKey} {
+		if !slices.ContainsFunc(report.Items, func(it Item) bool { return it.Key == key && it.State == OK }) {
+			t.Fatalf("the checklist lacks a ready %s item: %+v", key, report.Items)
+		}
+	}
+}
