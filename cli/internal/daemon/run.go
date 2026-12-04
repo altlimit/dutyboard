@@ -57,7 +57,8 @@ type Run struct {
 	repoMu     sync.Mutex // serializes worktree operations and protects landed, followed and held
 	landed     map[string]string
 	followed   map[string]string // repository → the last commit a deploy wait followed
-	// holdMu lets one duty_complete at a time ask for the duty to be held for its deploy.
+	// holdMu lets one duty_complete at a time ask for the duty to be held for its deploy, and keeps
+	// duty_integrate from landing anything while one does.
 	holdMu sync.Mutex
 	// Child is a duty whose work is delivered through its parent's landing, never its own.
 	Child bool
@@ -170,14 +171,22 @@ func (r *Run) landedCommit(repo string) string {
 	return r.landed[repo]
 }
 
-// unfollowedCommit is the commit landed in repo, unless a deploy wait has followed it.
-func (r *Run) unfollowedCommit(repo string) string {
+// commits are the commits the run's duty has landed, by repository, and those of them no deploy
+// wait has followed. They are one reading: an integration lands all its repositories between two.
+func (r *Run) commits() (landed, unfollowed map[string]string) {
 	r.repoMu.Lock()
 	defer r.repoMu.Unlock()
-	if commit := r.landed[repo]; commit != r.followed[repo] {
-		return commit
+	landed, unfollowed = make(map[string]string, len(r.landed)), make(map[string]string, len(r.landed))
+	for repo, commit := range r.landed {
+		if commit == "" {
+			continue
+		}
+		landed[repo] = commit
+		if commit != r.followed[repo] {
+			unfollowed[repo] = commit
+		}
 	}
-	return ""
+	return landed, unfollowed
 }
 
 // launch starts a session for a claimed (or already held) duty.

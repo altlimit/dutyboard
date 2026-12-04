@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -442,7 +443,7 @@ func TestADisplacedWorkerRestoresNothing(t *testing.T) {
 	if rec, _ := f.record(); rec.Deploy != nil {
 		t.Fatalf("the fixture's session left the wait on record: %+v", rec.Deploy)
 	}
-	if f.d.takeUp(f.run.DutyID, old, &asked, wait) || old.wait != nil {
+	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait); taken || old.wait != nil {
 		t.Fatal("a displaced worker took the wait up")
 	}
 	rec, _ = f.record()
@@ -471,7 +472,7 @@ func TestADisplacedWorkerRestoresNothing(t *testing.T) {
 	f.d.mu.Lock()
 	delete(f.d.waits, f.run.DutyID)
 	f.d.mu.Unlock()
-	if f.d.takeUp(f.run.DutyID, old, &asked, wait) {
+	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait); taken {
 		t.Fatal("a displaced worker confirmed what a later session asked")
 	}
 	if rec, _ := f.record(); rec.Deploy == nil || rec.Deploy.Held || len(rec.Followed) != 0 {
@@ -495,7 +496,7 @@ func TestADisplacedWorkerRestoresNothing(t *testing.T) {
 	}
 	// Nor does a worker still registered take up a wait the record no longer names.
 	f.d.waits = map[string]*waitWorker{f.run.DutyID: old}
-	if f.d.takeUp(f.run.DutyID, old, &asked, wait) {
+	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait); taken {
 		t.Fatal("a worker took up a wait that is not on record")
 	}
 	if rec, _ := f.record(); rec.Deploy != nil && rec.Deploy.ID == asked.ID && rec.Deploy.Held && rec.Followed[""] == "" {
@@ -529,15 +530,40 @@ func TestAWaitNobodyFollowsIsWokenUntilTheBoardAnswers(t *testing.T) {
 			t.Fatalf("the duty is %s after %d reports applied of %d; want it woken once the board answered", seen.status, len(seen.reports), seen.asked)
 		}
 	})
-	t.Run("the board refuses", func(t *testing.T) {
-		f, duty := unfollowed(t)
-		f.net.add("/duty/deploy-report", fault{status: 409})
-		f.d.wakeIfUnknown(f.ctx, f.run, duty)
-		f.settle()
-		if seen := f.board.seen(); seen.asked != 0 || f.net.left("/duty/deploy-report") != 0 {
-			t.Fatalf("a refused waking was sent again: %d reports", seen.asked)
-		}
-	})
+	// The board's last word on the wait ends the waking: it is not this machine's to report, or the
+	// duty is gone — a 404 that a read of the duty confirms.
+	for _, tc := range []struct {
+		name string
+		make func(f *waitFixture)
+	}{
+		{"the board refuses", func(f *waitFixture) { f.net.add("/duty/deploy-report", fault{status: 403}) }},
+		{"the duty is gone", func(f *waitFixture) { f.board.set(func(b *waitBoard) { b.gone = true }) }},
+		{"the board says it is another wait's", func(f *waitFixture) { f.board.set(func(b *waitBoard) { b.wait.ID = "another" }) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, duty := unfollowed(t)
+			tc.make(f)
+			f.d.wakeIfUnknown(f.ctx, f.run, duty)
+			f.settle()
+			seen := f.board.seen()
+			if len(seen.reports) != 0 || seen.status != "blocked" || seen.asked > 1 || f.net.left("/duty/deploy-report") != 0 {
+				t.Fatalf("a refused waking was sent again, or taken: %d reports applied of %d, the duty is %s", len(seen.reports), seen.asked, seen.status)
+			}
+		})
+	}
+	// What is not the board's word on this wait is asked again, as a followed wait's report is: a 409
+	// that names no other wait, and a 404 from a board that lost the route while the duty is there.
+	for _, status := range []int{409, 404} {
+		t.Run(fmt.Sprintf("a %d that says nothing of the wait", status), func(t *testing.T) {
+			f, duty := unfollowed(t)
+			f.net.add("/duty/deploy-report", fault{status: status})
+			f.d.wakeIfUnknown(f.ctx, f.run, duty)
+			f.settle()
+			if seen := f.board.seen(); seen.status != "queued" || len(seen.reports) != 1 || !strings.Contains(reportOf(seen), "does not know which workflows") {
+				t.Fatalf("the duty is %s after %d reports; want it woken once the board took the report", seen.status, len(seen.reports))
+			}
+		})
+	}
 	t.Run("a session takes the duty meanwhile", func(t *testing.T) {
 		f, duty := unfollowed(t)
 		t.Setenv("DUTYBOARD_RETRY_SECONDS", "30")
@@ -784,35 +810,38 @@ func TestALateRunSeenBeforeTheWaitEndsIsWaitedFor(t *testing.T) {
 			follow := deploy.Options{Poll: 3 * time.Millisecond, Grace: 30 * time.Millisecond, Late: 300 * time.Millisecond, Within: 500 * time.Millisecond}
 			f.d.follow = &follow
 			tools := f.twoRepositories()
-			lateSeen, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
+			toolsAnswers, release := make(chan struct{}), make(chan struct{})
+			var shown atomic.Bool
 			f.d.github = pausedJobs{
 				list: func(repo, _ string) ([]deploy.Run, error) {
 					if repo == tools {
-						<-lateSeen // its first listing is slow: main's late run has been listed by then
+						<-toolsAnswers // its first listing is slow: the daemon knows of main's late run by then
 						return nil, nil
 					}
-					if len(f.board.seen().notes) == 0 {
-						return nil, nil // until main has said nothing deploys
+					// Not before main's watch has settled with nothing deploying: the run is a late one.
+					if settled, _ := f.settledAt(0); !settled && !shown.Load() {
+						return nil, nil
 					}
-					if tc.late.Status == "completed" {
-						return []deploy.Run{tc.late}, nil
-					}
-					defer once.Do(func() { close(lateSeen) })
-					if tc.finishes && isClosed(release) {
+					shown.Store(true)
+					if tc.finishes && tc.late.Status != "completed" && isClosed(release) {
 						return []deploy.Run{shipRun("deploy-site.yml", 43, "completed", "success")}, nil
 					}
 					return []deploy.Run{tc.late}, nil
 				},
-				jobs: func() {
-					once.Do(func() { close(lateSeen) })
-					<-release
-				},
+				jobs: func() { <-release },
 			}
 			f.complete("Changed both")
 			f.sessionEnds()
+			// The watch has told the wait of the late run — listing it is not yet that — before tools
+			// answers: what follows is about a run the daemon knows of.
+			f.until("the daemon to know of main's late run", func() bool {
+				settled, followed := f.settledAt(0)
+				return shown.Load() && followed && !settled
+			})
+			close(toolsAnswers)
 			// Tools says none, and settles, while the late run is known and not yet told.
 			f.until("tools to say nothing deploys", func() bool { return len(f.board.seen().notes) == 2 })
+			f.until("tools to settle", func() bool { settled, _ := f.settledAt(1); return settled })
 			time.Sleep(60 * time.Millisecond)
 			if seen := f.board.seen(); seen.asked != 0 {
 				t.Fatalf("with a run known and not yet reported, %d reports were sent: %v", seen.asked, seen.reports)
@@ -1733,13 +1762,13 @@ func TestCloseWait(t *testing.T) {
 			for _, run := range []int64{told, untold} {
 				watch.add(deploy.Failed, reportLine{head: "failed"}, run, func() { filed = append(filed, run) })
 			}
-			f.d.closeWait(f.ctx, f.run, id, wait, tc.how(id))
+			f.d.closeWait(f.ctx, f.run, id, nil, wait, tc.how(id))
 			rec, _ := f.record()
 			if !slices.Equal(filed, tc.wantFiled) || f.d.sweepDue != tc.wantSweep || rec.Deploy != nil || !wait.closed() {
 				t.Fatalf("filed %v, sweep asked for: %t, record %+v; want %v, %t and the wait ended", filed, f.d.sweepDue, rec.Deploy, tc.wantFiled, tc.wantSweep)
 			}
 			// Once per wait: closed again, nothing more is filed.
-			f.d.closeWait(f.ctx, f.run, id, wait, &board.DeployWait{ID: id, By: "clock", Status: "queued"})
+			f.d.closeWait(f.ctx, f.run, id, nil, wait, &board.DeployWait{ID: id, By: "clock", Status: "queued"})
 			if !slices.Equal(filed, tc.wantFiled) {
 				t.Fatalf("closing the wait again filed %v", filed)
 			}
@@ -1752,7 +1781,7 @@ func TestCloseWait(t *testing.T) {
 	filed := 0
 	stale := newDeployWait(strings.Repeat("8", 32), time.Now(), make([]landing, 1), f.run.mask)
 	(&landingWatch{wait: stale}).add(deploy.Failed, reportLine{head: "failed"}, 43, func() { filed++ })
-	f.d.closeWait(f.ctx, f.run, stale.id, stale, &board.DeployWait{ID: stale.id, By: "clock", Status: "queued"})
+	f.d.closeWait(f.ctx, f.run, stale.id, nil, stale, &board.DeployWait{ID: stale.id, By: "clock", Status: "queued"})
 	if rec, _ := f.record(); rec.Deploy == nil || rec.Deploy.ID != f.firstWait() || filed != 0 || !stale.closed() {
 		t.Fatalf("closing an earlier wait left the record %+v and filed %d", rec.Deploy, filed)
 	}

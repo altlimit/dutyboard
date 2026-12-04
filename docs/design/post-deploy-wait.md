@@ -341,21 +341,37 @@ Without this it waits for the clock.
 - The record also keeps `Seen`: everything the duty had landed, in every repository, when the hold
   was first asked for. "Its commits are still what the run has landed" (step 2 of `holdForDeploy`)
   is `Seen` equal to what is landed now, so a landing in another repository since makes the record
-  stale too, and the hold then asked for covers all of it.
+  stale too, and the hold then asked for covers all of it. What is asked to be held and `Seen` come
+  from one reading of the run's landings (`Run.commits`), taken before anything slow is asked.
+- `duty_integrate` and `duty_complete`'s hold are one at a time for a run (`holdMu`): a landing is in
+  the hold or lands after the board's answer to it. While the duty is held, `duty_integrate` lands
+  nothing and says the duty waits; with a hold asked and its answer unknown, it reads the duty first
+  (`landsNoMore`). Otherwise a landing beside a hold would be in no wait, and the duty done without
+  its deploy checked.
 - The worker confirms an asked record and registers its wait in one step, under the daemon's lock,
   only while it is still the duty's worker and the record still names the wait (`takeUp`,
   `state.ConfirmAskedRunDeploy`). Only the session that asked uses the confirmation that puts a
-  removed record back. A worker a session displaced restores nothing and follows nothing.
+  removed record back. A worker a session displaced restores nothing and follows nothing. A record
+  confirmed already is not written again, and a write the state file refuses is tried again while
+  the wait is the worker's.
+- A session that takes the duty marks its worker displaced before it touches the record (`endWait`).
+  Everything a worker, or a watch of its wait, does to the record — clearing it for a duty that is
+  gone, `closeWait` — is done only while it is not displaced, in one step with that check (`owned`):
+  a later hold of the same landing has the same name, and a read from before the session must not
+  end it. A worker that ended by itself is not displaced.
 - Once the worker has taken a wait up, its landings are followed for the worker's run too, so the
   watch of a duty finished for nothing deploying skips them.
 - The replacement for a refused report is masked and cut like any report before it is named.
 - A wait nobody follows is woken by a worker of its own, which sends the same report until the
   board answers or refuses, or a session takes the duty. It is not on record: after a restart the
-  board's clock is the backstop.
-- Before each dispatch, the reads and the pauses between them are inside what is left of `Within`,
-  and a read is acted on only if it was answered inside it. A workflow not started by then is not
-  started, and the report says so ("Did not
-  start …"), instead of `missing`.
+  board's clock is the backstop. Its report is answered by the rules of any report (`reportRefused`):
+  a `409` that names no other wait is asked again, and a `404` ends it only when a read says the duty
+  is gone.
+- Before each dispatch, the reads, the pauses between them and finding the branch to start it on
+  are inside what is left of `Within`, and the time is looked at again last, before the dispatch is
+  recorded. A workflow not started by then is not started, and the report says so ("Did not
+  start …"), instead of `missing`. The start itself runs inside that time too: one cut off by it is
+  reported as "may or may not have started".
 - A daemon stopped between recording a dispatch and sending it never sends it; that workflow is
   reported `missing`. So across a restart a workflow is dispatched once or not at all.
 

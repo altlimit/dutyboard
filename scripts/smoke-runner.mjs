@@ -847,6 +847,35 @@ async function main() {
       );
       check("no separate duty was filed to fix the deploy of a duty that was held", (await fixes()).length === 0, await fixes());
 
+      // A session lands again while its complete is being asked for: the GitHub CLI is slow to say
+      // it is signed in, and the board refuses that complete. The second landing waits for the
+      // answer, and the next complete holds the duty for it — not for the first landing alone.
+      scriptGH({ auth: true, auth_wait: log + ".gh-auth", commits, runs: [{ id: 75, path: ".github/workflows/deploy.yml", status: "in_progress" }] });
+      const overlap = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] [deploy-overlap] Land again while a complete is asked", brief: "Anything." }, human);
+      const overlapEvent = await until("landed twice", () => events(log).find((e) => e.event === "deploy-overlap" && e.dutyId === overlap.duty_id), 90_000);
+      const laterCommit = overlapEvent?.second?.commit || "";
+      check(
+        "a landing that arrives while a complete is being asked for waits for the board's answer to it",
+        overlapEvent?.entered === true && overlapEvent.refused === true && overlapEvent.order?.join(",") === "complete,integrate" && overlapEvent.second?.ok === true &&
+          !!laterCommit && laterCommit !== overlapEvent.first?.commit,
+        overlapEvent,
+      );
+      const overlapHeld = await get(overlap.duty_id);
+      check(
+        "and the next complete holds the duty for the later landing, which no earlier hold had seen",
+        overlapEvent?.reply === `Not done yet: this board checks each deploy before a duty is done. The runner is following deploy.yml for ${laterCommit.slice(0, 12)} and will wake this conversation with its outcome. Stop now.` &&
+          overlapHeld.status === "blocked" && overlapHeld.waiting_on === "deploy",
+        { reply: overlapEvent?.reply, status: overlapHeld.status },
+      );
+      scriptGH({ auth: true, commits, runs: [{ id: 75, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+      const overlapWoken = await until("woken for the later landing", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === overlap.duty_id), 60_000);
+      const overlapDone = await until("twice-landed duty done", async () => (await get(overlap.duty_id)).status === "done", 30_000);
+      check(
+        "its deploy is followed and the duty woken for it, then done",
+        !!overlapDone && overlapWoken?.deployReport === `Deployed: deploy.yml passed for ${laterCommit.slice(0, 12)} — https://github.example/smoke/actions/runs/75`,
+        overlapWoken,
+      );
+
       // As it was for the checks that follow: the box unticked, the GitHub CLI signed out.
       await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: false } } }, human);
       scriptGH({ auth: false });

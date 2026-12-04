@@ -492,6 +492,22 @@ func (f *waitFixture) land(commit string) {
 	}
 }
 
+// settledAt is whether the duty's worker follows its wait, and has landing i of it as settled.
+func (f *waitFixture) settledAt(i int) (settled, followed bool) {
+	f.d.mu.Lock()
+	var wait *deployWait
+	if w := f.d.waits[f.run.DutyID]; w != nil {
+		wait = w.wait
+	}
+	f.d.mu.Unlock()
+	if wait == nil {
+		return false, false
+	}
+	wait.mu.Lock()
+	defer wait.mu.Unlock()
+	return wait.settled[i], true
+}
+
 func (f *waitFixture) record() (state.RunRecord, bool) {
 	f.t.Helper()
 	records, err := state.RunRecords()

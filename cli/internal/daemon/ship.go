@@ -45,19 +45,19 @@ func (l landing) place() string {
 	return fmt.Sprintf("%.12s", l.commit)
 }
 
-// landings are the commits a duty landed in the repositories CI deploys, which no deploy wait has
-// followed. Resolve the clones while the worktrees still exist, since the board's configured clones
+// landings are, of the commits a duty landed that no deploy wait has followed (Run.commits), those
+// in the repositories CI deploys. Resolve the clones while the worktrees still exist, since the board's configured clones
 // may have changed during the duty.
-func (d *Daemon) landings(ctx context.Context, run *Run, v board.BoardView) []landing {
+func (d *Daemon) landings(ctx context.Context, run *Run, v board.BoardView, unfollowed map[string]string) []landing {
 	if v.Profile == nil {
 		return nil
 	}
 	var out []landing
-	if commit := run.unfollowedCommit(""); commit != "" && v.Profile.Deploy.WatchesCI() {
+	if commit := unfollowed[""]; commit != "" && v.Profile.Deploy.WatchesCI() {
 		out = append(out, landing{run.Spec, commit, v.Profile.Deploy})
 	}
 	for _, repo := range v.Profile.Repos {
-		if commit := run.unfollowedCommit(repo.Name); commit != "" && repo.Deploy.WatchesCI() {
+		if commit := unfollowed[repo.Name]; commit != "" && repo.Deploy.WatchesCI() {
 			out = append(out, landing{d.repoSpec(ctx, run.Board, run.DutyID, repo), commit, repo.Deploy})
 		}
 	}
@@ -66,7 +66,8 @@ func (d *Daemon) landings(ctx context.Context, run *Run, v board.BoardView) []la
 
 // watchDeploy follows each landing off the session's lane.
 func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, opts deploy.Options) {
-	for _, l := range d.landings(ctx, run, v) {
+	_, unfollowed := run.commits()
+	for _, l := range d.landings(ctx, run, v, unfollowed) {
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
@@ -123,7 +124,7 @@ func (d *Daemon) followDeploy(ctx context.Context, run *Run, l landing, opts dep
 	switch {
 	case opts.Dispatched && watch != nil:
 		still := false
-		if workflows, still = d.dispatchHeld(ctx, run, l, watch.wait, unseen); !still {
+		if workflows, still = d.dispatchHeld(ctx, run, l, watch, unseen); !still {
 			return
 		}
 	case opts.Dispatched:

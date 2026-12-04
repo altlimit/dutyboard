@@ -9,7 +9,10 @@
 //     "runs": [{ "id": 71, "path": ".github/workflows/deploy.yml", "status": "completed", "conclusion": "success" }],
 //     "commits": { "<commit>": [] },     // the runs of one commit, instead of "runs"
 //     "jobs": { "71": [{ "name": "deploy", "conclusion": "success" }] },
-//     "log": "deploy\tUpload\tError: …" } // what `gh run view <id> --log-failed` prints
+//     "log": "deploy\tUpload\tError: …",  // what `gh run view <id> --log-failed` prints
+//     "auth_wait": "/tmp/x" }            // once /tmp/x.armed exists, one `gh auth status` writes
+//                                        // /tmp/x.entered and answers only when /tmp/x exists (or
+//                                        // after ten seconds): a CLI slow to say it is signed in
 //
 //   gh auth status
 //   gh api 'repos/{owner}/{repo}/actions/runs?head_sha=<commit>&per_page=100'   → the scripted runs
@@ -19,7 +22,7 @@
 // Anything else fails, as it would for a repository GitHub does not know. Each call is appended to
 // $FAKE_GH_LOG, with the commit it asked about.
 
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const file = process.env.FAKE_GH_SCRIPT;
@@ -38,6 +41,16 @@ if (!script.auth) {
   fail("You are not logged into any GitHub hosts. To log in, run: gh auth login");
 }
 if (args[0] === "auth" && args[1] === "status") {
+  if (script.auth_wait && existsSync(script.auth_wait + ".armed")) {
+    let first = true;
+    try {
+      writeFileSync(script.auth_wait + ".entered", "", { flag: "wx" });
+    } catch {
+      first = false; // another call is the slow one
+    }
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    for (const until = Date.now() + 10_000; first && !existsSync(script.auth_wait) && Date.now() < until; ) Atomics.wait(pause, 0, 0, 20);
+  }
   record({});
   say("github.com\n  ✓ Logged in to github.com account smoke (fake)\n");
   process.exit(0);

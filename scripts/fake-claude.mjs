@@ -10,7 +10,8 @@
 // $FAKE_CLAUDE_LOG so the smoke test can assert on it.
 //
 // What it does is steered by the duty: the setup and rules prompts are recognised by their wording,
-// and a work duty's title can carry [park], [crash], [slow], [stray] or [deploy-check].
+// and a work duty's title can carry [park], [crash], [slow], [stray], [deploy-check] or
+// [deploy-overlap].
 //
 // On a board with a team it works as the role its system prompt names (scripts/smoke-team.mjs): the
 // role that reads duties first routes them, a builder builds and hands on — after trying to land its
@@ -543,6 +544,44 @@ if (title.includes("[multi]")) {
   const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Changed both repositories." });
   record({ event: "multi", dutyId, opened: opened.data, openError: opened.isError ? opened.text : null, otherBranch, integrate: integrated.data, integrateError: integrated.isError ? integrated.text : null, completeError: completed.isError ? completed.text : null });
   finish("multi");
+}
+
+if (title.includes("[deploy-overlap]") && !deployReport) {
+  // Land once, and ask to complete from a second client of this session while the GitHub CLI is slow
+  // to say it is signed in (scripts/fake-gh.mjs, "auth_wait"). While that complete is being asked
+  // for, land again from the first client; then complete with both landed. The board refuses the
+  // first complete, for its empty summary.
+  const landing = (name) => {
+    writeFileSync(`${name}-${dutyId}.txt`, `${name} for ${dutyId}\n`);
+    git("add", "-A");
+    git("commit", "--quiet", "-m", `${name} landing for ${dutyId}`);
+  };
+  landing("first");
+  const first = await tool("duty_integrate");
+  const slow = process.env.FAKE_CLAUDE_LOG + ".gh-auth";
+  writeFileSync(slow + ".armed", "");
+  const side = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ["pipe", "pipe", "inherit"] });
+  const order = [];
+  const asked = new Promise((resolve) => createInterface({ input: side.stdout }).once("line", (line) => {
+    order.push("complete");
+    resolve(JSON.parse(line).result);
+  }));
+  side.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "duty_complete", arguments: { duty_id: dutyId, outcome_summary: "" } } }) + "\n");
+  for (const until = Date.now() + 15_000; !existsSync(slow + ".entered") && Date.now() < until; ) await new Promise((r) => setTimeout(r, 20));
+  const entered = existsSync(slow + ".entered");
+  landing("second");
+  const landingAgain = tool("duty_integrate").then((r) => {
+    order.push("integrate");
+    return r;
+  });
+  await new Promise((r) => setTimeout(r, 500));
+  writeFileSync(slow, "");
+  const refused = await asked;
+  const second = await landingAgain;
+  side.kill();
+  const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: `Landed twice, last in ${second.data?.commit}` });
+  record({ event: "deploy-overlap", dutyId, session, entered, order, refused: !!refused?.isError, first: first.data, second: second.data, secondError: second.isError ? second.text : null, reply: completed.text });
+  finish("landed twice");
 }
 
 if (title.includes("[deploy-check]")) {

@@ -530,6 +530,13 @@ func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, 
 			return toolText(id, "this board has no repository, so there is nothing to integrate: put what the task produced in out/ and call duty_complete", true), true
 		}
 		run := s.run
+		// One at a time with duty_complete asking for the duty to be held for its deploy, and not at
+		// all once it is held.
+		run.holdMu.Lock()
+		defer run.holdMu.Unlock()
+		if words, held := d.landsNoMore(ctx, run); held {
+			return toolText(id, words, true), true
+		}
 		v := d.view(run.Board)
 		run.set("integrating", "")
 		d.report(ctx, run.Board)
