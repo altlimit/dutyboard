@@ -20,6 +20,7 @@
 // every change back through here.
 
 import { liveMe, pushKey, pushSubscribe, pushTest, pushUnsubscribe } from "./notify.js";
+import { readReports, sweepStaleUnread } from "./reports.js";
 import { HttpError, errorResponse, json, readJson, forbidden, notFound, str } from "./http.js";
 import { makeStore } from "./store.js";
 import { identify } from "./identity.js";
@@ -242,6 +243,7 @@ const ROUTES = {
   "/push/subscribe": pushSubscribe,
   "/push/unsubscribe": pushUnsubscribe,
   "/push/test": pushTest,
+  "/reports/read": readReports,
   "/connect/lookup": lookupPairing,
   "/connect/approve": approvePairing,
   "/connect/deny": denyPairing,
@@ -418,6 +420,8 @@ export default {
         // The boards page counts a fortnight of finishes; these are the ones past what it keeps.
         await sweepOldFinishes(ctx, at).catch((err) => console.log("forgetting old finishes:", err && err.message));
         await sweepOldRoleEvents(ctx, at).catch((err) => console.log("forgetting old role events:", err && err.message));
+        // And unread rows for reports nobody opened in all that time.
+        await sweepStaleUnread(ctx, at).catch((err) => console.log("forgetting old unread reports:", err && err.message));
         // Last, with what the run has left: notes whose work is done that a finish left for later. Each
         // waits in note_cleanups until a run has the calls to judge it.
         const notesRemoved = await sweepNoteCleanups(ctx, at).catch((err) => {

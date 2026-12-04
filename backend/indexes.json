@@ -610,5 +610,27 @@
       ],
       "for": "the function: deleting a board's note locks with it"
     }
+  ],
+  "unread_reports": [
+    {
+      "fields": ["uid", "finished_at:desc"],
+      "for": "console: unread reports across your boards, newest first; the function: mark all read"
+    },
+    {
+      "fields": ["uid", "project_id", "finished_at:desc"],
+      "for": "console: one board's unread reports, and unread counts per board; the function: one member's rows when they leave a board, and mark all read for one board"
+    },
+    {
+      "fields": ["duty_id"],
+      "for": "the function: one report's rows, when it is reopened, unflagged or removed"
+    },
+    {
+      "fields": ["project_id"],
+      "for": "the function: deleting a board's unread rows with it"
+    },
+    {
+      "fields": ["finished_at"],
+      "for": "the tick: forgetting unread rows older than 90 days"
+    }
   ]
 }

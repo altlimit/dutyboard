@@ -330,6 +330,7 @@ export async function deleteProject(ctx, body) {
     webhooks: await sweep(ctx, "webhooks", project.key),
     finishes: await sweep(ctx, "finishes", project.key),
     role_events: await sweep(ctx, "role_events", project.key),
+    unread_reports: await sweep(ctx, "unread_reports", project.key),
     duty_usage: await sweep(ctx, "duty_usage", project.key),
     memory_history: await sweep(ctx, "memory_history", project.key),
     // The locks its row's writes took (board-write.js).

@@ -998,6 +998,148 @@ async function main() {
   const afterHeal = await dsQuery("duties", { where: [{ field: "project_id", op: "=", value: projectId }], limit: 50 }, refreshedAfterRemoval);
   check("and once their token is refreshed they read nothing", afterHeal.status === 200 && afterHeal.docs.length === 0, afterHeal.status);
 
+  // --- unread reports -------------------------------------------------------
+  //
+  // A report that is done waits, unread, for each person on its board: one row a person, which only that
+  // person's browser reads. This rule is scoped by `uid`, where every other rule is scoped by the board's
+  // owner or the `boards` claim, so it is exercised here for the owner, a member and a stranger.
+  {
+    const board = `${projectId}-unread`;
+    await call("/projects/create", { project_id: board, name: "Unread reports" }, human);
+    await call("/board/members/add", { project_id: board, email: bystanderEmail }, human);
+    const member = await withAccess(other0);
+    const stranger = await withAccess(other);
+    const ownerUid = signup.user.uid;
+    const memberUid = other0.user.uid;
+    const reporter = (await call("/tokens/mint", { project_id: board, name: "Reporter", default_agent_id: "alpha" }, human)).token;
+    const newest = { order: [{ field: "finished_at", dir: "desc" }], limit: 50 };
+    /** The duties unread for whoever holds `token`, as their browser lists them: every board, or one. */
+    const unread = async (token, uid, where = []) => {
+      const res = await dsQuery("unread_reports", { where: [{ field: "uid", op: "=", value: uid }, ...where], ...newest }, token);
+      return res.status === 200 ? res.docs.map((d) => d.data.duty_id) : res;
+    };
+    const fileReport = async (title) => (await call("/duty/enqueue", { project_id: board, title, brief: "Summarize the readings.", report: true }, human)).duty_id;
+    const finishReport = async (duty_id) => {
+      await call("/duty/claim", { duty_id }, reporter);
+      await call("/duty/complete", { duty_id, outcome_summary: "Steady." }, reporter);
+    };
+
+    const first = await fileReport("Water levels");
+    await finishReport(first);
+    const ownerRows = await dsQuery("unread_reports", { where: [{ field: "uid", op: "=", value: ownerUid }], ...newest }, human);
+    const finishedAt = (await dsGet("duties", first, human)).finished_at;
+    check(
+      "a report finished by an agent is unread for the board's owner, in a row of ids",
+      ownerRows.status === 200 && ownerRows.docs.length === 1 && ownerRows.docs[0].key === `${ownerUid}:${first}` &&
+        isDeepStrictEqual(ownerRows.docs[0].data, { uid: ownerUid, project_id: board, duty_id: first, finished_at: finishedAt, created_at: finishedAt }),
+      ownerRows,
+    );
+    check("and for its member", isDeepStrictEqual(await unread(member, memberUid), [first]));
+    check("one board's unread reports read the same way", isDeepStrictEqual(await unread(member, memberUid, [{ field: "project_id", op: "=", value: board }]), [first]));
+    const perBoard = await dsAggregate("unread_reports", { where: [{ field: "uid", op: "=", value: memberUid }], group: ["project_id"], metrics: [{ fn: "count", as: "n" }], limit: 500 }, member);
+    check("and are counted per board", perBoard.status === 200 && perBoard.groups.length === 1 && perBoard.groups[0].group.project_id === board && perBoard.groups[0].metrics.n === 1, perBoard.json);
+
+    // The rule, from every side: no filter, someone else's uid, the report's id, another person's key.
+    const unfiltered = await dsQuery("unread_reports", { limit: 50 }, human);
+    check("the owner reads only their own rows, whatever they ask for", unfiltered.status === 200 && unfiltered.docs.every((d) => d.data.uid === ownerUid) && unfiltered.docs.length === 1, unfiltered);
+    check("not a member's by naming them", isDeepStrictEqual(await unread(human, memberUid), []));
+    const byDutyAsMember = await dsQuery("unread_reports", { where: [{ field: "duty_id", op: "=", value: first }], limit: 50 }, member);
+    check("a member reads only theirs by the report's id", byDutyAsMember.status === 200 && byDutyAsMember.docs.length === 1 && byDutyAsMember.docs[0].data.uid === memberUid, byDutyAsMember);
+    check("and not the owner's row by its key", (await dsGet("unread_reports", `${ownerUid}:${first}`, member)).uid === undefined);
+    check("but their own", (await dsGet("unread_reports", `${memberUid}:${first}`, member)).duty_id === first);
+    const strangerRows = await dsQuery("unread_reports", { limit: 50 }, stranger);
+    check("a stranger reads none", strangerRows.status === 200 && strangerRows.docs.length === 0, strangerRows);
+    check("nor by naming the owner", isDeepStrictEqual(await unread(stranger, ownerUid), []));
+    const browserWrite = await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/unread_reports/documents`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${member}` },
+      body: JSON.stringify({ documents: [{ key: `${memberUid}:made-up`, data: { uid: memberUid, duty_id: "made-up" } }] }),
+    });
+    check("and no browser writes a row", browserWrite.status === 403, browserWrite.status);
+
+    // /reports/read: people only, and only ever the caller's own rows.
+    const agentReads = await call("/reports/read", { duty_ids: [first] }, reporter, { expectStatus: true });
+    check("an agent token cannot mark a report read", agentReads.status === 403, agentReads);
+    const submitToken = (await call("/tokens/mint", { project_id: board, name: "Intake", scope: "submit" }, human)).token;
+    const submitReads = await call("/reports/read", { all: true }, submitToken, { expectStatus: true });
+    check("nor a submit token", submitReads.status === 403, submitReads);
+    const overMcp = await rpc("tools/list", {}, 1, reporter);
+    check("and no MCP tool offers it", !overMcp.result.tools.some((t) => /report.*read|read.*report/.test(t.name)), overMcp.result.tools.map((t) => t.name));
+    const strangerReads = await call("/reports/read", { duty_ids: [first] }, stranger);
+    check("a stranger naming a report removes nothing", strangerReads.ok === true && strangerReads.removed === 0, strangerReads);
+    const strangerAll = await call("/reports/read", { all: true, project_id: board }, stranger, { expectStatus: true });
+    check("and is refused a board that is not theirs", strangerAll.status === 403 || strangerAll.status === 404, strangerAll);
+    check("the owner's row survives both", isDeepStrictEqual(await unread(human, ownerUid), [first]));
+    for (const [label, body, message] of [
+      ["neither ids nor all", {}, /send duty_ids, or all: true/],
+      ["both", { duty_ids: [first], all: true }, /send duty_ids, or all: true/],
+      ["all that is not true", { all: "true" }, /send duty_ids, or all: true/],
+      ["no ids", { duty_ids: [] }, /1 to 50/],
+      ["51 ids", { duty_ids: Array.from({ length: 51 }, (_, n) => `duty_${n}`) }, /1 to 50/],
+      ["an id that is not a string", { duty_ids: [7] }, /must be a string/],
+      ["an id past 64 characters", { duty_ids: ["x".repeat(65)] }, /at most 64/],
+    ]) {
+      const res = await call("/reports/read", body, human, { expectStatus: true });
+      check(`/reports/read refuses ${label}`, res.status === 400 && message.test(res.json.error?.message), res);
+    }
+    const fifty = await call("/reports/read", { duty_ids: Array.from({ length: 50 }, (_, n) => `duty_${n}`) }, human);
+    check("and takes 50 ids at once", fifty.ok === true && fifty.removed === 0, fifty);
+    check("a refused request removed nothing", isDeepStrictEqual(await unread(human, ownerUid), [first]));
+    const memberReads = await call("/reports/read", { duty_ids: [first] }, member);
+    check("a member marks it read", memberReads.ok === true && memberReads.removed === 1, memberReads);
+    check("for themselves", isDeepStrictEqual(await unread(member, memberUid), []));
+    check("and not for the owner", isDeepStrictEqual(await unread(human, ownerUid), [first]));
+    const readAgain = await call("/reports/read", { duty_ids: [first] }, member);
+    check("reading it twice removes nothing more", readAgain.removed === 0, readAgain);
+
+    // Who it is unread for, and what clears it.
+    const byHand = await fileReport("Marked done by hand");
+    await call("/duty/update", { duty_id: byHand, status: "done" }, member);
+    check("marked done by a member, it is unread for the owner, newest first", isDeepStrictEqual(await unread(human, ownerUid), [byHand, first]));
+    check("and not for the member who did it", isDeepStrictEqual(await unread(member, memberUid), []));
+    const plain = (await call("/duty/enqueue", { project_id: board, title: "Not a report", brief: "Work." }, human)).duty_id;
+    await finishReport(plain);
+    await call("/duty/update", { duty_id: plain, report: true }, human);
+    check("work that was not a report when it was done is unread for nobody", isDeepStrictEqual(await unread(member, memberUid), []));
+    await call("/duty/reopen", { duty_id: first, note: "Check the north gauge too." }, human);
+    check("a reopened report is unread for nobody", isDeepStrictEqual(await unread(human, ownerUid), [byHand]));
+    await call("/duty/claim", { duty_id: first }, reporter);
+    const again = await rpc("tools/call", { name: "duty_complete", arguments: { duty_id: first, outcome_summary: "Steady, north gauge included." } }, 1, reporter);
+    check("finished again over MCP, it is unread again for everyone, at the top", !again.result.isError && isDeepStrictEqual(await unread(human, ownerUid), [first, byHand]) && isDeepStrictEqual(await unread(member, memberUid), [first]), again.result);
+    await call("/duty/update", { duty_id: first, report: false }, human);
+    check("turning the flag off clears it for everyone", isDeepStrictEqual(await unread(human, ownerUid), [byHand]) && isDeepStrictEqual(await unread(member, memberUid), []));
+    await call("/duty/update", { duty_id: byHand, status: "queued" }, human);
+    check("and so does moving a report out of done", isDeepStrictEqual(await unread(human, ownerUid), []));
+
+    const removed = await fileReport("Deleted");
+    const kept = await fileReport("Kept");
+    const added = (await call("/duty/enqueue", { project_id: board, title: "A report after all", brief: "Work." }, human)).duty_id;
+    await finishReport(removed);
+    await finishReport(kept);
+    await call("/duty/claim", { duty_id: added }, reporter);
+    await call("/duty/complete", { duty_id: added, outcome_summary: "Only an answer.", report: true }, reporter);
+    check("an agent that says so at completion makes it a report", isDeepStrictEqual(await unread(member, memberUid), [added, kept, removed]));
+    await call("/duty/delete", { duty_id: removed, confirm: removed }, human);
+    check("a deleted report is unread for nobody", isDeepStrictEqual(await unread(human, ownerUid), [added, kept]) && isDeepStrictEqual(await unread(member, memberUid), [added, kept]));
+    const oneBoard = await call("/reports/read", { all: true, project_id: board }, member);
+    check("mark all read on one board clears the caller's rows there", oneBoard.removed === 2 && oneBoard.more === false && isDeepStrictEqual(await unread(member, memberUid), []), oneBoard);
+    check("and nobody else's", isDeepStrictEqual(await unread(human, ownerUid), [added, kept]));
+
+    const extra = await fileReport("One more");
+    await finishReport(extra);
+    check("the member has one unread again", isDeepStrictEqual(await unread(member, memberUid), [extra]));
+    await call("/board/members/remove", { project_id: board, uid: memberUid }, human);
+    check("a member removed from the board loses their unread rows on it", isDeepStrictEqual(await unread(await withAccess(other0), memberUid), []));
+    check("and the owner keeps theirs", isDeepStrictEqual(await unread(human, ownerUid), [extra, added, kept]));
+    const everything = await call("/reports/read", { all: true }, human);
+    check("mark all read clears every board's", everything.removed === 3 && everything.more === false && isDeepStrictEqual(await unread(human, ownerUid), []), everything);
+
+    const last = await fileReport("Goes with the board");
+    await finishReport(last);
+    const gone = await call("/projects/delete", { project_id: board, confirm: board }, human);
+    check("a deleted board takes its unread rows with it", gone.removed.unread_reports === 1 && isDeepStrictEqual(await unread(human, ownerUid), []), gone.removed);
+  }
+
 
   // --- a machine: pairing, links, and a board run by a daemon ---------------
   //
@@ -3207,6 +3349,9 @@ async function main() {
     "/push/subscribe": null,
     "/push/unsubscribe": null,
     "/push/test": null,
+    // By id it acts on the caller's own rows, and an outsider naming a report removes nothing (checked
+    // above). The form that names a board is the one that has to be refused.
+    "/reports/read": () => ({ all: true, project_id: projectId }),
   };
 
   const uncovered = ROUTE_PATHS.filter((p) => !(p in outsiderArgs));

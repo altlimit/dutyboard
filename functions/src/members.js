@@ -32,6 +32,7 @@
 import { badRequest, conflict, forbidden, notFound, str } from "./http.js";
 import { memberKey, requireHuman, resolveProject } from "./identity.js";
 import { unlinkPersonFromBoard } from "./machines.js";
+import { dropUnreadOf } from "./reports.js";
 
 /** People on one board besides its owner. */
 export const MAX_MEMBERS = 25;
@@ -194,6 +195,8 @@ export async function removeMember(ctx, body) {
   // but only when it was made; a link is checked on every call by its own row, so it has to go.
   await unlinkPersonFromBoard(ctx, project.key, uid);
   await writeBoardsClaim(ctx, uid).catch((err) => console.log("claim write failed (healed on next load):", err && err.message));
+  // And the reports of this board they had not read: they can no longer open them.
+  await dropUnreadOf(ctx, project.key, uid);
   return { ok: true, removed: true, uid };
 }
 

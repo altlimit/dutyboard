@@ -45,6 +45,7 @@ const store = {
   getOrFail: async (c, k) => { const row = table(c).get(k); if (!row) throw new Error("not found"); return row; },
   getMany: async (c, keys) => new Map(keys.filter(k => table(c).has(k)).map(k => [k, table(c).get(k)])),
   putOne: async (c, k, data) => { table(c).set(k, { ...structuredClone(data), key: k }); return k; },
+  put: async (c, docs) => docs.map(({ key, data }) => { table(c).set(key, { ...structuredClone(data), key }); return key; }),
   // A cursor is `test:<query>:<sort position of the last row answered>`, like the datastore's, so one
   // kept from an earlier request still goes on from the right row.
   query: async (c, { where, limit = 100, order = [], cursor } = {}) => {

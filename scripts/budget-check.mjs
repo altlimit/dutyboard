@@ -13,6 +13,7 @@ import { RUN_CALLS, RUN_RESERVE, meterRun } from "../functions/src/budget.js";
 import { sha256Hex } from "../functions/src/ids.js";
 import { DUTY_LOCKS } from "../functions/src/duty-write.js";
 import { notifyNeedsYou } from "../functions/src/notify.js";
+import { MAX_MEMBERS } from "../functions/src/members.js";
 import { makeStore } from "../functions/src/store.js";
 import { makeVapidKeys } from "../functions/src/webpush.js";
 import { interleaveStoreCall, testStore } from "./test-store.mjs";
@@ -367,7 +368,8 @@ const fanoutCalls = await (async () => {
 
 // A finish that lets fifty notes go, the first ten with 4,001 entries in their threads, through the request
 // that ends the duty: it judges what it can afford and leaves the rest to the clock, which removes them
-// over the runs that follow, each within its calls.
+// over the runs that follow, each within its calls. The duty is a report on a board with every member it
+// can have, so the same request also leaves it unread for all 26 people, before the notes take what is left.
 const fifty = await (async () => {
   const t = testStore();
   const p = platform(t);
@@ -375,6 +377,7 @@ const fifty = await (async () => {
   const agent = { kind: "agent", projectId: "tidy", defaultAgentId: "reviewer" };
   await t.store.putOne("projects", "tidy", { owner_uid: "owner", name: "Tidy" });
   await updateProfile(c(owner), { project_id: "tidy", profile: { notes: { delete_when_done: true } } });
+  for (let n = 0; n < MAX_MEMBERS; n++) await t.store.putOne("memberships", `tidy:member-${n}`, { project_id: "tidy", uid: `member-${n}`, owner_uid: "owner" });
   await t.store.putOne("tokens", sha256Hex("db_budget"), { project_id: "tidy", owner_uid: "owner", name: "Budget", default_agent_id: "reviewer" });
   const ids = [];
   for (let n = 0; n < 50; n++) ids.push((await createNote(c(owner), { project_id: "tidy", title: `Source ${n}`, brief: "Context" })).duty_id);
@@ -386,9 +389,10 @@ const fifty = await (async () => {
   await claimDuty(c(agent), { duty_id: work });
   for (const id of ids.slice(0, 10)) await seedThread(t, "tidy", id, 4001);
 
-  const finish = await run(p, "/duty/complete", { token: "db_budget", body: { duty_id: work, outcome_summary: "Done." } });
+  const finish = await run(p, "/duty/complete", { token: "db_budget", body: { duty_id: work, outcome_summary: "Done.", report: true } });
   assert.equal(finish.status, 200, JSON.stringify(finish.body));
   assert.equal(finish.body.status, "done");
+  assert.equal([...t.table("unread_reports").values()].filter((r) => r.duty_id === work).length, MAX_MEMBERS + 1, "unread for the owner and every member");
   assert.equal(t.table("note_cleanups").size + t.table(DUTY_DELETIONS).size, 50, "each note is waiting for judgment or has accepted cleanup");
   const started = ids.slice(0, 10).filter((id) => threadOf(t, id).length < 4001).length;
   assert.ok(started > 0, "the request removed what it could afford");
@@ -441,15 +445,18 @@ const deleted = await (async () => {
 
 // REMOVAL_CALLS is the most one removal costs: an expired duty with five pages of thread (the last one
 // short, so this removal goes all the way), the most files a duty can have, 49 links to notes, usage, a
-// search entry and a webhook, removed by the clock. Measured against the same run with nothing to remove.
+// search entry, a webhook and, as a report nobody read, a row for each of 26 people, removed by the clock. Measured against the same run with nothing to remove.
 const bound = await (async () => {
   const t = testStore();
   const p = platform(t);
   await t.store.putOne("projects", "tidy", { owner_uid: "owner", name: "Tidy" });
   const idle = (await run(p, "cron")).calls;
+  // Finished a day ago: too recently for the clock to forget its unread rows by their age.
+  const RECENT = Date.now() - 24 * 3600e3;
   await t.store.putOne("tokens", "hooked", { project_id: "tidy", owner_uid: "owner", name: "Hooked" });
   await t.store.putOne("webhooks", "hooked", { url: "https://hooks.example/dutyboard" });
-  await t.store.putOne("duties", "full", { project_id: "tidy", owner_uid: "owner", kind: "work", status: "done", title: "Full", brief: "All of it", filed_by_token: "hooked", expires_at: 1, created_at: 1 });
+  await t.store.putOne("duties", "full", { project_id: "tidy", owner_uid: "owner", kind: "work", status: "done", report: true, title: "Full", brief: "All of it", filed_by_token: "hooked", expires_at: 1, finished_at: RECENT, created_at: 1 });
+  for (let n = 0; n <= MAX_MEMBERS; n++) await t.store.putOne("unread_reports", `person-${n}:full`, { uid: `person-${n}`, project_id: "tidy", duty_id: "full", finished_at: RECENT, created_at: RECENT });
   await seedThread(t, "tidy", "full", 999);
   for (let n = 0; n < 20; n++) await t.store.putOne("attachments", `file-${n}`, { duty_id: "full", project_id: "tidy", blob_id: `blob-${n}` });
   for (let n = 0; n < 49; n++) await t.store.putOne("note_sources", `note-${n}:full`, { note_id: `note-${n}`, duty_id: "full", project_id: "tidy", created_at: n });
@@ -457,8 +464,31 @@ const bound = await (async () => {
   const { body, calls } = await run(p, "cron");
   assert.equal(body.expired, 1);
   assert.ok(!t.table("duties").has("full") && !t.table("attachments").size && !t.table("note_sources").size && !t.table("threads").size);
+  assert.equal(t.table("unread_reports").size, 0, "unread for nobody once it is gone");
   assert.ok(calls - idle <= REMOVAL_CALLS, `one removal made ${calls - idle} calls, more than REMOVAL_CALLS (${REMOVAL_CALLS})`);
   return calls - idle;
+})();
+
+// Unread rows of reports nobody opened in 90 days, more than one run of the clock forgets: each run takes
+// a bounded page beside its other work, and the runs after it take the rest.
+const staleUnread = await (async () => {
+  const t = testStore();
+  const p = platform(t);
+  await t.store.putOne("projects", "tidy", { owner_uid: "owner", name: "Tidy" });
+  const idle = (await run(p, "cron")).calls;
+  for (let n = 0; n < 250; n++) await t.store.putOne("unread_reports", `owner:old-${n}`, { uid: "owner", project_id: "tidy", duty_id: `old-${n}`, finished_at: OLD, created_at: OLD });
+  await t.store.putOne("unread_reports", "owner:recent", { uid: "owner", project_id: "tidy", duty_id: "recent", finished_at: Date.now(), created_at: Date.now() });
+  const left = [];
+  for (let n = 1; t.table("unread_reports").size > 1; n++) {
+    assert.ok(n <= 3, `stale unread rows not forgotten within 3 runs: ${left.join(", ")}`);
+    const { body, calls } = await run(p, "cron");
+    assert.equal(body.ok, true);
+    assert.ok(calls - idle <= 2, `forgetting unread rows cost the clock ${calls - idle} calls`);
+    left.push(t.table("unread_reports").size - 1);
+  }
+  assert.deepEqual(left, [150, 50, 0]);
+  assert.ok(t.table("unread_reports").has("owner:recent"));
+  return left.length;
 })();
 
 // The meter on each hosted shape: every call counted, made on the binding itself, and secrets, absent
@@ -514,6 +544,7 @@ console.log(
     `A finish from fifty notes, ten with long threads: ${fifty.finish} calls, ${fifty.started} notes started, the rest in ${fifty.runs.length} clock runs (${fifty.runs.join(", ")}). ` +
     `A person deleting a 50,000-entry thread: ${deleted.map((a) => `${a.status} in ${a.calls} calls`).join(", ")}. ` +
     `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}. ` +
+    `250 stale unread rows forgotten in ${staleUnread} clock runs. ` +
     `One wake of a stalled deploy at its most: ${wakeBound} calls, against WAKE_CALLS ${WAKE_CALLS}.`,
 );
 

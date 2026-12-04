@@ -149,9 +149,9 @@ A new module, `functions/src/reports.js`:
 | Function | What it does | Calls |
 | --- | --- | --- |
 | `boardPeople(ctx, project)` | The owner's uid plus every member's. Moved out of `notifyNeedsYou`, which then calls it. | 1 |
-| `fileUnread(ctx, project, duty, { except, now })` | Puts a row for each person but `except`, in one `put`. Answers the uids it wrote. Never throws. | 2 |
-| `clearUnread(ctx, dutyKey)` | Deletes one report's rows: a keys-only query by `duty_id` (limit 60), then a delete. Never throws. | 2 |
-| `dropUnreadOf(ctx, projectKey, uid)` | Deletes one person's rows on one board, a page of 200 at a time, while `canAfford(ctx, 2)`. Anything left is inert and ages out. | 2 per page |
+| `fileUnread(ctx, project, duty, { except, now })` | Puts a row for each person but `except`, in one `put`. Answers the uids it wrote. Writes nothing unless `canAfford(ctx, 2)`. Never throws. | 2 |
+| `clearUnread(ctx, duty)` | Deletes one report's rows: a query by `duty_id` (limit 60), then a delete. `duty` is the row as its caller read it: rows with a `finished_at` later than its own are kept, so a reopen whose clear runs late, after the report was finished again, cannot take the newer finish's rows. Never throws. | 2 |
+| `dropUnreadOf(ctx, projectKey, uid)` | Deletes one person's rows on one board, a page of 200 at a time, while `canAfford(ctx, 2)`. Anything left is inert and ages out. Never throws. | 2 per page |
 | `sweepStaleUnread(ctx, now, limit = 100)` | The clock: rows with `finished_at` older than 90 days, keys-only, then a delete. Guarded by `affordable(ctx, 2, 1)`, like `sweepOldFinishes`. | 2 |
 | `readReports(ctx, body)` | The route below. | 1 to 3 |
 
@@ -160,7 +160,7 @@ fail the transition, and before `removeFinishedSourceNotes`, which takes whateve
 
 | Where | When | Call |
 | --- | --- | --- |
-| `finishDuty` | `terminal === "done"` and the duty is (now) a report | `fileUnread(..., { except: human caller's uid })`, if `canAfford(ctx, 2)` |
+| `finishDuty` | `terminal === "done"` and the duty is (now) a report | `fileUnread(..., { except: human caller's uid })` |
 | `updateDuty` | status moves to `done` on a report | `fileUnread(..., { except: caller.uid })` |
 | `updateDuty` | a `done` report leaves `done`, or its `report` is turned off | `clearUnread` |
 | `reopenDuty` | the duty was a report | `clearUnread` |
@@ -178,8 +178,12 @@ fail the transition, and before `removeFinishedSourceNotes`, which takes whateve
 { all: true, project_id?: "board" }    every unread row of the caller's, or of one board
   → keys-only query (uid [+ project_id]), limit 200, then a delete
                                                     → { ok: true, removed, more }
-anything else → 400 "send duty_ids, or all: true"
+neither, or both → 400 "send duty_ids, or all: true"
 ```
+
+A `duty_ids` that is `null` counts as absent. One that is not a list of 1 to 50 is answered 400
+`'duty_ids' must be a list of 1 to 50 duty ids`, and a bad id by its position (`'duty_ids[1]' must
+be a string`).
 
 With `duty_ids` no board is read, and that is on purpose: the keys come from the caller's own uid,
 so nothing but the caller's rows can be touched, and someone who has left a board can still clear
@@ -322,7 +326,8 @@ emulator seeded, at desktop width and at 390 px.
 
 | Risk | How it is checked |
 | --- | --- |
-| A rule on a field other than `owner_uid` or `project_id` might not be honoured by the datastore. | The first thing piece 2 checks on the emulator, with the smoke rule test. If it is not honoured, piece 2 serves the list through a people-only `/reports/unread` route instead, and this file is updated. |
+| A rule on a field other than `owner_uid` or `project_id` might not be honoured by the datastore. | Checked by piece 2 on the emulator (altengine 0.2.23) before anything was built on it, and kept in `smoke.mjs`: the rule is honoured. The owner and a member each read only their own rows, by query with or without a filter, by key and by aggregate, and a stranger reads none. The `/reports/unread` fallback was not needed. The hosted datastore is first exercised when piece 3's console reads it. |
+| A finish and a reopen of the same report overlap, and their unread writes land out of order. | A late clear keeps rows of a newer finish (`clearUnread`). A late `fileUnread` can leave rows for a duty that is no longer done: inert, as under Failure. |
 | A report removed by its "Once it is done" setting leaves Unread reports unread. This board's default is 7 days. | Accepted: the form already says when a duty goes. Piece 3 shows "removed from the board in N days" on an unread item with `expires_at`. Keeping unread reports would make the expiry sweep read rows per duty. |
 | Agents mark ordinary work as reports and fill the list. | The flag can only be added at completion, the MCP description says when, and a person can turn it off, which clears the rows. |
 | A finish on a large shared board runs out of calls. | Every new step asks `canAfford` at its upper bound, and `budget-check.mjs` covers it. |

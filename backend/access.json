@@ -29,7 +29,11 @@
     "",
     "The claim must exist on every account, and must never be an empty list — a rule naming a",
     "missing claim is a hard deny for BOTH branches, and `in []` is refused. The function keeps",
-    "it as [\"-\", ...boards], and the console asks it to heal the claim before its first read."
+    "it as [\"-\", ...boards], and the console asks it to heal the claim before its first read.",
+    "",
+    "`unread_reports` is the one collection scoped to the reader alone: a row says a report is",
+    "unread for one person (`uid`), so only that person reads it — not the board's owner, and not",
+    "its other members. The rows hold ids only; the duty behind one is read through `duties`."
   ],
   "datastore:dutyboard": {
     "level": "read",
@@ -170,6 +174,19 @@
                   "field": "project_id",
                   "op": "in",
                   "value": "$auth.claims.boards"
+                }
+              ]
+            ]
+          }
+        },
+        "unread_reports": {
+          "read": {
+            "any": [
+              [
+                {
+                  "field": "uid",
+                  "op": "=",
+                  "value": "$auth.uid"
                 }
               ]
             ]

@@ -16,6 +16,7 @@ import { sha256Hex } from "./ids.js";
 import { liveConfigured } from "./live.js";
 import { isPushEndpoint, makeVapidKeys, sendPush } from "./webpush.js";
 import { affordable, canAfford } from "./budget.js";
+import { boardPeople } from "./reports.js";
 
 export const userChannel = (uid) => `user.${uid}`;
 
@@ -181,14 +182,7 @@ const withTimeout = (p, ms) => Promise.race([p, new Promise((_, reject) => setTi
 export async function notifyNeedsYou(ctx, project, duty, question) {
   try {
     if (!canAfford(ctx, 2)) return;
-    const uids = new Set([project.owner_uid]);
-    const { rows } = await ctx.store.query("memberships", {
-      where: [{ field: "project_id", op: "=", value: project.key }],
-      limit: 50,
-    });
-    for (const r of rows) {
-      if (r.uid) uids.add(r.uid);
-    }
+    const uids = await boardPeople(ctx, project);
     if (ctx.caller.kind === "human") uids.delete(ctx.caller.uid);
     if (!uids.size) return;
     // The project a duty write resolves carries only its key and owner: the name is one read more,
