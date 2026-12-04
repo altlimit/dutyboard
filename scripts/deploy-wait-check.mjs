@@ -737,6 +737,33 @@ for (const complete of [false, true]) {
   notApplied(await unchanged(f, () => deployReportDuty(f.ctx(laptop), stale)), "report", complete ? "done" : "queued", stale.report_id);
 }
 {
+  // The pin stops a stale write while the replacement hold is open, and no more. When that hold has ended
+  // too before the paused report reads again, it is answered with the row's latest receipt, which is the
+  // replacement's: the report it names is not the one that ended the hold this report was sent for.
+  const f = await fixture();
+  const id = await f.held();
+  const [a, b, firstReport, lastReport] = [newId("a"), newId("a"), newId("b"), newId("b")];
+  const hold = (wait_id) => deployWaitDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id, outcome_summary: "Landed." });
+  const wake = (wait_id, report_id) => deployReportDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id, report_id, report: `Deployed ${report_id}.` });
+  const claim = () => claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
+  await hold(a);
+  const stale = { duty_id: id, agent_id: "m1/1", wait_id: a, report_id: newId("b"), report: "The first hold's report.", complete: true };
+  let after;
+  const late = await interleave(f, "duties", id, (row) => row?.status === "done", () => deployReportDuty(f.ctx(laptop), stale), async () => {
+    await wake(a, firstReport);
+    await claim();
+    await hold(b);
+    await wake(b, newId("b"));
+    await claim();
+    await hold(a);
+    await wake(a, lastReport);
+    after = saved(f);
+  });
+  assert.deepEqual(late.value, { ok: true, duty_id: id, status: "queued", applied: false, deploy_wait: { id: a, machine_id: "m1", waiting: false, by: "report", report_id: lastReport, status: "queued" } });
+  assert.notEqual(late.value.deploy_wait.report_id, firstReport, "not the report that ended the hold it was sent for");
+  assert.deepEqual(saved(f), after, "and nothing is written");
+}
+{
   // An edit that wins the write leaves the hold what it was: the same report retries and is applied.
   const f = await fixture();
   const id = await f.waiting();
@@ -832,9 +859,21 @@ for (const applied of [false, true]) {
   await claimDuty(f.ctx(laptop), { duty_id: filed, agent_id: "m1/1" });
   await deployingDuty(f.ctx(laptop), { duty_id: filed, agent_id: "m1/1", outcome_summary: "Changed it." });
   assert.equal((await cancelDuty(f.ctx(filer), { duty_id: filed })).status, "failed");
-  // A refusal with nothing to add stays the text it was.
-  const plain = await tool(laptop, "duty_complete", { duty_id: "duty_nope", outcome_summary: "Checked." });
-  assert.deepEqual(plain, { content: [{ type: "text", text: plain.content[0].text }], isError: true });
+  // Every other refusal stays the text it was, with details or without: a finish of a duty that is
+  // already done, a note a person left unread, a duty that is not there.
+  const textOnly = (result, re) => {
+    assert.deepEqual(result, { content: [{ type: "text", text: result.content[0].text }], isError: true });
+    assert.match(result.content[0].text, re);
+  };
+  await assert.rejects(() => completeDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Again." }), (err) => err.status === 409 && err.details?.status === "done");
+  textOnly(await tool(laptop, "duty_complete", { duty_id: id, agent_id: "m1/1", outcome_summary: "Again." }), /^CONFLICT: .*already done/);
+  textOnly(await tool(laptop, "duty_fail", { duty_id: id, agent_id: "m1/1", reason: "Again." }), /^CONFLICT: .*already done/);
+  textOnly(await tool(laptop, "duty_complete", { duty_id: "duty_nope", outcome_summary: "Checked." }), /^NOT_FOUND/);
+  const noted = await f.held();
+  now += 1000;
+  await checkpointDuty(f.ctx(), { duty_id: noted, message: "Also fix the footer." });
+  textOnly(await tool(laptop, "duty_complete", { duty_id: noted, agent_id: "m1/1", outcome_summary: "Checked." }), /^CONFLICT: not completed yet/);
+  await completeDuty(f.ctx(laptop), { duty_id: noted, agent_id: "m1/1", outcome_summary: "Checked, footer too." });
   // And once woken, the session's complete is what it always was.
   const woken = await f.waiting();
   await reportDeploy(f, woken);

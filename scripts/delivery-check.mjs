@@ -286,6 +286,23 @@ const race = (f, match, first, second) => interleaveStoreCall(f.store, "transact
   await refuse(409, () => deployedDuty(f.ctx(), { ...report, complete: false, delivery_protocol: undefined }), /machine readiness/);
   await refuse(409, () => deployedDuty(f.ctx(), { ...report, delivery_protocol: undefined }), /machine readiness/);
   assert.deepEqual(savedDuty(f, root), waitingRoot);
+  // The rules are the ones in force when the write is made: a report that loses its first write to the
+  // owner's edit, while the machine stops being ready, does not wake the root on its second try.
+  const lost = await interleaveStoreCall(f.store, "transaction",
+    (ops) => ops.some((op) => op.collection === "duties" && op.key === root && op.data?.status === "queued"),
+    () => deployedDuty(f.ctx(), { ...report, complete: false }),
+    async () => {
+      await updateDuty(f.ctx(owner), { duty_id: root, title: "Edited while it was reported" });
+      await f.store.putOne("machine_readiness", laptop.machineId, { items: [] });
+    });
+  assert.equal(lost.error?.status, 409);
+  assert.match(lost.error.message, /machine readiness/);
+  assert.deepEqual(
+    [f.row(root).status, f.row(root).waiting_on, f.row(root).title, f.row(root).deploy_wait.by, f.row(root).deploy_report ?? null],
+    ["blocked", "deploy", "Edited while it was reported", null, null],
+  );
+  assert.deepEqual(savedDuty(f, root)[1], waitingRoot[1], "nothing is said of a wake on the thread");
+  await f.store.putOne("machine_readiness", laptop.machineId, ready);
   const finished = await deployedDuty(f.ctx(), report);
   assert.deepEqual([finished.status, finished.applied, f.row(root).deploy_wait.by, f.row(root).deploy_wait.status], ["done", true, "report", "done"]);
   // Its answer lost, the machine sends it again, and is told the receipt the row keeps whatever has

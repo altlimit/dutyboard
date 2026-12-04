@@ -2374,6 +2374,20 @@ async function main() {
     const cancelled = await call("/duty/cancel", { duty_id: calledOff.duty_id, reason: "Not needed." }, human);
     check("a person can still cancel a duty that waits for its deploy", cancelled.status === "failed" && (await call("/duty/get", { duty_id: calledOff.duty_id }, human)).duty.deploy_wait.by === "moved", cancelled);
 
+    // Only that refusal answers more than text over MCP: finishing the same duty again, an ordinary
+    // conflict with details of its own, is answered as it always was.
+    const doneAgainRest = await call("/duty/complete", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "Again." }, mkey, { ...onDeploys, expectStatus: true });
+    const doneAgain = [
+      await machineTool(mkey, deployPid, "duty_complete", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "Again." }),
+      await machineTool(mkey, deployPid, "duty_fail", { duty_id: landed.duty_id, agent_id: lane1, reason: "Again." }),
+    ];
+    check(
+      "any other refusal of a finish over MCP is the text alone, as before",
+      doneAgainRest.status === 409 && doneAgainRest.json.error?.details?.status === "done" &&
+        doneAgain.every((r) => isDeepStrictEqual(Object.keys(r).sort(), ["content", "isError"]) && r.isError === true && /^CONFLICT: .*already done/.test(r.content[0].text)),
+      { doneAgainRest, doneAgain },
+    );
+
     // At the limits: names of 16 and 64 characters, a summary and a report of 4,000. One character more is
     // refused while the report could still be applied, and is beside the point once the wait has ended.
     for (const length of [16, 64]) {

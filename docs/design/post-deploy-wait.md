@@ -85,13 +85,25 @@ assume more:
   under another name, the earlier name is unknown to the board and a hold under it is a new wait
   (A, then B, then A again is three waits). A machine's names come from what landed, so this needs
   the same landings to be waited for twice with others between.
-- A report already in flight is pinned to the hold it first read (`waiting_rev`): when its write
-  loses and the duty has since been held again, also under the same name on the same machine, it is
-  refused (`other_wait`, with `details.held_again: true`) and nothing is applied.
+- A report already in flight is pinned to the hold it first read (`waiting_rev`). The pin stops a
+  stale *write*, and only while the replacement hold is open: when the report's write loses and the
+  duty waits again under the same name in a later hold, it is refused (`other_wait`, with
+  `details.held_again: true`) and nothing is applied.
+- When that replacement hold has itself ended before the report's retry reads the row, the retry is
+  answered as any report for an ended wait: `200`, `applied: false`, with the row's latest receipt.
+  That receipt is the *replacement's* (its `by`, `report_id`, `status`). It does not say how the
+  instance the report was sent for ended, and the board has nothing that would.
 - A report that *arrives* after the name was held again cannot be told from a report for the new
-  hold: it is read against the hold that is there, and applied. It is for the same landings, so it
-  says what a report for the new hold would.
-- How an earlier wait ended is not kept once a later hold replaces it: a report for it is `other_wait`.
+  hold: it is read against the hold that is there, and applied. The name says the landings are the
+  same; it does not say the outcome is. What a machine saw of a workflow at one time can differ from
+  what it sees later (see *One frozen report per wait* under Rejected), so an old report applied to
+  the new hold may say something a fresh one would not.
+- So for 3b: a `deploy_wait` answer names a wait, not one hold of it. `report_id` in it is the last
+  report applied under that name; a daemon matches it against what it sent (`Sent`) and treats one it
+  did not send as "not known", as `endWait` already does. Do not reuse a name for landings that
+  differ, and do not read `applied: false` as "my report was the one taken" without that match.
+- How an earlier wait ended is not kept once a later hold under another name replaces it: a report
+  for it is `other_wait`.
 
 ### `POST /duty/deploy-wait`
 
@@ -134,7 +146,8 @@ A delivery child never has a wait, so a report for one is `other_wait`. In this 
    report. Nothing is written.
 3. It waits, and the caller is not `deploy_wait.machine_id`: 403. Then what applying needs, as
    `/duty/deployed` checked it: the delivery rules for a grouped duty (409), `report` required and at
-   most 4000 characters, `complete` a boolean (400). Nothing is written when one fails.
+   most 4000 characters, `complete` a boolean (400). Nothing is written when one fails. The delivery
+   rules are checked again on every try of step 5 that can still write.
 4. Applied as `/duty/deployed` applied it (`recordDeployReport`: wake, or finish when `complete` and no
    person wrote meanwhile), and the same write sets `deploy_wait.by: "report"`, `report_id`,
    `status` (`"queued"` or `"done"`), `at`. Answer `{ ok, duty_id, status, applied: true, deploy_wait }`.
@@ -142,8 +155,10 @@ A delivery child never has a wait, so a report for one is `other_wait`. In this 
    it says now: a duty that left the wait meanwhile is answered as 2, not 409, and one held again
    under another name as 1. One that waits again under the same name, in a later hold than the one
    this request first read, is refused `409`, `details: { reason: "other_wait", held_again: true,
-   status, deploy_wait }`: the hold the report was for has ended, and the row no longer says how. Five identical reports at once: one `applied: true`, four `applied: false`
-   with the same `deploy_wait`. A wait that is still there after three tries, because the duty keeps
+   status, deploy_wait }`: the hold the report was for has ended, and the row no longer says how.
+   When that later hold has ended too, the answer is 2, with the later hold's receipt (see *The row
+   keeps one wait*). Five identical reports at once: one `applied: true`, four `applied: false` with
+   the same `deploy_wait`. A wait that is still there after three tries, because the duty keeps
    being edited, answers 503 and nothing is written; a duty removed meanwhile answers the 409 of the
    lost write.
 
@@ -155,10 +170,8 @@ The clock (`wakeStalled`) sets `deploy_wait.by: "clock"`, `status: "queued"`, `a
 `409`, `details: { reason: "waiting_for_deploy", deploy_wait }`, for any agent: the session that held
 it, another on its machine, a board token. Over MCP the tool answers as any refused tool does
 (`isError: true`, the message as text) and also `structuredContent: { error: { code, message,
-details } }`, the body REST answers; every tool refusal that has `details` now carries them so. Not refused: the finish inside
-`/duty/deploy-report`, a cancel (a person, or the token that filed it), anything a person does. Put
-the check where only those two routes reach it (they are the callers of `finishDuty` that pass no
-duty). This settles note `duty_01M8ZQ72CPRZDV8R73JY60QQ3D`.
+details } }`, the body REST answers. Only this refusal carries it: every other tool refusal, with
+details or without, stays the text alone, as on `main`.
 
 ### Compatibility
 

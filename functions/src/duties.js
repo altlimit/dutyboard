@@ -3677,7 +3677,6 @@ export async function deployReportDuty(ctx, body) {
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   if (!ctx.caller.machineId) throw forbidden("only the machine following a duty's deploy reports it");
   const hold = duty.waiting_rev;
-  let payload = null;
   for (let attempt = 1; ; attempt++) {
     const wait = deployWaitOf(duty);
     if (wait?.id !== waitId) {
@@ -3690,8 +3689,9 @@ export async function deployReportDuty(ctx, body) {
       });
     }
     if (wait.machine_id !== ctx.caller.machineId) throw forbidden(`another machine follows the deploy duty '${duty.key}' waits for`);
-    // Only a report that can still be applied is held to what applying needs.
-    payload ||= await deployReportPayload(ctx, body, duty);
+    // Only a report that can still be applied is held to what applying needs, and on every try: the
+    // machine's readiness for a delivery can go between one write and the next.
+    const payload = await deployReportPayload(ctx, body, duty);
     if (attempt > 3) throw unavailable("this deploy is still waiting, but its duty is being changed — try reporting again");
     try {
       return await recordDeployReport(ctx, project, duty, agentId, { ...payload, reportId });
