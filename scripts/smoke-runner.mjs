@@ -16,12 +16,18 @@
 //   - a duty parked on a question keeps its folder; answered, it resumes the same conversation in
 //     the same place, uncommitted file and all;
 //   - a session that keeps stopping is retried, then parked with its log attached;
-//   - deleting a duty stops its session and removes its worktree.
+//   - deleting a duty stops its session and removes its worktree;
+//   - on a board that checks each deploy before a duty is done, a landing CI deploys is held, followed
+//     through scripts/fake-gh.mjs, and the same conversation is woken with how it went — or the duty is
+//     completed with no second session when nothing deployed; a daemon restarted while it follows a
+//     deploy, or before it learned whether the board held the duty, still has the deploy checked.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { createServer } from "node:http";
+import { connect } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, chmodSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dutyId } from "../functions/src/ids.js";
 import { sealSecrets } from "../app/src/lib/seal.js";
@@ -153,7 +159,42 @@ async function main() {
   await call("/connect/approve", { user_code: started.user_code }, human);
   const paired = await call("/connect/poll", { device_code: started.device_code });
   execFileSync("mkdir", ["-p", home]);
-  writeFileSync(join(home, "config.json"), JSON.stringify({ server: API, altengine: BASE, machine_id: paired.machine_id, machine_name: paired.name, agent_prefix: paired.agent_prefix, projects_root: join(work, "projects"), sandbox: "on" }));
+  // The daemon reaches the board through a stand-in, which can hold a request so that it never
+  // arrives: what the network does to a hold whose answer the daemon then never learns.
+  const between = { hold: null, held: [] };
+  const standIn = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    if (between.hold && req.url.endsWith(between.hold)) {
+      between.held.push(req.url);
+      return; // never forwarded, never answered: the daemon's request times out or dies with it
+    }
+    try {
+      const headers = { ...req.headers };
+      delete headers.host;
+      delete headers["content-length"];
+      const answer = await fetch(API + req.url, { method: req.method, headers, body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(chunks) });
+      res.writeHead(answer.status, { "content-type": answer.headers.get("content-type") || "application/json" });
+      res.end(Buffer.from(await answer.arrayBuffer()));
+    } catch (err) {
+      res.writeHead(502, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "stand_in", message: String(err) } }));
+    }
+  });
+  // The daemon's live connection goes to the same origin: passed through as it is.
+  standIn.on("upgrade", (req, socket, head) => {
+    const to = new URL(BASE);
+    const upstream = connect(Number(to.port) || 80, to.hostname, () => {
+      upstream.write(`${req.method} ${req.url} HTTP/1.1\r\n` + Object.entries({ ...req.headers, host: to.host }).map(([k, v]) => `${k}: ${v}\r\n`).join("") + "\r\n");
+      upstream.write(head);
+      socket.pipe(upstream).pipe(socket);
+    });
+    upstream.on("error", () => socket.destroy());
+    socket.on("error", () => upstream.destroy());
+  });
+  await new Promise((resolve) => standIn.listen(0, "127.0.0.1", resolve));
+  const viaStandIn = `http://127.0.0.1:${standIn.address().port}`;
+  writeFileSync(join(home, "config.json"), JSON.stringify({ server: viaStandIn, altengine: BASE, machine_id: paired.machine_id, machine_name: paired.name, agent_prefix: paired.agent_prefix, projects_root: join(work, "projects"), sandbox: "on" }));
   // The emulator takes any altengine key; a stored one is what lets a session deploy through the daemon.
   // So is a secret for one of the board's MCP servers, and one for the board itself — set here as
   // `dutyboard --mcp-secrets` and `dutyboard --secrets` would.
@@ -197,16 +238,35 @@ async function main() {
   const fakeCodex = join(work, "fake-codex");
   const fakeCursor = join(work, "fake-cursor");
   const fakeAntigravity = join(work, "fake-agy");
+  // The GitHub CLI the daemon finds: signed out until a test scripts it (scripts/fake-gh.mjs).
+  const ghBin = join(work, "gh-bin");
+  const ghScript = join(work, "gh-script.json");
+  const ghLog = join(work, "gh.log");
+  mkdirSync(ghBin);
+  writeFileSync(join(ghBin, "gh"), `#!/bin/sh\nexec node ${JSON.stringify(join(root, "scripts", "fake-gh.mjs"))} "$@"\n`);
+  chmodSync(join(ghBin, "gh"), 0o755);
+  // Renamed into place: the daemon may be asking while the script changes.
+  const scriptGH = (script) => {
+    writeFileSync(ghScript + ".next", JSON.stringify(script));
+    renameSync(ghScript + ".next", ghScript);
+  };
+  scriptGH({ auth: false });
   const oldSecrets = join(home, "run", "secrets", "old-run");
   mkdirSync(oldSecrets, { recursive: true, mode: 0o700 });
   writeFileSync(join(oldSecrets, "SIGNING_KEY"), "fixture left by an earlier daemon", { mode: 0o600 });
-  const daemon = spawn(bin, ["--no-service"], {
-    env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: fakeCursor, DUTYBOARD_ANTIGRAVITY: fakeAntigravity, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), FAKE_SANDBOX_PROBE: outside, DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1" },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
   let daemonOut = "";
-  daemon.stdout.on("data", (d) => (daemonOut += d));
-  daemon.stderr.on("data", (d) => (daemonOut += d));
+  const startDaemon = () => {
+    const child = spawn(bin, ["--no-service"], {
+    env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: fakeCursor, DUTYBOARD_ANTIGRAVITY: fakeAntigravity, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), FAKE_SANDBOX_PROBE: outside, DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1",
+      // A deploy is followed for seconds, not minutes: three before "nothing started" is said.
+      DUTYBOARD_DEPLOY_SECONDS: "1", PATH: ghBin + delimiter + process.env.PATH, FAKE_GH_SCRIPT: ghScript, FAKE_GH_LOG: ghLog },
+    stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.on("data", (d) => (daemonOut += d));
+    child.stderr.on("data", (d) => (daemonOut += d));
+    return child;
+  };
+  let daemon = startDaemon();
   const get = (id) => call("/duty/get", { duty_id: id }, human).then((r) => r.duty);
 
   try {
@@ -639,27 +699,162 @@ async function main() {
     check("the function is live on altengine", (fns.functions || []).some((f) => f.name === "hello"), fns);
 
     // --- CI that nobody can watch here -------------------------------------------
-    // The daemon asks the GitHub CLI, as this does. Without it, it does not try; with it, it tries and
-    // GitHub knows nothing of a file:// remote. Either way the duty must say its CI was not seen.
-    let hasGH = true;
-    try {
-      execFileSync("gh", ["auth", "status"], { stdio: "ignore" });
-    } catch {
-      hasGH = false;
-    }
+    // The daemon asks the GitHub CLI, which here is signed out: the duty must say its CI was not seen.
     await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml" } } }, human);
     await sleep(3000);
     const viaCI = await call("/duty/enqueue", { project_id: boardId, title: "Change something CI ships", brief: "Anything." }, human);
     await until("ci duty done", async () => (await get(viaCI.duty_id)).status === "done", 60_000);
-    const unwatched = hasGH ? /^Did not see deploy\.yml finish for [0-9a-f]{12}: / : /^CI \(deploy\.yml\) deploys [0-9a-f]{12}; not watched, because the GitHub CLI/;
+    const unwatched = /^CI \(deploy\.yml\) deploys [0-9a-f]{12}; not watched, because the GitHub CLI/;
     const noted = await until("ci note", async () => {
       const t = await call("/duty/thread", { duty_id: viaCI.duty_id, limit: 50 }, human);
       return t.entries.find((e) => unwatched.test(e.message));
     }, 20_000);
-    check(`a push-to-deploy board says on the duty when its CI could not be watched (${hasGH ? "with" : "without"} gh)`, !!noted, noted);
+    check("a push-to-deploy board says on the duty when its CI could not be watched", !!noted, noted);
+
+    // --- a board that checks each deploy before a duty is done --------------------
+    {
+      const thread = async (id) => (await call("/duty/thread", { duty_id: id, limit: 100 }, human)).entries.map((e) => e.message);
+      const sessions = (id) => events(log).filter((e) => e.event === "start" && e.dutyId === id).length;
+      const worktree = (id) => join(worktreesRoot, boardId, id);
+      const fixes = async () => (await call("/duty/list", { project_id: boardId, status: "any", limit: 50 }, human)).duties.filter((d) => /^Fix the failed deploy/.test(d.title));
+      const checksItem = (await call("/machines/list", {}, human)).machines.find((x) => x.machine_id === paired.machine_id)?.readiness?.items?.find((it) => it.key === "deploy_checks");
+      check("the machine says it holds duties for their deploy", checksItem?.state === "ok" && checksItem.needed === false, checksItem);
+
+      // With the GitHub CLI signed in but the box not ticked, nothing is held.
+      scriptGH({ auth: true, runs: [{ id: 70, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+      const unticked = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] Ship without the box", brief: "Anything." }, human);
+      await until("unticked duty done", async () => (await get(unticked.duty_id)).status === "done", 60_000);
+      const untickedEvent = await until("unticked event", () => events(log).find((e) => e.event === "deploy-landed" && e.dutyId === unticked.duty_id), 10_000);
+      const watched = await until("unticked deploy note", async () => (await thread(unticked.duty_id)).find((m) => /^Deployed: deploy\.yml passed for [0-9a-f]{12} — /.test(m)), 20_000);
+      check(
+        "until the owner ticks the box, a landing completes at once and its deploy is only noted",
+        untickedEvent && !untickedEvent.completeError && !/Not done yet/.test(untickedEvent.reply) && untickedEvent.waits === false && sessions(unticked.duty_id) === 1 && !!watched,
+        { untickedEvent, watched },
+      );
+
+      // Ticked: the landing is held while its deploy runs.
+      scriptGH({ auth: true, runs: [{ id: 71, path: ".github/workflows/deploy.yml", status: "in_progress" }] });
+      await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: true, check_note: "The smoke page shows the new build." } } }, human);
+      await sleep(3000);
+      const checked = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] Ship and check", brief: "Anything." }, human);
+      const held = await until("held for its deploy", async () => {
+        const d = await get(checked.duty_id);
+        return d.status === "blocked" && d.waiting_on === "deploy" && d;
+      }, 60_000);
+      const landedEvent = await until("landed event", () => events(log).find((e) => e.event === "deploy-landed" && e.dutyId === checked.duty_id), 10_000);
+      const commit = landedEvent?.integrate?.commit || "";
+      check(
+        "with the box ticked, a landing CI deploys is not done: the duty waits, Blocked, with what its session said",
+        held && held.wake_at > Date.now() && held.pending_outcome === `Added work-${checked.duty_id}.txt in ${commit}` && !held.outcome_summary,
+        held,
+      );
+      check(
+        "the session was told so before it landed, and told to stop when its complete was held",
+        landedEvent?.waits === true && !landedEvent.completeError && landedEvent.again === landedEvent.reply &&
+          landedEvent.reply === `Not done yet: this board checks each deploy before a duty is done. The runner is following deploy.yml for ${commit.slice(0, 12)} and will wake this conversation with its outcome. Stop now.`,
+        landedEvent,
+      );
+      const stillHeld = await get(checked.duty_id);
+      check("completing again while it waits finishes nothing: the duty still waits", stillHeld.status === "blocked" && stillHeld.waiting_on === "deploy" && !stillHeld.outcome_summary, stillHeld);
+      check("the work is on the main branch, and its worktree waits for the wake", sh("git", ["--git-dir", remote, "show", `main:work-${checked.duty_id}.txt`]).includes("done for") && existsSync(worktree(checked.duty_id)));
+      const followed = await until("the run listed", () => events(ghLog).find((e) => e.commit === commit), 20_000);
+      check("the daemon follows the landed commit's runs", !!followed, events(ghLog).slice(-3));
+      // Another duty is worked, and lands, while this one waits: a waiting duty holds no lane.
+      const meanwhile = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] [long-summary] Work while a deploy is followed", brief: "Anything." }, human);
+      const meanwhileLanded = await until("meanwhile duty landed", () => events(log).find((e) => e.event === "deploy-landed" && e.dutyId === meanwhile.duty_id), 60_000);
+      check("a duty waiting for its deploy holds no lane: the next one is worked meanwhile", !!meanwhileLanded && (await get(checked.duty_id)).status === "blocked", meanwhileLanded);
+      const longHeld = await until("meanwhile duty held", async () => {
+        const d = await get(meanwhile.duty_id);
+        return d.waiting_on === "deploy" && d;
+      }, 20_000);
+      check("a summary of 4000 characters is kept whole while its duty waits", longHeld?.pending_outcome === "é".repeat(3999) + "!", longHeld?.pending_outcome?.length);
+
+      // The deploy finishes: the same conversation is woken with how it went.
+      scriptGH({ auth: true, runs: [{ id: 71, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+      const wokenEvent = await until("woken event", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === checked.duty_id), 60_000);
+      const passed71 = `Deployed: deploy.yml passed for ${commit.slice(0, 12)} — https://github.example/smoke/actions/runs/71`;
+      check(
+        "when the deploy settles the same conversation is resumed, with the report, what to check and its earlier summary",
+        wokenEvent?.resumed === true && wokenEvent.session === landedEvent?.session && wokenEvent.deployReport === passed71 && wokenEvent.unlandedRefused === true && wokenEvent.integrate?.no_op === true &&
+          wokenEvent.checkNote === "The smoke page shows the new build." && wokenEvent.earlier === `Added work-${checked.duty_id}.txt in ${commit}`,
+        wokenEvent,
+      );
+      const checkedDone = await until("checked duty done", async () => {
+        const d = await get(checked.duty_id);
+        return d.status === "done" && d;
+      }, 30_000);
+      check("and its complete, with nothing new landed, finishes the duty", checkedDone?.outcome_summary === "Checked the deployed work: it is live." && !wokenEvent?.completeError && !checkedDone.waiting_on && !checkedDone.pending_outcome, checkedDone);
+      await sleep(5000); // long enough for a second watch of the finished duty to have noted the run again
+      const checkedThread = await thread(checked.duty_id);
+      check(
+        "the thread says it waited, how the deploy went, and that it was woken, once each",
+        checkedThread.filter((m) => m.startsWith("Landed; waiting for its deploy (deploy.yml for ")).length === 1 &&
+          checkedThread.filter((m) => m === passed71).length === 1 &&
+          checkedThread.filter((m) => m === `Its deploy has settled; woken to check it. ${passed71}`).length === 1,
+        checkedThread,
+      );
+      check("in two sessions, and its worktree is gone once it is done", sessions(checked.duty_id) === 2 && !existsSync(worktree(checked.duty_id)), sessions(checked.duty_id));
+      const meanwhileDone = await until("meanwhile duty done", async () => (await get(meanwhile.duty_id)).status === "done", 60_000);
+      check("and the duty that landed meanwhile is woken for its own commit, and finished", !!meanwhileDone && events(log).find((e) => e.event === "deploy-woken" && e.dutyId === meanwhile.duty_id)?.deployReport?.includes(meanwhileLanded?.integrate?.commit?.slice(0, 12)));
+
+      // Nothing deploys: the duty is completed with what its session said, and no second session.
+      scriptGH({ auth: true, runs: [{ id: 72, path: ".github/workflows/ci.yml", status: "completed", conclusion: "success" }] });
+      const quiet = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] Change nothing that ships", brief: "Anything." }, human);
+      const quietDone = await until("nothing deployed", async () => {
+        const d = await get(quiet.duty_id);
+        return d.status === "done" && d;
+      }, 60_000);
+      const quietEvent = events(log).find((e) => e.event === "deploy-landed" && e.dutyId === quiet.duty_id);
+      const quietCommit = quietEvent?.integrate?.commit || "";
+      check(
+        "a landing no workflow starts for is completed with no second session, saying so",
+        quietDone?.outcome_summary === `Added work-${quiet.duty_id}.txt in ${quietCommit}\n\nNothing to deploy for ${quietCommit.slice(0, 12)}: deploy.yml did not start for this commit.` &&
+          /^Not done yet/.test(quietEvent?.reply || "") && sessions(quiet.duty_id) === 1 && !events(log).some((e) => e.event === "deploy-woken" && e.dutyId === quiet.duty_id),
+        { quietDone, quietEvent },
+      );
+      const quietGone = await until("quiet worktree removed", () => !existsSync(worktree(quiet.duty_id)), 10_000);
+      check("and the machine removes its worktree, as for any finished duty", !!quietGone);
+      // That landing is still watched for a late run; the runs scripted from here on are not its.
+      const commits = { [quietCommit]: [] };
+
+      // A deploy that fails wakes the duty that broke it, with the log; its fix is held and followed too.
+      scriptGH({ auth: true, commits, runs: [{ id: 73, path: ".github/workflows/deploy.yml", status: "in_progress" }] });
+      const broken = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] [deploy-fix] Ship something that breaks the deploy", brief: "Anything." }, human);
+      const brokenCommit = (await until("broken landed", () => events(log).find((e) => e.event === "deploy-landed" && e.dutyId === broken.duty_id), 60_000))?.integrate?.commit || "";
+      // Its run fails; whatever lands next is deploying.
+      commits[brokenCommit] = [{ id: 73, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "failure" }];
+      scriptGH({ auth: true, commits, runs: [{ id: 74, path: ".github/workflows/deploy.yml", status: "in_progress" }], log: "deploy\tUpload\tError: the bucket refused the upload" });
+      const fixedEvent = await until("fix landed", () => events(log).find((e) => e.event === "deploy-fixed" && e.dutyId === broken.duty_id), 60_000);
+      check(
+        "a failed deploy wakes the duty that landed it, with the failing steps",
+        fixedEvent?.resumed === true &&
+          fixedEvent.deployReport === `deploy.yml failed for ${brokenCommit.slice(0, 12)} (https://github.example/smoke/actions/runs/73). Failing steps (tail):\n\`\`\`\ndeploy\tUpload\tError: the bucket refused the upload\n\`\`\``,
+        fixedEvent,
+      );
+      const fixCommit = fixedEvent?.integrate?.commit || "";
+      check(
+        "the fix it lands is held and followed again",
+        !!fixCommit && fixCommit !== brokenCommit && !!fixedEvent?.reply?.includes(`following deploy.yml for ${fixCommit.slice(0, 12)}`) && (await get(broken.duty_id)).status === "blocked",
+        fixedEvent,
+      );
+      scriptGH({ auth: true, commits, runs: [{ id: 74, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+      const rewoken = await until("woken after the fix", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === broken.duty_id), 60_000);
+      const brokenDone = await until("broken duty done", async () => (await get(broken.duty_id)).status === "done", 30_000);
+      check(
+        "and the duty is done once the fixed deploy is checked, in the same conversation throughout",
+        !!brokenDone && !!rewoken && rewoken.session === fixedEvent?.session && rewoken.deployReport === `Deployed: deploy.yml passed for ${fixCommit.slice(0, 12)} — https://github.example/smoke/actions/runs/74` && sessions(broken.duty_id) === 3,
+        rewoken,
+      );
+      check("no separate duty was filed to fix the deploy of a duty that was held", (await fixes()).length === 0, await fixes());
+
+      // As it was for the checks that follow: the box unticked, the GitHub CLI signed out.
+      await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: false } } }, human);
+      scriptGH({ auth: false });
+      await sleep(3000);
+    }
 
     // --- a pull-request board on a machine without the GitHub CLI ---------------
-    if (!hasGH) {
+    {
       await call("/projects/profile", { project_id: boardId, profile: { git: { mode: "pr" } } }, human);
       const flagged = await until("problem reported", async () => {
         const r = await call("/board/runners", { project_id: boardId }, human);
@@ -941,9 +1136,73 @@ async function main() {
     check("changing machine priority updates inheriting boards", (await defaultDuty("Follow reordered machine choices"))?.agent === "claude");
     await call("/projects/profile", { project_id: boardId, runner: { use_machine_defaults: false, options: [machineDefaults[0]] } }, human);
     check("an explicit board override wins over machine order", (await defaultDuty("Use board override"))?.agent === "codex");
+
+    // --- the daemon restarts while a duty waits for its deploy -------------------
+    // What it follows afterwards is what was held, whatever the profile says by then.
+    scriptGH({ auth: true, runs: [{ id: 91, path: ".github/workflows/deploy.yml", status: "in_progress" }] });
+    await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: true } } }, human);
+    await sleep(3000);
+    const across = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] Ship across a restart", brief: "Anything." }, human);
+    await until("held before the restart", async () => (await get(across.duty_id)).waiting_on === "deploy", 60_000);
+    const acrossLanded = await until("landed before the restart", () => events(log).find((e) => e.event === "deploy-landed" && e.dutyId === across.duty_id), 10_000);
+    const acrossCommit = acrossLanded?.integrate?.commit || "";
+    await until("followed before the restart", () => events(ghLog).find((e) => e.commit === acrossCommit), 20_000);
+    await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "replacement.yml", check_after: true } } }, human);
+    await sleep(3000);
+    const stopped = new Promise((resolve) => daemon.once("exit", resolve));
+    daemon.kill("SIGTERM");
+    await stopped;
+    check("the duty still waits while its machine is stopped", (await get(across.duty_id)).status === "blocked");
+    // The deploy it was following finishes; the workflow the profile names now never ran.
+    scriptGH({ auth: true, runs: [{ id: 91, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+    daemon = startDaemon();
+    const acrossWoken = await until("woken after the restart", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === across.duty_id), 60_000);
+    const acrossDone = await until("done after the restart", async () => {
+      const d = await get(across.duty_id);
+      return d.status === "done" && d;
+    }, 30_000);
+    check(
+      "restarted, the daemon follows the workflow it held the duty for, and wakes the same conversation with how it went",
+      acrossWoken?.resumed === true && acrossWoken.session === acrossLanded?.session &&
+        acrossWoken.deployReport === `Deployed: deploy.yml passed for ${acrossCommit.slice(0, 12)} — https://github.example/smoke/actions/runs/91`,
+      acrossWoken,
+    );
+    check("and the duty is done only once that session has checked it", acrossDone?.outcome_summary === "Checked the deployed work: it is live.", acrossDone);
+
+    // --- the daemon stops before it learns whether the board holds a duty ---------
+    // Its request to hold the duty never arrives. Restarted, it must not take the landing for
+    // followed: the duty's next session completes again, is held, and the deploy is checked.
+    scriptGH({ auth: true, runs: [{ id: 95, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+    await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: true } } }, human);
+    await sleep(3000);
+    between.hold = "/duty/deploy-wait";
+    const unknown = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] Ship with the answer unknown", brief: "Anything." }, human);
+    await until("the hold on its way", () => between.held.length > 0, 60_000);
+    check("the hold is on its way, and the board has the duty active", (await get(unknown.duty_id)).status === "active", between.held);
+    const stoppedAgain = new Promise((resolve) => daemon.once("exit", resolve));
+    daemon.kill("SIGTERM");
+    await stoppedAgain;
+    between.hold = null;
+    const sessionsBefore = events(log).filter((e) => e.event === "start" && e.dutyId === unknown.duty_id).length;
+    daemon = startDaemon();
+    const unknownWoken = await until("woken after the unknown hold", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === unknown.duty_id), 90_000);
+    const unknownDone = await until("done after the unknown hold", async () => {
+      const d = await get(unknown.duty_id);
+      return d.status === "done" && d;
+    }, 30_000);
+    const unknownLanded = events(log).find((e) => e.event === "deploy-landed" && e.dutyId === unknown.duty_id);
+    check(
+      "restarted, the daemon holds the retried completion, follows its deploy and wakes the conversation",
+      /^Not done yet/.test(unknownLanded?.reply || "") && /^Deployed: deploy\.yml passed for [0-9a-f]{12} — /.test(unknownWoken?.deployReport || "") &&
+        events(log).filter((e) => e.event === "start" && e.dutyId === unknown.duty_id).length > sessionsBefore,
+      { unknownLanded, unknownWoken },
+    );
+    check("and the duty is done only after its deploy was checked", unknownDone?.outcome_summary === "Checked the deployed work: it is live.", unknownDone);
   } finally {
     daemon.kill("SIGTERM");
     await sleep(500);
+    standIn.closeAllConnections();
+    standIn.close();
     rmSync(outside, { recursive: true, force: true });
   }
 

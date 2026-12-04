@@ -6,8 +6,12 @@ command gets board secrets through `with-secrets`; CI keeps its GitHub secrets. 
 (see [The pieces](#the-pieces)). When what is built differs from what is written here, change this
 file in the same commit.
 
-It builds on [deploy-watch.md](deploy-watch.md), whose four pieces are queued and not built yet.
-That design leaves one hook for this one: `d.deployOutcome(run, repo, outcome)`.
+How the machine and the board agree on a wait — the two routes, the record, the daemon's steps and
+their tests — was redesigned after piece 3's reviews and is in
+[post-deploy-wait.md](post-deploy-wait.md). That file is right where the two differ.
+
+It builds on [deploy-watch.md](deploy-watch.md). That design leaves one hook for this one:
+`d.deployOutcome(run, repo, outcome)`.
 
 The planned [parent–child delivery](parent-child-delivery.md) protocol adds a strict
 exclusion: private child contributions are never landings, never enter a deploy wait,
@@ -121,9 +125,32 @@ no outcome, no finish count, no webhook ending, and no acceptance duty yet.
 - `profile.deploy.check_after` is true;
 - the duty has landed a commit (push or squash; `run.Landed`) in a repository whose method is `ci`
   or `ci-dispatch`, and that commit has not been followed for this duty yet;
-- this machine can follow it (`deploy.Available` in that clone);
-- the board takes `/duty/deploying`. A 404 means the board's function is older: the complete is
-  passed on as today, and the daemon logs this once per board.
+- this machine can follow it: the profile names a workflow for that repository, it has a clone
+  here, and `deploy.Available` in that clone;
+- the board takes `/duty/deploy-wait`. A 404 means the board's function is older: once a read has
+  shown the duty still active, the complete is passed on as today, and the daemon says so once per
+  board. A complete is never passed on for a refusal: the session is answered the board's words as an
+  error, or told to call `duty_complete` again when the answer is not known. The duty is neither
+  completed unchecked nor lost. Every answer, and what follows from it, is in
+  [post-deploy-wait.md](post-deploy-wait.md).
+
+The machine names the wait before it asks, by what landed, and puts what it asks the board to hold
+the duty for (each landing: repository, clone, commit, method, workflows) on record first. A retry,
+a later session and a restart name the same wait and follow the same record, whatever the profile
+says by then: unticking the box while a duty waits changes nothing for that duty, only for what
+lands next. Once a completion is held, every later `duty_complete` of that session gets the same
+answer and never reaches the board; and the board refuses an agent's complete on a duty that waits.
+A `ci-dispatch` workflow is started only after the board has been asked, just before each one,
+whether the duty still waits here in that wait: a dispatch cannot be taken back. A child of a
+delivery is never held: its parent's landing is what deploys.
+
+The summary goes to the board as the session gave it, masked: the board keeps 4,000 characters and
+refuses more, as for any completion, and that refusal is the session's answer.
+
+The wait covers every landed repository this machine can follow. One it cannot follow (no `gh`
+there, no clone, no workflow named) is left out of the wait, and is noted when the duty is done, as
+deploy-watch notes it, also when the duty is finished for nothing deploying. If none can be
+followed, nothing is held.
 
 Otherwise `duty_complete` is passed on unchanged. With `command` and `altengine`, the session deploys
 itself, so nothing is held. The prompt gives deploy steps to repository work sessions that can land
@@ -140,13 +167,13 @@ on the thread.
 
 Deploy-watch's `Follow` reports each workflow as it finishes, but it returns only at `Late`
 (20 minutes) when some named workflow never started. So it gains one more report, `settled`, which
-is never written as a note. `settled` comes once: when `Grace` (3 minutes) has passed and every run
-that started has been reported, or with `none`. The daemon acts when every followed repository has
-settled:
+is never written as a note. `settled` comes when `Grace` (3 minutes) has passed and every run that
+started has been reported, or with `none`. It comes again after a late run: see below, and
+deploy-watch.md. The daemon acts when every followed repository is settled:
 
 | Followed repositories, together | What happens |
 | --- | --- |
-| No workflow started (`none` everywhere) | `/duty/deployed` with `complete: true`: done, with `pending_outcome` and "Nothing deployed for <commit>: …". No session. |
+| No workflow started (`none` everywhere) | `/duty/deploy-report` with `complete: true`: done, with `pending_outcome` and "Nothing deployed for <commit>: …". No session. |
 | Any workflow `deployed` or `skipped` (superseded) | Woken with the report |
 | Any `failed` | Woken with the report and the failing log's tail (`FailedLog`). **No separate fix duty** while the duty is held: the duty that broke it fixes it, or hands it back as its role says. |
 | `running` at `Within` (60 min), `missing`, or a `Follow` error | Woken with the report, which tells it to look at the run itself with `gh run view <url>` |
@@ -154,8 +181,28 @@ settled:
 A run that shows up after the duty was woken or completed (a late run after `none`) is reported as
 deploy-watch reports it: a note, and a fix duty if it fails.
 
-The report goes in `deploy_report` (at most 4000 characters, clipped per workflow), and on the
-thread. The wake sets the duty `queued`, `immediate_blocker`, with affinity to the machine that
+The report goes in `deploy_report` (at most 4000 characters), and on the thread. Every outcome is
+masked before any of it is cut, and a cut never splits a `[secret:NAME]` marker. Every workflow
+keeps its line (a board may name five in each of nine repositories): what happened is always said,
+and the room left is shared out, the lines that need least first, for each run's address (whole or
+not at all) and the end of a failing log, where its error is. When even the lines themselves do not
+all fit, each says how it went first ("failed: …"), then the workflow and the repository, each
+keeping its start and its end, so that long names that differ at one end still differ.
+
+A run first seen after its repository's watch had settled (`started`, in deploy-watch), going or
+already finished, is a deploy known to have run. The watch says so the moment it reads the listing,
+before it asks GitHub anything more. While the duty is still held, that repository is no longer
+settled and the duty no longer counts as "nothing deployed": it waits for that run's outcome, or
+for `Within`.
+
+This machine answers for the duty's deploy until the board has said how the wait ended: by which of
+its reports, by the clock, or by a person. The board says so in answer to any report for that wait,
+however often it is sent, and in every read of the duty. While the board cannot be reached the
+report is sent again, with growing pauses, for as long as it takes (the function's clock wakes the
+duty at `wake_at`, and the next try is told so). Meanwhile every outcome is still gathered, the
+next try's report says it, and no fix duty is filed apart. A failure the duty was never told of —
+not in the report the board says it took, or gathered for a wait the clock or a person ended — is
+then filed as any late failure is. The wake sets the duty `queued`, `immediate_blocker`, with affinity to the machine that
 followed it. That machine claims it and resumes the same conversation (the record kept by
 `afterPark`), as the same role. On this board that role is QA, which landed it. `work.md` gets a
 block shown when resuming with a `deploy_report`:
@@ -169,7 +216,12 @@ block shown when resuming with a `deploy_report`:
 > `duty_enqueue` it and complete. Never wait for or poll a deploy yourself.
 
 A second landing after the wake (a fix) is held and followed again on the next `duty_complete`. A
-`duty_complete` with nothing new landed since the wake goes to the board as normal. Each round is
+`duty_complete` with nothing new landed since the wake goes to the board as normal. As in any
+session, `duty_complete` is refused until `duty_integrate` has succeeded in it, so the woken session
+integrates first (a no-op when it changed nothing), which is also what shows nothing is left
+unlanded. The wake block says so. The daemon keeps the commits a wait followed
+(`RunRecord.Followed`), so a landing is waited for once, and the watch of a finished duty skips
+them. Each round is
 one session, counted against the duty's `duty_minutes`. A role that keeps sending work back meets the
 team's bounce limit. So a deploy that never passes ends with a person asked.
 
@@ -179,10 +231,15 @@ team's bounce limit. So a deploy that never passes ends with a person asked.
 | --- | --- |
 | The deploy fails | The duty is woken with the log tail (above) |
 | Still running at 60 minutes | Woken with `running` and the run's URL |
-| The daemon restarts while a duty waits | `RunRecord.Deploy` (`since`, the commits followed, the round) is saved when the complete is held. On start, the daemon reads each such duty once (`Get`). If it is still `blocked` and waiting, it follows again from `Landed`, with what is left of `Within`. `Follow` lists runs by commit, so runs that finished while it was down are reported at once. Otherwise the record's `Deploy` is cleared. |
+| The daemon restarts while a duty waits, or before it learned whether the board took the hold | `RunRecord.Deploy` is written before the board is asked: the wait's id, when it was asked, whether the board is known to hold it, and each landing as it was asked to be held (repository, clone, commit, method, workflows). On start the daemon starts one worker per such record. It reads the duty, again until the board answers. If the duty waits on this machine in the recorded wait, it follows the recorded landings again with what is left of `Within` (`Options.Since`), whatever the profile says by then. `Follow` lists runs by commit, so runs that finished while it was down are reported at once. If the board never took the hold, the record is forgotten and its commits stay unfollowed: the next complete asks again. A `ci-dispatch` workflow whose dispatch was begun is **not** dispatched again; one that was not is dispatched now, after the board is asked. |
+| The session is still running when the daemon stops, or the duty cannot be read when the session ends | The record has `Deploy`, so the worker takes it up: at once when only the read failed, at the next start otherwise. |
+| A person moves or finishes the duty while it waits | That write clears the wait. The board answers the machine's next read or report that the wait ended, `moved`. The record is cleared, and a failed run gathered meanwhile is filed as any landing's is. |
+| The board cannot be reached when the deploy has settled | `/duty/deploy-report` is sent again until the board answers; a restart takes it up from the record. A try that was taken though its answer was lost makes the next one answer the same result, with the report it took. The function's clock wakes the duty at `wake_at` at the latest, and the next try is told that. |
+| A report or its answer is delayed until the duty waits for a later deploy | Each wait has its own id, which every report names. The board answers a report of another wait than the duty's latest with a 409 that changes nothing, and every change to this machine's record names the wait it is for. |
 | The machine never comes back | The function's clock wakes the duty at `wake_at` (90 minutes after the hold) with *"The machine following this deploy (<name>) did not report back. Check it yourself: `gh run list --commit <sha>`"*. Affinity is cleared, so any machine may take it. |
-| A person moves, answers or cancels the duty while it waits | That write clears the wait. The daemon's later `/duty/deployed` gets a 409 and is dropped. The clock's sweep re-reads each row before it acts. |
-| The daemon calls `/duty/deployed` twice | The second call gets a 409, which the daemon treats as already done |
+| A session starts on the duty while this machine still follows its deploy | The claim says how the wait ended. The wait is ended here with that (`endWait`) before the session touches the duty's work: nothing more is reported for it, and what is still followed is noted as any landing's deploy is. |
+| The board holds the duty for this machine in a wait the machine has no record of | Woken at once, with a report that says the runner does not know what that wait was following. |
+| The daemon sends the same report twice | The second is answered as the first was |
 
 ### Secrets for each deploy method
 
@@ -209,36 +266,37 @@ setup duty can propose `deploy.command`. Revisit it if sessions are seen to forg
 
 Two REST-only routes, used by the daemon and not offered over MCP, as `/duty/quiet` is. Both go in
 the `identify` allowlist in `index.js` and through `projectOfDuty`. Each body is read with `readJson`,
-`str` and `intIn`.
+`str` and `intIn`. Their exact contract — the order of their checks, their idempotent answers, the
+`deploy_wait` object they keep on the duty — is in [post-deploy-wait.md](post-deploy-wait.md). In
+short:
 
-- `POST /duty/deploy-wait` (first built as `/duty/deploying`; the name, the required `wait_id`, the
-  answer and what asking again does are in [post-deploy-wait.md](post-deploy-wait.md)) —
-  `{ duty_id, agent_id, wait_id, outcome_summary (required, ≤ 4000), waiting_for
-  (≤ 500, e.g. "deploy-site.yml, release.yml for 3f2a9c1b7d4e"), wait_minutes (15..180, default 90) }`.
-  The caller is an agent on a machine (`ctx.caller.machineId`). The duty must be `active`, kind
-  `work`, and held by `agent_id`, which must belong to that machine. Effect, in one transaction:
-  `status: blocked`, `waiting_on: "deploy"`, `wake_at`, `pending_outcome`, affinity to this machine,
-  holder and lane released, and the agent row freed (as `checkpointDuty` frees them). It
-  applies the same reviewed-role and unread-human-note checks as completing the active duty, so
-  holding a complete cannot bypass them. A thread entry
-  says *"Landed; waiting for its deploy (<waiting_for>) before it is done. What it did: <summary>"*.
-  It publishes the usual `duty` event. It answers `{ ok, status, wake_at }`.
-- `POST /duty/deploy-report` (first built as `/duty/deployed`; the name, the required `wait_id` and
-  `report_id`, the answer, and a report for a wait that has ended answering 200 rather than 409, are in
-  [post-deploy-wait.md](post-deploy-wait.md)) —
-  `{ duty_id, agent_id, wait_id, report_id, report (required, ≤ 4000), complete (boolean) }`.
-  The caller's machine must be the duty's `affinity.machine_id`. The duty must be `blocked` with
-  `waiting_on: "deploy"`, or the answer is 409. `complete: false` sets `queued`, `immediate_blocker`,
-  `deploy_report: report`, a fresh affinity, and `waiting_on`/`wake_at` cleared, and adds a thread
-  note. `complete: true` finishes it through `finishDuty(…, "done")`, with `pending_outcome` and the
-  report as the outcome. So acceptance, schedule outcomes, note removal and webhooks behave as they do
-  for any finish. If a person left an unread note while it waited, it wakes instead, so the next
-  session receives the note. The combined outcome is capped at 4000 characters, retaining part of
-  both the earlier summary and the report when necessary.
+- `POST /duty/deploy-wait` — `{ duty_id, agent_id, wait_id, outcome_summary (required, ≤ 4000),
+  waiting_for (≤ 500, e.g. "deploy-site.yml, release.yml for 3f2a9c1b7d4e"), wait_minutes (15..180,
+  default 90) }`. The caller is an agent on a machine (`ctx.caller.machineId`). The duty must be
+  `active`, kind `work`, and held by `agent_id`, which must belong to that machine. Effect, in one
+  transaction: `status: blocked`, `waiting_on: "deploy"`, `wake_at`, `pending_outcome`,
+  `deploy_wait` with the machine's `wait_id`, affinity to this machine, holder and lane released, and
+  the agent row freed (as `checkpointDuty` frees them). It applies the same reviewed-role and
+  unread-human-note checks as completing the active duty, so holding a complete cannot bypass them.
+  A thread entry says *"Landed; waiting for its deploy (<waiting_for>) before it is done. What it
+  did: <summary>"*. It publishes the usual `duty` event. The same `wait_id` again, while the duty
+  waits in it, answers the same and writes nothing; after that wait ended, it is refused.
+- `POST /duty/deploy-report` — `{ duty_id, agent_id, wait_id, report_id, report (required, ≤ 4000),
+  complete (boolean) }`. For the duty's latest wait only (else 409), from the machine that holds it.
+  `complete: false` sets `queued`, `immediate_blocker`, `deploy_report: report`, a fresh affinity,
+  and `waiting_on`/`wake_at` cleared, and adds a thread note. `complete: true` finishes it through
+  `finishDuty(…, "done")`, with `pending_outcome` and the report as the outcome. So acceptance,
+  schedule outcomes, note removal and webhooks behave as they do for any finish. If a person left an
+  unread note while it waited, it wakes instead, so the next session receives the note. The combined
+  outcome is capped at 4000 characters, retaining part of both the earlier summary and the report
+  when necessary. A report for a wait that has already ended is answered with how it ended, and
+  changes nothing.
 
-New fields on `duties`: `waiting_on`, `wake_at`, `pending_outcome`, `deploy_report`, and
-`waiting_for` (the bounded workflow/commit description, kept so the timeout report identifies the
-deploy). Every other write that changes the status of a waiting duty sets `waiting_on`, `waiting_for`
+`/duty/complete` and `/duty/fail` from an agent are refused for a duty that waits for its deploy.
+
+New fields on `duties`: `waiting_on`, `wake_at`, `pending_outcome`, `deploy_report`, `deploy_wait`
+(the latest wait and how it ended, kept after it), and `waiting_for` (the bounded workflow/commit
+description, kept so the timeout report identifies the deploy). Every other write that changes the status of a waiting duty sets `waiting_on`, `waiting_for`
 and `wake_at` to null: resolve,
 update, a checkpoint with `set_status`, cancel and finish. `deploy_report` is cleared by any write
 that takes the duty out of `active` (park, handoff, finish), so only the session it woke is shown it.
@@ -282,21 +340,30 @@ No browser grant changes: the console already reads `duties` rows.
 - `board.Deploy` gains `CheckAfter`, `CheckNote`, `Secrets`. `board.Duty` gains `WaitingOn`,
   `WakeAt`, `PendingOutcome`, `DeployReport`. The client gains `Deploying` and `Deployed`.
 - `callTool` holds `duty_complete` under the rules above, after `guard` and before the `Files`
-  branch. It calls `/duty/deploying`, saves `RunRecord.Deploy`, and answers the session. On the
-  board's 404 it passes the complete on.
-- `execute` sees `blocked` and calls `afterPark` (unchanged). It then starts the follow for a record
-  with `Deploy` set, through deploy-watch's `watchDeploy`/`Follow`, one per landed repository. Each
+  branch (`holdForDeploy` in `cli/internal/daemon/deploywait.go`). It writes `RunRecord.Deploy`,
+  calls `/duty/deploy-wait`, and answers the session. It never follows and never reports.
+- One worker per waiting duty (`driveWait`) does the rest from the record: it learns from the board
+  whether the duty waits here in that wait, follows each recorded landing through deploy-watch's
+  `followDeploy`/`Follow`, and when every repository has `settled` sends `/duty/deploy-report` until
+  the board answers. It is started when a session of the duty has ended (`execute` sees `blocked`
+  and calls `afterPark`, unchanged) and for every such record when the daemon starts. Each
   `d.deployOutcome` keeps deploy-watch's notes. While the duty is held, it also adds the outcome to
-  the run's report and skips the fix duty. When every repository has `settled`, it calls
-  `/duty/deployed`, then clears `RunRecord.Deploy`.
-- On start, `resumeDeployWaits` does the restart handling above.
+  the wait's report and skips the fix duty. `complete: true` is sent only when every landing said
+  "nothing to deploy" and nothing said otherwise, and no run was seen going.
+- One function ends a wait (`endWait`), with the board's word on how it ended: it files what the
+  wait put off and was not told, clears `RunRecord.Deploy`, and, when the board answers `done`,
+  notes each landing no wait could follow and leaves the duty's worktree and record to
+  `sweepFinished`, which the loop that starts sessions runs: it never removes what a session is
+  using. A session starting on the duty ends its wait first, with what its claim says.
+- `DUTYBOARD_DEPLOY_SECONDS` shortens how long a deploy is followed, for the smoke suites: that many
+  seconds for each of `Follow`'s minutes.
 - `cli/internal/prompt/templates/work.md`: the wake block. For CI, `system.md` will say the duty
   waits for its deploy when `CheckAfter` is set. For `command` and `altengine`, `system.md` describes
   the method and gives eligible sessions the deploy steps after a successful landing, including a
   `with-secrets` line for commands that need secrets. With `CheckAfter`, it asks them to check after
   deploying.
 - A readiness item `deploy_checks` (`state: ok`, `needed: false`), present on a daemon that holds
-  completes. The console reads its absence to say which machines must be updated. Item keys are
+  completes, with the boards that have the box ticked in `boards`. The console reads its absence to say which machines must be updated. Item keys are
   free strings, so the function needs no change for it.
 
 ### Console (`app/`)
@@ -333,7 +400,7 @@ No browser grant changes: the console already reads `duties` rows.
 | Mix | What happens |
 | --- | --- |
 | New function, old daemon | `check_after` is ignored and duties complete on landing as today. The console names the machines to update. |
-| New daemon, old function | `/duty/deploying` returns 404, so the complete is passed on as today |
+| New daemon, old function | `/duty/deploy-wait` returns 404, so the complete is passed on as today. A function that has only piece 1's `/duty/deploying` is old in this sense: nothing released ever called it. |
 | Function rolled back while a duty waits | The sweep is gone: the duty stays Blocked, with its thread saying why, until a person answers it. Nothing is lost. |
 | Daemon rolled back while a duty waits | The function's clock wakes it at `wake_at`, on any machine |
 
@@ -351,9 +418,11 @@ Each can be shipped and tested on its own. Filed in this order (`external_ref` i
    the profile shape, so it can be built against the tests' fake board before piece 1 lands.
    Independent of deploy-watch.
 3. **Daemon: hold, follow, wake** — `duty_01M8VP1G844GJVQ3DQ1PJ4ZK30` (`post-deploy-3-daemon`),
-   Senior Engineer. `cli/`, `scripts/`. Needs piece 1 and deploy-watch piece 2
-   (`duty_01M8TWTG1ANMQRP20XPNVBAVYW`). Other repositories are followed once deploy-watch piece 3
-   (`duty_01M8TWVAQNX4CRN5JV7GNQRYWX`) has landed.
+   Senior Engineer. Rebuilt in two pieces after its reviews, as [post-deploy-wait.md](post-deploy-wait.md)
+   says: **3a**, the function's side of the wait (`post-deploy-3a-function`: `functions/`, `scripts/`),
+   which lands first; then **3b**, the daemon (that duty: `cli/`, `scripts/`). Needs piece 1 and
+   deploy-watch piece 2 (`duty_01M8TWTG1ANMQRP20XPNVBAVYW`). Other repositories are followed once
+   deploy-watch piece 3 (`duty_01M8TWVAQNX4CRN5JV7GNQRYWX`) has landed.
 4. **Console** — `duty_01M8VP1S868GAVVD24K10MHAN7` (`post-deploy-4-console`), Engineer. `app/`,
    `scripts/`. Needs piece 1 and deploy-watch piece 4 (`duty_01M8TWW6XEACQ2XP0QAMBG748B`), which
    reworks the same section of the settings form.
@@ -378,7 +447,9 @@ Each can be shipped and tested on its own. Filed in this order (`external_ref` i
    - resolve, update and cancel each clear the wait;
    - the sweep wakes a duty past `wake_at`, skips one that has moved, and takes at most 20;
    - the merge rules for the three fields; removing a secret drops it from `deploy.secrets`;
-   - both routes in the outsider matrix.
+   - both routes in the outsider matrix;
+   - since 3a: the routes' new names and their idempotent answers, as listed in
+     [post-deploy-wait.md](post-deploy-wait.md).
 2. `cli/internal/prompt/prompt_test.go`: a `command` deploy with no secrets, with two, with a `'` in
    the command, and on Windows; the check line for `command` and `altengine`.
 3. Go, with the tests' fake board and deploy-watch's scripted `GitHub`:
@@ -390,12 +461,16 @@ Each can be shipped and tested on its own. Filed in this order (`external_ref` i
    - `running` at `Within`: woken;
    - a restart: the duty is followed again from `RunRecord.Deploy`;
    - a second landing after the wake is held again; nothing new landed, the complete is passed on;
-   - a late run after a `none` completion: a note, and a fix duty if it fails.
+   - a late run after a `none` completion: a note, and a fix duty if it fails;
+   - the protocol under lost, late and refused answers, and restarts: the table in
+     [post-deploy-wait.md](post-deploy-wait.md).
 
    End to end, `scripts/smoke-runner.mjs` on the emulator, with a new `scripts/fake-gh.mjs` on
-   `PATH` (as `fake-claude.mjs` stands in for the agent). It answers `auth status` and a scripted
-   `actions/runs?head_sha=` list. Check: land, held as Blocked, woken with the report, resumed in the
-   same conversation, completed. And a `none` landing completes with no second session.
+   `PATH` (as `fake-claude.mjs` stands in for the agent). It answers `auth status`, a scripted
+   `actions/runs?head_sha=` list, the jobs list and the failed log. Check: land, held as Blocked,
+   woken with the report, resumed in the same conversation, completed. A `none` landing completes
+   with no second session. A failed deploy wakes the duty with the log, and its fix is held again.
+   `scripts/smoke-team.mjs` checks that the reviewer lands and is the role woken.
 4. A new `scripts/deploy-check-browser.mjs` on the emulator, at desktop and 390 px, light and dark:
    tick, add a note, pick secrets for `command`, save, reload; a waiting duty's card and drawer; the
    "update <machine>" line; keyboard focus.
@@ -409,7 +484,7 @@ that is woken.
 | Risk | How it is met |
 | --- | --- |
 | A duty stuck in Blocked | The clock wakes it at `wake_at`, and a person can answer it at any time. Tested. |
-| The daemon wakes a duty a person has already moved | `/duty/deployed` returns 409 unless the duty is still waiting, and the sweep re-reads each row. Tested. |
+| The daemon wakes a duty a person has already moved | `/duty/deploy-report` changes nothing unless the duty is still waiting in that wait, and answers how the wait ended; the sweep re-reads each row. Tested. |
 | Every landing waits up to 20 minutes because one named workflow never starts | `settled` comes at `Grace` once the started runs are reported, not at `Late`. Tested. |
 | The woken session no longer knows what it claimed | `pending_outcome` is in the prompt and on the thread |
 | A deploy that never passes loops | Each round is one session, counted against `duty_minutes`, and the bounce limit applies, so a person is asked |
@@ -418,9 +493,10 @@ that is woken.
 
 ## Rollout
 
-Pieces 1 and 4 publish a site release. Pieces 2 and 3 publish a CLI release (landing on `main` is
-publication). Nothing changes on a board until its owner ticks the box, its function is upgraded
-from the deploy link, and its machines run `alt update altlimit/dutyboard && dutyboard --service`.
+Pieces 1, 3a and 4 publish a site release. Pieces 2 and 3b publish a CLI release (landing on `main`
+is publication). Nothing changes on a board until its owner ticks the box, its function is upgraded
+from the deploy link (to one with 3a), and its machines run
+`alt update altlimit/dutyboard && dutyboard --service`.
 Piece 2's `with-secrets` line appears as soon as an owner names `deploy.secrets`.
 
 For this board: once deploy-watch and these pieces have landed, set the workflow files to

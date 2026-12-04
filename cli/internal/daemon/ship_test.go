@@ -160,9 +160,9 @@ func TestDeploymentReports(t *testing.T) {
 				profile.Workflow = "ignored.yml"
 				profile.Workflows = []string{"deploy-site.yml", "release.yml"}
 			}
-			d.followDeploy(t.Context(), run, worktree.Spec{Repo: repo}, landedSHA, profile, deploy.Options{
+			d.followDeploy(t.Context(), run, landing{worktree.Spec{Repo: repo}, landedSHA, profile}, deploy.Options{
 				Poll: 3 * time.Millisecond, Grace: 25 * time.Millisecond, Late: 80 * time.Millisecond, Within: 130 * time.Millisecond,
-			})
+			}, nil)
 			notes, fixes := fake.reports()
 			if !slices.Equal(notes, tc.wantNotes) || len(fixes) != len(tc.wantFailed) {
 				t.Fatalf("notes = %q, fixes = %v; want notes %q and %d fixes", notes, fixes, tc.wantNotes, len(tc.wantFailed))
@@ -204,9 +204,9 @@ func TestMissingDispatchedDeployment(t *testing.T) {
 	}}
 	d := &Daemon{github: g, api: board.New(srv.URL, "key"), log: log.New(io.Discard, "", 0)}
 	run := &Run{Board: "b", DutyID: "duty_ci", Agent: "m/1"}
-	d.followDeploy(t.Context(), run, worktree.Spec{Repo: dir, Base: "main"}, landedSHA,
-		board.Deploy{Method: "ci-dispatch", Workflows: []string{"--repo=other/project", "release.yml"}},
-		deploy.Options{Poll: 2 * time.Millisecond, Grace: 15 * time.Millisecond, Late: 90 * time.Millisecond, Within: 150 * time.Millisecond})
+	d.followDeploy(t.Context(), run, landing{worktree.Spec{Repo: dir, Base: "main"}, landedSHA,
+		board.Deploy{Method: "ci-dispatch", Workflows: []string{"--repo=other/project", "release.yml"}}},
+		deploy.Options{Poll: 2 * time.Millisecond, Grace: 15 * time.Millisecond, Late: 90 * time.Millisecond, Within: 150 * time.Millisecond}, nil)
 	notes, fixes := fake.reports()
 	want := []string{
 		"Could not start --repo=other/project for 0123456789ab: a workflow name cannot start with a dash",

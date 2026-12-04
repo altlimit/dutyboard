@@ -54,8 +54,13 @@ type Run struct {
 	// removed when the run ends, so one killed outright leaves nothing behind it.
 	SecretsDir string
 	redactions runRedactions
-	repoMu     sync.Mutex // serializes worktree operations and protects landed
+	repoMu     sync.Mutex // serializes worktree operations and protects landed, followed and held
 	landed     map[string]string
+	followed   map[string]string // repository → the last commit a deploy wait followed
+	// holdMu lets one duty_complete at a time ask for the duty to be held for its deploy.
+	holdMu sync.Mutex
+	// Child is a duty whose work is delivered through its parent's landing, never its own.
+	Child bool
 
 	mu         sync.Mutex
 	st, det    string
@@ -155,7 +160,7 @@ func (r *Run) loadRecord() state.RunRecord {
 	defer r.repoMu.Unlock()
 	records, _ := state.RunRecords()
 	rec := records[r.DutyID]
-	r.landed = maps.Clone(rec.Landed)
+	r.landed, r.followed = maps.Clone(rec.Landed), maps.Clone(rec.Followed)
 	return rec
 }
 
@@ -165,10 +170,21 @@ func (r *Run) landedCommit(repo string) string {
 	return r.landed[repo]
 }
 
+// unfollowedCommit is the commit landed in repo, unless a deploy wait has followed it.
+func (r *Run) unfollowedCommit(repo string) string {
+	r.repoMu.Lock()
+	defer r.repoMu.Unlock()
+	if commit := r.landed[repo]; commit != r.followed[repo] {
+		return commit
+	}
+	return ""
+}
+
 // launch starts a session for a claimed (or already held) duty.
 func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.Duty, resuming bool) {
 	rctx, cancel := context.WithCancel(ctx)
 	run := &Run{Board: boardID, DutyID: duty.ID, Agent: agent, Kind: duty.Kind, Title: duty.Title, Token: randomHex(24), cancel: cancel, team: duty.Team, Report: duty.Report,
+		Child:      duty.DeliveryParentID != "",
 		SecretsDir: state.Path("run", "secrets", randomHex(12))}
 	// A claim hands over the notes so far. A duty resumed after this daemon was stopped may have more,
 	// written while nothing was listening.
@@ -189,6 +205,8 @@ func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.
 		defer cancel()
 		d.execute(ctx, rctx, run, duty, resuming)
 		d.endRun(run)
+		// Whatever wait is on the duty's record now has no session: its worker takes it from here.
+		d.startWait(ctx, run.DutyID)
 		if ctx.Err() == nil {
 			report, cancelReport := context.WithTimeout(context.Background(), 30*time.Second)
 			d.report(report, boardID)
@@ -265,6 +283,10 @@ func (d *Daemon) rulesFor(ctx context.Context, boardID string) (int, string) {
 // execute works one duty until the board says it is no longer this session's to work. dctx is the
 // daemon's own context; rctx is the session's, which a person moving the duty cancels.
 func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty, resuming bool) {
+	// A duty being worked no longer waits for a deploy: a person moved it, or it was woken. Whatever
+	// wait this machine has for it ends before this session touches the duty's work, by what the
+	// board says became of it.
+	d.endWait(dctx, run, duty.DeployWait)
 	v := d.view(run.Board)
 	if records, _ := state.RunRecords(); duty.Check != "" && records[run.DutyID].Check == "" {
 		if d.check(dctx, rctx, run, v, duty) {
@@ -489,13 +511,15 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		if err != nil {
 			d.log.Printf("reading %s after its session: %v", run.DutyID, err)
 			_ = state.SaveRunRecord(run.DutyID, &rec)
-			return
+			return // a wait on its record is its worker's, which reads until the board answers
 		}
 
+		// The board has it waiting here in a wait this machine has no record of: nothing follows it.
+		d.wakeIfUnknown(dctx, run, fresh)
 		switch fresh.Status {
 		case "done", "failed":
 			if fresh.Status == "done" {
-				d.watchDeploy(dctx, run, v, deploy.Options{})
+				d.watchDeploy(dctx, run, v, d.followOptions())
 			}
 			res := run.integration()
 			keepBranch := res != nil && res.Mode == worktree.ModeBranch && !res.NoOp
@@ -511,6 +535,9 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 				_ = state.SaveRunRecord(run.DutyID, nil)
 				return
 			}
+			// Still this run's to work: a wait asked for and not taken, or one a person ended by moving
+			// the duty back, is over before the next session asks again.
+			d.endWait(dctx, run, fresh.DeployWait)
 			if outcome.Limited && !run.byBoard.Load() {
 				until := outcome.ResetsAt
 				if until.IsZero() || !until.After(time.Now()) {

@@ -21,26 +21,57 @@ import (
 	"github.com/altlimit/dutyboard/cli/internal/worktree"
 )
 
-// watchDeploy follows each landing off the session's lane. Resolve the clones while the
-// worktrees still exist, since the board's configured clones may have changed during the duty.
-func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, opts deploy.Options) {
-	if v.Profile == nil {
-		return
+// landing is one repository's landed commit, and how that repository deploys.
+type landing struct {
+	spec     worktree.Spec
+	commit   string
+	settings board.Deploy
+}
+
+// label names the landing in notes: its commit, and its repository when that is not the main one.
+func (l landing) label() string {
+	label := fmt.Sprintf("%.12s", l.commit)
+	if l.spec.Name != "" {
+		label += " in `" + l.spec.Name + "`"
 	}
-	start := func(spec worktree.Spec, commit string, settings board.Deploy) {
+	return label
+}
+
+// place names the landing in a few words: its repository, or its commit in the main one.
+func (l landing) place() string {
+	if l.spec.Name != "" {
+		return l.spec.Name
+	}
+	return fmt.Sprintf("%.12s", l.commit)
+}
+
+// landings are the commits a duty landed in the repositories CI deploys, which no deploy wait has
+// followed. Resolve the clones while the worktrees still exist, since the board's configured clones
+// may have changed during the duty.
+func (d *Daemon) landings(ctx context.Context, run *Run, v board.BoardView) []landing {
+	if v.Profile == nil {
+		return nil
+	}
+	var out []landing
+	if commit := run.unfollowedCommit(""); commit != "" && v.Profile.Deploy.WatchesCI() {
+		out = append(out, landing{run.Spec, commit, v.Profile.Deploy})
+	}
+	for _, repo := range v.Profile.Repos {
+		if commit := run.unfollowedCommit(repo.Name); commit != "" && repo.Deploy.WatchesCI() {
+			out = append(out, landing{d.repoSpec(ctx, run.Board, run.DutyID, repo), commit, repo.Deploy})
+		}
+	}
+	return out
+}
+
+// watchDeploy follows each landing off the session's lane.
+func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, opts deploy.Options) {
+	for _, l := range d.landings(ctx, run, v) {
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
-			d.followDeploy(ctx, run, spec, commit, settings, opts)
+			d.followDeploy(ctx, run, l, opts, nil)
 		}()
-	}
-	if commit := run.landedCommit(""); commit != "" && v.Profile.Deploy.WatchesCI() {
-		start(run.Spec, commit, v.Profile.Deploy)
-	}
-	for _, repo := range v.Profile.Repos {
-		if commit := run.landedCommit(repo.Name); commit != "" && repo.Deploy.WatchesCI() {
-			start(d.repoSpec(ctx, run.Board, run.DutyID, repo), commit, repo.Deploy)
-		}
 	}
 }
 
@@ -51,18 +82,30 @@ func deployBase(ctx context.Context, spec worktree.Spec) string {
 	return worktree.DefaultBranch(ctx, spec.Repo, worktree.Remote(ctx, spec.Repo))
 }
 
-func (d *Daemon) followDeploy(ctx context.Context, run *Run, spec worktree.Spec, commit string, profile board.Deploy, opts deploy.Options) {
-	landing := fmt.Sprintf("%.12s", commit)
-	if spec.Name != "" {
-		landing += " in `" + spec.Name + "`"
+// followDeploy follows one landing's workflows and notes each outcome on the duty. For a duty held
+// for its deploy, watch gathers them for its wait (see deployWait), and a dispatched workflow is
+// started under the wait's rules (dispatchHeld).
+func (d *Daemon) followDeploy(ctx context.Context, run *Run, l landing, opts deploy.Options, watch *landingWatch) {
+	spec, label := l.spec, l.label()
+	// However the watch ends, its landing has settled.
+	settle := func() {
+		if ctx.Err() == nil {
+			watch.settle()
+		}
 	}
-	workflows := profile.Watched()
+	defer settle()
+	workflows := l.settings.Watched()
+	unseen := func(msg string) {
+		watch.add(deploy.Missing, reportLine{head: msg, rest: " Look at it yourself: `gh run list --commit " + l.commit + "`.",
+			verdict: "not seen", what: strings.Join(workflows, ", "), where: l.place()}, 0, nil)
+		d.deployNote(ctx, run, msg)
+	}
 	if len(workflows) == 0 {
-		d.deployNote(ctx, run, fmt.Sprintf("CI deploys %s, but the board's profile names no workflow, so the runner did not watch it.", landing))
+		unseen(fmt.Sprintf("CI deploys %s, but the board's profile names no workflow, so the runner did not watch it.", label))
 		return
 	}
 	if spec.Repo == "" {
-		d.deployNote(ctx, run, fmt.Sprintf("Did not see %s finish for %s: the repository has no clone on this machine.", strings.Join(workflows, ", "), landing))
+		unseen(fmt.Sprintf("Did not see %s finish for %s: the repository has no clone on this machine.", strings.Join(workflows, ", "), label))
 		return
 	}
 	github := d.github
@@ -71,13 +114,19 @@ func (d *Daemon) followDeploy(ctx context.Context, run *Run, spec worktree.Spec,
 		available := deploy.Available(check, spec.Repo)
 		cancel()
 		if !available {
-			d.deployNote(ctx, run, fmt.Sprintf("CI (%s) deploys %s; not watched, because %v.", strings.Join(workflows, ", "), landing, deploy.ErrNoGH))
+			unseen(fmt.Sprintf("CI (%s) deploys %s; not watched, because %v.", strings.Join(workflows, ", "), label, deploy.ErrNoGH))
 			return
 		}
 		github = deploy.CLI{Mask: run.masker}
 	}
-	opts.Dispatched = profile.Method == "ci-dispatch"
-	if opts.Dispatched {
+	opts.Dispatched = l.settings.Method == "ci-dispatch"
+	switch {
+	case opts.Dispatched && watch != nil:
+		still := false
+		if workflows, still = d.dispatchHeld(ctx, run, l, watch.wait, unseen); !still {
+			return
+		}
+	case opts.Dispatched:
 		base := deployBase(ctx, spec)
 		var dispatched []string
 		for _, workflow := range workflows {
@@ -85,18 +134,26 @@ func (d *Daemon) followDeploy(ctx context.Context, run *Run, spec worktree.Spec,
 			err := deploy.Dispatch(call, spec.Repo, workflow, base, run.masker)
 			cancel()
 			if err != nil {
-				d.deployNote(ctx, run, fmt.Sprintf("Could not start %s for %s: %v", workflow, landing, err))
+				unseen(fmt.Sprintf("Could not start %s for %s: %v", workflow, label, err))
 				continue
 			}
 			dispatched = append(dispatched, workflow)
 		}
 		workflows = dispatched
 	}
-	err := deploy.Follow(ctx, github, spec.Repo, commit, workflows, opts, func(outcome deploy.Outcome) {
-		d.deployOutcome(ctx, run, spec, landing, outcome)
+	err := deploy.Follow(ctx, github, spec.Repo, l.commit, workflows, opts, func(outcome deploy.Outcome) {
+		switch outcome.Kind {
+		case deploy.Settled:
+			settle()
+		case deploy.Started:
+			// Known to be deploying: a duty still held waits for how it goes.
+			watch.unsettle()
+		default:
+			d.deployOutcome(ctx, run, l, outcome, watch)
+		}
 	})
 	if err != nil && ctx.Err() == nil {
-		d.deployNote(ctx, run, fmt.Sprintf("Did not see %s finish for %s: %v", strings.Join(workflows, ", "), landing, err))
+		unseen(fmt.Sprintf("Did not see %s finish for %s: %v", strings.Join(workflows, ", "), label, err))
 	}
 }
 
@@ -106,18 +163,24 @@ func (d *Daemon) deployNote(ctx context.Context, run *Run, msg string) {
 	}
 }
 
-func (d *Daemon) deployOutcome(ctx context.Context, run *Run, spec worktree.Spec, landing string, outcome deploy.Outcome) {
+// deployOutcome notes one workflow's outcome on the duty. A failed deploy is filed as a duty to fix
+// it, unless watch's wait still holds the duty that landed it: that duty is woken with the failure
+// instead. What the woken session is told is the note, and what only it needs after it.
+func (d *Daemon) deployOutcome(ctx context.Context, run *Run, l landing, outcome deploy.Outcome, watch *landingWatch) {
+	spec, landing := l.spec, l.label()
 	workflow, result := outcome.Workflow, outcome.Run
-	var note string
+	line := reportLine{what: workflow, where: l.place()}
+	note := func() string { return line.head + line.rest }
 	switch outcome.Kind {
 	case deploy.Deployed:
-		note = fmt.Sprintf("Deployed: %s passed for %s — %s", workflow, landing, result.URL)
+		line.verdict, line.head, line.rest = "deployed", fmt.Sprintf("Deployed: %s passed for %s", workflow, landing), " — "+result.URL
 	case deploy.Skipped:
+		line.verdict = "not deployed"
 		if len(outcome.SkippedJobs) == 0 {
-			note = fmt.Sprintf("Not deployed: %s was skipped for %s. %s", workflow, landing, result.URL)
+			line.head, line.rest = fmt.Sprintf("Not deployed: %s was skipped for %s.", workflow, landing), " "+result.URL
 		} else {
-			note = fmt.Sprintf("Not deployed: %s passed for %s but skipped %s — usually because a newer commit superseded this one. %s",
-				workflow, landing, strings.Join(outcome.SkippedJobs, ", "), result.URL)
+			line.head = fmt.Sprintf("Not deployed: %s passed for %s but skipped %s", workflow, landing, strings.Join(outcome.SkippedJobs, ", "))
+			line.rest = " — usually because a newer commit superseded this one. " + result.URL
 		}
 	case deploy.None:
 		var detail string
@@ -129,36 +192,61 @@ func (d *Daemon) deployOutcome(ctx context.Context, run *Run, spec worktree.Spec
 		default:
 			detail = "none of " + strings.Join(names, ", ") + " started"
 		}
-		note = fmt.Sprintf("Nothing to deploy for %s: %s for this commit.", landing, detail)
+		line.verdict, line.what = "nothing to deploy", strings.Join(outcome.Workflows, ", ")
+		line.head = fmt.Sprintf("Nothing to deploy for %s: %s for this commit.", landing, detail)
 	case deploy.Running:
-		note = fmt.Sprintf("%s was still %s for %s after 60 minutes; the runner stopped following it — %s", workflow, result.Status, landing, result.URL)
+		line.verdict = "still " + orDefault(result.Status, "running")
+		line.head = fmt.Sprintf("%s was still %s for %s after 60 minutes", workflow, result.Status, landing)
+		line.rest = "; the runner stopped following it — " + result.URL
+		told := line
+		told.rest += " Look at it yourself: `gh run view " + result.URL + "`."
+		watch.add(outcome.Kind, told, 0, nil)
+		d.deployNote(ctx, run, note())
+		return
 	case deploy.Missing:
-		note = fmt.Sprintf("Did not see %s start for %s after dispatching it.", workflow, landing)
+		line.verdict = "not started"
+		line.head = fmt.Sprintf("Did not see %s start for %s after dispatching it.", workflow, landing)
+		told := line
+		told.rest = " Look at it yourself: `gh run list --workflow " + workflow + "`."
+		watch.add(outcome.Kind, told, 0, nil)
+		d.deployNote(ctx, run, note())
+		return
 	case deploy.Failed:
 		call, cancel := context.WithTimeout(ctx, 20*time.Second)
 		logTail := deploy.FailedLog(call, spec.Repo, result.ID, 2400, run.masker)
 		cancel()
-		brief := fmt.Sprintf("%s finished %s for %s, which %q landed. Run: %s\n\n",
-			workflow, orDefault(result.Conclusion, result.Status), landing, run.Title, result.URL)
-		if spec.Name != "" {
-			brief += "Open `" + spec.Name + "` with `duty_repo_open`. "
+		// What is done about a failed deploy no held duty is woken with: a duty of its own to fix it.
+		file := func() {
+			brief := fmt.Sprintf("%s finished %s for %s, which %q landed. Run: %s\n\n",
+				workflow, orDefault(result.Conclusion, result.Status), landing, run.Title, result.URL)
+			if spec.Name != "" {
+				brief += "Open `" + spec.Name + "` with `duty_repo_open`. "
+			}
+			brief += fmt.Sprintf("Fix what broke so the deploy passes, then integrate as usual.\n\nFailing steps (tail):\n```\n%s\n```", logTail)
+			id, err := d.api.Enqueue(ctx, run.Board, map[string]any{
+				"title":        clip(run.mask("Fix the failed deploy of "+landing+" ("+workflow+")"), 197),
+				"brief":        clip(run.mask(brief), 3900),
+				"priority":     "immediate_blocker",
+				"spawned_by":   run.DutyID,
+				"agent_id":     run.Agent,
+				"external_ref": fmt.Sprintf("deploy-failed:%d", result.ID),
+			})
+			if err != nil {
+				d.log.Printf("filing the failed deploy of %s: %v", landing, err)
+				return
+			}
+			d.deployNote(ctx, run, fmt.Sprintf("%s failed for %s (%s). Filed %s to fix it.", workflow, landing, result.URL, id))
 		}
-		brief += fmt.Sprintf("Fix what broke so the deploy passes, then integrate as usual.\n\nFailing steps (tail):\n```\n%s\n```", logTail)
-		id, err := d.api.Enqueue(ctx, run.Board, map[string]any{
-			"title":        clip(run.mask("Fix the failed deploy of "+landing+" ("+workflow+")"), 197),
-			"brief":        clip(run.mask(brief), 3900),
-			"priority":     "immediate_blocker",
-			"spawned_by":   run.DutyID,
-			"agent_id":     run.Agent,
-			"external_ref": fmt.Sprintf("deploy-failed:%d", result.ID),
-		})
-		if err != nil {
-			d.log.Printf("filing the failed deploy of %s: %v", landing, err)
+		line.verdict, line.head, line.rest, line.log = "failed", fmt.Sprintf("%s failed for %s", workflow, landing), " ("+result.URL+").", logTail
+		if watch.add(outcome.Kind, line, result.ID, file) {
+			d.deployNote(ctx, run, note())
 			return
 		}
-		note = fmt.Sprintf("%s failed for %s (%s). Filed %s to fix it.", workflow, landing, result.URL, id)
+		file()
+		return
 	}
-	d.deployNote(ctx, run, note)
+	watch.add(outcome.Kind, line, 0, nil)
+	d.deployNote(ctx, run, note())
 }
 
 func orDefault(s, def string) string {

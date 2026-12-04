@@ -102,7 +102,7 @@ These are in force on this board. Follow them in everything you do for this duty
 {{- end}}
 {{- if .Deploy.Method}}
 - Deploys by: {{.Deploy.Method}}{{with .Deploy.Watched}} ({{join . ", "}}){{end}}{{if and (eq .Deploy.Method "command") (not $.HasDeployCommand)}} (no deploy command configured){{else if .Deploy.Command}} — `{{.Deploy.Command}}`{{end}}
-{{- if eq .Deploy.Method "ci" "ci-dispatch"}} — the daemon watches CI after your work lands; do not trigger or wait for it yourself.{{end}}
+{{- if eq .Deploy.Method "ci" "ci-dispatch"}} — the daemon watches CI after your work lands; do not trigger or wait for it yourself.{{if .Deploy.CheckAfter}} This board checks each deploy before a duty is done: when your landing deploys, `duty_complete` answers that the duty waits for its deploy. Stop then; the runner wakes this conversation with the outcome, to check the deployed work.{{end}}{{end}}
 {{- if $.CanDeployAfterIntegration}}
 {{- $command := ""}}
 {{- if eq .Deploy.Method "command"}}

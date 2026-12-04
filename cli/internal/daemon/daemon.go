@@ -76,6 +76,8 @@ type Daemon struct {
 	// longer name — from interleaving with another, or with storing secrets checked against the boards.
 	// Taken before mu, never while holding it.
 	refreshMu sync.Mutex
+	// endMu lets one deploy wait at a time be closed (closeWait).
+	endMu sync.Mutex
 
 	mu           sync.Mutex
 	me           *board.Me
@@ -97,6 +99,8 @@ type Daemon struct {
 	problems     map[string]string        // board → what stops this machine working it
 	notices      map[string]string        // board → what the owner should fix, which does not stop work
 	access       map[string]accessCheck
+	waits        map[string]*waitWorker // duty → the worker driving its deploy wait
+	follow       *deploy.Options        // how long a deploy is followed, when not deployOptions (tests)
 	ghOK         bool
 	ghCheckedAt  time.Time
 	zoneChecked  map[string]time.Time
@@ -269,6 +273,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}()
 
+	d.startWaits(ctx)
 	d.wake()
 	for {
 		select {

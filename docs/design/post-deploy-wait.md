@@ -249,9 +249,9 @@ complete on a waiting duty, so a complete passed on by mistake is refused too.
 Started by `startWait(duty)`, which does nothing when a worker already runs for the duty
 (`d.waits`) or a session of the duty is running in this daemon. It is called from two places:
 
-- `execute`, on every path that **returns** after a session ran (parked, finished, unreadable, daemon
-  stopping is the next start's), when the record has `Deploy`; never where it loops to start another
-  session;
+- `launch`, when `execute` has returned and the run is forgotten (`endRun`): every path on which
+  `execute` returns after a session ran, in one place, and never where it loops to start another
+  session. It does nothing when the record has no `Deploy`, or the daemon is stopping;
 - `Daemon.Run` at start, for every record with `Deploy` (this replaces `resumeDeployWaits`).
 
 `heldAtExit`, `followHeld`'s callers in `execute`, `stillWaits`, `reportWait`, `reportUnknown` and the
@@ -262,8 +262,9 @@ Started by `startWait(duty)`, which does nothing when a worker already runs for 
    - It waits on this machine in the record's id: confirm the record if it was only asked.
    - It waits on this machine in an id the record does not have: see [a wait nobody
      follows](#a-wait-nobody-follows). Then forget or end this record, as below.
-   - Anything else, record only asked: forget it. Record held: `endWait` with the duty's
-     `deploy_wait` when it names this id, else as unknown.
+   - Anything else: the record's wait is over, asked or held. It is closed (`closeWait`) with the
+     duty's `deploy_wait` when that names this id, else as unknown. A record only asked has
+     gathered nothing, so this only clears it.
 2. **Follow** each recorded landing with `Options.Since`, through `followDeploy`. For `ci-dispatch`,
    each workflow not in `Dispatched`, one at a time: read the duty; it still waits here in this id,
    or nothing is dispatched and the wait ends by what the read says; write the workflow to
@@ -280,16 +281,25 @@ Started by `startWait(duty)`, which does nothing when a worker already runs for 
 | --- | --- | --- |
 | 200 | applied, or the wait had ended already | `endWait` with the answer's `deploy_wait` |
 | 409 `other_wait`, 401, 403, or 404 with the duty gone (a read says) | not this machine's wait any more | `endWait` as unknown |
+| any other 409 | not the board's word on this wait (the contract answers a wait that ended with 200) | Again, as below |
 | 400, 413 | the report itself is refused | Once: send a fixed short report (`gh run list --commit …`, not complete). Refused again: `endWait` as unknown, logged; the clock wakes it. |
 | 404 with the duty there, 408, 425, 429, 5xx, no answer | not known | Again, with pauses growing to ten times `retryDelay()`, for as long as it takes. What is seen meanwhile is in the next report. |
 
 4. The worker stops at `endWait`, or when the daemon stops: the record is the next start's.
 
-### Ending a wait: `endWait(duty, how)`
+### Ending a wait: `closeWait(duty, id, how)`, and `endWait` for a session
+
+`closeWait` is the only code that closes a wait, files what it put off, and clears its record. One
+runs at a time (`endMu`), and it does nothing unless the record still names `id`. `endWait(run, how)`
+is what a session calls: it stops the duty's worker (it does not wait for it: every write the worker
+makes names its wait, and a wait is closed once), forgets a record that was only asked, and closes
+one that was held. Below, "`endWait`" in the worker's tables is `closeWait`.
 
 The only code that closes a wait, files what it put off, and clears its record. `how` is the
 board's `deploy_wait` for this id, or unknown. It is called by the worker (above) and by `execute`
-when a session starts on the duty, with the claimed duty's own `deploy_wait` (no extra call). It
+when a session starts on the duty, with the claimed duty's own `deploy_wait` (no extra call), and
+again where it loops to another session because the duty is still active, with the `deploy_wait` of
+the duty it just read. It
 runs once per wait; a second call does nothing.
 
 | How the board says it ended | Told to the duty | Failed runs gathered and not told |
@@ -314,10 +324,20 @@ conditional on its id (above), so a worker that lost that race changes nothing.
 
 The board has the duty waiting on this machine in an id this machine has no record of: the record
 was forgotten after a read said "not held" and the request arrived later, or the state file was
-lost. Wherever a read shows it (`execute`'s read after a session, the worker's first step), the
-duty is woken at once: `/duty/deploy-report` with the board's id, not complete, saying the runner
+lost. Wherever a read shows it — `execute`'s read after a session when the record has no wait at
+all (`wakeIfUnknown`), and the worker's first step when it has another — the duty is woken at once: `/duty/deploy-report` with the board's id, not complete, saying the runner
 does not know which workflows that wait was following and to look with `gh run list --commit`.
 Without this it waits for the clock.
+
+### Built as written, with these notes
+
+- A worker with no session masks with the board's secrets and those of its MCP servers
+  (`waitRun`), as a session's run does.
+- `unsettle` only takes the landing's settling back. That something deployed is said by the run's
+  outcome, which comes before the landing settles again.
+- A report is put in `Sent` before it is sent, and is sent whether or not that write could be made:
+  a report missing from `Sent` only means a failure is not filed apart (the "record lost" row).
+- `DUTYBOARD_DEPLOY_SECONDS` still shortens `Follow` for the smokes. Go tests set `Daemon.follow`.
 
 ## What the findings become
 

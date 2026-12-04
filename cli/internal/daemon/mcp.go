@@ -271,6 +271,13 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 	if reply, handled := d.localTool(ctx, s, msg.ID, p.Name, p.Arguments); handled {
 		return reply, nil
 	}
+	if p.Name == "duty_complete" {
+		// On a board that checks each deploy before a duty is done, a duty whose landing deploys waits
+		// for that deploy instead: the board is not told it is complete.
+		if reply, held := d.holdForDeploy(ctx, s, msg.ID, p.Arguments); held {
+			return reply, nil
+		}
+	}
 	if s.run != nil && s.run.Files && s.run.Kind != "note_review" && p.Name == "duty_complete" {
 		// What the task made goes on the duty before the duty says it is done, so a person told it is
 		// finished finds the files there. A file that cannot be attached stops the completion.

@@ -829,6 +829,51 @@ func TestAltengineDeployNeedsATarget(t *testing.T) {
 	}
 }
 
+func TestDeployCheckPrompts(t *testing.T) {
+	const waits = "`duty_complete` answers that the duty waits for its deploy"
+	for _, method := range []string{"ci", "ci-dispatch", "command", "altengine", "none"} {
+		for _, ticked := range []bool{true, false} {
+			deploy := board.Deploy{Method: method, Workflows: []string{"deploy.yml"}, CheckAfter: ticked}
+			got, err := System(Input{Board: board.BoardView{Profile: &board.Profile{Deploy: deploy}}})
+			if want := ticked && deploy.WatchesCI(); err != nil || strings.Contains(got, waits) != want {
+				t.Errorf("%s, ticked %t: says the duty waits for its deploy: %t; want %t (%v)", method, ticked, !want, want, err)
+			}
+		}
+	}
+
+	in := Input{Board: board.BoardView{Profile: &board.Profile{Deploy: board.Deploy{Method: "ci", CheckAfter: true, CheckNote: "The health page shows the new version."}}}}
+	in.Duty.ID, in.Duty.Title, in.Duty.Brief = "duty_1", "Ship it", "Do the thing."
+	plain, err := Duty(in)
+	if err != nil || strings.Contains(plain, "followed its deploy") || strings.Contains(plain, "The health page") {
+		t.Fatalf("a duty that was not woken for a deploy is told about one (%v):\n%s", err, plain)
+	}
+	in.Resuming = true
+	in.Duty.DeployReport = "Deployed: deploy.yml passed for 0123456789ab — https://example.test/run/1"
+	in.Duty.PendingOutcome = "Added the banner in 0123456789ab."
+	woken, err := Duty(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"You are resuming duty `duty_1` in the same worktree",
+		"Your work landed, and the runner followed its deploy. This is how it went:\n\n" + in.Duty.DeployReport,
+		"This board checks each deploy before a duty is done. What to check: The health page shows the new version.",
+		"Your earlier summary was: Added the banner in 0123456789ab. Add what you checked.",
+		"integrate again: the runner follows that deploy too",
+		"Never wait for or poll a deploy yourself.",
+		"# Ship it",
+	} {
+		if !strings.Contains(woken, want) {
+			t.Errorf("the woken session's prompt is missing %q:\n%s", want, woken)
+		}
+	}
+	// Woken by the board's clock on another machine: a new conversation, told the same.
+	in.Resuming, in.Duty.PendingOutcome, in.Board.Profile.Deploy.CheckNote = false, "", ""
+	if other, _ := Duty(in); !strings.Contains(other, "This is how it went:") || strings.Contains(other, "Your earlier summary") || strings.Contains(other, "What to check") {
+		t.Errorf("a new conversation woken for a deploy was told:\n%s", other)
+	}
+}
+
 func TestSystemNamesWatchedWorkflows(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

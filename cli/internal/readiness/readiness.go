@@ -167,6 +167,7 @@ func Check(ctx context.Context, linked []board.BoardView, enabled []board.AgentO
 		items = append(items, it)
 	}
 	items = append(items, dutyLinksItem())
+	items = append(items, deployChecksItem(linked))
 
 	// What a board is waiting on first, then the rest, each in the order above.
 	sort.SliceStable(items, func(i, j int) bool { return rank(items[i]) < rank(items[j]) })
@@ -390,6 +391,20 @@ const DutyLinksKey = board.Guards
 func dutyLinksItem() Item {
 	return Item{Key: DutyLinksKey, Label: "Duty links", State: OK,
 		Detail: "a session can make its own duty wait for another on the board, or another wait for its own"}
+}
+
+// deployChecksItem says this dutyboard holds a duty for its deploy on a board that checks each deploy
+// before a duty is done. It is always ready: the console reads its absence to name the machines that
+// run an older dutyboard and complete duties without checking.
+func deployChecksItem(linked []board.BoardView) Item {
+	it := Item{Key: "deploy_checks", Label: "Deploy checks", State: OK,
+		Detail: "a duty whose work CI deploys waits for that deploy and is woken to check it, on boards that ask for it"}
+	for _, b := range linked {
+		if b.Profile != nil && b.Profile.Deploy.CheckAfter {
+			it.Boards = append(it.Boards, b.ProjectID)
+		}
+	}
+	return it
 }
 
 // boardSecretsItem is present when a board this machine works names a secret of its own. Its presence

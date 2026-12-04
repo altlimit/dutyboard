@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -86,6 +87,12 @@ type RunRecord struct {
 	Repos []string `json:"repos,omitempty"`
 	// Landed maps each repository name (empty for main) to the last commit pushed for the duty.
 	Landed map[string]string `json:"landed,omitempty"`
+	// Deploy is the deploy the duty waits for, or was asked to be held for, on a board that checks
+	// each deploy before a duty is done; nil when there is none. Followed maps each repository name
+	// to the last commit a wait the board held followed, so a landing is waited for once. Only the
+	// functions below change either (AskRunDeploy and the rest).
+	Deploy   *DeployWait       `json:"deploy,omitempty"`
+	Followed map[string]string `json:"followed,omitempty"`
 	// Check is what the schedule's check said when it woke an agent for the duty.
 	Check string `json:"check,omitempty"`
 	// Role is the role on the board's team the last session worked the duty as. A different role
@@ -95,6 +102,45 @@ type RunRecord struct {
 	// role. A role the duty comes back to — a builder whose work was sent back — picks its own up
 	// again, rather than reading its own work as a stranger would.
 	Sessions map[string]RoleSession `json:"sessions,omitempty"`
+}
+
+// DeployWait is a duty this machine asked the board to hold before it is done, while the deploy of
+// what it landed is followed. It is written before the board is asked, and every change to it names
+// its ID: one duty can wait more than once, and what ends one wait must not touch the next.
+type DeployWait struct {
+	// ID is the wait's name, which this machine chose from what landed and the board keeps.
+	ID string `json:"id"`
+	// Since is when the hold was first asked for, in Unix milliseconds: the deploy's deadlines count
+	// from here.
+	Since int64 `json:"since"`
+	// Held is set once the board has said it holds the duty in this wait. Until then the record is
+	// only what was asked.
+	Held bool `json:"held,omitempty"`
+	// Landings are what is followed, as it was when the hold was first asked for: a retry, the end
+	// of the session and a restart all follow these, whatever the board's profile says by then.
+	Landings []DeployLanding `json:"landings"`
+	// Dispatched are the workflows a dispatch was begun for ("repository NUL workflow"), written
+	// before each is sent: none is ever dispatched twice.
+	Dispatched []string `json:"dispatched,omitempty"`
+	// Sent are the distinct reports sent to the board, so that when the board says which one ended
+	// the wait, what that report told is known.
+	Sent []DeployReport `json:"sent,omitempty"`
+}
+
+// DeployReport is one report of a wait: its id, and the failed runs it told of.
+type DeployReport struct {
+	ID     string  `json:"id"`
+	Failed []int64 `json:"failed,omitempty"`
+}
+
+// DeployLanding is one repository's landed commit and how its deploy is followed.
+type DeployLanding struct {
+	Repo      string   `json:"repo"`  // the repository's name on the board; empty for the main one
+	Clone     string   `json:"clone"` // its clone on this machine
+	Base      string   `json:"base,omitempty"`
+	Commit    string   `json:"commit"`
+	Method    string   `json:"method"` // "ci" or "ci-dispatch"
+	Workflows []string `json:"workflows"`
 }
 
 // RoleSession is one role's conversation on a duty, and what it was held with.
@@ -135,10 +181,12 @@ func SaveRunRecord(duty string, rec *RunRecord) error {
 		delete(all, duty)
 	} else {
 		next := *rec
-		// The session may have read its record before an integration pushed a newer commit.
+		// The session may have read its record before an integration pushed a newer commit, or before
+		// its completion was held for a deploy.
 		if len(all[duty].Landed) != 0 {
 			next.Landed = all[duty].Landed
 		}
+		next.Deploy, next.Followed = all[duty].Deploy, all[duty].Followed
 		all[duty] = next
 	}
 	return WriteJSON(Path("state.json"), all, 0o600)
@@ -160,6 +208,127 @@ func SaveRunLanding(duty, repo, commit string) error {
 		rec.Landed = map[string]string{}
 	}
 	rec.Landed[repo] = commit
+	all[duty] = rec
+	return WriteJSON(Path("state.json"), all, 0o600)
+}
+
+// AskRunDeploy records the wait a duty's machine is about to ask the board to hold: not held yet,
+// and none of its commits followed. Like a landing, it does not overwrite the session's record.
+func AskRunDeploy(duty string, wait DeployWait) error {
+	wait.Held = false
+	return changeRun(duty, func(rec *RunRecord) { rec.Deploy = &wait })
+}
+
+// ConfirmRunDeploy records that the board holds duty in wait, and its commits as followed: the only
+// time a commit becomes followed. A record removed meanwhile is put back, as base with the wait. It
+// is refused, and answers false, when the duty's record names another wait.
+func ConfirmRunDeploy(duty string, base RunRecord, wait DeployWait) (bool, error) {
+	runsMu.Lock()
+	defer runsMu.Unlock()
+	all, err := readRuns()
+	if err != nil {
+		return false, err
+	}
+	rec, ok := all[duty]
+	if !ok {
+		rec = base
+		rec.Deploy, rec.Followed = nil, nil
+	}
+	switch {
+	case rec.Deploy == nil:
+		rec.Deploy = &wait
+	case rec.Deploy.ID != wait.ID:
+		return false, nil
+	}
+	held := *rec.Deploy
+	held.Held = true
+	rec.Deploy = &held
+	followed := make(map[string]string, len(rec.Followed)+len(held.Landings))
+	for repo, commit := range rec.Followed {
+		followed[repo] = commit
+	}
+	for _, l := range held.Landings {
+		followed[l.Repo] = l.Commit
+	}
+	rec.Followed = followed
+	all[duty] = rec
+	return true, WriteJSON(Path("state.json"), all, 0o600)
+}
+
+// ForgetRunDeploy removes the wait id from a duty's record if the board never held it, and says
+// whether it did. A wait that is held is ended (EndRunDeploy), never forgotten.
+func ForgetRunDeploy(duty, id string) (forgot bool, err error) {
+	err = changeRun(duty, func(rec *RunRecord) {
+		if rec.Deploy != nil && rec.Deploy.ID == id && !rec.Deploy.Held {
+			rec.Deploy, forgot = nil, true
+		}
+	})
+	return forgot, err
+}
+
+// EndRunDeploy removes the wait id from a duty's record and keeps what it followed, and says whether
+// it did: a wait of another id is left alone.
+func EndRunDeploy(duty, id string) (ended bool, err error) {
+	err = changeRun(duty, func(rec *RunRecord) {
+		if rec.Deploy != nil && rec.Deploy.ID == id {
+			rec.Deploy, ended = nil, true
+		}
+	})
+	return ended, err
+}
+
+// MarkRunDispatched records, before it is sent, that a dispatch of workflow in repo is begun for the
+// wait id. It answers false when the record no longer names that wait, or the dispatch was begun
+// before: either way nothing is to be dispatched.
+func MarkRunDispatched(duty, id, repo, workflow string) (begun bool, err error) {
+	key := repo + "\x00" + workflow
+	err = changeRun(duty, func(rec *RunRecord) {
+		if rec.Deploy == nil || rec.Deploy.ID != id || slices.Contains(rec.Deploy.Dispatched, key) {
+			return
+		}
+		wait := *rec.Deploy
+		wait.Dispatched = append(slices.Clone(wait.Dispatched), key)
+		rec.Deploy, begun = &wait, true
+	})
+	return begun, err
+}
+
+// RunDispatched reports whether a dispatch of workflow in repo was begun for the wait.
+func (w DeployWait) RunDispatched(repo, workflow string) bool {
+	return slices.Contains(w.Dispatched, repo+"\x00"+workflow)
+}
+
+// AddRunReport records a report about to be sent for the wait id, once per report id. It answers
+// false when the record no longer names that wait.
+func AddRunReport(duty, id string, report DeployReport) (kept bool, err error) {
+	err = changeRun(duty, func(rec *RunRecord) {
+		if rec.Deploy == nil || rec.Deploy.ID != id {
+			return
+		}
+		kept = true
+		if slices.ContainsFunc(rec.Deploy.Sent, func(r DeployReport) bool { return r.ID == report.ID }) {
+			return
+		}
+		wait := *rec.Deploy
+		wait.Sent = append(slices.Clone(wait.Sent), report)
+		rec.Deploy = &wait
+	})
+	return kept, err
+}
+
+// changeRun changes one duty's record in place, which must exist.
+func changeRun(duty string, change func(*RunRecord)) error {
+	runsMu.Lock()
+	defer runsMu.Unlock()
+	all, err := readRuns()
+	if err != nil {
+		return err
+	}
+	rec, ok := all[duty]
+	if !ok {
+		return fmt.Errorf("no run record for %s", duty)
+	}
+	change(&rec)
 	all[duty] = rec
 	return WriteJSON(Path("state.json"), all, 0o600)
 }

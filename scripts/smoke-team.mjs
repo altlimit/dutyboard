@@ -21,12 +21,14 @@
 //     and tells the reviewer what passed; a change to a sensitive path is reviewed as high risk;
 //   - a builder whose work comes back picks up its own conversation;
 //   - the role that reads duties first gets a slimmer prompt, and every prompt ends with where it works;
-//   - the machine reports how long each session ran.
+//   - the machine reports how long each session ran;
+//   - on a board that checks each deploy before a duty is done, the reviewer's landing is held, and the
+//     reviewer's own conversation is the one woken with how the deploy went.
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync, chmodSync, copyFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, chmodSync, renameSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sealSecrets } from "../app/src/lib/seal.js";
 import { roleRecord, roleRecordRequest, topRoles, buildingFloor, officeFeed } from "../app/src/lib/team.js";
@@ -166,8 +168,21 @@ async function main() {
   copyFileSync(fake, fakeCodex);
   chmodSync(fakeCodex, 0o755);
   const log = join(work, "fake-claude.log");
+  // The GitHub CLI the daemon finds: signed out until the deploy check scripts it (scripts/fake-gh.mjs).
+  const ghBin = join(work, "gh-bin");
+  const ghScript = join(work, "gh-script.json");
+  mkdirSync(ghBin);
+  writeFileSync(join(ghBin, "gh"), `#!/bin/sh\nexec node ${JSON.stringify(join(root, "scripts", "fake-gh.mjs"))} "$@"\n`);
+  chmodSync(join(ghBin, "gh"), 0o755);
+  // Renamed into place: the daemon may be asking while the script changes.
+  const scriptGH = (script) => {
+    writeFileSync(ghScript + ".next", JSON.stringify(script));
+    renameSync(ghScript + ".next", ghScript);
+  };
+  scriptGH({ auth: false });
   const daemon = spawn(bin, ["--no-service"], {
-    env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: join(work, "no-cursor"), FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1" },
+    env: { ...process.env, DUTYBOARD_HOME: home, DUTYBOARD_NO_KEYRING: "1", DUTYBOARD_CLAUDE: fake, DUTYBOARD_CODEX: fakeCodex, DUTYBOARD_CURSOR: join(work, "no-cursor"), FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_AUTH: join(work, "claude-auth"), DUTYBOARD_RETRY_SECONDS: "1", DUTYBOARD_ACTIVITY_SECONDS: "1",
+      DUTYBOARD_DEPLOY_SECONDS: "1", PATH: ghBin + delimiter + process.env.PATH, FAKE_GH_SCRIPT: ghScript },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let daemonOut = "";
@@ -361,6 +376,46 @@ async function main() {
     check("the office puts a duty in flight at the cubicle of the role that has it", !!busy && floor.rooms[0].teamed && floor.rooms[0].desks.length === 5 && !!atDesk, floor.rooms[0].desks.map((d) => [d.role.id, d.working.length, d.tray.length]));
     check("and names the latest handoffs", officeFeed(doneRows, {}).some((e) => e.duty_id === footer.duty_id), officeFeed(doneRows, {}));
     await until("the duty in flight finished", async () => (await get(waiting.duty_id)).status === "done", 60_000);
+
+    // --- the reviewer lands, and the reviewer is woken to check the deploy ------------------------
+    scriptGH({ auth: true, runs: [{ id: 81, path: ".github/workflows/deploy.yml", status: "in_progress" }] });
+    await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: true } } }, human);
+    await sleep(3000); // the daemon reloads the profile from the board event
+    const shipped = await call("/duty/enqueue", { project_id: boardId, title: "Add a banner that ships", brief: "A file CI deploys." }, human);
+    const heldForDeploy = await until("the landing held for its deploy", async () => {
+      const d = await get(shipped.duty_id);
+      return d.status === "blocked" && d.waiting_on === "deploy" && d;
+    }, 120_000);
+    const shipReviews = () => teamEvents(shipped.duty_id).filter((e) => e.event === "team-review");
+    const landing = await until("the reviewer's landing", () => shipReviews()[0], 10_000);
+    check(
+      "the reviewer lands the work, and its complete is held for the deploy: the duty waits with the reviewer's role",
+      heldForDeploy?.role === "qa" && landing?.role === "QA" && !landing.completeError && /^Not done yet: this board checks each deploy/.test(landing.completeText || "") &&
+        heldForDeploy.pending_outcome === `Verified and landed in ${landing.integrate?.commit}` && onMain(`built-${shipped.duty_id}.txt`),
+      { duty: heldForDeploy, landing },
+    );
+    const builderHeld = teamEvents(shipped.duty_id).find((e) => e.event === "team-build");
+    check("a builder's own attempt to complete is still refused, never held", builderHeld?.refused.complete === true, builderHeld?.refused);
+    scriptGH({ auth: true, runs: [{ id: 81, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+    const wokenReview = await until("the reviewer woken", () => shipReviews()[1], 60_000);
+    const shippedDone = await until("the shipped duty done", async () => {
+      const d = await get(shipped.duty_id);
+      return d.status === "done" && d;
+    }, 30_000);
+    check(
+      "when the deploy settles, the reviewer is the role woken, in its own conversation, with the report",
+      wokenReview?.role === "QA" && wokenReview.resumed === true && wokenReview.session === landing?.session &&
+        wokenReview.deployReport === `Deployed: deploy.yml passed for ${(landing?.integrate?.commit || "").slice(0, 12)} — https://github.example/smoke/actions/runs/81`,
+      wokenReview,
+    );
+    check(
+      "and its complete, with nothing new to land, finishes the duty",
+      !!shippedDone && wokenReview?.integrate?.no_op === true && !wokenReview.completeError && teamEvents(shipped.duty_id).filter((e) => e.event === "team" || e.event.startsWith("team-")).every((e) => e.role !== "QA" || e.session === landing?.session),
+      { status: shippedDone?.status, wokenReview },
+    );
+    await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "none", check_after: false } } }, human);
+    scriptGH({ auth: false });
+    await sleep(3000);
 
     // --- a team an agent drafts waits for its owner ---------------------------------------------
     const drafting = await call("/board/roster/draft", { project_id: boardId, note: "Keep it small." }, human);

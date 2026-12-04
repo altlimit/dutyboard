@@ -146,6 +146,7 @@ func TestFollow(t *testing.T) {
 				},
 			}
 			var outcomes []OutcomeKind
+			settled := 0
 			names := []string{workflow}
 			if tc.maxCalls == -1 {
 				names = nil
@@ -153,9 +154,22 @@ func TestFollow(t *testing.T) {
 			err := Follow(t.Context(), g, "clone", "sha", names, Options{
 				Dispatched: tc.dispatched, Poll: 2 * time.Millisecond, Grace: 20 * time.Millisecond,
 				Late: 40 * time.Millisecond, Within: 160 * time.Millisecond,
-			}, func(o Outcome) { outcomes = append(outcomes, o.Kind) })
+			}, func(o Outcome) {
+				if o.Kind == Settled {
+					settled++
+					return
+				}
+				if settled != 0 {
+					t.Errorf("%s was reported after the watch had settled, with no later run", o.Kind)
+				}
+				outcomes = append(outcomes, o.Kind)
+			})
 			if !errors.Is(err, tc.wantErr) || !slices.Equal(outcomes, tc.want) || !slices.Equal(jobs, tc.wantJobs) {
 				t.Fatalf("Follow = %v, outcomes %v, job requests %v; want %v, %v, %v", err, outcomes, jobs, tc.wantErr, tc.want, tc.wantJobs)
+			}
+			// A watch that ends says once that it settled; one that fails while a run is going never does.
+			if want := map[bool]int{true: 1, false: 0}[err == nil]; settled != want {
+				t.Fatalf("settled %d times with Follow = %v; want %d", settled, err, want)
 			}
 			if tc.maxCalls != 0 && calls != max(0, tc.maxCalls) {
 				t.Fatalf("run listings = %d; want %d", calls, max(0, tc.maxCalls))
@@ -207,17 +221,211 @@ func TestFollowGraceAndLateLook(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	g := testGitHub{runs: func(context.Context) ([]Run, error) { return nil, nil }}
-	count := 0
+	var kinds []OutcomeKind
 	err := Follow(ctx, g, "clone", "sha", []string{"release.yml"}, Options{
 		Poll: 2 * time.Millisecond, Grace: grace, Late: late, Within: time.Second,
 	}, func(o Outcome) {
-		count++
-		if o.Kind != None || time.Since(start) < grace {
-			t.Errorf("got %+v after %s, before the grace period ended", o, time.Since(start))
+		kinds = append(kinds, o.Kind)
+		if time.Since(start) < grace || time.Since(start) >= late {
+			t.Errorf("got %+v after %s; want it once the grace period ended, well before the late look", o, time.Since(start))
 		}
 	})
-	if err != nil || count != 1 || time.Since(start) < late {
-		t.Fatalf("Follow = %v after %s with %d outcomes; want a single note and a watch through %s", err, time.Since(start), count, late)
+	if err != nil || !slices.Equal(kinds, []OutcomeKind{None, Settled}) || time.Since(start) < late {
+		t.Fatalf("Follow = %v after %s with %v; want a single note, settled with it, and a watch through %s", err, time.Since(start), kinds, late)
+	}
+}
+
+// A named workflow that never starts must not keep a landing waiting until the late look: the watch
+// settles after the grace period, once every run that did start has been reported.
+func TestFollowSettlesOnceStartedRunsAreReported(t *testing.T) {
+	const grace = 30 * time.Millisecond
+	const late = 400 * time.Millisecond
+	site := Run{ID: 7, Path: ".github/workflows/site.yml", Status: "in_progress"}
+	for _, tc := range []struct {
+		name       string
+		finishes   time.Duration // when site.yml completes
+		settlesBy  time.Duration
+		notBefore  time.Duration
+		wantBefore []OutcomeKind // what is reported before the watch settles
+	}{
+		{"a run finishing inside the grace period settles when it ends", 5 * time.Millisecond, late / 2, grace, []OutcomeKind{Deployed}},
+		{"a run still going at the grace period settles when it finishes", 3 * grace, late / 2, 3 * grace, []OutcomeKind{Deployed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			g := testGitHub{
+				runs: func(context.Context) ([]Run, error) {
+					run := site
+					if time.Since(start) >= tc.finishes {
+						run.Status, run.Conclusion = "completed", "success"
+					}
+					return []Run{run}, nil
+				},
+				jobs: func(int64) ([]Job, error) { return nil, nil },
+			}
+			var before []OutcomeKind
+			var settledAt time.Duration
+			err := Follow(t.Context(), g, "clone", "sha", []string{"site.yml", "release.yml"}, Options{
+				Poll: 2 * time.Millisecond, Grace: grace, Late: late, Within: time.Second,
+			}, func(o Outcome) {
+				switch {
+				case o.Kind == Settled && settledAt != 0:
+					t.Error("settled twice")
+				case o.Kind == Settled:
+					settledAt = time.Since(start)
+				case settledAt == 0:
+					before = append(before, o.Kind)
+				default:
+					t.Errorf("%s reported after settling", o.Kind)
+				}
+			})
+			if err != nil || !slices.Equal(before, tc.wantBefore) || settledAt < tc.notBefore || settledAt > tc.settlesBy {
+				t.Fatalf("Follow = %v, reported %v, settled after %s; want %v and settled between %s and %s", err, before, settledAt, tc.wantBefore, tc.notBefore, tc.settlesBy)
+			}
+			if time.Since(start) < late {
+				t.Fatalf("the watch ended after %s; it still looks for release.yml until %s", time.Since(start), late)
+			}
+		})
+	}
+}
+
+// A run that starts after the watch settled is still reported, as a late run is today.
+func TestFollowReportsARunThatStartsAfterSettling(t *testing.T) {
+	const grace = 20 * time.Millisecond
+	start := time.Now()
+	g := testGitHub{
+		runs: func(context.Context) ([]Run, error) {
+			if time.Since(start) < 3*grace {
+				return nil, nil
+			}
+			return []Run{{ID: 9, Path: "release.yml", Status: "completed", Conclusion: "failure"}}, nil
+		},
+		jobs: func(int64) ([]Job, error) { return nil, nil },
+	}
+	var kinds []OutcomeKind
+	err := Follow(t.Context(), g, "clone", "sha", []string{"release.yml"}, Options{
+		Poll: 2 * time.Millisecond, Grace: grace, Late: 20 * grace, Within: time.Second,
+	}, func(o Outcome) { kinds = append(kinds, o.Kind) })
+	if err != nil || !slices.Equal(kinds, []OutcomeKind{None, Settled, Started, Failed, Settled}) {
+		t.Fatalf("Follow = %v, reported %v; want none, settled, then the late run started, failed, and settled again", err, kinds)
+	}
+}
+
+// A run seen going after the watch settled is known to be deploying: the watch says so at once, and
+// settles again only when that run's outcome, or its time running out, has been reported.
+func TestFollowSaysWhenALateRunStarts(t *testing.T) {
+	const grace = 20 * time.Millisecond
+	for _, tc := range []struct {
+		name     string
+		finishes bool
+		want     []OutcomeKind
+	}{
+		{"and finishes", true, []OutcomeKind{None, Settled, Started, Deployed, Settled}},
+		{"and is still going when the watch ends", false, []OutcomeKind{None, Settled, Started, Running, Settled}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			g := testGitHub{
+				runs: func(context.Context) ([]Run, error) {
+					switch since := time.Since(start); {
+					case since < 3*grace:
+						return nil, nil
+					case since < 6*grace || !tc.finishes:
+						return []Run{{ID: 9, Path: "release.yml", Status: "in_progress"}}, nil
+					}
+					return []Run{{ID: 9, Path: "release.yml", Status: "completed", Conclusion: "success"}}, nil
+				},
+				jobs: func(int64) ([]Job, error) { return nil, nil },
+			}
+			var kinds []OutcomeKind
+			var startedRun int64
+			err := Follow(t.Context(), g, "clone", "sha", []string{"release.yml"}, Options{
+				Poll: 2 * time.Millisecond, Grace: grace, Late: 20 * grace, Within: 12 * grace,
+			}, func(o Outcome) {
+				kinds = append(kinds, o.Kind)
+				if o.Kind == Started {
+					startedRun = o.Run.ID
+				}
+			})
+			if err != nil || !slices.Equal(kinds, tc.want) || startedRun != 9 {
+				t.Fatalf("Follow = %v, reported %v (started run %d); want %v", err, kinds, startedRun, tc.want)
+			}
+		})
+	}
+}
+
+// Several workflows' late runs show in one listing, one finished and one going. Both are said to have
+// started before GitHub is asked anything more: asking for a finished run's jobs can take long, and
+// whoever waits on Settled must know by then that something deployed.
+func TestFollowSaysEveryLateRunBeforeAskingForJobs(t *testing.T) {
+	const grace = 20 * time.Millisecond
+	start := time.Now()
+	var kinds []string
+	finish := false
+	g := testGitHub{
+		runs: func(context.Context) ([]Run, error) {
+			if time.Since(start) < 3*grace {
+				return nil, nil
+			}
+			site := Run{ID: 8, Path: "site.yml", Status: "in_progress"}
+			if finish {
+				site.Status, site.Conclusion = "completed", "failure"
+			}
+			return []Run{{ID: 9, Path: "release.yml", Status: "completed", Conclusion: "success"}, site}, nil
+		},
+		jobs: func(id int64) ([]Job, error) {
+			kinds = append(kinds, fmt.Sprintf("jobs of %d", id))
+			finish = true
+			return nil, nil
+		},
+	}
+	err := Follow(t.Context(), g, "clone", "sha", []string{"release.yml", "site.yml", "never.yml"}, Options{
+		Poll: 2 * time.Millisecond, Grace: grace, Late: 6 * grace, Within: time.Second,
+	}, func(o Outcome) { kinds = append(kinds, string(o.Kind)+" "+o.Workflow) })
+	want := []string{"none ", "settled ", "started release.yml", "started site.yml", "jobs of 9", "deployed release.yml", "failed site.yml", "settled "}
+	if err != nil || !slices.Equal(kinds, want) {
+		t.Fatalf("Follow = %v, in order: %q; want %q", err, kinds, want)
+	}
+}
+
+// A watch taken up again counts its deadlines from when the commit landed, and lists the runs at
+// least once however long ago that was.
+func TestFollowSince(t *testing.T) {
+	running := Run{ID: 42, Path: "release.yml", Status: "in_progress"}
+	passed := Run{ID: 42, Path: "release.yml", Status: "completed", Conclusion: "success"}
+	for _, tc := range []struct {
+		name  string
+		ago   time.Duration
+		runs  []Run
+		want  []OutcomeKind
+		under time.Duration
+	}{
+		{"finished while nothing watched", time.Hour, []Run{passed}, []OutcomeKind{Deployed, Settled}, 100 * time.Millisecond},
+		{"past its deadline and still running", time.Hour, []Run{running}, []OutcomeKind{Running, Settled}, 150 * time.Millisecond},
+		{"past the grace period with nothing started", 300 * time.Millisecond, nil, []OutcomeKind{None, Settled}, 350 * time.Millisecond},
+		{"a time yet to come counts from now", -time.Hour, nil, []OutcomeKind{None, Settled}, 250 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			g := testGitHub{
+				runs: func(context.Context) ([]Run, error) { calls++; return tc.runs, nil },
+				jobs: func(int64) ([]Job, error) { return nil, nil },
+			}
+			var kinds []OutcomeKind
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			err := Follow(ctx, g, "clone", "sha", []string{"release.yml"}, Options{
+				Poll: 20 * time.Millisecond, Grace: 200 * time.Millisecond, Late: 400 * time.Millisecond, Within: 600 * time.Millisecond,
+				Since: start.Add(-tc.ago),
+			}, func(o Outcome) { kinds = append(kinds, o.Kind) })
+			if err != nil || calls == 0 || !slices.Equal(kinds[:min(len(kinds), 2)], tc.want) {
+				t.Fatalf("Follow = %v after %d listings, reported %v; want %v", err, calls, kinds, tc.want)
+			}
+			if took := time.Since(start); took > tc.under+200*time.Millisecond {
+				t.Fatalf("the watch took %s; what is left of its time is under %s", took, tc.under)
+			}
+		})
 	}
 }
 

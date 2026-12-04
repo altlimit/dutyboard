@@ -116,3 +116,26 @@ func TestDutyLinksItemSaysThisDaemonGuardsTheTool(t *testing.T) {
 		t.Fatalf("duty links item = %+v", it)
 	}
 }
+
+// The console reads the item's absence to name machines that complete duties without checking the
+// deploy, so every machine that holds them says so, whatever its boards ask for.
+func TestDeployChecksItem(t *testing.T) {
+	ticked := board.BoardView{ProjectID: "checks", Profile: &board.Profile{Deploy: board.Deploy{Method: "ci", CheckAfter: true}}}
+	plain := board.BoardView{ProjectID: "plain", Profile: &board.Profile{Deploy: board.Deploy{Method: "ci"}}}
+	for _, linked := range [][]board.BoardView{nil, {plain, {ProjectID: "bare"}}, {plain, ticked}} {
+		it := deployChecksItem(linked)
+		var want []string
+		if len(linked) == 2 && linked[1].ProjectID == "checks" {
+			want = []string{"checks"}
+		}
+		if it.Key != "deploy_checks" || it.State != OK || it.Needed || it.Label == "" || !slices.Equal(it.Boards, want) {
+			t.Fatalf("deploy checks item for %d boards: %+v; want ready, not needed, for %v", len(linked), it, want)
+		}
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	report := Check(t.Context(), nil, nil)
+	if !slices.ContainsFunc(report.Items, func(it Item) bool { return it.Key == "deploy_checks" }) {
+		t.Fatalf("the checklist does not say this machine holds duties for their deploy: %+v", report.Items)
+	}
+}

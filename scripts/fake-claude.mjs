@@ -10,7 +10,7 @@
 // $FAKE_CLAUDE_LOG so the smoke test can assert on it.
 //
 // What it does is steered by the duty: the setup and rules prompts are recognised by their wording,
-// and a work duty's title can carry [park], [crash], [slow] or [stray].
+// and a work duty's title can carry [park], [crash], [slow], [stray] or [deploy-check].
 //
 // On a board with a team it works as the role its system prompt names (scripts/smoke-team.mjs): the
 // role that reads duties first routes them, a builder builds and hands on — after trying to land its
@@ -216,6 +216,8 @@ const listedTools = (await rpc("tools/list", {})).result.tools;
 const tools = listedTools.map((t) => t.name);
 const dutyId = (prompt.match(/`(duty_[0-9A-Z]+)`/) || [])[1];
 const title = (prompt.match(/^# (?!The project|Working|Tools|From)(.+)$/m) || [])[1] || "";
+// What a session woken to check its duty's deploy is told (work.md): how the deploy went.
+const deployReport = (prompt.match(/This is how it went:\n\n([\s\S]*?)\n\nThis board checks each deploy before a duty is done\./) || [])[1] || null;
 const instructions = (codex ? config.developer_instructions : cursor || antigravity ? topPrompt.slice(0, Math.max(cursorSplit, 0)) : opt("--append-system-prompt")) || "";
 const role = (instructions.match(/^# Your role: (.+)$/m) || [])[1] || "";
 record({
@@ -386,6 +388,7 @@ if (role) {
     riskHigh: prompt.includes("**This duty is high risk.**"),
     checksPassed: prompt.includes("Do not run the whole suite again"),
     slim: !instructions.includes("# Linked boards"),
+    deployReport,
     endsWithWhere: /# Where you are working\n[\s\S]*$/.test(instructions) && !/# Where you are working[\s\S]*\n# /.test(instructions),
   };
   // Who to hand to, by what the shipped teams call their builders, reviewers and planners — so the
@@ -466,7 +469,7 @@ if (role) {
     }
     const integrated = await tool("duty_integrate");
     const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: `Verified and landed in ${integrated.data?.commit}` });
-    record({ ...seen, event: "team-review", built, fixed, ahead, verdict: "passed", integrate: integrated.data, completeError: completed.isError ? completed.text : null });
+    record({ ...seen, event: "team-review", built, fixed, ahead, verdict: "passed", integrate: integrated.data, completeError: completed.isError ? completed.text : null, completeText: completed.text });
     finish("passed");
   }
 
@@ -540,6 +543,39 @@ if (title.includes("[multi]")) {
   const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Changed both repositories." });
   record({ event: "multi", dutyId, opened: opened.data, openError: opened.isError ? opened.text : null, otherBranch, integrate: integrated.data, integrateError: integrated.isError ? integrated.text : null, completeError: completed.isError ? completed.text : null });
   finish("multi");
+}
+
+if (title.includes("[deploy-check]")) {
+  // On a board that checks each deploy before a duty is done: land, be told the duty waits for its
+  // deploy, and stop. Woken with how it went, check it — or, for a [deploy-fix] duty whose deploy
+  // failed, land a fix, which is held and followed again.
+  const seen = {
+    dutyId, session, resumed, deployReport,
+    waits: instructions.includes("`duty_complete` answers that the duty waits for its deploy"),
+    checkNote: (prompt.match(/What to check: (.*)/) || [])[1] || null,
+    earlier: (prompt.match(/Your earlier summary was: (.*) Add what you checked\./) || [])[1] || null,
+  };
+  if (deployReport && !(title.includes("[deploy-fix]") && deployReport.includes(" failed for "))) {
+    // Nothing new to land, which integrating confirms: a complete is refused until it has.
+    const unlanded = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Checked nothing yet." });
+    const integrated = await tool("duty_integrate");
+    const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Checked the deployed work: it is live." });
+    record({ ...seen, event: "deploy-woken", unlandedRefused: unlanded.isError && /duty_integrate first/.test(unlanded.text), integrate: integrated.data, reply: completed.text, completeError: completed.isError ? completed.text : null });
+    finish("checked the deploy");
+  }
+  const file = `${deployReport ? "fix" : "work"}-${dutyId}.txt`;
+  writeFileSync(file, `${deployReport ? "fixed" : "done"} for ${dutyId}\n`);
+  git("add", "-A");
+  // A session resumed after its daemon restarted finds the work committed, and landed, already.
+  if (git("status", "--porcelain")) git("commit", "--quiet", "-m", `${deployReport ? "fix the deploy" : "work"} for ${dutyId}`);
+  const integrated = await tool("duty_integrate");
+  // As long a summary as the board takes, in characters of more than one byte.
+  const summary = title.includes("[long-summary]") ? "é".repeat(3999) + "!" : `Added ${file} in ${integrated.data?.commit}`;
+  const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: summary });
+  // Told its duty waits, a session that completes again all the same must be told the same.
+  const again = /^Not done yet/.test(completed.text) ? await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Done, I said." }) : null;
+  record({ ...seen, event: deployReport ? "deploy-fixed" : "deploy-landed", integrate: integrated.data, reply: completed.text, again: again && again.text, completeError: completed.isError ? completed.text : null });
+  finish("landed");
 }
 
 if (title.includes("[deploy]")) {

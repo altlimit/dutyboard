@@ -675,6 +675,17 @@ type Duty struct {
 		MachineID string `json:"machine_id"`
 	} `json:"affinity"`
 	Notes []Note `json:"notes"` // what people have written on it, as a claim hands them over
+	// WaitingOn is "deploy" while the duty is held before it is done for the deploy of what it landed,
+	// until WakeAt (Unix milliseconds) at the latest. PendingOutcome is what its session said it did.
+	// DeployReport is how that deploy went, for the session woken to check it.
+	// DeliveryParentID names the duty whose landing delivers this one's work, for a child of a delivery.
+	DeliveryParentID string `json:"delivery_parent_id"`
+	WaitingOn        string `json:"waiting_on"`
+	// DeployWait is the duty's latest deploy wait, waiting or ended; nil when it never had one.
+	DeployWait     *DeployWait `json:"deploy_wait"`
+	WakeAt         int64       `json:"wake_at"`
+	PendingOutcome string      `json:"pending_outcome"`
+	DeployReport   string      `json:"deploy_report"`
 	// Check is the command its schedule runs before waking an agent for it.
 	Check      string `json:"check"`
 	ScheduleID string `json:"schedule_id"`
@@ -828,6 +839,69 @@ func (c *Client) Checkpoint(ctx context.Context, board, dutyID, agentID, kind, m
 // them up, and asks a person before a duty uses more than its allowance.
 func (c *Client) ReportUsage(ctx context.Context, board, dutyID string, d time.Duration) error {
 	return c.Call(ctx, "/duty/usage", board, map[string]any{"duty_id": dutyID, "ms": d.Milliseconds()}, nil)
+}
+
+// DeployWait is what the board says of a duty's latest deploy wait: who holds it, whether the duty
+// still waits in it, and — when it does not — what ended it and what the duty became then.
+type DeployWait struct {
+	ID        string `json:"id"`
+	MachineID string `json:"machine_id"`
+	Waiting   bool   `json:"waiting"`
+	By        string `json:"by"`        // "report", "clock" or "moved" once it has ended
+	ReportID  string `json:"report_id"` // the report that ended it, when by is "report"
+	Status    string `json:"status"`    // the duty's status when it ended
+}
+
+// DeployWaitAnswer is the board's answer about a deploy wait: to a hold, or to a report.
+type DeployWaitAnswer struct {
+	Status   string      `json:"status"`
+	Repeated bool        `json:"repeated"` // a hold: the duty was held in this wait already
+	Applied  bool        `json:"applied"`  // a report: this report is what ended the wait
+	Wait     *DeployWait `json:"deploy_wait"`
+}
+
+// HoldForDeploy asks the board to hold a duty agentID's session completed: it waits, not done, for
+// the deploy of what it landed, with summary kept as its pending outcome. waitID is this machine's
+// name for the wait: asking again under the same name is answered as the first time was.
+// waitingFor names the workflows and commits.
+func (c *Client) HoldForDeploy(ctx context.Context, board, dutyID, agentID, waitID, summary, waitingFor string) (*DeployWaitAnswer, error) {
+	var out DeployWaitAnswer
+	err := c.Call(ctx, "/duty/deploy-wait", board, map[string]any{
+		"duty_id": dutyID, "agent_id": agentID, "wait_id": waitID, "outcome_summary": summary, "waiting_for": waitingFor,
+	}, &out)
+	return &out, err
+}
+
+// ReportDeploy says how the deploy a duty waits for in waitID went: the duty is woken with report,
+// or — complete, because nothing deployed — finished. The answer says what became of the wait, by
+// this report or before it: sending a report again is answered as the first time was. A 409 means
+// the duty's latest wait is another one.
+func (c *Client) ReportDeploy(ctx context.Context, board, dutyID, agentID, waitID, reportID, report string, complete bool) (*DeployWaitAnswer, error) {
+	var out DeployWaitAnswer
+	err := c.Call(ctx, "/duty/deploy-report", board, map[string]any{
+		"duty_id": dutyID, "agent_id": agentID, "wait_id": waitID, "report_id": reportID, "report": report, "complete": complete,
+	}, &out)
+	return &out, err
+}
+
+// WaitRefusal is what a refused hold or report says of the duty: why (details.reason), its status
+// and agent, and its latest deploy wait.
+type WaitRefusal struct {
+	Reason  string      `json:"reason"`
+	Status  string      `json:"status"`
+	AgentID string      `json:"assigned_agent_id"`
+	Wait    *DeployWait `json:"deploy_wait"`
+}
+
+// RefusalOf reads what the board's refusal says of the duty; empty for an error that is not the
+// board's, or says none of it.
+func RefusalOf(err error) WaitRefusal {
+	var e *Error
+	var out WaitRefusal
+	if errors.As(err, &e) && len(e.Details) > 0 {
+		_ = json.Unmarshal(e.Details, &out)
+	}
+	return out
 }
 
 // Quiet drops a scheduled duty whose check found nothing to do.

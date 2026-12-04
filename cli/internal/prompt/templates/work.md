@@ -16,6 +16,19 @@ That answer is a decision, not a suggestion. If it turns out not to work in prac
 Your duty is `{{.Duty.ID}}`.
 {{- end}}
 
+{{- if .Duty.DeployReport}}
+
+Your work landed, and the runner followed its deploy. This is how it went:
+
+{{.Duty.DeployReport}}
+
+This board checks each deploy before a duty is done.{{with .Board.Profile}}{{if .Deploy.CheckNote}} What to check: {{.Deploy.CheckNote}}{{end}}{{end}}
+- If it deployed, check that what this duty changed works where it was deployed, then `duty_integrate` (nothing to land, if you changed nothing) and `duty_complete`.{{if .Duty.PendingOutcome}} Your earlier summary was: {{.Duty.PendingOutcome}}{{end}} Add what you checked.
+- If it failed, or does not work when you check it, fix it here, or hand it back as your role says, and integrate again: the runner follows that deploy too.
+- If the problem is not this duty's doing, `duty_enqueue` it and complete.
+- Never wait for or poll a deploy yourself.
+{{- end}}
+
 {{- if .Duty.Reopened}}
 
 THIS DUTY CAME BACK. It was finished before ({{.Duty.Reopened.Times}} time(s)) and a person sent it back:

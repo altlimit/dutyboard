@@ -158,6 +158,7 @@ type GitHub interface {
 type Options struct {
 	Dispatched bool
 	Poll, Grace, Late, Within time.Duration // 20s, 3m, 20m, 60m; tests pass milliseconds
+	Since time.Time // when the commit landed, for a watch taken up again: the deadlines count from then
 }
 
 // Follow reports one Outcome per workflow as each is known, and returns when nothing is left to follow.
@@ -181,6 +182,21 @@ The loop, every `Poll`:
 5. At `Within` (60 minutes): each run still going is reported `running`, and `Follow` returns.
 6. Dispatched workflows are started by the daemon, so a missing one is not "nothing to deploy": at
    `Grace` it is reported `missing`.
+7. One more report, `settled`, says that nothing more is expected soon. It names no workflow and is
+   never written as a note: [post-deploy.md](post-deploy.md) uses it to wake a duty held for its
+   deploy. It comes before `Follow` returns without an error: as soon as every named workflow has
+   been reported; else after `Grace`, once every run that started has been reported (with `none`,
+   right after it); else at `Within`. A watch that ends in an error may not have said it. Unstarted
+   workflows are still looked for until `Late`. So `settled` can be said more than once: every run
+   a listing shows for the first time after `settled`, going or already finished, is reported as
+   `started` (no note either) as soon as the listing is read — all of them, before the jobs of any
+   are asked for — then with its outcome like any other, and `settled` is said again once each has
+   been reported.
+
+`Options.Since` is for a watch taken up again after the daemon restarted while a duty waited for its
+deploy: `Grace`, `Late` and `Within` count from then, not from now. However long ago that was, the
+runs are listed at least once, so what finished meanwhile is reported at once. A time yet to come
+counts as now.
 
 Cost: one request per poll for a repository however many workflows it names, and one `Jobs` request
 per completed run whose conclusion is `success`. The watch uses one page of up to 100 runs or jobs

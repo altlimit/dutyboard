@@ -148,6 +148,12 @@ const (
 	Failed   OutcomeKind = "failed"
 	Running  OutcomeKind = "running"
 	Missing  OutcomeKind = "missing"
+	// Settled says that nothing more is expected soon, and is never an outcome of a workflow: every
+	// run that started has been reported and the grace period for one to start has passed.
+	Settled OutcomeKind = "settled"
+	// Started says that a run was first seen after the watch had settled: its outcome comes later, and
+	// Settled again after it.
+	Started OutcomeKind = "started"
 )
 
 type Outcome struct {
@@ -193,10 +199,19 @@ func Classify(run Run, jobs []Job) (OutcomeKind, []string) {
 type Options struct {
 	Dispatched                bool
 	Poll, Grace, Late, Within time.Duration // defaults: 20s, 3m, 20m, 60m
+	// Since is when the commit landed, for a watch taken up again after it was interrupted: the
+	// deadlines count from then. Zero, or a time yet to come, counts from now.
+	Since time.Time
 }
 
 // Follow reports the outcomes for the named workflows as they become known. A watch uses one run
 // listing per poll, and stops once all workflows settle or their deadlines pass.
+//
+// It reports Settled before it returns nil, as soon as nothing more is expected soon: after Grace
+// when every run that started has been reported, with None, or when every workflow has been
+// reported. Runs that start later are still reported, until Late. Each one first seen after Settled
+// — going or already finished — is reported as Started the moment its listing is read, before its
+// jobs are asked for, and Settled is said again once the outcome of each has been reported.
 func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []string, o Options, report func(Outcome)) error {
 	if o.Poll <= 0 {
 		o.Poll = 20 * time.Second
@@ -211,6 +226,10 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 		o.Within = 60 * time.Minute
 	}
 	start := time.Now()
+	if !o.Since.IsZero() && o.Since.Before(start) {
+		// A watch taken up after its deadline still lists the runs once: they finished meanwhile.
+		start = maxTime(o.Since, start.Add(o.Poll-o.Within))
+	}
 	grace, late, end := start.Add(o.Grace), start.Add(o.Late), start.Add(o.Within)
 	watchCtx, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
@@ -223,7 +242,13 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 	for _, name := range workflows {
 		pending = append(pending, pendingRun{workflow: name})
 	}
-	started, saidNone := false, false
+	started, saidNone, saidSettled, unsettled := false, false, false, false
+	settle := func() {
+		if !saidSettled {
+			saidSettled = true
+			report(Outcome{Kind: Settled})
+		}
+	}
 	following := false
 	listed, failures := false, 0
 	for len(pending) > 0 {
@@ -236,6 +261,7 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 					report(Outcome{Kind: Running, Workflow: p.workflow, Run: p.run})
 				}
 			}
+			settle()
 			return nil
 		}
 
@@ -253,12 +279,27 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 			listed, failures = true, 0
 			following = false
 			latest := newestRuns(runs, o.Dispatched)
+			// Every run this listing shows for the first time is taken in before anything else is
+			// asked of GitHub or said of any of them: after Settled, each is first said to have
+			// Started, finished or not, so that whoever acts on Settled knows of it at once.
+			for i := range pending {
+				p := &pending[i]
+				r, ok := latest[path.Base(p.workflow)]
+				if !ok || (r.ID != p.run.ID && !newerRun(r, p.run)) {
+					continue
+				}
+				p.run, started = r, true
+				// Once settled, no pending workflow has a run: any it has now is new.
+				if saidSettled {
+					unsettled = true
+					report(Outcome{Kind: Started, Workflow: p.workflow, Run: r})
+				}
+			}
+			if unsettled {
+				saidSettled, unsettled = false, false // said again once these have been reported
+			}
 			next := pending[:0]
 			for _, p := range pending {
-				if r, ok := latest[path.Base(p.workflow)]; ok && (r.ID == p.run.ID || newerRun(r, p.run)) {
-					p.run = r
-					started = true
-				}
 				switch {
 				case p.run.Status == "completed":
 					outcome := Outcome{Workflow: p.workflow, Run: p.run}
@@ -288,6 +329,9 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 				report(Outcome{Kind: None, Workflows: workflows})
 				saidNone = true
 			}
+			if !following && (len(pending) == 0 || !now.Before(grace)) {
+				settle()
+			}
 		}
 		if len(pending) == 0 {
 			return nil
@@ -311,6 +355,7 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 		case <-timer.C:
 		}
 	}
+	settle()
 	return nil
 }
 
@@ -335,6 +380,13 @@ func newerRun(run, prev Run) bool {
 
 func minTime(a, b time.Time) time.Time {
 	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
 		return a
 	}
 	return b
