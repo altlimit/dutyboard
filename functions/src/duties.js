@@ -42,7 +42,7 @@
 import { dutyAgentOptions, isFolderBoard } from "./profile.js";
 import { olderRelease } from "./version.js";
 import { notifyNeedsYou } from "./notify.js";
-import { clearUnread, fileUnread, removeUnread } from "./reports.js";
+import { clearUnread, fileUnread, removeUnread, reportIdFor } from "./reports.js";
 import { badRequest, conflict, forbidden, notFound, unavailable, str, oneOf, intIn, clip } from "./http.js";
 import { dutyId, threadId, ulid, sha256Hex } from "./ids.js";
 import { rosterInForce, hasRoster, roleFor, roleContext, dutyOptions, intakeOf, settingsFrom, ROSTER_MIN_RELEASE, RISKS, RETRO_EVERY, SENT_BACKS_KEPT } from "./roster.js";
@@ -3095,6 +3095,9 @@ ${clip(summary, 3960)}`;
     finished_at: now,
     updated_at: now,
   };
+  // Which finish of a report this is, for the people it now waits unread for (reports.js).
+  const reportId = reportIdFor(duty, { ...duty, ...finished }, now);
+  if (reportId !== (duty.report_id ?? null)) finished.report_id = reportId;
   const ops = [
     putOp("threads", threadId(), {
       duty_id: duty.key,
@@ -3177,10 +3180,8 @@ ${clip(summary, 3960)}`;
   // line above: after the transaction, and unable to fail the finish.
   await noteScheduleOutcome(ctx, duty, summary);
   // And a report waits, unread, for everyone on its board but a person who finished it themselves.
-  // Same again; `gen` keeps this from undoing a later reopen or finish if it lands after theirs.
-  if (terminal === "done" && (report || duty.report)) {
-    await fileUnread(ctx, project, duty, { gen: rowRev(duty) + 1, except: ctx.caller.kind === "human" ? ctx.caller.uid : null, now });
-  }
+  // Same again.
+  if (reportId) await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.kind === "human" ? ctx.caller.uid : null, now });
   // And the notes it came from, when the board says a note goes once its work is done. Same again.
   await removeFinishedSourceNotes(ctx, project.key, duty, terminal);
 
@@ -3194,13 +3195,13 @@ const THREAD_PAGES_PER_REMOVAL = 5;
 const LINK_PAGES_PER_REMOVAL = 2;
 /**
  * The most one automatic removal costs, in calls to the platform: its thread pages at 2 each; its files at 3
- * (one page); its search entry and usage at 1 each; a report's unread rows and mark (3); the duty and note guards (two indexes, a read and
+ * (one page); its search entry and usage at 1 each; a report's unread rows (2); the duty and note guards (two indexes, a read and
  * the transaction; one that loses a race and goes again is what `RUN_RESERVE` is for); its link pages
  * at 2 each, on both sides; what it held up
  * and its holder at 2 each; retiring the cleanup row (1); and its event: two channels, and a webhook
  * with the reads behind it (4). A setup duty removed by a person also publishes every duty it lets go.
  */
-export const REMOVAL_CALLS = 2 * THREAD_PAGES_PER_REMOVAL + 3 + 2 + 3 + 4 + 2 * 2 * LINK_PAGES_PER_REMOVAL + 4 + 1 + 6;
+export const REMOVAL_CALLS = 2 * THREAD_PAGES_PER_REMOVAL + 3 + 2 + 2 + 4 + 2 * 2 * LINK_PAGES_PER_REMOVAL + 4 + 1 + 6;
 
 /** How far through a note's linked duties a judgement reads. A note with more is kept. */
 const MAX_LINK_PAGES = 8;
@@ -4045,6 +4046,8 @@ export async function reopenDuty(ctx, body) {
       affinity: null,
       // Not finished any more, so not on its way off the board either.
       expires_at: null,
+      // Nor the finish of a report that anyone is still to read.
+      ...(duty.report_id ? { report_id: null } : {}),
       updated_at: now,
       ...(roster ? { role: intakeOf(roster).id, handoff: null } : {}),
     }),
@@ -4066,7 +4069,7 @@ export async function reopenDuty(ctx, body) {
   // the queue is how an agent concludes a thing is done when it is not.
   await unindexDuties(ctx, [duty.key]);
   // Nor is it a report anyone has yet to read. Best-effort too.
-  if (terminal === "done" && duty.report) await clearUnread(ctx, project.key, duty, { gen: rowRev(duty) + 1 });
+  await clearUnread(ctx, duty);
 
   return { ok: true, status: "queued", duty_id: duty.key, priority, reopened_from: terminal, reopen_count: (duty.reopen_count || 0) + 1 };
 }
@@ -4186,6 +4189,10 @@ export async function updateDuty(ctx, body) {
     next.expires_at = duty.delivery_retained ? null : expiresAt(next, next.status, now);
   }
 
+  // A report that reaches done by hand is a finish to be read; one that stops being a done report is not.
+  const reportId = reportIdFor(duty, next, now);
+  if (reportId !== (duty.report_id ?? null)) next.report_id = reportId;
+
   const ops = [];
   if (duty.delivery_parent_id) {
     const root = await deliveryRootOf(ctx, duty);
@@ -4223,15 +4230,10 @@ export async function updateDuty(ctx, body) {
   // the index of finished work.
   if (wasTerminal && !isTerminal) await unindexDuties(ctx, [duty.key]);
   // A report marked done by hand is unread for everyone else on the board. One that left done, or
-  // stopped being a report, is unread for nobody. Turning the flag on for one already done files
-  // nothing, and clears what an earlier clear may have left. Best-effort, after this edit's write.
-  const wasUnread = duty.status === "done" && duty.report === true;
-  const isUnread = next.status === "done" && next.report === true;
-  if (duty.kind !== "note" && wasUnread !== isUnread) {
-    const gen = rowRev(duty) + 1;
-    if (duty.status !== "done") await fileUnread(ctx, project, duty, { gen, except: ctx.caller.uid, now });
-    else await clearUnread(ctx, project.key, duty, { gen });
-  }
+  // stopped being a report, is unread for nobody, and so is one already done whose flag is turned on.
+  // Best-effort, after this edit's write.
+  if (reportId && reportId !== duty.report_id) await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.uid, now });
+  else if (!reportId) await clearUnread(ctx, duty);
   // Finished by hand is finished: the notes it came from go as they would on duty_complete.
   if (isTerminal && next.status !== duty.status) await removeFinishedSourceNotes(ctx, project.key, duty, next.status);
 
@@ -4312,7 +4314,7 @@ async function cleanRemovedDuty(ctx, duty) {
   if (attachments.more) return false;
   await unindexDuties(ctx, [duty.key]);
   await ctx.store.delete("duty_usage", [duty.key]);
-  if (duty.kind !== "note") await removeUnread(ctx, duty.key, { rows: duty.report === true });
+  await removeUnread(ctx, duty);
   if (!(await removeLinks(ctx, duty.key))) return false;
   if (await ctx.store.delete(DUTY_DELETIONS, [duty.key])) {
     await ctx.publish(duty.project_id, duty.key, { t: "duty", id: duty.key, status: "deleted" }, duty);

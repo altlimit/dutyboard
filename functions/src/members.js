@@ -29,15 +29,9 @@
 // So the list always starts with NO_BOARD, a value no board id can be: board ids are slugs of
 // [a-z0-9-] that never start or end with a hyphen.
 
-import { badRequest, conflict, forbidden, notFound, unavailable, str } from "./http.js";
+import { badRequest, conflict, forbidden, notFound, str } from "./http.js";
 import { memberKey, requireHuman, resolveProject } from "./identity.js";
 import { unlinkPersonFromBoard } from "./machines.js";
-import { dropUnreadOf } from "./reports.js";
-import { affordable, canAfford } from "./budget.js";
-import { DUTY_LOCKS } from "./duty-write.js";
-import { guardInPlace, guardedDelete, guardedPut } from "./row-write.js";
-import { isUniqueViolation, putOp } from "./store.js";
-import { ulid } from "./ids.js";
 
 /** People on one board besides its owner. */
 export const MAX_MEMBERS = 25;
@@ -50,33 +44,6 @@ export const MAX_SHARED_BOARDS = 50;
 export const NO_BOARD = "-";
 
 const SWEEP_PAGE = 200;
-
-// A REMOVAL IS COMMITTED ONCE AND SETTLED AFTERWARDS.
-//
-// Removing a member deletes the membership row and, in the same transaction, writes a row to
-// `member_exits`: `{ project_id, uid, started_at }`, keyed by the membership it ended. What follows
-// is settled from that row: their machines unlinked, their claim rewritten, and then their unread
-// report rows on the board deleted, a page at a time. A request that runs out of calls half way leaves
-// the row, and the clock, or the owner removing them again, goes on from it.
-//
-// Two things keep a removal from reaching past the membership it ended. Each membership row has an id
-// of its own (`joined_id`), and the delete takes a lock on it: of two removals that read the same row
-// one commits, and the other cannot delete a row the person was given since. And nobody is added to a
-// board again while a removal of theirs is unsettled, so the rows being deleted are never a new
-// membership's; each page is deleted in a transaction that also writes the exit row under its
-// revision, so a page read before the exit was retired is refused after it.
-export const MEMBER_EXITS = "member_exits";
-const lockGuard = (prefix) => ({ locks: DUTY_LOCKS, prefix, projectOf: (_, row) => row.project_id, sweepLocks: true });
-const MEMBERSHIP = lockGuard("member/");
-const EXIT = lockGuard("exit/");
-/** Which membership a row is: its own id, or for a row from before those, when it was made. */
-const incarnation = (row) => String(row.joined_id || row.created_at || 0);
-/** The most a member's machines and claim cost to settle: the links, three calls each, and the claim's three. */
-const EXIT_REQUIRED_CALLS = 1 + 3 * 20 + 3;
-/** One page of a leaving member's unread rows (the rows, the transaction), with the lock index and retiring the exit. */
-const EXIT_PAGE_CALLS = 4;
-const EXIT_PAGES_PER_RUN = 20;
-const EXITS_SETTLED_PER_RUN = 5;
 
 const authTarget = (ctx) => ({ instance: ctx.cfg.authInstance });
 
@@ -183,10 +150,6 @@ export async function addMember(ctx, body) {
   const key = memberKey(project.key, user.uid);
   const existing = await ctx.store.get("memberships", key);
   if (existing) return { ok: true, member: memberView(existing), already: true };
-  // After the row was found missing: a removal that deleted it wrote its exit in the same transaction.
-  if (await pendingExit(ctx, project.key, user.uid)) {
-    throw conflict(`${email} is still being removed from this board — try again in a minute`, { removing: true });
-  }
 
   const [onBoard, theirBoards] = await Promise.all([
     ctx.store.countAtMost("memberships", [{ field: "project_id", op: "=", value: project.key }], MAX_MEMBERS),
@@ -200,7 +163,6 @@ export async function addMember(ctx, body) {
   const row = {
     project_id: project.key,
     uid: user.uid,
-    joined_id: ulid(),
     identifier: user.identifier,
     name: (user.profile && user.profile.name) || "",
     owner_uid: project.owner_uid,
@@ -226,105 +188,13 @@ export async function removeMember(ctx, body) {
 
   const key = memberKey(project.key, uid);
   const existing = await ctx.store.get("memberships", key);
-  const exit = existing ? await commitExit(ctx, key, existing) : null;
-  if (!exit) {
-    // Already removed. A removal that did not get to the end is finished here.
-    const unsettled = await pendingExit(ctx, project.key, uid);
-    if (!unsettled) return { ok: true, removed: false };
-    await settleExit(ctx, unsettled);
-    return { ok: true, removed: true, uid };
-  }
-  await settleExit(ctx, exit);
+  if (!existing) return { ok: true, removed: false };
+  await ctx.store.delete("memberships", [key]);
+  // Their machines go with them. The link would stop working anyway — linking checks membership —
+  // but only when it was made; a link is checked on every call by its own row, so it has to go.
+  await unlinkPersonFromBoard(ctx, project.key, uid);
+  await writeBoardsClaim(ctx, uid).catch((err) => console.log("claim write failed (healed on next load):", err && err.message));
   return { ok: true, removed: true, uid };
-}
-
-/** A removal of this person from this board that is not settled yet, or null. */
-async function pendingExit(ctx, projectKey, uid) {
-  const { rows } = await ctx.store.query(MEMBER_EXITS, {
-    where: [
-      { field: "project_id", op: "=", value: projectKey },
-      { field: "uid", op: "=", value: uid },
-    ],
-    limit: 1,
-  });
-  return rows[0] || null;
-}
-
-/**
- * Delete the membership row as it was read, and record the exit to settle, in one transaction.
- * Answers the exit, or null when another removal of the same membership committed first: the row
- * there now, if any, is one the person was given since, and is not this removal's to delete.
- */
-async function commitExit(ctx, key, membership) {
-  const now = Date.now();
-  if (!(await guardInPlace(ctx, MEMBERSHIP))) {
-    throw unavailable("members cannot be removed right now: the datastore index that protects concurrent changes is unavailable — try again shortly");
-  }
-  const id = incarnation(membership);
-  const exitKey = `${key}:${id}`;
-  const exit = { project_id: membership.project_id, uid: membership.uid, started_at: now };
-  try {
-    await ctx.store.transaction([
-      ...guardedDelete(MEMBERSHIP, "memberships", key, { project_id: membership.project_id, rev: id }, now),
-      putOp(MEMBER_EXITS, exitKey, exit),
-    ]);
-  } catch (err) {
-    if (!isUniqueViolation(err)) throw err;
-    return null;
-  }
-  return { ...exit, key: exitKey };
-}
-
-/**
- * What a committed removal still owes. First what must happen: their machines go with them (a link is
- * checked on every call by its own row, not by membership), and their claim is rewritten. Then, with
- * what the run has left, the reports of this board they had not read. The exit is retired when none
- * is left; until then the clock comes back to it.
- */
-async function settleExit(ctx, exit) {
-  await unlinkPersonFromBoard(ctx, exit.project_id, exit.uid);
-  if (ctx.env.auth && typeof ctx.env.auth.setClaims === "function") {
-    await writeBoardsClaim(ctx, exit.uid).catch((err) => console.log("claim write failed (healed on next load):", err && err.message));
-  }
-  try {
-    let held = exit;
-    /** Commit a page's deletes with the exit row, under the revision this worker holds. */
-    const commit = async (ops) => {
-      const now = Date.now();
-      const write = guardedPut(EXIT, MEMBER_EXITS, held.key, held, { at: now }, now);
-      await ctx.store.transaction([...write.ops, ...ops]);
-      held = { ...write.next, key: held.key };
-    };
-    for (let page = 0; page < EXIT_PAGES_PER_RUN && canAfford(ctx, EXIT_PAGE_CALLS); page++) {
-      if (!(await guardInPlace(ctx, EXIT))) return;
-      const dropped = await dropUnreadOf(ctx, exit.project_id, exit.uid, commit);
-      if (dropped.done) {
-        await ctx.store.transaction(guardedDelete(EXIT, MEMBER_EXITS, held.key, held, Date.now()));
-        return;
-      }
-    }
-  } catch (err) {
-    // Refused by the exit's revision: another worker holds it now, or has retired it. Theirs to finish.
-    if (!isUniqueViolation(err)) console.log("deleting a removed member's unread rows failed (the clock goes on):", err && err.message);
-  }
-}
-
-/** The clock: settle removals whose request did not get to the end. Answers how many it took up. */
-export async function sweepMemberExits(ctx) {
-  const take = affordable(ctx, EXIT_REQUIRED_CALLS + EXIT_PAGE_CALLS, EXITS_SETTLED_PER_RUN);
-  if (!take) return 0;
-  const { rows } = await ctx.store.query(MEMBER_EXITS, { limit: take });
-  let settled = 0;
-  for (const exit of rows) {
-    if (!canAfford(ctx, EXIT_REQUIRED_CALLS + EXIT_PAGE_CALLS)) break;
-    try {
-      await settleExit(ctx, exit);
-      settled++;
-    } catch (err) {
-      console.log(`settling the removal of ${exit.uid} from ${exit.project_id}:`, err && err.message);
-    }
-  }
-  return settled;
 }
 
 /**

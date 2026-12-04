@@ -1339,7 +1339,7 @@ only when you first try it hosted.
 | `/tokens/webhook` · `/tokens/webhook/test` | owner | Set or remove a token's webhook; queue a `ping` to it. |
 | `/live/token` · `/live/me` | human | A subscribe-only channel token for one board; or for the person's own channel, where "needs you" events arrive. |
 | `/push/*` | human | `key` (the deployment's VAPID public key), `subscribe` and `unsubscribe` a device, `test`. |
-| `/reports/read` | human | Mark report duties read, for the caller alone: `{ duty_ids }` (1 to 50), or `{ all: true, project_id? }` a page of 200 at a time, answering `more`. A done report is unread for everyone on its board but a person who finished it, until they read it, it leaves done, stops being a report or is removed. |
+| `/reports/read` | human | Mark report duties read, for the caller alone: `{ report_ids }` (1 to 50; a done report's `report_id` names that finish of it), or `{ all: true, project_id? }` a page of 200 at a time, answering `more`. Each finish of a report is unread for everyone on its board but a person who finished it, until they read it, it leaves done, stops being a report, is removed, or 90 days pass. |
 | `/connect/start` · `/connect/poll` | anyone | A `dutyboard` daemon pairing: start, then poll until approved for its `dbm_` machine key (handed over once). |
 | `/connect/lookup` · `/connect/approve` · `/connect/deny` | human | Approve or refuse a pairing by the code the daemon printed. |
 | `/machines/*` | human | `list` your machines (online, boards, what each is doing), `update`, `revoke`, `unlink` and `retry` (the last two also the board's owner). `retry` with `reset_limits: true` persists a one-time usage cooldown reset; name `project_id` to limit it to that board's models. |
