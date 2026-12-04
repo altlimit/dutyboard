@@ -6,11 +6,14 @@ const props = defineProps({ machine: { type: Object, required: true }, disabled:
 const emit = defineEmits(["save", "refresh"]);
 const options = ref([]);
 const dirty = ref(false);
+const editing = ref(-1);
 const agent = ref("codex");
 const model = ref("");
 const effort = ref("");
 watch(() => JSON.stringify(props.machine.agent_options), () => {
-  if (!dirty.value) options.value = (props.machine.agent_options || []).map((o) => ({ ...o }));
+  if (dirty.value) return;
+  options.value = (props.machine.agent_options || []).map((o) => ({ ...o }));
+  editing.value = -1;
 }, { immediate: true });
 const items = computed(() => props.machine.readiness?.items || []);
 const item = computed(() => items.value.find((it) => it.key === agent.value));
@@ -22,6 +25,8 @@ const choice = computed(() => ({ agent: agent.value, model: model.value, effort:
 const canAdd = computed(() => item.value && item.value.state !== "todo" && options.value.length < 30 && !options.value.some((o) => optionKey(o) === optionKey(choice.value)));
 function add() { options.value.push({ ...choice.value }); dirty.value = true; }
 function move(i, delta) {
+  if (editing.value === i) editing.value = i + delta;
+  else if (editing.value === i + delta) editing.value = i;
   const next = [...options.value];
   [next[i], next[i + delta]] = [next[i + delta], next[i]];
   options.value = next;
@@ -32,7 +37,46 @@ function toggle(i) {
   else options.value[i].disabled = true;
   dirty.value = true;
 }
-function remove(i) { options.value.splice(i, 1); dirty.value = true; }
+function remove(i) {
+  if (editing.value === i) editing.value = -1;
+  else if (editing.value > i) editing.value -= 1;
+  options.value.splice(i, 1);
+  dirty.value = true;
+}
+/**
+ * Editing a line in place: its agent, model and effort change while its level, disabled state and
+ * position stay. The model list is the CLI's report, plus the line's own model if the report no
+ * longer has it, so opening the editor never silently drops what is saved.
+ */
+const edit = ref({ agent: "", model: "", effort: "" });
+const editItem = computed(() => items.value.find((it) => it.key === edit.value.agent));
+const editModels = computed(() => {
+  const list = editItem.value?.models || [];
+  const m = edit.value.model;
+  return m && !list.some((x) => x.id === m) ? [...list, { id: m }] : list;
+});
+const editEfforts = computed(() => {
+  const list = editModels.value.find((m) => m.id === edit.value.model)?.efforts || [];
+  const e = edit.value.effort;
+  return e && !list.includes(e) ? [...list, e] : list;
+});
+const editClash = computed(() => editing.value >= 0 && options.value.some((o, j) => j !== editing.value && optionKey(o) === optionKey(edit.value)));
+function startEdit(i) {
+  const o = options.value[i];
+  edit.value = { agent: o.agent, model: o.model || "", effort: o.effort || "" };
+  editing.value = i;
+}
+function editAgent(value) { edit.value = { agent: value, model: "", effort: "" }; }
+function editModel(value) { edit.value = { ...edit.value, model: value, effort: "" }; }
+function applyEdit() {
+  if (editing.value < 0 || editClash.value) return;
+  const o = options.value[editing.value];
+  o.agent = edit.value.agent;
+  if (edit.value.model) o.model = edit.value.model; else delete o.model;
+  if (edit.value.effort) o.effort = edit.value.effort; else delete o.effort;
+  editing.value = -1;
+  dirty.value = true;
+}
 /**
  * The level a combination works at, for boards with a team: the owner's choice, or — left on
  * automatic — what the board reads from its model and effort. A combination added here and not yet
@@ -69,7 +113,26 @@ watch(() => JSON.stringify(props.machine.agent_options), (value) => {
     <p v-if="machine.agent_options == null" class="notice small">Existing boards still use their previous agent settings. Saving here makes this list the machine's allowed combinations.</p>
     <ol v-if="options.length" class="stack" style="padding-left: 1.25rem">
       <li v-for="(o, i) in options" :key="optionKey(o)">
-        <div class="row row--between">
+        <form v-if="editing === i" class="row" :aria-label="`Edit ${optionLabel(o)}`" @submit.prevent="applyEdit">
+          <label class="sr-only" :for="`edit-agent-${machine.machine_id}`">Agent</label>
+          <select :id="`edit-agent-${machine.machine_id}`" :value="edit.agent" :disabled="disabled" style="width: auto" @change="editAgent($event.target.value)">
+            <option v-for="a in AGENTS" :key="a.key" :value="a.key">{{ a.label }}</option>
+          </select>
+          <label class="sr-only" :for="`edit-model-${machine.machine_id}`">Model</label>
+          <select :id="`edit-model-${machine.machine_id}`" :value="edit.model" :disabled="disabled" style="width: auto" @change="editModel($event.target.value)">
+            <option value="">CLI default</option>
+            <option v-for="m in editModels" :key="m.id" :value="m.id">{{ m.label || m.id }}</option>
+          </select>
+          <label class="sr-only" :for="`edit-effort-${machine.machine_id}`">Effort</label>
+          <select :id="`edit-effort-${machine.machine_id}`" v-model="edit.effort" :disabled="disabled" style="width: auto">
+            <option value="">default effort</option>
+            <option v-for="e in editEfforts" :key="e" :value="e">{{ e }}</option>
+          </select>
+          <button type="submit" :disabled="disabled || editClash">Apply</button>
+          <button type="button" class="link small" @click="editing = -1">Cancel</button>
+          <span v-if="editClash" class="notice small">That combination is already in the list.</span>
+        </form>
+        <div v-else class="row row--between">
           <span style="overflow-wrap: anywhere; min-width: 0">{{ optionLabel(o) }} <span v-if="o.disabled" class="badge">Disabled</span></span>
           <div class="row">
             <label class="sr-only" :for="`level-${machine.machine_id}-${i}`">Level of {{ optionLabel(o) }}</label>
@@ -77,10 +140,11 @@ watch(() => JSON.stringify(props.machine.agent_options), (value) => {
               <option value="">Level: automatic{{ autoLevel(o) ? ` (${levelLabel(autoLevel(o)).toLowerCase()})` : "" }}</option>
               <option v-for="l in LEVELS" :key="l.key" :value="l.key">{{ l.label }}</option>
             </select>
+            <button type="button" :disabled="disabled" :aria-label="`Edit ${optionLabel(o)}`" @click="startEdit(i)">Edit</button>
             <button type="button" :disabled="disabled" :aria-pressed="!o.disabled" :aria-label="`${o.disabled ? 'Enable' : 'Disable'} ${optionLabel(o)}`" @click="toggle(i)">{{ o.disabled ? "Enable" : "Disable" }}</button>
             <button type="button" :disabled="disabled || i === 0" :aria-label="`Move ${optionLabel(o)} up`" @click="move(i, -1)">Move up</button>
             <button type="button" :disabled="disabled || i === options.length - 1" :aria-label="`Move ${optionLabel(o)} down`" @click="move(i, 1)">Move down</button>
-          <button type="button" class="link small" :disabled="disabled" :aria-label="`Remove ${optionLabel(o)}`" @click="remove(i)">Remove</button>
+            <button type="button" class="link small" :disabled="disabled" :aria-label="`Remove ${optionLabel(o)}`" @click="remove(i)">Remove</button>
           </div>
         </div>
       </li>
@@ -114,7 +178,7 @@ watch(() => JSON.stringify(props.machine.agent_options), (value) => {
       </div>
       <div class="row">
         <button type="button" :disabled="!canAdd" @click="add">Add combination</button>
-        <button type="button" class="btn--primary" :disabled="!dirty && machine.agent_options != null" @click="save">Save availability</button>
+        <button type="button" class="btn--primary" :disabled="editing >= 0 || (!dirty && machine.agent_options != null)" @click="save">Save availability</button>
       </div>
     </fieldset>
   </section>
