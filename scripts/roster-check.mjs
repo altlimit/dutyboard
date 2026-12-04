@@ -279,6 +279,9 @@ assert.equal((await draftRoster(ctx(), { project_id: "team" })).existing, true, 
 const draftDuty = table("duties").get(drafting.duty_id);
 assert.equal(draftDuty.kind, "roster");
 assert.match(draftDuty.brief, /end-to-end tests.*We also do support/s);
+assert.match(draftDuty.brief, /scaling depth to the duty's risk/i);
+assert.match(draftDuty.brief, /local verification checks before handing off/i);
+assert.match(draftDuty.brief, /note_add/);
 const drafter = await claimDuty(ctx(token("d1")), { duty_id: drafting.duty_id, agent_id: "d1" });
 assert.equal(drafter.roster, undefined, "drafting the team is not work a role does");
 const custom = [role({ id: "desk", name: "Desk", intake: true, level: "light" }), role({ id: "agent", name: "Support Agent", reviewed: true }), role({ id: "lead", name: "Lead", reviews: true, level: "senior" })];

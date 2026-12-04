@@ -319,9 +319,14 @@ export function presetFor(profile) {
  * roster an agent drafts for a particular board must not come out weaker than the one it replaces.
  */
 export const DRAFTING_STANDARD =
-  "Every role's charter must state the best practice of its discipline as concrete, checkable standards, so that nobody filing a duty has to ask for quality. " +
+  "Every role's charter must state the best practice of its discipline as dense, checkable standards (target ~1,200–2,500 chars each — checklists, no filler), so that nobody filing a duty has to ask for quality. " +
   "For a role that writes code that means, at minimum: security (input validation, authorisation on every entry point, injection and traversal, secrets and personal data, dependencies), " +
   "performance (no N+1, bounded reads and loops, indexes, hot paths), reuse instead of duplication, unit tests for every behaviour and every fixed bug, " +
-  "end-to-end tests for every added or changed user-visible flow, and idiomatic, human-readable code — clear names, small functions, no dense or minified-looking code, no dead code. " +
+  "end-to-end tests for every added or changed user-visible flow, idiomatic human-readable code (clear names, small functions, no dead code), " +
+  "running local verification checks before handing off (never waking a reviewer on a failing build, lint, or test), and leaving a dense structured handoff (what changed, checks run and results, any unchecked edge cases). " +
   "For other disciplines, the equivalent: accuracy and sources, honesty and legal risk, clarity for the audience, care with personal and financial data, and checking the result rather than assuming it. " +
-  "The reviewing role's charter must check the builder's work against those same standards, and must have it use the work itself — run it and try the cases the builder's tests did not cover — rather than only re-run the builder's checks.";
+  "The reviewing role's charter must check the builder's work against those same standards while scaling depth to the duty's risk: " +
+  "low risk (verify the diff matches the brief and automated checks pass — no unrelated audits or throwaway harnesses), " +
+  "normal risk (verify changed behaviour, acceptance criteria, and edge cases in the touched area by exercising the work directly), " +
+  "high risk (full security/concurrency/compatibility audit and adversarial uncovered cases). " +
+  "Reviewers must batch all findings in one pass and record unrelated pre-existing issues with note_add rather than bouncing.";

@@ -407,7 +407,7 @@ func TestRosterDutyPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"**draft this board's team.**", "**Exactly one** role with `intake: true`", "`reviewed: true`", "`reviews: true`", "`board_roster_submit`", "`duty_integrate` will report nothing to integrate", "Read what this board is for."} {
+	for _, want := range []string{"**draft this board's team.**", "**Exactly one** role with `intake: true`", "`reviewed: true`", "`reviews: true`", "`board_roster_submit`", "`duty_integrate` will report nothing to integrate", "Read what this board is for.", "1,200–2,500 chars", "scaling depth to `risk`", "note_add"} {
 		if !strings.Contains(task, want) {
 			t.Errorf("the roster duty does not say %q:\n%s", want, task)
 		}
