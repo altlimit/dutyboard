@@ -87,8 +87,9 @@ type Manager struct {
 	// what a session has, so a command finds what a session would. Nil is this process's own.
 	Environ func() []string
 
-	mu   sync.Mutex
-	told map[string]string // what MoveEarlier last said of each worktree it could not move
+	mu    sync.Mutex
+	told  map[string]string        // what MoveEarlier last said of each worktree it could not move
+	repos map[string]chan struct{} // one turn per linked folder at making worktrees (lockRepo)
 }
 
 func (m *Manager) environ() []string {
@@ -270,11 +271,27 @@ func (m *Manager) Ensure(ctx context.Context, s Spec) (path string, created bool
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return "", false, err
 	}
+	if err := m.addWorktree(ctx, s, path); err != nil {
+		return "", false, err
+	}
+	return path, true, m.prepareNew(ctx, s, path)
+}
+
+// addWorktree makes the duty's worktree at path from the freshly fetched base, one duty at a time
+// per linked folder: duties starting together would otherwise fetch into the same refs at once, and
+// each `worktree add -b` writes its branch's upstream to the one .git/config — either collision fails
+// a start. Prep, which can take minutes, runs after, outside the lock.
+func (m *Manager) addWorktree(ctx context.Context, s Spec, path string) error {
+	unlock, err := m.lockRepo(ctx, s.Repo)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	remote := Remote(ctx, s.Repo)
 	if remote != "" {
 		if err := m.fetch(ctx, s, remote); err != nil {
-			return "", false, err
+			return err
 		}
 		if s.Base == "" {
 			m.learnRemoteHead(ctx, s.Repo, remote)
@@ -291,24 +308,46 @@ func (m *Manager) Ensure(ctx context.Context, s Spec) (path string, created bool
 
 	if _, err := git(ctx, s.Repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+s.Branch()); err == nil {
 		if _, err := git(ctx, s.Repo, "worktree", "add", path, s.Branch()); err != nil {
-			return "", false, err
+			return err
 		}
 		// A snapshot is the branch's head plus edits made on it: moving the branch under one would
 		// turn everything the base changed since into edits that undo it.
 		if remote != "" && !m.restoreSnapshot(ctx, s, path, remote) {
 			m.catchUp(ctx, s, path, baseRef)
 		}
-	} else {
-		// The folder may be left from a worktree git no longer knows about; clear it so add can work.
-		_, _ = git(ctx, s.Repo, "worktree", "prune")
-		if _, err := git(ctx, s.Repo, "worktree", "add", "-b", s.Branch(), path, baseRef); err != nil {
-			return "", false, err
-		}
-		if remote != "" {
-			m.restoreSnapshot(ctx, s, path, remote)
-		}
+		return nil
 	}
-	return path, true, m.prepareNew(ctx, s, path)
+	// The folder may be left from a worktree git no longer knows about; clear it so add can work.
+	_, _ = git(ctx, s.Repo, "worktree", "prune")
+	if _, err := git(ctx, s.Repo, "worktree", "add", "-b", s.Branch(), path, baseRef); err != nil {
+		return err
+	}
+	if remote != "" {
+		m.restoreSnapshot(ctx, s, path, remote)
+	}
+	return nil
+}
+
+// lockRepo waits for the linked folder repo to be free of other duties' worktree making, or for ctx
+// to end, and answers how to free it again.
+func (m *Manager) lockRepo(ctx context.Context, repo string) (unlock func(), err error) {
+	m.mu.Lock()
+	if m.repos == nil {
+		m.repos = make(map[string]chan struct{})
+	}
+	key := filepath.Clean(repo)
+	turn, ok := m.repos[key]
+	if !ok {
+		turn = make(chan struct{}, 1)
+		m.repos[key] = turn
+	}
+	m.mu.Unlock()
+	select {
+	case turn <- struct{}{}:
+		return func() { <-turn }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // fetchAttempts and fetchRetryDelay bound how long a new worktree waits for its remote: a moment's

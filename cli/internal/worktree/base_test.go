@@ -2,7 +2,10 @@ package worktree
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -227,6 +230,86 @@ func TestEnsureKeepsAResumedBranchUnderItsSnapshot(t *testing.T) {
 	}
 	if status := must(t, ctx, path2, "status", "--porcelain"); status != "M app.txt" {
 		t.Fatalf("the resumed worktree should hold just the snapshot's edit, got:\n%s", status)
+	}
+}
+
+func TestEnsureStartsDutiesTogetherOnOneLinkedFolder(t *testing.T) {
+	ctx := context.Background()
+	const rounds, together = 15, 4
+	for round := range rounds {
+		linked, remote := repoWithRemote(t)
+		landed := moveRemoteMain(t, remote, "landed.txt")
+		log := &logOnce{}
+		m := &Manager{Root: t.TempDir(), Log: log}
+
+		var wg sync.WaitGroup
+		paths, errs := make([]string, together), make([]error, together)
+		for i := range together {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				paths[i], _, errs[i] = m.Ensure(ctx, Spec{Repo: linked, Board: "web", DutyID: fmt.Sprintf("duty_T%d", i), Base: "main"})
+			}()
+		}
+		wg.Wait()
+		for i := range together {
+			if errs[i] != nil {
+				t.Fatalf("round %d: duty %d did not start: %v", round, i, errs[i])
+			}
+			if head := must(t, ctx, paths[i], "rev-parse", "HEAD"); head != landed {
+				t.Fatalf("round %d: duty %d starts at %s, want the remote's latest %s", round, i, head, landed)
+			}
+		}
+		// Duties starting together wait their turn, not a pause meant for network trouble.
+		if strings.Contains(log.String(), "trying again") {
+			t.Fatalf("round %d: starting together made fetches fail:\n%s", round, log.String())
+		}
+	}
+}
+
+func TestEnsureKeepsTheBranchWhenItsSnapshotCannotBeRestored(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a folder its owner cannot write to")
+	}
+	ctx := context.Background()
+	linked, remote := repoWithRemote(t)
+	commitIn(t, linked, "sub/notes.txt", "first\n", "add notes")
+	must(t, ctx, linked, "push", "--quiet", "origin", "HEAD:main")
+	here := &Manager{Root: t.TempDir()}
+	s := Spec{Repo: linked, Board: "web", DutyID: "duty_H", Base: "main"}
+	path, _, err := here.Ensure(ctx, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := must(t, ctx, path, "rev-parse", "HEAD")
+	must(t, ctx, path, "push", "--quiet", "origin", "duty/duty_H")
+	write(t, filepath.Join(path, "sub", "notes.txt"), "edited\n")
+	if err := here.Snapshot(ctx, s, nil); err != nil {
+		t.Fatal(err)
+	}
+	moveRemoteMain(t, remote, "landed.txt")
+
+	// On the other machine the snapshot fetches, but its edit cannot be written: the new worktree's
+	// sub folder is made read-only as it is checked out. The base's own change, at the top, could be.
+	other := filepath.Join(t.TempDir(), "clone")
+	must(t, ctx, filepath.Dir(other), "clone", "--quiet", remote, other)
+	must(t, ctx, other, "branch", "duty/duty_H", "origin/duty/duty_H")
+	write(t, filepath.Join(other, ".git", "hooks", "post-checkout"), "#!/bin/sh\n[ -d sub ] && chmod 0555 sub\nexit 0\n")
+	if err := os.Chmod(filepath.Join(other, ".git", "hooks", "post-checkout"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	log := &logOnce{}
+	there := &Manager{Root: t.TempDir(), Log: log}
+	path2, _, err := there.Ensure(ctx, Spec{Repo: other, Board: "web", DutyID: "duty_H", Base: "main"})
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(path2, "sub"), 0o755) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "restoring the snapshot of duty_H failed") {
+		t.Fatalf("the snapshot was meant to fail to restore:\n%s", log.String())
+	}
+	if head := must(t, ctx, path2, "rev-parse", "HEAD"); head != start {
+		t.Fatalf("the branch moved from %s to %s under a half-restored snapshot", start, head)
 	}
 }
 
