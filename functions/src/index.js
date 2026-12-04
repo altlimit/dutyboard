@@ -515,6 +515,9 @@ export default {
         defaultAgentId: defaultAgentId(url, request, caller),
         // The `dutyboard` release making this call, when a machine makes it.
         clientVersion: str(request.headers.get("x-dutyboard-version") || "", "version", { max: 40 }),
+        // What the `dutyboard` making this call says it guards for its sessions, on this request: a
+        // header only its own transport sets, never anything a session wrote (see `linksDuties`).
+        clientGuards: (request.headers.get("x-dutyboard-guards") || "").slice(0, 200).split(",").map((name) => name.trim()).filter(Boolean),
       };
       ctx.publish = withWebhooks(ctx, makePublisher(run.env, cfg, request.headers.get("x-dutyboard-origin") || ""));
       // Fire-and-forget in spirit; awaited because a function has no waitUntil. It

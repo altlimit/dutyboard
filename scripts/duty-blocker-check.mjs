@@ -32,8 +32,9 @@ const refuse = (status, fn, pattern = /./) => assert.rejects(fn, (err) => {
 async function fixture() {
   const { store, table } = testStore();
   const events = [];
-  const ctx = (caller = token) => ({
-    caller, defaultAgentId: caller.agentPrefix, store, cfg: {}, env: {},
+  // A machine's request says what its bridge guards in a header; nobody else's says anything.
+  const ctx = (caller = token, clientGuards = caller.machineId ? [DUTY_LINKS_ITEM] : []) => ({
+    caller, clientGuards, defaultAgentId: caller.agentPrefix, store, cfg: {}, env: {},
     publish: async (_, id, event) => { events.push({ id, ...event }); },
   });
   await store.putOne("projects", board, { name: "Board", owner_uid: owner.uid, created_at: 1, runner: { parallel: 4 } });
@@ -51,8 +52,8 @@ async function fixture() {
     return id;
   };
   const patch = (id, fields) => store.putOne("duties", id, { ...row(id), ...fields });
-  const link = (duty_id, blocked_by, { caller = token, agent_id = "alpha", ...rest } = {}) =>
-    setDutyBlocker(ctx(caller), { duty_id, blocked_by, ...(caller.kind === "agent" ? { agent_id } : {}), ...rest });
+  const link = (duty_id, blocked_by, { caller = token, agent_id = "alpha", guards, ...rest } = {}) =>
+    setDutyBlocker(ctx(caller, guards), { duty_id, blocked_by, ...(caller.kind === "agent" ? { agent_id } : {}), ...rest });
   const runnable = async (agentId = "idle") => (await runnableDuties(ctx(), board, agentId, 10, null, Date.now())).map((duty) => duty.key);
   /** Everything saved about some duties, to see that a refusal wrote nothing. */
   const saved = (...ids) => structuredClone(ids.map((id) => [row(id), thread(id)]));
@@ -157,8 +158,21 @@ for (const [finish, blockerState] of [[completeDuty, "queued"], [failDuty, "acti
   await refuse(409, () => f.link(mine, other, { caller: olderMachine, agent_id: "m2/1" }), /cannot link duties yet/);
   assert.deepEqual(f.saved(mine, neighbour, other), before);
   assert.deepEqual(agents(), holders);
-  // Updated, the same machine links: each lane only the duty it holds.
+  // Rolled back: the report its newer dutyboard made is still stored, and the older one's next
+  // request does not carry the header. That request is refused, whatever its session wrote in it.
   await f.store.putOne("machine_readiness", olderMachine.machineId, { items: [{ key: DUTY_LINKS_ITEM, state: "ok" }] });
+  for (const guards of [[], ["sandbox"], undefined]) {
+    const rolledBack = { ...f.ctx(olderMachine), clientGuards: guards };
+    assert.ok(!(await mcp(rolledBack, "tools/list", {})).result.tools.some((tool) => tool.name === "duty_set_blocker"));
+    for (const [duty_id, blocked_by] of [[mine, other], [other, mine]]) {
+      const forged = { duty_id, blocked_by, agent_id: "m2/1", affinity: true, clientGuards: [DUTY_LINKS_ITEM], "x-dutyboard-guards": DUTY_LINKS_ITEM };
+      await refuse(409, () => setDutyBlocker(rolledBack, forged), /cannot link duties yet/);
+      assert.equal((await mcp(rolledBack, "tools/call", { name: "duty_set_blocker", arguments: forged })).result.isError, true);
+    }
+  }
+  assert.deepEqual(f.saved(mine, neighbour, other), before);
+  assert.deepEqual(agents(), holders);
+  // Updated, the same machine links: each lane only the duty it holds.
   await refuse(409, () => f.link(other, mine, { caller: olderMachine, agent_id: "m2/3" }), /holding neither/);
   await refuse(409, () => f.link(mine, other, { caller: olderMachine, agent_id: "m2/2" }), /holding neither/);
   await refuse(409, () => f.link(mine, neighbour, { caller: olderMachine, agent_id: "m2/2" }), /only the agent holding it/);

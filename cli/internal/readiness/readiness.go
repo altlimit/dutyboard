@@ -383,8 +383,9 @@ func sandboxItem() (Item, bool) {
 // DutyLinksKey is the item by which this dutyboard tells a board that it guards duty_set_blocker for
 // its sessions: it signs the call with the session's own agent id, lets a session link only the duty
 // it holds, and keeps the tool from note reviews. A board refuses the tool to a machine that does not
-// say so, because a dutyboard from before it passes the call through as the session wrote it.
-const DutyLinksKey = "duty_links"
+// say so, because a dutyboard from before it passes the call through as the session wrote it. Every
+// call says it again in a header (board.GuardsHeader), which is what the board trusts per request.
+const DutyLinksKey = board.Guards
 
 func dutyLinksItem() Item {
 	return Item{Key: DutyLinksKey, Label: "Duty links", State: OK,

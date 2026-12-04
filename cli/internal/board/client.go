@@ -28,6 +28,16 @@ type Client struct {
 	Version string
 }
 
+// GuardsHeader goes on every call, naming what this dutyboard's bridge guards for its sessions. A
+// board trusts it for the request it is on and no longer: what a machine last reported is still
+// stored after the machine is rolled back to a dutyboard that guards none of it, and nothing a
+// session writes reaches a header.
+const GuardsHeader = "x-dutyboard-guards"
+
+// Guards are the session tools this bridge signs and scopes: duty_set_blocker ("duty_links", the key
+// of the readiness item that says the same).
+const Guards = "duty_links"
+
 // New is a client for server with key.
 func New(server, key string) *Client {
 	return &Client{Server: strings.TrimRight(server, "/"), Key: key, HTTP: &http.Client{Timeout: time.Minute}}
@@ -75,6 +85,7 @@ func (c *Client) Call(ctx context.Context, path, board string, body, out any) er
 	if c.Version != "" {
 		req.Header.Set("x-dutyboard-version", c.Version)
 	}
+	req.Header.Set(GuardsHeader, Guards)
 	res, err := c.HTTP.Do(req)
 	if err != nil {
 		return err
@@ -118,6 +129,7 @@ func (c *Client) RawMCP(ctx context.Context, board string, msg []byte) ([]byte, 
 	if c.Version != "" {
 		req.Header.Set("x-dutyboard-version", c.Version)
 	}
+	req.Header.Set(GuardsHeader, Guards)
 	res, err := c.HTTP.Do(req)
 	if err != nil {
 		return nil, err

@@ -537,9 +537,14 @@ const isFinished = (duty) => duty.status === "done" || duty.status === "failed";
  * one from before this tool passes it through as it would any other: unsigned, so a session could
  * name another lane's duty as its own, and offered to a note review. Only a daemon that says it
  * guards the tool is let through. Anyone else is not a machine, and answers for its own agent id.
+ *
+ * It says so twice. On this request, in a header its transport sets (`ctx.clientGuards`): the stored
+ * report alone outlives the daemon that made it, so one rolled back would be let through until its
+ * own report replaced it. And in its readiness report, which is what the console shows.
  */
 export async function linksDuties(ctx) {
   if (!ctx.caller.machineId) return true;
+  if (!(ctx.clientGuards || []).includes(DUTY_LINKS_ITEM)) return false;
   const report = await ctx.store.get("machine_readiness", ctx.caller.machineId);
   return (report?.items || []).some((item) => item.key === DUTY_LINKS_ITEM && item.state === "ok");
 }

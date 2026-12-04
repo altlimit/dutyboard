@@ -55,7 +55,7 @@ function check(label, cond, detail) {
   }
 }
 
-async function call(path, body, token, { expectStatus, board, version } = {}) {
+async function call(path, body, token, { expectStatus, board, version, guards } = {}) {
   const res = await fetch(API + path, {
     method: "POST",
     headers: {
@@ -65,6 +65,8 @@ async function call(path, body, token, { expectStatus, board, version } = {}) {
       ...(board ? { "x-dutyboard-board": board } : {}),
       // What the daemon is running right now, sent on every call.
       ...(version ? { "x-dutyboard-version": version } : {}),
+      // What the daemon's bridge guards for its sessions, said on each of its calls.
+      ...(guards ? { "x-dutyboard-guards": guards } : {}),
     },
     body: JSON.stringify(body || {}),
   });
@@ -1646,18 +1648,19 @@ async function main() {
 
     // Two duties already on the board, linked with /duty/blocker: the held one parks behind the other.
     const duty = async id => (await call("/duty/get", { duty_id: id }, human)).duty;
-    const link = (body, token = mkey) => call("/duty/blocker", body, token, { ...(token === mkey ? onBoard : {}), expectStatus: true });
+    // A current daemon's calls carry the header; `guards: ""` is one from before the tool.
+    const link = (body, token = mkey, guards = "duty_links") => call("/duty/blocker", body, token, { ...(token === mkey ? { ...onBoard, guards } : {}), expectStatus: true });
     const filed = await file("Filed earlier", "next");
     const waits = await file("Waits its turn", "backlog");
     const bystander = lanes.find(lane => lane !== winner);
     await call("/duty/claim", { duty_id: plain, agent_id: winner }, mkey, onBoard);
     // A daemon from before the tool passes it to its sessions unsigned, so its machine is refused it.
-    const machineMcp = async (method, params) => (await fetch(`${API}/mcp`, {
+    const machineMcp = async (method, params, guards = "duty_links") => (await fetch(`${API}/mcp`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${mkey}`, "x-dutyboard-board": project_id },
+      headers: { "content-type": "application/json", authorization: `Bearer ${mkey}`, "x-dutyboard-board": project_id, ...(guards ? { "x-dutyboard-guards": guards } : {}) },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
     })).json();
-    const toolOffered = async () => (await machineMcp("tools/list", {})).result.tools.some(t => t.name === "duty_set_blocker");
+    const toolOffered = async (guards) => (await machineMcp("tools/list", {}, guards)).result.tools.some(t => t.name === "duty_set_blocker");
     const unguarded = [
       await link({ duty_id: plain, blocked_by: filed, agent_id: winner }),
       await link({ duty_id: waits, blocked_by: plain, agent_id: winner }),
@@ -1668,7 +1671,23 @@ async function main() {
       unguarded.every(r => r.status === 409 && /cannot link duties yet/.test(r.json.error?.message || "")) && unguardedMcp.result?.isError === true &&
       !(await toolOffered()) && await status(plain) === "active" && await status(waits) === "queued" && !(await duty(plain)).blocked_by, { unguarded, unguardedMcp });
     await call("/machine/readiness", { items: [{ key: "duty_links", label: "Duty links", state: "ok" }] }, mkey);
-    check("once its daemon says it guards the tool, it is offered", await toolOffered());
+    // Rolled back to a dutyboard from before the tool: the newer one's report is still stored, but
+    // the older one's requests do not carry the header, whatever its session puts in the body.
+    const forged = { duty_id: plain, blocked_by: filed, agent_id: winner, "x-dutyboard-guards": "duty_links", clientGuards: ["duty_links"] };
+    const linkedThread = async () => (await call("/duty/thread", { duty_id: plain, limit: 100 }, human)).entries.length;
+    const [rowBefore, entriesBefore] = [await duty(plain), await linkedThread()];
+    const rolledBack = [
+      await link(forged, mkey, ""),
+      await link({ ...forged, duty_id: waits, blocked_by: plain }, mkey, ""),
+      await link(forged, mkey, "sandbox"),
+    ];
+    const rolledBackMcp = await machineMcp("tools/call", { name: "duty_set_blocker", arguments: forged }, "");
+    const heldStill = (await call("/duty/poll", { agent_id: winner }, mkey, onBoard)).active_duty?.id;
+    check("with that report stored, a request from an older dutyboard is still not offered the tool or let through, and nothing changes",
+      rolledBack.every(r => r.status === 409 && /cannot link duties yet/.test(r.json.error?.message || "")) && rolledBackMcp.result?.isError === true &&
+      !(await toolOffered("")) && !(await toolOffered("sandbox")) && isDeepStrictEqual(await duty(plain), rowBefore) && await linkedThread() === entriesBefore &&
+      heldStill === plain && await status(waits) === "queued", { rolledBack, rolledBackMcp, heldStill });
+    check("once its daemon says it guards the tool, on the request and in its report, it is offered", await toolOffered());
     const refusals = [
       await link({ duty_id: plain, blocked_by: filed, agent_id: bystander }),
       await link({ duty_id: plain, blocked_by: plain, agent_id: winner }),
