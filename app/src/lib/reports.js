@@ -41,8 +41,9 @@ export function unreadByBoard(groups, boards) {
   const madeAt = new Map(boards.map((b) => [b.project_id, b.created_at]));
   const out = {};
   for (const g of groups || []) {
-    const id = g.group && g.group.project_id;
-    if (!madeAt.has(id) || g.group.board_at !== madeAt.get(id)) continue;
+    const id = g.group.project_id;
+    // A board not listed has no `created_at`, so its groups are left out here too.
+    if (g.group.board_at !== madeAt.get(id)) continue;
     out[id] = { n: Number(g.metrics.n) || 0, last: Number(g.metrics.last) || 0 };
   }
   return out;

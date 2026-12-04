@@ -170,22 +170,36 @@ try {
       await until(onEmpty, "focus on the empty list");
       assert.equal(await unreadOn(mine), 0);
 
-      // Four more, newest first. The list waits for the boards: no empty list while they are read.
-      await finishReports(mine, auth.id_token, ["Reservoir C", "Reservoir D", "Reservoir E", "Reservoir F"]);
+      // Five more, newest first. The list waits for the boards: it never shows empty while they are read.
+      await finishReports(mine, auth.id_token, ["Reservoir C", "Reservoir D", "Reservoir E", "Reservoir F", "Reservoir G"]);
+      await context.addInitScript(() => {
+        window.sawEmpty = false;
+        addEventListener("DOMContentLoaded", () => {
+          new MutationObserver(() => {
+            if (document.body.textContent.includes("No unread reports.")) window.sawEmpty = true;
+          }).observe(document.body, { subtree: true, childList: true, characterData: true });
+        });
+      });
       const boards = await hold("**/projects/list");
       await dashboard();
       await boards.requested;
-      await page.locator('section[aria-labelledby="reports-h"], p[role="status"]').first().waitFor();
       await page.waitForTimeout(300);
-      assert.equal(await empty.count(), 0);
-      assert.equal(await items.count(), 0);
       boards.release();
-      await showing(["Reservoir F", "Reservoir E", "Reservoir D", "Reservoir C"]);
-      assert.equal(await badge.textContent(), "4");
+      await showing(["Reservoir G", "Reservoir F", "Reservoir E", "Reservoir D", "Reservoir C"]);
+      assert.equal(await page.evaluate(() => window.sawEmpty), false, "no empty list before the boards were read");
+      assert.equal(await badge.textContent(), "5");
+
+      // A report read while focus is on a later one leaves focus where it was.
+      const markRead = (title) => item(title).getByRole("button", { name: `Mark read: ${title}`, exact: true });
+      const link = (title) => item(title).locator("a");
+      await link("Reservoir E").focus();
+      await markRead("Reservoir F").dispatchEvent("click");
+      await showing(["Reservoir G", "Reservoir E", "Reservoir D", "Reservoir C"]);
+      await page.waitForTimeout(300);
+      assert.ok(await link("Reservoir E").evaluate((a) => a === document.activeElement), "focus stays on the report it was on");
 
       // "Mark read" moves focus to the report that takes the place of the one read. Pressed again while
       // it is on its way, it sends nothing more.
-      const markRead = (title) => item(title).getByRole("button", { name: `Mark read: ${title}`, exact: true });
       const reads = [];
       page.on("request", (req) => req.url().endsWith("/reports/read") && reads.push(req.postDataJSON()));
       const once = await hold("**/reports/read");
@@ -195,21 +209,21 @@ try {
       await page.keyboard.press("Enter");
       await page.waitForTimeout(200);
       once.release();
-      await showing(["Reservoir F", "Reservoir D", "Reservoir C"]);
+      await showing(["Reservoir G", "Reservoir D", "Reservoir C"]);
       await until(async () => (await focusedText()).startsWith("Reservoir D"), "focus on the next report");
       await until(async () => (await badge.textContent()) === "3", "the count follows");
       assert.equal(reads.length, 1);
       // The last one read: focus goes to the one before it.
       await markRead("Reservoir C").focus();
       await page.keyboard.press("Enter");
-      await showing(["Reservoir F", "Reservoir D"]);
+      await showing(["Reservoir G", "Reservoir D"]);
       await until(async () => (await focusedText()).startsWith("Reservoir D"), "focus on the report before");
       assert.equal(await unreadOn(mine), 2);
 
       // A count taken before a read, answering after it, must not bring the read report back.
       const lateCount = await hold("**/col/unread_reports/aggregate");
-      await item("Reservoir F").locator("a").click();
-      await drawer.getByRole("heading", { name: "Reservoir F" }).waitFor();
+      await link("Reservoir G").click();
+      await drawer.getByRole("heading", { name: "Reservoir G" }).waitFor();
       await lateCount.requested;
       await drawer.getByRole("button", { name: "Close", exact: true }).click();
       await drawer.waitFor({ state: "detached" });
@@ -225,16 +239,16 @@ try {
 
       // "Mark all read" empties the list and leaves focus on it, the forty of the board left included. A
       // list read before it, answering after it, does not bring any back; a second press sends nothing.
-      await finishReports(mine, auth.id_token, ["Reservoir G", "Reservoir H"]);
+      await finishReports(mine, auth.id_token, ["Reservoir H", "Reservoir I"]);
       await dashboard();
-      await showing(["Reservoir H", "Reservoir G"]);
+      await showing(["Reservoir I", "Reservoir H"]);
       const fits = await panel.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1);
       assert.ok(fits, `the panel fits ${width}px`);
       assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), theme);
       if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/reports-${width}-${theme}.png`, fullPage: true });
       const lateList = await hold("**/col/unread_reports/query");
-      await item("Reservoir H").locator("a").click();
-      await drawer.getByRole("heading", { name: "Reservoir H" }).waitFor();
+      await link("Reservoir I").click();
+      await drawer.getByRole("heading", { name: "Reservoir I" }).waitFor();
       await lateList.requested;
       await drawer.getByRole("button", { name: "Close", exact: true }).click();
       await drawer.waitFor({ state: "detached" });
@@ -245,14 +259,21 @@ try {
       await all.requested;
       await markAll.click({ force: true });
       await page.waitForTimeout(200);
+      // The list read before, answering before the count asked for after: neither brings one back.
+      const nextCount = await hold("**/col/unread_reports/aggregate");
       all.release();
       await empty.waitFor();
-      await badge.waitFor({ state: "detached" });
       await until(onEmpty, "focus on the empty list after mark all read");
-      await markAll.waitFor({ state: "detached" });
+      await nextCount.requested;
       lateList.release();
       await page.waitForTimeout(500);
       assert.deepEqual(await titles(), []);
+      nextCount.release();
+      await badge.waitFor({ state: "detached" });
+      await markAll.waitFor({ state: "detached" });
+      await page.waitForTimeout(300);
+      assert.deepEqual(await titles(), []);
+      assert.ok(await onEmpty(), "focus stays on the empty list");
       assert.deepEqual(reads, [{ all: true }]);
       assert.equal(await unreadOn(mine), 0);
       assert.equal(await unreadOn(theirs), 0);
