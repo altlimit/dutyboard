@@ -68,6 +68,13 @@ type Run struct {
 	holdUnsure  bool
 	// finish is what became of the last complete passed on to the board (see passedOn).
 	finish finishState
+	// fence is the duty's landing fence as this run knows it, and fenceAsked a raise of it whose answer
+	// was lost; every complete carries the higher (completeFence). fenceDue is a complete — passed on,
+	// or asked as a hold — having been sent since the fence was last raised: before anything lands, the
+	// fence is raised past it, so that complete cannot take effect late (raiseFence). fenceless is a
+	// board too old to have fences: what was done before them is done instead.
+	fence, fenceAsked   int64
+	fenceDue, fenceless bool
 	// Child is a duty whose work is delivered through its parent's landing, never its own.
 	Child bool
 
@@ -152,6 +159,20 @@ func (r *Run) cancelByBoard() {
 	r.cancel()
 }
 
+// sentBefore is a run starting on a duty a session of which ran here before — this daemon's, or one a
+// restart cut off — and may have sent a complete whose answer it never had: nothing lands in this run
+// until the duty's fence is raised past it (raiseFence).
+func (r *Run) sentBefore(rec state.RunRecord, resuming bool) {
+	r.holdMu.Lock()
+	r.fenceDue = r.fenceDue || resuming || rec.Session != ""
+	r.holdMu.Unlock()
+}
+
+// completeFence is the landing fence a complete of the run carries: the highest it has asked for.
+func (r *Run) completeFence() int64 {
+	return max(r.fence, r.fenceAsked)
+}
+
 func (r *Run) setIntegrated(res *worktree.Result) {
 	r.mu.Lock()
 	r.integrated = res
@@ -202,6 +223,7 @@ func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.
 	rctx, cancel := context.WithCancel(ctx)
 	run := &Run{Board: boardID, DutyID: duty.ID, Agent: agent, Kind: duty.Kind, Title: duty.Title, Token: randomHex(24), cancel: cancel, team: duty.Team, Report: duty.Report,
 		Child:      duty.DeliveryParentID != "",
+		fence:      duty.LandingFence,
 		SecretsDir: state.Path("run", "secrets", randomHex(12))}
 	// A claim hands over the notes so far. A duty resumed after this daemon was stopped may have more,
 	// written while nothing was listening.
@@ -367,6 +389,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 
 	rec := run.loadRecord()
 	rec.Board, rec.Agent = run.Board, run.Agent
+	run.sentBefore(rec, resuming)
 	// The board's other repositories: the folders for all of them, and a worktree of each the duty
 	// opened before — or of every one, for a setup, which has to make the machine ready for them all.
 	d.repoPlaceholders(dctx, run, v)

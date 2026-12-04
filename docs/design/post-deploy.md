@@ -150,13 +150,21 @@ refuses more, as for any completion, and that refusal is the session's answer.
 **Landing and finishing are one at a time, and the board's answer decides.** A session's
 `duty_complete` — asked as a hold, or passed on to the board — and its `duty_integrate` (from any
 client of the session) take turns: a landing waits for the board's answer to a complete in flight.
-It then lands nothing when the duty is held, when a complete passed on finished the duty, or while
-the answer to either is not known — a request whose answer was lost may still reach the board. A
-hold whose answer was lost is asked again under its name before anything lands; a complete whose
-answer was lost is resolved by the session calling `duty_complete` again. And a hold the board took
-late, after more had landed, is confirmed only once it follows everything the duty landed, under
-the board's name for it: the duty is never finished by a report of a wait that leaves out a landing
-this machine knows of ([post-deploy-wait.md](post-deploy-wait.md), *Built as written*).
+It then lands nothing when the duty is held, or when a complete passed on finished the duty. A
+request whose answer was lost — or that was answered with a refusal by something in front of the
+board — may still reach the board later, so after any complete was sent nothing lands until the
+duty's **landing fence** has been raised past it: every complete and hold carries the fence its
+machine knows, the next landing first raises the fence on the board, and the board refuses any
+complete or hold sent under a lower one, whenever it arrives. The fence and a finish are each one
+guarded write of the duty, so one is taken before the other: the fence first, and the late request
+is refused; the request first, and the fence is refused and nothing lands. A run on a duty a session
+ran before (a restart, a resume) raises the fence before its first landing too. On a function from
+before fences a hold whose answer was lost is asked again under its name before anything lands, and
+a complete whose answer was lost is resolved by the session calling `duty_complete` again. And a
+hold the board took late, after more had landed, is confirmed only once it follows everything the
+duty landed, under the board's name for it: the duty is never finished by a report of a wait that
+leaves out a landing this machine knows of ([post-deploy-wait.md](post-deploy-wait.md), *The landing
+fence* and *Built as written*).
 
 The wait covers every landed repository this machine can follow. One it cannot follow (no `gh`
 there, no clone, no workflow named) is left out of the wait, and is noted when the duty is done, as
@@ -412,6 +420,8 @@ No browser grant changes: the console already reads `duties` rows.
 | --- | --- |
 | New function, old daemon | `check_after` is ignored and duties complete on landing as today. The console names the machines to update. |
 | New daemon, old function | `/duty/deploy-wait` returns 404, so the complete is passed on as today. A function that has only piece 1's `/duty/deploying` is old in this sense: nothing released ever called it. |
+| Fencing daemon, function from before fences | `/duty/fence` returns 404: said once per board, and a complete or hold whose answer was lost is resolved by asking again before more lands, as before fences. A request delayed past a later refused try can still take effect there; upgrading the function closes it. |
+| Function with fences, daemon from before them | Completes and holds carry no fence and are never fenced. As before. |
 | Function rolled back while a duty waits | The sweep is gone: the duty stays Blocked, with its thread saying why, until a person answers it. Nothing is lost. |
 | Daemon rolled back while a duty waits | The function's clock wakes it at `wake_at`, on any machine |
 

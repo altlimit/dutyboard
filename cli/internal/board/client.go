@@ -682,10 +682,12 @@ type Duty struct {
 	DeliveryParentID string `json:"delivery_parent_id"`
 	WaitingOn        string `json:"waiting_on"`
 	// DeployWait is the duty's latest deploy wait, waiting or ended; nil when it never had one.
-	DeployWait     *DeployWait `json:"deploy_wait"`
-	WakeAt         int64       `json:"wake_at"`
-	PendingOutcome string      `json:"pending_outcome"`
-	DeployReport   string      `json:"deploy_report"`
+	DeployWait *DeployWait `json:"deploy_wait"`
+	// LandingFence is how far its machine has fenced the duty (Fence): a complete carries at least this.
+	LandingFence   int64  `json:"landing_fence,omitempty"`
+	WakeAt         int64  `json:"wake_at"`
+	PendingOutcome string `json:"pending_outcome"`
+	DeployReport   string `json:"deploy_report"`
 	// Check is the command its schedule runs before waking an agent for it.
 	Check      string `json:"check"`
 	ScheduleID string `json:"schedule_id"`
@@ -864,12 +866,25 @@ type DeployWaitAnswer struct {
 // the deploy of what it landed, with summary kept as its pending outcome. waitID is this machine's
 // name for the wait: asking again under the same name is answered as the first time was.
 // waitingFor names the workflows and commits.
-func (c *Client) HoldForDeploy(ctx context.Context, board, dutyID, agentID, waitID, summary, waitingFor string) (*DeployWaitAnswer, error) {
+func (c *Client) HoldForDeploy(ctx context.Context, board, dutyID, agentID, waitID, summary, waitingFor string, fence int64) (*DeployWaitAnswer, error) {
 	var out DeployWaitAnswer
 	err := c.Call(ctx, "/duty/deploy-wait", board, map[string]any{
 		"duty_id": dutyID, "agent_id": agentID, "wait_id": waitID, "outcome_summary": summary, "waiting_for": waitingFor,
+		"landing_fence": fence,
 	}, &out)
 	return &out, err
+}
+
+// Fence raises a duty's landing fence to at least fence, before its machine lands more after a
+// complete it is unsure of: a complete carrying a lower fence is refused from then on. It answers the
+// duty's fence. A 409 says the complete took effect first (details.reason "finished" or
+// "waiting_for_deploy") or the duty is not the agent's ("not_held"); a 404 is an older board.
+func (c *Client) Fence(ctx context.Context, board, dutyID, agentID string, fence int64) (int64, error) {
+	var out struct {
+		LandingFence int64 `json:"landing_fence"`
+	}
+	err := c.Call(ctx, "/duty/fence", board, map[string]any{"duty_id": dutyID, "agent_id": agentID, "landing_fence": fence}, &out)
+	return out.LandingFence, err
 }
 
 // ReportDeploy says how the deploy a duty waits for in waitID went: the duty is woken with report,
@@ -891,6 +906,8 @@ type WaitRefusal struct {
 	Status  string      `json:"status"`
 	AgentID string      `json:"assigned_agent_id"`
 	Wait    *DeployWait `json:"deploy_wait"`
+	// Fence is the duty's landing fence, on a refusal for being below it ("fenced") or of a fence.
+	Fence int64 `json:"fence"`
 }
 
 // RefusalOf reads what the board's refusal says of the duty; empty for an error that is not the

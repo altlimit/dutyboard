@@ -2840,7 +2840,29 @@ async function main() {
     const cancelled = await call("/duty/cancel", { duty_id: calledOff.duty_id, reason: "Not needed." }, human);
     check("a person can still cancel a duty that waits for its deploy", cancelled.status === "failed" && (await call("/duty/get", { duty_id: calledOff.duty_id }, human)).duty.deploy_wait.by === "moved", cancelled);
 
-    // Only that refusal answers more than text over MCP: finishing the same duty again, an ordinary
+    // The landing fence: the machine raises it before it lands after a complete it is unsure of, and a
+    // complete sent before that is refused when it arrives — over REST and as the session's tool.
+    const fenced = await call("/duty/enqueue", { project_id: deployPid, title: "Fenced", brief: "Land in two." }, human);
+    await call("/duty/claim", { duty_id: fenced.duty_id, agent_id: lane1 }, mkey, onDeploys);
+    const fenceBy = (key, n) => call("/duty/fence", { duty_id: fenced.duty_id, agent_id: lane1, landing_fence: n }, key, { ...onDeploys, expectStatus: true });
+    const fenceByToken = await fenceBy(deployAgent, 1);
+    const raisedFence = await fenceBy(mkey, 2);
+    const fenceAgain = await fenceBy(mkey, 1);
+    const staleRest = await call("/duty/complete", { duty_id: fenced.duty_id, agent_id: lane1, outcome_summary: "Before the second landing.", landing_fence: 1 }, mkey, { ...onDeploys, expectStatus: true });
+    const staleTool = await machineTool(mkey, deployPid, "duty_complete", { duty_id: fenced.duty_id, agent_id: lane1, outcome_summary: "Before the second landing.", landing_fence: 1 });
+    const fencedRow = (await call("/duty/get", { duty_id: fenced.duty_id }, mkey, onDeploys)).duty;
+    check(
+      "a machine fences its duty, only upward, and a complete sent before the fence is refused when it arrives",
+      fenceByToken.status === 403 && raisedFence.status === 200 && raisedFence.json.raised === true && fenceAgain.json.landing_fence === 2 && fenceAgain.json.raised === false &&
+        staleRest.status === 409 && staleRest.json.error?.details?.reason === "fenced" && staleTool.isError === true &&
+        staleTool.structuredContent?.error?.details?.reason === "fenced" && fencedRow.status === "active" && fencedRow.landing_fence === 2,
+      { fenceByToken, raisedFence, fenceAgain, staleRest, staleTool, fencedRow },
+    );
+    const fencedDone = await call("/duty/complete", { duty_id: fenced.duty_id, agent_id: lane1, outcome_summary: "Both landed.", landing_fence: 2 }, mkey, onDeploys);
+    const fenceAfter = await fenceBy(mkey, 3);
+    check("a complete at the fence finishes it, and then the fence is refused: nothing more lands", fencedDone.status === "done" && fenceAfter.status === 409 && fenceAfter.json.error?.details?.reason === "finished", { fencedDone, fenceAfter });
+
+    // Only those refusals answer more than text over MCP: finishing the same duty again, an ordinary
     // conflict with details of its own, is answered as it always was.
     const doneAgainRest = await call("/duty/complete", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "Again." }, mkey, { ...onDeploys, expectStatus: true });
     const doneAgain = [
@@ -3591,6 +3613,7 @@ async function main() {
     "/duty/quiet": (d) => ({ duty_id: d, agent_id: "x" }),
     "/duty/deploy-wait": (d) => ({ duty_id: d, agent_id: "x", wait_id: "0".repeat(32), outcome_summary: "no" }),
     "/duty/deploy-report": (d) => ({ duty_id: d, agent_id: "x", wait_id: "0".repeat(32), report_id: "1".repeat(32), report: "no", complete: true }),
+    "/duty/fence": (d) => ({ duty_id: d, agent_id: "x", landing_fence: 1 }),
     "/duty/children": (d) => ({ duty_id: d }),
     "/duty/blocker": (d) => ({ duty_id: d, blocked_by: d, agent_id: "x" }),
     "/duty/wait-children": (d) => ({ duty_id: d, agent_id: "x", message: "wait", delivery_protocol: 1 }),

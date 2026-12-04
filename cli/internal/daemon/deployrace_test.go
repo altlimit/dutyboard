@@ -58,12 +58,13 @@ func (f *waitFixture) landTools() {
 	}
 }
 
-// Finding 1: the hold's answer is lost and its request reaches the board later. A read of the duty
-// can come before that request does, so it is not what lets a landing go ahead: the hold is asked
-// again, and nothing lands until an answer says what the board did.
-func TestALateHoldIsResolvedBeforeAnythingLands(t *testing.T) {
+// Finding 1, on a board from before fences: the hold's answer is lost and its request reaches the
+// board later. A read of the duty can come before that request does, so it is not what lets a landing
+// go ahead: the hold is asked again, and nothing lands until an answer says what the board did.
+func TestALateHoldIsResolvedBeforeAnythingLandsWithNoFence(t *testing.T) {
 	t.Run("asked again and taken: nothing lands, and the wait is followed as it was asked", func(t *testing.T) {
 		f := lateHoldFixture(t)
+		f.board.noFence = true // a function from before fences: what was done then
 		f.net.add("/duty/deploy-wait", fault{late: 300 * time.Millisecond})
 		if text, isError := f.complete("Landed main"); !isError || !strings.Contains(text, "call duty_complete again") {
 			t.Fatalf("the late hold answered %q", text)
@@ -90,6 +91,7 @@ func TestALateHoldIsResolvedBeforeAnythingLands(t *testing.T) {
 
 	t.Run("asked again and still not known: nothing lands until it is", func(t *testing.T) {
 		f := lateHoldFixture(t)
+		f.board.noFence = true // a function from before fences: what was done then
 		f.net.add("/duty/deploy-wait", fault{late: 300 * time.Millisecond}, fault{status: 503})
 		f.complete("Landed main")
 		if text, isError := f.integrate(); !isError || !strings.Contains(text, "call duty_integrate again") {
@@ -107,6 +109,7 @@ func TestALateHoldIsResolvedBeforeAnythingLands(t *testing.T) {
 
 	t.Run("asked again and refused: the landing goes ahead", func(t *testing.T) {
 		f := lateHoldFixture(t)
+		f.board.noFence = true // a function from before fences: what was done then
 		f.net.add("/duty/deploy-wait", fault{never: true}, fault{status: 400})
 		f.complete("Landed main")
 		// The fixture's worktree is no repository: integrating fails there, which is past the question.
@@ -123,8 +126,11 @@ func TestALateHoldIsResolvedBeforeAnythingLands(t *testing.T) {
 // landing went ahead — names less than what landed. It is confirmed only made to follow everything
 // landed, so its report cannot finish the duty with the later landing unchecked.
 func TestALateHoldIsAdoptedWithWhatLandedSince(t *testing.T) {
+	// On a board with fences the late hold is refused (TestALateHoldIsFencedOff); before them, or with
+	// the fence raised after the hold took effect, it is adopted, made to follow what landed since.
 	late := func(t *testing.T) *waitFixture {
 		f := lateHoldFixture(t)
+		f.board.noFence = true // a function from before fences: what was done then
 		// The first hold reaches the board late; asked again, something in front of it refuses.
 		f.net.add("/duty/deploy-wait", fault{late: 300 * time.Millisecond}, fault{status: 409})
 		f.complete("Landed main")
@@ -174,7 +180,8 @@ func TestALateHoldIsAdoptedWithWhatLandedSince(t *testing.T) {
 
 // Finding 2: a complete passed on to the board — nothing to follow — and a landing from a second
 // client of the same session. The landing waits for the board's answer, and then lands only if the
-// complete did not finish the duty.
+// complete did not finish the duty. The last three cases are on a board from before fences; with
+// fences, see TestACompleteFromBeforeALandingIsFencedOff.
 func TestALandingWaitsForACompletePassedOn(t *testing.T) {
 	passing := func(t *testing.T) *waitFixture {
 		f := lateHoldFixture(t)
@@ -221,6 +228,7 @@ func TestALandingWaitsForACompletePassedOn(t *testing.T) {
 
 	t.Run("the complete's answer is lost: nothing lands until a later complete is answered", func(t *testing.T) {
 		f := passing(t)
+		f.board.noFence = true // a function from before fences: what was done then
 		f.net.add("/mcp", fault{lose: true})
 		if _, isError := f.tryComplete("Nothing new to land"); !isError {
 			t.Fatal("a complete whose answer was lost answered as taken")
@@ -239,6 +247,7 @@ func TestALandingWaitsForACompletePassedOn(t *testing.T) {
 
 	t.Run("the complete never arrived: the next is taken, and nothing lands after it", func(t *testing.T) {
 		f := passing(t)
+		f.board.noFence = true // a function from before fences: what was done then
 		f.net.add("/mcp", fault{never: true})
 		f.tryComplete("Nothing new to land")
 		if text, isError := f.integrate(); !isError || !strings.Contains(text, "call duty_complete again") {
@@ -254,6 +263,7 @@ func TestALandingWaitsForACompletePassedOn(t *testing.T) {
 
 	t.Run("a later complete is refused, and the duty is not done: the landing goes ahead", func(t *testing.T) {
 		f := passing(t)
+		f.board.noFence = true // a function from before fences: what was done then
 		f.net.add("/mcp", fault{never: true})
 		f.tryComplete("Nothing new to land")
 		// Meanwhile the duty waits for a deploy, so the board refuses an agent's complete.

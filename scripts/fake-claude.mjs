@@ -11,7 +11,7 @@
 //
 // What it does is steered by the duty: the setup and rules prompts are recognised by their wording,
 // and a work duty's title can carry [park], [crash], [slow], [stray], [deploy-check],
-// [deploy-overlap], [deploy-late-hold] or [deploy-finish-race].
+// [deploy-overlap], [deploy-late-hold] (with [restart]), [deploy-late-complete] or [deploy-finish-race].
 //
 // On a board with a team it works as the role its system prompt names (scripts/smoke-team.mjs): the
 // role that reads duties first routes them, a builder builds and hands on — after trying to land its
@@ -597,24 +597,60 @@ const commitInTools = async (name) => {
 };
 const toolsCommit = (integrated) => integrated.data?.repos?.find((r) => r.repo === "tools")?.commit || null;
 
+// Waits for the smoke test to write marker — what it writes once it has done its part.
+const waitFor = async (marker, ms = 60_000) => {
+  for (const until = Date.now() + ms; !existsSync(marker) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
+  return existsSync(marker);
+};
+
 if (title.includes("[deploy-late-hold]") && !deployReport) {
   // Land in the main repository and complete: something in front of the board answers the hold 503,
-  // and sends the request on only later. Meanwhile land in tools — the runner first asks for the hold
-  // again, which that stand-in refuses — and once the late hold has reached the board (the smoke test
-  // says so), complete again. The hold the board took names main alone; tools is followed with it.
-  writeFileSync(`main-${dutyId}.txt`, `main for ${dutyId}\n`);
-  git("add", "-A");
-  git("commit", "--quiet", "-m", `main for ${dutyId}`);
-  const first = await tool("duty_integrate");
-  const lost = await tool("duty_complete", { duty_id: dutyId, outcome_summary: `Landed main in ${first.data?.commit}` });
+  // and sends the request on only later. Meanwhile land in tools — the runner raises the duty's
+  // landing fence first, so the late hold is refused when it arrives — and once it has arrived (the
+  // smoke test says so), complete again: held, following main and tools. With [restart], the daemon
+  // is restarted while the hold is on its way: the session resumed lands in tools.
+  let main = null, lost = null;
+  if (!resumed || !title.includes("[restart]")) {
+    writeFileSync(`main-${dutyId}.txt`, `main for ${dutyId}\n`);
+    git("add", "-A");
+    git("commit", "--quiet", "-m", `main for ${dutyId}`);
+    main = (await tool("duty_integrate")).data?.commit || null;
+    lost = await tool("duty_complete", { duty_id: dutyId, outcome_summary: `Landed main in ${main}` });
+    if (title.includes("[restart]")) {
+      record({ event: "late-hold-sent", dutyId, session, main, lost: lost.text, lostError: lost.isError });
+      await new Promise((r) => setTimeout(r, 120_000)); // the daemon is stopped meanwhile
+      finish("not restarted", 1);
+    }
+  }
   const tools = await commitInTools("late");
   const second = await tool("duty_integrate");
-  record({ event: "late-hold-landed", dutyId, session, main: first.data?.commit || null, lost: lost.text, lostError: lost.isError, ...tools, tools: toolsCommit(second), toolsError: second.isError ? second.text : null });
-  const released = process.env.FAKE_CLAUDE_LOG + ".late-hold";
-  for (const until = Date.now() + 60_000; !existsSync(released) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
+  record({ event: "late-hold-landed", dutyId, session, resumed, main, lost: lost?.text, lostError: lost?.isError, ...tools, tools: toolsCommit(second), toolsError: second.isError ? second.text : null });
+  const released = await waitFor(`${process.env.FAKE_CLAUDE_LOG}.late-hold-${dutyId}`);
   const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Landed main, then tools." });
-  record({ event: "deploy-late-hold", dutyId, session, released: existsSync(released), reply: completed.text, completeError: completed.isError ? completed.text : null });
+  record({ event: "deploy-late-hold", dutyId, session, released, reply: completed.text, completeError: completed.isError ? completed.text : null });
   finish("landed while a hold was on its way");
+}
+
+if (title.includes("[deploy-late-complete]") && !deployReport) {
+  // Integrate a clean tree — nothing lands, so a complete is passed on — and complete: something in
+  // front of the board answers 503 and sends the complete on only later. Complete again: refused, as
+  // the board refuses for an unread note. Then land in tools: the runner raises the duty's landing
+  // fence first, so the late complete cannot finish the duty with tools unchecked. Once it has
+  // arrived (the smoke test says so), complete again: held, following tools.
+  const clean = await tool("duty_integrate");
+  const summary = "Nothing to land: the tree was clean.";
+  const lost = await tool("duty_complete", { duty_id: dutyId, outcome_summary: summary });
+  const refused = await tool("duty_complete", { duty_id: dutyId, outcome_summary: summary });
+  const tools = await commitInTools("late-complete");
+  const landed = await tool("duty_integrate");
+  record({
+    event: "late-complete-landed", dutyId, session, cleanError: clean.isError ? clean.text : null, lost: lost.text, lostError: lost.isError,
+    refused: refused.text, refusedError: refused.isError, ...tools, tools: toolsCommit(landed), toolsError: landed.isError ? landed.text : null,
+  });
+  const released = await waitFor(`${process.env.FAKE_CLAUDE_LOG}.late-complete-${dutyId}`);
+  const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Landed tools." });
+  record({ event: "deploy-late-complete", dutyId, session, released, reply: completed.text, completeError: completed.isError ? completed.text : null });
+  finish("landed after a complete went astray");
 }
 
 if (title.includes("[deploy-finish-race]") && !deployReport) {

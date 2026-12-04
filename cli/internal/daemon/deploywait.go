@@ -647,7 +647,9 @@ type holdAnswer struct {
 func (d *Daemon) askHold(ctx context.Context, run *Run, agent string, rec *state.DeployWait) (answer holdAnswer) {
 	defer func() { run.holdUnsure = answer.outcome == holdUnknown }()
 	following := cutEnd(run.mask(waitingFor(landingsOf(run.Board, run.DutyID, rec))), 490)
-	_, err := d.api.HoldForDeploy(ctx, run.Board, run.DutyID, agent, rec.ID, run.holdSummary, following)
+	// Sent under the run's fence: whatever becomes of it, nothing lands until the fence is past it.
+	run.fenceDue = true
+	_, err := d.api.HoldForDeploy(ctx, run.Board, run.DutyID, agent, rec.ID, run.holdSummary, following, run.completeFence())
 	var refused *board.Error
 	switch {
 	case err == nil:
@@ -681,6 +683,9 @@ func (d *Daemon) askHold(ctx context.Context, run *Run, agent string, rec *state
 			return holdAnswer{outcome: holdNoRoute}
 		}
 		return holdAnswer{outcome: holdRefused, words: "the board has no way to hold this duty, and the duty is " + duty.Status}
+	case refused.Status == http.StatusConflict && board.RefusalOf(err).Reason == "fenced":
+		// This run's fence is behind the duty's (raised by an earlier run): the next try carries it.
+		run.fence = max(run.fence, board.RefusalOf(err).Fence)
 	}
 	return holdAnswer{outcome: holdRefused, words: refused.Message}
 }
@@ -750,8 +755,19 @@ func (d *Daemon) passedOn(ctx context.Context, run *Run, reply json.RawMessage, 
 			Content []struct {
 				Text string `json:"text"`
 			} `json:"content"`
+			Structured struct {
+				Error struct {
+					Details board.WaitRefusal `json:"details"`
+				} `json:"error"`
+			} `json:"structuredContent"`
 		} `json:"result"`
 	}
+	defer func() {
+		// Refused for a fence behind the duty's, raised by an earlier run: the next complete carries it.
+		if answer.Result != nil && answer.Result.Structured.Error.Details.Reason == "fenced" {
+			run.fence = max(run.fence, answer.Result.Structured.Error.Details.Fence)
+		}
+	}()
 	switch {
 	case err != nil || len(reply) == 0 || json.Unmarshal(reply, &answer) != nil || answer.Result == nil:
 		// No answer, or not the tool's: whether the board took it is not known.
@@ -786,22 +802,19 @@ func (d *Daemon) passedOn(ctx context.Context, run *Run, reply json.RawMessage, 
 // to its answer: so every landing is either in what a hold asked for, or lands after the board has
 // answered — never beside a complete the board may still take. Nothing lands:
 //
-//   - once a complete passed on has finished the duty, or while its answer is not known;
+//   - once a complete passed on has finished the duty;
 //   - while the duty waits for its deploy: it would be in no wait, and the duty done unchecked;
-//   - while a hold's answer is not known. The hold is asked again under the same name, which the
-//     board answers as it answered the first, until an answer says what the board did. A read is
-//     not enough: it can come before the lost request arrives.
+//   - after any complete — passed on, or asked as a hold — until the duty's landing fence has been
+//     raised past it (raiseFence): a complete sent before, however late it arrives, is then refused.
+//
+// On a board too old to have fences (fallback), nothing lands while a complete's answer is not known,
+// and a hold whose answer was lost is asked again under its name until an answer says what the board
+// did. A read is not enough: it can come before the lost request arrives.
 func (d *Daemon) landsNoMore(ctx context.Context, run *Run, agent string) (string, bool) {
-	switch run.finish {
-	case finishDone:
-		return "nothing was landed: this duty is complete on the board, and nothing more of it lands. Stop now.", true
-	case finishUnknown:
-		return "nothing was landed: the runner could not learn whether the board took this duty's duty_complete, which may still finish it — call duty_complete again; nothing more lands until the board has answered it", true
+	if run.finish == finishDone {
+		return finishedWords, true
 	}
 	rec := deployRecord(run.DutyID)
-	if rec == nil {
-		return "", false
-	}
 	waits := func(rec *state.DeployWait) (string, bool) {
 		return "nothing was landed: this duty waits for its deploy, and nothing more of it lands until then. The runner is following " +
 			cutEnd(run.mask(waitingFor(landingsOf(run.Board, run.DutyID, rec))), 490) + " and will wake this conversation with its outcome. Stop now.", true
@@ -809,8 +822,32 @@ func (d *Daemon) landsNoMore(ctx context.Context, run *Run, agent string) (strin
 	unsure := func(err error) (string, bool) {
 		return "nothing was landed: this board checks each deploy before a duty is done, and the runner could not learn whether the board holds this duty for its deploy (" + run.mask(err.Error()) + ") — call duty_integrate again", true
 	}
-	if rec.Held {
+	if rec != nil && rec.Held {
 		return waits(rec)
+	}
+	if run.fenceDue && !run.fenceless {
+		// A complete was sent since the fence was last raised: it is raised past it first. Raised, the
+		// board refuses that complete should it still arrive, and nothing it decided can finish or hold
+		// the duty without what lands now.
+		switch words, raised := d.raiseFence(ctx, run, agent, rec, waits); raised {
+		case fenceRaised:
+			return "", false
+		case fenceRefused:
+			return words, true
+		}
+	}
+	return d.fallback(ctx, run, agent, rec, waits, unsure)
+}
+
+// fallback is how landsNoMore decides with no fence to raise: on a board too old to have one, or with
+// nothing sent since the fence was last raised. rec is the asked wait on record, or nil.
+func (d *Daemon) fallback(ctx context.Context, run *Run, agent string, rec *state.DeployWait,
+	waits func(*state.DeployWait) (string, bool), unsure func(error) (string, bool)) (string, bool) {
+	if run.finish == finishUnknown {
+		return "nothing was landed: the runner could not learn whether the board took this duty's duty_complete, which may still finish it — call duty_complete again; nothing more lands until the board has answered it", true
+	}
+	if rec == nil {
+		return "", false
 	}
 	if run.holdUnsure {
 		// The hold's answer was lost: it is asked again, and its answer decides.
@@ -845,6 +882,75 @@ func (d *Daemon) landsNoMore(ctx context.Context, run *Run, agent string) (strin
 		return unsure(err)
 	}
 	return waits(rec)
+}
+
+const finishedWords = "nothing was landed: this duty is complete on the board, and nothing more of it lands. Stop now."
+
+// What became of raising a run's landing fence (raiseFence).
+type fenceOutcome int
+
+const (
+	fenceRaised  fenceOutcome = iota // the board's fence is past every complete sent: landing goes ahead
+	fenceRefused                     // nothing lands: the words say why
+	fenceOld                         // a board with no fences: decide as before them
+)
+
+// raiseFence raises the duty's landing fence past every complete the run has sent, before anything
+// more lands. The fence and a complete are each one guarded write of the duty's row, so the board
+// takes one before the other: raised first, the complete is refused whenever it arrives; the complete
+// first, the fence is refused — the duty finished (nothing lands again) or waits for its deploy (the
+// hold is confirmed, with what landed since). An answer that is not known lands nothing: it is asked
+// again, one higher, at the next duty_integrate. The caller holds holdMu. rec is the asked wait on
+// record, or nil.
+func (d *Daemon) raiseFence(ctx context.Context, run *Run, agent string, rec *state.DeployWait,
+	waits func(*state.DeployWait) (string, bool)) (string, fenceOutcome) {
+	n := run.completeFence() + 1
+	run.fenceAsked = n
+	got, err := d.api.Fence(ctx, run.Board, run.DutyID, agent, n)
+	var refused *board.Error
+	switch {
+	case err == nil:
+		run.fence, run.fenceAsked, run.fenceDue = max(got, n), 0, false
+		// What was sent before can no longer take effect: neither a complete nor a hold whose answer was lost.
+		run.holdUnsure = false
+		if run.finish == finishUnknown {
+			run.finish = finishNone
+		}
+		return "", fenceRaised
+	case unknown(err) || !errors.As(err, &refused):
+		d.log.Printf("fencing %s before it lands more: %v", run.DutyID, err)
+		return "nothing was landed: the runner could not learn whether the board took its fence against an earlier duty_complete (" + run.mask(err.Error()) + ") — call duty_integrate again", fenceRefused
+	case refused.Status == http.StatusNotFound:
+		// No such route on an older board, or no such duty: a read says which.
+		_, readErr := d.api.Get(ctx, run.Board, run.DutyID)
+		switch {
+		case board.IsStatus(readErr, http.StatusNotFound):
+			return "nothing was landed: " + run.mask(refused.Message), fenceRefused
+		case readErr != nil:
+			return "nothing was landed: the runner could not read this duty (" + run.mask(readErr.Error()) + ") — call duty_integrate again", fenceRefused
+		}
+		run.fenceless = true
+		d.sayChanged("landing-fence:"+run.Board, fmt.Sprintf("%s has no landing fence: its DutyBoard is too old, so a complete whose answer was lost is resolved by completing again before more lands, until it is upgraded", run.Board))
+		return "", fenceOld
+	}
+	said := board.RefusalOf(err)
+	switch said.Reason {
+	case "finished":
+		run.finish = finishDone
+		return finishedWords, fenceRefused
+	case "waiting_for_deploy":
+		// A hold sent before took effect first. When it is the one on record, it is this run's to confirm.
+		if rec != nil && d.waitsHere(&board.Duty{DeployWait: said.Wait}) == rec.ID {
+			run.holdUnsure = false
+			rec, err := d.adopt(ctx, run, rec)
+			if err != nil {
+				return "nothing was landed: the runner could not record the board's hold of this duty (" + run.mask(err.Error()) + ") — call duty_integrate again", fenceRefused
+			}
+			words, _ := waits(rec)
+			return words, fenceRefused
+		}
+	}
+	return "nothing was landed: " + run.mask(refused.Message), fenceRefused
 }
 
 // waitWorker is the one worker driving a duty's wait.

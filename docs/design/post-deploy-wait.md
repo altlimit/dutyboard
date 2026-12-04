@@ -170,8 +170,38 @@ The clock (`wakeStalled`) sets `deploy_wait.by: "clock"`, `status: "queued"`, `a
 `409`, `details: { reason: "waiting_for_deploy", deploy_wait }`, for any agent: the session that held
 it, another on its machine, a board token. Over MCP the tool answers as any refused tool does
 (`isError: true`, the message as text) and also `structuredContent: { error: { code, message,
-details } }`, the body REST answers. Only this refusal carries it: every other tool refusal, with
-details or without, stays the text alone, as on `main`.
+details } }`, the body REST answers. Only this refusal and the fenced one (below) carry it: every
+other tool refusal, with details or without, stays the text alone, as on `main`.
+
+### The landing fence: `POST /duty/fence`
+
+A request can be held by the network for longer than a later try of it takes to be refused, and
+then still take effect. For a complete that matters: the session completes, the answer is lost,
+it completes again and is refused (a person's note, say), so the daemon lets the next landing go
+ahead — and then the first complete arrives and finishes the duty with that landing unchecked. A
+read cannot rule it out; the board can.
+
+Each duty row has `landing_fence`, a whole number, 0 when absent, shown on `/duty/get` (and the
+poll and claim) once it is set.
+
+- `POST /duty/fence` `{ duty_id, agent_id, landing_fence }`, machine only (403 for any other caller,
+  404 for a duty on another board, 400 for a fence that is not a whole number from 1). It sets
+  `landing_fence = max(stored, n)` in one guarded write of the row, read again and retried on a
+  concurrent write, 503 after three. Answers `{ ok, duty_id, landing_fence, raised }`; the same or a
+  lower fence again answers `raised: false` and writes nothing. Refused, 409 with `details.reason`:
+  `finished` (done or failed), `waiting_for_deploy` (with `deploy_wait`), `not_held` (not an active
+  work duty this agent holds).
+- `/duty/complete` (REST and MCP) and `/duty/deploy-wait` take an optional `landing_fence`. One below
+  the stored fence is refused: 409, `details: { reason: "fenced", fence, status }` (and `deploy_wait`
+  on a hold), the message saying the request was sent before its machine landed more and to call
+  `duty_complete` again. Over MCP it carries `structuredContent` as the waiting refusal does. A
+  complete or hold with no `landing_fence` is not looked at: an older daemon's requests are taken as
+  they always were. `/duty/fail` and the deploy report's own finish are not fenced.
+
+The fence and a finish (or a hold) are each one guarded write of the same row, so the board takes
+one before the other. Fence first: the earlier request, whenever it arrives, is refused. The
+request first: the fence is refused — `finished`, or `waiting_for_deploy` — and the daemon lands
+nothing.
 
 ### Compatibility
 
@@ -179,9 +209,12 @@ details or without, stays the text alone, as on `main`.
 | --- | --- |
 | This function, a released daemon | Never calls either route. Unchanged. |
 | This daemon, a function with only `/duty/deploying` | 404 on `/duty/deploy-wait`: nothing is held, said once per board (below). |
+| This function, a daemon from before fences | Its completes and holds carry no `landing_fence` and are never fenced; it never calls `/duty/fence`. As before. |
+| This daemon, a function from before fences | 404 on `/duty/fence` with the duty there (a read says): the daemon says once per board that its DutyBoard has no landing fence and decides as it did before fences (a complete or hold with no answer is resolved by asking again before more lands). The `landing_fence` it sends is ignored. |
 | A row from before `deploy_wait` | No machine holds one: nothing released ever called the old routes. A row that waits without it is woken by the clock. |
 
-No index, no grant, no budget change: one small object on a row the console already reads.
+No index, no grant, no budget change: one small object and one number on a row the console
+already reads.
 
 ## The daemon (`cli/`)
 
@@ -351,15 +384,27 @@ Without this it waits for the clock.
   - while the duty is held: it says the duty waits;
   - once a complete passed on has been answered as taken: the duty is done (`passedOn`). Nothing of
     it lands again in that session;
-  - while a complete passed on has no answer (none arrived, or the board's "internal error"): the
-    request may still finish the duty. The session calls `duty_complete` again; a refusal of that
-    one is followed by a read, and only a duty that is not done lets a landing go ahead;
-  - while a hold's answer is not known (`holdUnsure`). A read of the duty is not enough: it can come
-    before the lost request arrives. The hold is asked again under the same name, with the summary
-    of the last try, and that answer decides: held (nothing lands, the hold is confirmed), not known
-    again (nothing lands, "call `duty_integrate` again"), `wait_ended` with the duty this session's,
-    a refusal or no such route (it lands). A hold that was answered with a refusal is read for, as
-    before: a request the board took between the refusal and now is confirmed.
+  - after any complete was sent — passed on, or asked as a hold, whatever its answer — until the
+    duty's landing fence has been raised past it (`raiseFence`). Every complete and hold carries the
+    run's fence (`completeFence`: the highest it knows or has asked for); the next landing first asks
+    `/duty/fence` for one more. Raised: the earlier requests can no longer take effect, so neither a
+    lost complete nor a lost hold keeps anything from landing. `finished`: the duty is done, nothing
+    lands. `waiting_for_deploy` on the wait on record: the hold is confirmed, widened (below). Any
+    other refusal: the board's words. No answer, or 408/429/5xx: nothing lands, "call
+    `duty_integrate` again", and the next try asks one higher — what a complete sent meanwhile
+    carries is never below the fence the board may have taken. A run whose duty ran a session here
+    before — a restart, a resume — starts with the fence due, since that session may have sent a
+    complete whose answer it never had. A refusal `fenced` (the fence was raised by an earlier run)
+    teaches the run the board's fence; the next complete carries it.
+  - on a function from before fences (404 on `/duty/fence`, said once per board), as before them:
+    while a complete passed on has no answer (none arrived, or the board's "internal error") the
+    session calls `duty_complete` again, a refusal of that one is followed by a read, and only a duty
+    that is not done lets a landing go ahead; while a hold's answer is not known (`holdUnsure`) the
+    hold is asked again under the same name, with the summary of the last try, and that answer
+    decides: held (nothing lands, the hold is confirmed), not known again (nothing lands, "call
+    `duty_integrate` again"), `wait_ended` with the duty this session's, a refusal or no such route
+    (it lands). A hold that was answered with a refusal is read for, as before: a request the board
+    took between the refusal and now is confirmed.
 - A hold is confirmed only naming every landing this machine knows of (`adopt`, `widened`). A
   request can be taken after more landed — its answer was lost and a later try refused, or the
   record outlived what the session landed — and the board then holds the duty in a wait whose name
@@ -412,6 +457,7 @@ Without this it waits for the clock.
 | --- | --- |
 | 1. A hold answered 503 reached the board after a read said "active"; tools landed meanwhile, and the late hold of main alone finished the duty | A lost hold is asked again, not read for, before anything lands; a hold taken late is confirmed only widened to every landing |
 | 2. A complete passed on was delayed; a second client landed tools; the complete finished the duty | The pass-through is inside `holdMu` up to the board's answer; a landing after it is refused when the duty finished, or while that is not known |
+| Left open by those: a complete passed on, delayed past a later try that was refused, finished the duty after tools landed | The landing fence: nothing lands after a complete was sent until the board's fence is past it, and the board refuses a complete or hold sent under a lower one |
 
 ## What stays possible, and is accepted
 
@@ -422,12 +468,14 @@ Without this it waits for the clock.
 - After a restart the outcomes already noted on the thread are noted again (the notes are at least
   once; fix duties are deduplicated by `external_ref`).
 - A machine that stays down: the clock wakes the duty at `wake_at`, for any machine.
-- A request held by the network for longer than a later try of the same request takes to be
-  answered with a refusal — and past whatever changed the board's mind between them — still takes
-  effect when it arrives. For a hold, what landed since is then followed with it (`widened`), or the
-  duty is woken as a wait nobody follows; for a complete passed on, the answer is a duty done with
-  what had landed when its session decided to finish, and a landing after that refusal is unchecked.
-  A new session starts with neither flag: its predecessor's lost requests are past such a delay.
+- On a board whose function is from before fences, a request held by the network for longer than a
+  later try of it takes to be answered with a refusal still takes effect when it arrives. For a hold,
+  what landed since is then followed with it (`widened`), or the duty is woken as a wait nobody
+  follows; for a complete passed on, the duty is done with what had landed when its session decided
+  to finish, and a landing after that refusal is unchecked. With fences, neither can happen: the
+  late request is refused. Upgrading the function closes it.
+- A complete or hold that reaches the board before the fence does takes effect, as it should: the
+  fence is then refused, and nothing lands after it.
 
 ## Rejected
 
@@ -460,7 +508,11 @@ Without this it waits for the clock.
 - `deploy_wait` in `/duty/get`, the poll and the claim, waiting and ended;
 - an agent's `/duty/complete` and `/duty/fail` on a waiting duty: 409, the duty still waits, over REST
   and MCP; a person's cancel and the report's own finish still work;
-- the old route names answer 404; both new routes in the outsider matrix;
+- the old route names answer 404; both new routes and `/duty/fence` in the outsider matrix;
+- the fence: machine only; validation; raised and idempotent; on `/duty/get`; a complete under a
+  lower fence refused over REST and MCP (structured details), one at the fence or with none taken;
+  a fenced hold refused with `deploy_wait`; the fence refused `finished`, `waiting_for_deploy`,
+  `not_held`; a fence and a finish at once, and a fence and a hold at once: one wins, never both;
 - everything piece 1's tests already check about parking, waking, finishing and the clock, on the new
   routes.
 
@@ -488,14 +540,24 @@ reply after applying, hold the request until released, answer a given status.
 - The existing cases that still describe behaviour stay (the five conditions, `none`, failure with
   its log, `running` at `Within`, two repositories, the report's fitting, masking, the late run).
   Those that pinned the old reconciliation (`waiting_rev`, `heldAtExit`, three tries) go.
-- `go test -race` on `daemon`, `deploy`, `state`.
+- The fence (`deployfence_test.go`): a complete delayed past a refused retry, the fence raised
+  before the landing, the late complete refused at the board and tools followed; the same across a
+  restart; a complete taken before the fence (nothing lands); a late hold fenced off and the next
+  hold naming both; every answer to the fence (raised, lost and asked one higher, never arrived, 404
+  from an old function said once, gone, moved, another machine's wait); a run taught the board's
+  fence by a refusal. The cases of a board before fences run with the fake board's `noFence`.
+- `go test -race` on `daemon`, `deploy`, `state`, `board`.
 
 ### End to end, on the emulator
 
 `npm run smoke`, `npm run smoke:runner`, `npm run smoke:team` as the brief says. The runner smoke
 keeps its cases (held, woken in the same conversation, `none`, a failure whose fix is held again, a
 repeated complete, the restart with the profile changed) and adds: a restart while a hold's answer
-is not known (the request held by a stand-in in front of the board, as QA's `restart.py` did).
+is not known (the request held by a stand-in in front of the board, as QA's `restart.py` did); a
+hold answered 503 and sent on after tools landed — refused at the board as fenced, then held again
+naming both — once as it is and once with the daemon restarted while the hold is on its way; and a
+complete answered 503, a retry refused, tools landed, the late complete refused as fenced, and the
+duty held for tools and woken.
 
 ## The pieces, and rollout
 

@@ -3217,6 +3217,9 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false, 
       reason: "waiting_for_deploy", deploy_wait: deployWaitOf(duty),
     });
   }
+  // A complete sent before its machine landed more, arriving late: the machine raised the duty's
+  // fence before it landed, so what this complete decided no longer covers what landed (`fenceDuty`).
+  if (!held && terminal === "done") refuseFenced(duty, body);
   const agentId = agentIdFrom(ctx, body, { required: false });
   const now = Date.now();
   const report = terminal === "done" && reportFlag(body.report, duty.kind);
@@ -3737,6 +3740,74 @@ function sameDeployWait(ctx, duty) {
   );
 }
 
+/** `landing_fence` as a machine sends it: absent (null), or a whole number from 0. */
+function landingFence(body, required = false) {
+  const value = body.landing_fence;
+  if (value == null && !required) return null;
+  if (!Number.isSafeInteger(value) || value < 0 || (required && value < 1)) {
+    throw badRequest(`'landing_fence' must be a whole number from ${required ? 1 : 0}`);
+  }
+  return value;
+}
+
+/**
+ * Refuses a complete — passed on, or asked as a hold — whose `landing_fence` is below the duty's: its
+ * machine has landed more since it was sent. One with no fence (a machine from before fences) is not
+ * looked at. The check and the write that follows it are one guarded write of the row, so a complete
+ * and a raise of the fence never both take effect on what each read.
+ */
+function refuseFenced(duty, body) {
+  const fence = landingFence(body);
+  if (fence == null || fence >= (duty.landing_fence || 0)) return;
+  throw conflict(
+    `duty '${duty.key}' was completed by a request sent before its machine landed more; that request is refused — call duty_complete again`,
+    { reason: "fenced", fence: duty.landing_fence, status: duty.status },
+  );
+}
+
+/**
+ * `POST /duty/fence` — `{ duty_id, agent_id, landing_fence }`. The machine running a duty's session
+ * raises the duty's landing fence before it lands anything after a complete of that session that was
+ * refused, or whose answer it never learned: from then on that complete, should it still arrive, is
+ * refused (`refuseFenced`), and it cannot finish the duty without what lands next. The fence only rises
+ * (`max`), so asking again is safe and answers the same. REST only, the machine's own.
+ *
+ * Refused (409, with `reason`) when the complete took effect first, so nothing may land: the duty is
+ * finished (`finished`), or waits for its deploy (`waiting_for_deploy`, with its wait). And when the duty
+ * is not active and this agent's (`not_held`): its session is being stopped.
+ */
+export async function fenceDuty(ctx, body) {
+  const agentId = agentIdFrom(ctx, body, { required: true });
+  let duty = await loadDuty(ctx, body.duty_id);
+  await projectOfDuty(ctx.caller, duty, ctx.store);
+  if (!ctx.caller.machineId) throw forbidden("only the machine running a duty's session fences it");
+  const fence = landingFence(body, true);
+  for (let attempt = 1; ; attempt++) {
+    const details = { status: duty.status, assigned_agent_id: duty.assigned_agent_id || null, fence: duty.landing_fence || 0 };
+    if (duty.status === "done" || duty.status === "failed") {
+      throw conflict(`duty '${duty.key}' is already ${duty.status}: nothing more of it lands`, { ...details, reason: "finished" });
+    }
+    if (waitingForDeploy(duty)) {
+      throw conflict(`duty '${duty.key}' waits for its deploy: nothing more of it lands until then`, { ...details, reason: "waiting_for_deploy", deploy_wait: deployWaitOf(duty) });
+    }
+    if ((duty.kind || "work") !== "work" || duty.status !== "active" || duty.assigned_agent_id !== agentId) {
+      throw conflict(`duty '${duty.key}' is not an active work duty that '${agentId}' holds`, { ...details, reason: "not_held" });
+    }
+    if ((duty.landing_fence || 0) >= fence) return { ok: true, duty_id: duty.key, landing_fence: duty.landing_fence, raised: false };
+    if (attempt > 3) throw unavailable("this duty is being changed — try fencing it again");
+    try {
+      await writeDutyOps(ctx, putDuty(duty, { landing_fence: fence }));
+      return { ok: true, duty_id: duty.key, landing_fence: fence, raised: true };
+    } catch (err) {
+      if (!err.details?.concurrent_write) throw err;
+      // A complete, a note or an edit won: read the duty again and answer from what it says now.
+      const latest = await ctx.store.get("duties", duty.key);
+      if (!latest) throw err;
+      duty = latest;
+    }
+  }
+}
+
 /**
  * `POST /duty/deploy-wait` — `{ duty_id, agent_id, wait_id, outcome_summary, waiting_for?, wait_minutes? }`.
  * The machine running a work duty's session holds the session's `duty_complete`, on a board that checks
@@ -3758,6 +3829,13 @@ export async function deployWaitDuty(ctx, body) {
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   if (!ctx.caller.machineId) throw forbidden("only the machine running a duty's session holds it for its deploy");
   if (duty.deploy_wait?.id === waitId) return sameDeployWait(ctx, duty);
+  // A hold asked for before the machine landed more, arriving late, is a complete that is fenced off.
+  try {
+    refuseFenced(duty, body);
+  } catch (err) {
+    if (err.status === 409) err.details = { ...err.details, deploy_wait: deployWaitOf(duty) };
+    throw err;
+  }
   const summary = str(body.outcome_summary, "outcome_summary", { required: true, max: MAX_OUTCOME });
   const waitingFor = str(body.waiting_for, "waiting_for", { max: 500 });
   const minutes = intIn(body.wait_minutes, "wait_minutes", DEPLOY_WAIT_MINUTES.min, DEPLOY_WAIT_MINUTES.max, DEPLOY_WAIT_MINUTES.fallback);
@@ -4823,6 +4901,8 @@ function briefOf(duty, { full = false } = {}) {
   }
   // Its latest deploy wait, also once that has ended: the machine that named it asks how.
   if (duty.deploy_wait) out.deploy_wait = deployWaitOf(duty);
+  // How far its machine has fenced it: a session's complete carries at least this (`fenceDuty`).
+  if (duty.landing_fence) out.landing_fence = duty.landing_fence;
   if (duty.pending_outcome) out.pending_outcome = full ? duty.pending_outcome : clip(duty.pending_outcome, BRIEF_IN_POLL);
   if (duty.deploy_report) out.deploy_report = full ? duty.deploy_report : clip(duty.deploy_report, BRIEF_IN_POLL);
   // A scheduled duty with a check: the machine that claims it runs the check before any session.

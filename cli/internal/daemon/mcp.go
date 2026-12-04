@@ -286,6 +286,10 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 			return reply, nil
 		}
 		finishing = s.run
+		// What the board takes only from the machine: the fence this complete is sent under. Whatever
+		// becomes of it, nothing lands after it until the fence is raised past it (raiseFence).
+		p.Arguments["landing_fence"] = s.run.completeFence()
+		s.run.fenceDue = true
 	}
 	if s.run != nil && s.run.Files && s.run.Kind != "note_review" && p.Name == "duty_complete" {
 		// What the task made goes on the duty before the duty says it is done, so a person told it is

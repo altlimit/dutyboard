@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import {
   enqueueDuty, claimDuty, checkpointDuty, completeDuty, failDuty, resolveDuty, updateDuty, cancelDuty, handoffDuty, getDuty, deleteDuty, pollDuties,
-  deployWaitDuty, deployReportDuty, wakeStalledDeploys, WAKE_CALLS,
+  deployWaitDuty, deployReportDuty, fenceDuty, wakeStalledDeploys, WAKE_CALLS,
 } from "../functions/src/duties.js";
 import { updateProfile, proposeProfile, mergeProfile, MAX_DEPLOY_SECRETS } from "../functions/src/profile.js";
 import { setRoster } from "../functions/src/roster.js";
@@ -276,7 +276,7 @@ for (const sweepFirst of [false, true]) {
 }
 
 // --- the routes: REST for the machine, never a session's tool --------------------------------------
-assert.ok(ROUTE_PATHS.includes("/duty/deploy-wait") && ROUTE_PATHS.includes("/duty/deploy-report"));
+assert.ok(ROUTE_PATHS.includes("/duty/deploy-wait") && ROUTE_PATHS.includes("/duty/deploy-report") && ROUTE_PATHS.includes("/duty/fence"));
 assert.ok(!ROUTE_PATHS.includes("/duty/deploying") && !ROUTE_PATHS.includes("/duty/deployed"), "the names they replaced are gone");
 {
   const f = await fixture();
@@ -881,6 +881,81 @@ for (const applied of [false, true]) {
   assert.equal((await completeDuty(f.ctx(laptop), { duty_id: woken, agent_id: "m1/1", outcome_summary: "Checked it live." })).status, "done");
 }
 
+// --- the landing fence: a complete sent before its machine landed more cannot finish the duty ----------
+{
+  const f = await fixture();
+  const id = await f.held();
+  const fence = (n, caller = laptop, agent = "m1/1") => fenceDuty(f.ctx(caller), { duty_id: id, agent_id: agent, landing_fence: n });
+  // Who asks, and what: the machine running the session, a whole number from 1.
+  await refused(f, 403, () => fence(1, token, "m1/1"), /only the machine/);
+  await assert.rejects(() => fence(1, elsewhere, "m3/1"), (err) => err.status === 404 || err.status === 403);
+  for (const bad of [0, -1, 1.5, "2", null]) await refused(f, 400, () => fence(bad), /landing_fence/);
+  await refused(f, 409, () => fence(1, desktop, "m2/1"), /not an active work duty/, "not_held");
+  // Raised, only ever upward, and safe to ask again.
+  assert.deepEqual(await fence(2), { ok: true, duty_id: id, landing_fence: 2, raised: true });
+  assert.equal(f.row(id).landing_fence, 2);
+  assert.deepEqual(await unchanged(f, () => fence(2)), { ok: true, duty_id: id, landing_fence: 2, raised: false });
+  assert.deepEqual(await unchanged(f, () => fence(1)), { ok: true, duty_id: id, landing_fence: 2, raised: false });
+  assert.equal(f.row(id).status, "active", "a fence changes nothing else");
+  // The duty says how far it is fenced, to the machine that claims or reads it.
+  assert.equal((await getDuty(f.ctx(laptop), { duty_id: id })).duty.landing_fence, 2);
+  // A complete below the fence is refused, over REST and as the session's tool, and writes nothing; one
+  // at the fence, or with none at all (a machine from before fences), finishes as ever.
+  const late = await refused(f, 409, () => completeDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Sent before tools landed.", landing_fence: 1 }), /sent before its machine landed more/, "fenced");
+  assert.deepEqual(late, { reason: "fenced", fence: 2, status: "active" });
+  const tool = async (args) =>
+    (await (await handleMcp(f.ctx(laptop), new Request("http://x/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "duty_complete", arguments: args } }) }), 1 << 20)).json()).result;
+  const before = saved(f);
+  const result = await tool({ duty_id: id, agent_id: "m1/1", outcome_summary: "Sent before tools landed.", landing_fence: 1 });
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.structuredContent.error.details, { reason: "fenced", fence: 2, status: "active" });
+  assert.deepEqual(saved(f), before, "the tool changes nothing either");
+  await refused(f, 400, () => completeDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Bad fence.", landing_fence: "x" }), /landing_fence/);
+  assert.equal((await completeDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Both landed.", landing_fence: 2 })).status, "done");
+  // A person parked it: the session is being stopped, so nothing of it lands either.
+  const parked = await f.held();
+  await checkpointDuty(f.ctx(), { duty_id: parked, message: "Wait.", set_status: "needs_decision" });
+  await refused(f, 409, () => fenceDuty(f.ctx(laptop), { duty_id: parked, agent_id: "m1/1", landing_fence: 1 }), /not an active work duty/, "not_held");
+  // Finished first: the fence is refused, so nothing more lands.
+  await refused(f, 409, () => fence(3), /already done/, "finished");
+  // A failure is not looked at: failing lands nothing.
+  const failing = await f.held();
+  await fenceDuty(f.ctx(laptop), { duty_id: failing, agent_id: "m1/1", landing_fence: 5 });
+  assert.equal((await failDuty(f.ctx(laptop), { duty_id: failing, agent_id: "m1/1", reason: "Cannot.", landing_fence: 1 })).status, "failed");
+  const unfenced = await f.held();
+  await fenceDuty(f.ctx(laptop), { duty_id: unfenced, agent_id: "m1/1", landing_fence: 5 });
+  assert.equal((await completeDuty(f.ctx(laptop), { duty_id: unfenced, agent_id: "m1/1", outcome_summary: "From an older runner." })).status, "done");
+
+  // A hold asked for before the fence is refused as such, with the duty's wait; the same wait again is
+  // answered from the row as ever.
+  const holding = await f.held();
+  await fenceDuty(f.ctx(laptop), { duty_id: holding, agent_id: "m1/1", landing_fence: 3 });
+  const hold = { duty_id: holding, agent_id: "m1/1", wait_id: newId("a"), outcome_summary: "Landed main." };
+  const fencedHold = await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), { ...hold, landing_fence: 2 }), /sent before its machine landed more/, "fenced");
+  assert.deepEqual(fencedHold, { reason: "fenced", fence: 3, status: "active", deploy_wait: null });
+  await deployWaitDuty(f.ctx(laptop), { ...hold, landing_fence: 3 });
+  assert.equal((await deployWaitDuty(f.ctx(laptop), { ...hold, landing_fence: 2 })).repeated, true);
+  // Waiting for its deploy: the fence is refused, with the wait, so the machine follows it.
+  const waits = await refused(f, 409, () => fenceDuty(f.ctx(laptop), { duty_id: holding, agent_id: "m1/1", landing_fence: 4 }), /waits for its deploy/, "waiting_for_deploy");
+  assert.equal(waits.deploy_wait.id, hold.wait_id);
+
+  // A complete that read the duty before the fence, and writes after it, loses: the row moved under it.
+  const raced = await f.held();
+  const lost = await interleave(f, "duties", raced, (row) => row?.status === "done",
+    () => completeDuty(f.ctx(laptop), { duty_id: raced, agent_id: "m1/1", outcome_summary: "Sent before tools landed.", landing_fence: 0 }),
+    () => fenceDuty(f.ctx(laptop), { duty_id: raced, agent_id: "m1/1", landing_fence: 1 }));
+  assert.equal(lost.error?.status, 409, "the complete that lost the race is refused");
+  assert.deepEqual([f.row(raced).status, f.row(raced).landing_fence], ["active", 1]);
+  assert.equal((await completeDuty(f.ctx(laptop), { duty_id: raced, agent_id: "m1/1", outcome_summary: "Both landed.", landing_fence: 1 })).status, "done");
+  // And the other way round: the complete wins, and the fence is refused once read again.
+  const won = await f.held();
+  const fenced = await interleave(f, "duties", won, (row) => row?.landing_fence === 1,
+    () => fenceDuty(f.ctx(laptop), { duty_id: won, agent_id: "m1/1", landing_fence: 1 }),
+    () => completeDuty(f.ctx(laptop), { duty_id: won, agent_id: "m1/1", outcome_summary: "Finished first.", landing_fence: 0 }));
+  assert.equal(fenced.error?.details?.reason, "finished");
+  assert.deepEqual([f.row(won).status, f.row(won).landing_fence ?? null], ["done", null]);
+}
+
 // --- every other change of status ends the wait ----------------------------------------------------
 {
   const f = await fixture();
@@ -1185,6 +1260,6 @@ for (const move of [
 console.log(
   "Deploy waits passed: the profile's check_after, check_note and secrets; /duty/deploy-wait parks for the machine under the name it chose " +
     "and answers the same name again without holding twice; /duty/deploy-report wakes it with the report or finishes it as /duty/complete does, " +
-    "and answers again with how the wait ended; an agent cannot finish a duty that waits; every other change of status ends the wait; " +
+    "and answers again with how the wait ended; an agent cannot finish a duty that waits; /duty/fence fences off a complete sent before its machine landed more; every other change of status ends the wait; " +
     `the clock wakes what was not reported, at most 20 a run, at most ${WAKE_CALLS} calls each.`,
 );

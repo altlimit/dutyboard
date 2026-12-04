@@ -14,10 +14,11 @@
 // A tool that fails answers `isError: true` with the message as text rather than a
 // JSON-RPC error. The model is the one that has to recover — being told "duty is
 // needs_decision, not queued" is what lets it, and a protocol-level error would instead
-// look to most clients like the server broke. One refusal also answers what REST would, as
-// `structuredContent.error`: a finish of a duty that waits for its deploy, which the daemon
-// between the session and this endpoint acts on (docs/design/post-deploy-wait.md). Every
-// other refusal stays the text alone, as clients have always had it.
+// look to most clients like the server broke. Two refusals also answer what REST would, as
+// `structuredContent.error`: a finish of a duty that waits for its deploy, and a finish fenced off
+// because its machine landed more since it was sent, which the daemon between the session and this
+// endpoint acts on (docs/design/post-deploy-wait.md). Every other refusal stays the text alone, as
+// clients have always had it.
 
 import { HttpError, badRequest, json, readBoundedText } from "./http.js";
 import { listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, setDutyBlocker, linksDuties, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
@@ -785,7 +786,7 @@ async function dispatch(ctx, msg) {
       } catch (err) {
         const message = err instanceof HttpError ? `${err.code}: ${err.message}` : "internal error";
         if (!(err instanceof HttpError)) console.log("mcp tool failed:", name, err && err.stack);
-        const refusal = err instanceof HttpError && err.details?.reason === "waiting_for_deploy"
+        const refusal = err instanceof HttpError && (err.details?.reason === "waiting_for_deploy" || err.details?.reason === "fenced")
           ? { error: { code: err.code, message: err.message, details: err.details } } : null;
         return rpcOk(id, { content: [{ type: "text", text: message }], isError: true, ...(refusal ? { structuredContent: refusal } : {}) });
       }

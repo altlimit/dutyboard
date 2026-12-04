@@ -41,6 +41,7 @@ import {
   quietDuty,
   deployWaitDuty,
   deployReportDuty,
+  fenceDuty,
   listDeliveryChildren,
   waitDeliveryChildren,
   excludeDeliveryChild,
@@ -170,6 +171,9 @@ const ROUTES = {
   // an older function gets a 404 and holds nothing there (docs/design/post-deploy-wait.md).
   "/duty/deploy-wait": deployWaitDuty,
   "/duty/deploy-report": deployReportDuty,
+  // The machine raising a duty's landing fence before it lands after a complete it is unsure of, so that
+  // complete cannot finish the duty late (docs/design/post-deploy-wait.md). REST only, as the two above.
+  "/duty/fence": fenceDuty,
   "/duty/children": listDeliveryChildren,
   "/duty/wait-children": waitDeliveryChildren,
   "/duty/child-exclude": excludeDeliveryChild,

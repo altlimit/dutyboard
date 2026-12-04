@@ -21,7 +21,8 @@
 //     through scripts/fake-gh.mjs, and the same conversation is woken with how it went — or the duty is
 //     completed with no second session when nothing deployed; a daemon restarted while it follows a
 //     deploy, or before it learned whether the board held the duty, still has the deploy checked; a
-//     hold that reaches the board late, after tools landed, has tools checked too, and a complete
+//     hold or a complete that reaches the board late, after tools landed — with the daemon restarted
+//     meanwhile, too — is fenced off, so tools is checked before the duty is done, and a complete
 //     passed on finishes the duty before a landing waiting for it can push.
 
 import { execFileSync, spawn } from "node:child_process";
@@ -164,16 +165,21 @@ async function main() {
   // The daemon reaches the board through a stand-in, which does to a request what the network can:
   //   hold     — never forwarded, never answered: the daemon's request times out or dies with it;
   //   late     — the next request to the path is answered 503 at once, and sent on to the board only
-  //              when the test releases it (between.release());
+  //              when the test releases it (between.release(), which answers what the board did);
   //   refuse   — the next request to the path is answered 409 at once, and never sent on;
   //   delay    — the next MCP call of a duty's duty_complete is held for a while, marker written,
   //              and then sent on, its answer returned.
-  const between = { hold: null, held: [], late: null, parked: [], refuse: null, delay: null };
+  // late and delay name a path, or { duty } for the next MCP call of that duty's duty_complete;
+  // refuseTool names a duty whose next duty_complete is answered as the board answers a refusal (an
+  // unread note, say): the tool's error, and never sent on.
+  const between = { hold: null, held: [], late: null, parked: [], refuse: null, delay: null, refuseTool: null };
   between.release = async () => {
     const parked = between.parked.splice(0);
-    for (const send of parked) await send();
-    return parked.length;
+    const answers = [];
+    for (const send of parked) answers.push(await send());
+    return answers;
   };
+  const completeOf = (duty, url, body) => url.endsWith("/mcp") && body.includes('"duty_complete"') && body.includes(duty);
   const answerWith = (res, status, code, message) => {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { code, message } }));
@@ -190,16 +196,22 @@ async function main() {
     delete headers.host;
     delete headers["content-length"];
     const send = () => fetch(API + req.url, { method: req.method, headers, body: req.method === "GET" || req.method === "HEAD" ? undefined : body });
-    if (between.late && req.url.endsWith(between.late)) {
+    if (between.late && (typeof between.late === "string" ? req.url.endsWith(between.late) : completeOf(between.late.duty, req.url, body))) {
       between.late = null;
-      between.parked.push(() => send().then((r) => r.arrayBuffer()));
+      between.parked.push(() => send().then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) })));
       return answerWith(res, 503, "unavailable", "the stand-in answered for the board, which has not seen this request yet");
     }
     if (between.refuse && req.url.endsWith(between.refuse)) {
       between.refuse = null;
       return answerWith(res, 409, "conflict", "refused on the way, by the stand-in in front of the board");
     }
-    if (between.delay && req.url.endsWith("/mcp") && body.includes('"duty_complete"') && body.includes(between.delay.duty)) {
+    if (between.refuseTool && completeOf(between.refuseTool, req.url, body)) {
+      between.refuseTool = null;
+      const id = JSON.parse(body.toString()).id;
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "CONFLICT: not completed yet — a person wrote on this duty while you were working on it (said by the stand-in, as the board says it)" }], isError: true } }));
+    }
+    if (between.delay && completeOf(between.delay.duty, req.url, body)) {
       const { ms, marker } = between.delay;
       between.delay = null;
       writeFileSync(marker, "");
@@ -916,51 +928,120 @@ async function main() {
       scriptGH({ auth: true, runs: [], remotes: { "tools.git": [{ id: 77, path: ".github/workflows/tools.yml", status: "completed", conclusion: "success" }] } });
       await sleep(3000);
       const toolsHead = () => sh("git", ["--git-dir", toolsRemote, "rev-parse", "main"]).trim();
+      const lateWokenOk = (woken, landed, tools) => woken?.resumed === true && woken.session === landed?.session &&
+        (woken.deployReport || "").includes(`Deployed: tools.yml passed for ${tools.slice(0, 12)} in \`tools\` — https://github.example/smoke/actions/runs/77`);
 
       // A hold of the main landing is answered 503 by something in front of the board, which sends
-      // it on later. The session lands in tools meanwhile: the hold is asked again first, and that
-      // try is refused on the way, so the landing goes ahead. The late hold then reaches the board,
-      // naming main alone: tools reached its remote, so its deploy must be checked before Done.
-      between.late = "/duty/deploy-wait";
-      between.refuse = "/duty/deploy-wait";
-      const lateHold = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] [deploy-late-hold] Land in tools while a hold is on its way", brief: "Anything." }, human);
-      const lateLanded = await until("tools landed while a hold was on its way", () => events(log).find((e) => e.event === "late-hold-landed" && e.dutyId === lateHold.duty_id), 90_000);
-      const lateMain = lateLanded?.main || "";
-      const lateTools = lateLanded?.tools || "";
+      // it on later. The session lands in tools meanwhile: the duty's landing fence is raised first,
+      // so the late hold, naming main alone, is refused when it reaches the board, and the session's
+      // next complete is held following main and tools. Once as it is, once with the daemon restarted
+      // while the hold is on its way: the resumed session lands in tools, and the outcome is the same.
+      const stopDaemon = async () => {
+        const stopped = new Promise((resolve) => daemon.once("exit", resolve));
+        daemon.kill("SIGTERM");
+        await stopped;
+      };
+      const fencedOff = (answer) => answer?.status === 409 && answer.body?.error?.details?.reason === "fenced";
+      for (const restart of [false, true]) {
+        const label = restart ? "across a restart, " : "";
+        between.late = "/duty/deploy-wait";
+        const lateHold = await call("/duty/enqueue", { project_id: boardId, title: `[deploy-check] [deploy-late-hold]${restart ? " [restart]" : ""} Land in tools while a hold is on its way`, brief: "Anything." }, human);
+        let sent = null;
+        if (restart) {
+          sent = await until("the hold on its way", () => events(log).find((e) => e.event === "late-hold-sent" && e.dutyId === lateHold.duty_id), 90_000);
+          check("a hold answered 503 is on its way when the daemon stops", sent?.lostError === true && /call duty_complete again/.test(sent.lost || "") && between.parked.length === 1, sent);
+          await stopDaemon();
+          daemon = startDaemon();
+        }
+        const lateLanded = await until("tools landed while a hold was on its way", () => events(log).find((e) => e.event === "late-hold-landed" && e.dutyId === lateHold.duty_id), 90_000);
+        const lost = sent || lateLanded;
+        const lateMain = lost?.main || "";
+        const lateTools = lateLanded?.tools || "";
+        const heldBefore = await get(lateHold.duty_id);
+        check(
+          `${label}a hold answered 503 leaves the duty's fence to be raised before tools lands, and the landing goes ahead`,
+          lost?.lostError === true && /call duty_complete again/.test(lost.lost || "") && !!lateMain && !lateLanded?.toolsError && !!lateTools &&
+            toolsHead() === lateTools && between.parked.length === 1 && heldBefore.status === "active" && heldBefore.landing_fence >= 1 &&
+            lateLanded.resumed === restart,
+          { lateLanded, fence: heldBefore.landing_fence, status: heldBefore.status },
+        );
+        const [lateAnswer] = await between.release();
+        const afterLate = await get(lateHold.duty_id);
+        check(`${label}the late hold, of main alone, reaches the board and is refused: it was sent before tools landed`,
+          fencedOff(lateAnswer) && afterLate.status === "active" && !afterLate.deploy_wait, { lateAnswer, status: afterLate.status, wait: afterLate.deploy_wait });
+        writeFileSync(`${log}.late-hold-${lateHold.duty_id}`, "");
+        const lateEvent = await until("completed again", () => events(log).find((e) => e.event === "deploy-late-hold" && e.dutyId === lateHold.duty_id), 30_000);
+        check(
+          `${label}completed again, the duty is held following main and tools`,
+          lateEvent?.released === true && lateEvent.reply === `Not done yet: this board checks each deploy before a duty is done. The runner is following deploy.yml for ${lateMain.slice(0, 12)}; tools.yml for ${lateTools.slice(0, 12)} in \`tools\` and will wake this conversation with its outcome. Stop now.`,
+          lateEvent,
+        );
+        const lateWoken = await until("woken with the tools deploy", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === lateHold.duty_id), 60_000);
+        const lateDone = await until("the late-hold duty done", async () => {
+          const d = await get(lateHold.duty_id);
+          return d.status === "done" && d;
+        }, 30_000);
+        check(
+          `${label}tools reached its remote, so the duty is woken to check its deploy, in the same conversation, before it is done`,
+          lateWoken?.resumed === true && lateWoken.session === lateLanded?.session && (!restart || sent?.session === lateLanded?.session) &&
+            (lateWoken.deployReport || "").includes(`Deployed: tools.yml passed for ${lateTools.slice(0, 12)} in \`tools\` — https://github.example/smoke/actions/runs/77`) &&
+            (lateWoken.deployReport || "").includes(`Nothing to deploy for ${lateMain.slice(0, 12)}: deploy.yml did not start for this commit.`) &&
+            lateDone?.outcome_summary === "Checked the deployed work: it is live." && sessions(lateHold.duty_id) === (restart ? 3 : 2),
+          { lateWoken, lateDone, sessions: sessions(lateHold.duty_id) },
+        );
+      }
+
+      // A clean tree is integrated — nothing lands, so the complete is passed on — and something in
+      // front of the board answers that complete 503, sending it on later. Completed again, the board
+      // refuses it (as for an unread note), so the session lands in tools: the fence is raised first,
+      // and the late complete, reaching the board after tools landed, cannot finish the duty with
+      // tools unchecked.
+      const lateComplete = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] [deploy-late-complete] Land in tools after a complete went astray", brief: "Anything." }, human);
+      between.late = { duty: lateComplete.duty_id };
+      between.refuseTool = lateComplete.duty_id;
+      const strayLanded = await until("tools landed after a complete went astray", () => events(log).find((e) => e.event === "late-complete-landed" && e.dutyId === lateComplete.duty_id), 90_000);
+      const strayTools = strayLanded?.tools || "";
+      const strayBefore = await get(lateComplete.duty_id);
       check(
-        "a hold answered 503 is asked again before tools lands, and the landing goes ahead once that try is refused",
-        lateLanded?.lostError === true && /call duty_complete again/.test(lateLanded.lost || "") && !lateLanded.toolsError && !!lateTools &&
-          toolsHead() === lateTools && between.parked.length === 1 && between.refuse === null,
-        lateLanded,
+        "a complete answered 503 and one refused leave the fence to be raised, and tools lands",
+        !strayLanded?.cleanError && strayLanded?.lostError === true && strayLanded.refusedError === true && /a person wrote on this duty/.test(strayLanded.refused || "") &&
+          !strayLanded.toolsError && !!strayTools && toolsHead() === strayTools && between.parked.length === 1 && between.refuseTool === null &&
+          strayBefore.status === "active" && strayBefore.landing_fence >= 1,
+        { strayLanded, fence: strayBefore.landing_fence, status: strayBefore.status },
       );
-      check("and the board has not seen the first hold yet", (await get(lateHold.duty_id)).status === "active");
-      await between.release();
-      const lateTaken = await until("the late hold taken", async () => (await get(lateHold.duty_id)).waiting_on === "deploy", 20_000);
-      writeFileSync(log + ".late-hold", "");
-      const lateEvent = await until("completed again", () => events(log).find((e) => e.event === "deploy-late-hold" && e.dutyId === lateHold.duty_id), 30_000);
+      const [strayAnswer] = await between.release();
+      const strayAfter = await get(lateComplete.duty_id);
+      const strayRefusal = strayAnswer?.body?.result;
       check(
-        "the late hold of main alone is taken up following tools too",
-        !!lateTaken && lateEvent?.reply === `Not done yet: this board checks each deploy before a duty is done. The runner is following deploy.yml for ${lateMain.slice(0, 12)}; tools.yml for ${lateTools.slice(0, 12)} in \`tools\` and will wake this conversation with its outcome. Stop now.`,
-        lateEvent,
+        "the late complete reaches the board and is refused: it was sent before tools landed",
+        strayAnswer?.status === 200 && strayRefusal?.isError === true && strayRefusal.structuredContent?.error?.details?.reason === "fenced" &&
+          strayAfter.status === "active" && !strayAfter.outcome_summary,
+        { strayAnswer, status: strayAfter.status },
       );
-      const lateWoken = await until("woken with the tools deploy", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === lateHold.duty_id), 60_000);
-      const lateDone = await until("the late-hold duty done", async () => {
-        const d = await get(lateHold.duty_id);
+      writeFileSync(`${log}.late-complete-${lateComplete.duty_id}`, "");
+      const strayEvent = await until("completed after the late complete", () => events(log).find((e) => e.event === "deploy-late-complete" && e.dutyId === lateComplete.duty_id), 30_000);
+      check(
+        "completed again, the duty is held following tools",
+        strayEvent?.released === true && strayEvent.reply === `Not done yet: this board checks each deploy before a duty is done. The runner is following tools.yml for ${strayTools.slice(0, 12)} in \`tools\` and will wake this conversation with its outcome. Stop now.`,
+        strayEvent,
+      );
+      const strayWoken = await until("woken with the tools deploy", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === lateComplete.duty_id), 60_000);
+      const strayDone = await until("the late-complete duty done", async () => {
+        const d = await get(lateComplete.duty_id);
         return d.status === "done" && d;
       }, 30_000);
       check(
-        "tools reached its remote, so the duty is woken to check its deploy, in the same conversation, before it is done",
-        lateWoken?.resumed === true && lateWoken.session === lateLanded?.session &&
-          (lateWoken.deployReport || "").includes(`Deployed: tools.yml passed for ${lateTools.slice(0, 12)} in \`tools\` — https://github.example/smoke/actions/runs/77`) &&
-          (lateWoken.deployReport || "").includes(`Nothing to deploy for ${lateMain.slice(0, 12)}: deploy.yml did not start for this commit.`) &&
-          lateDone?.outcome_summary === "Checked the deployed work: it is live." && sessions(lateHold.duty_id) === 2,
-        { lateWoken, lateDone },
+        "and is woken to check the tools deploy before it is done",
+        lateWokenOk(strayWoken, strayLanded, strayTools) && strayDone?.outcome_summary === "Checked the deployed work: it is live." && sessions(lateComplete.duty_id) === 2,
+        { strayWoken, strayDone },
       );
 
       // A clean tree is integrated — nothing lands, so the complete is passed on — and something in
       // front of the board holds that complete. Meanwhile the session commits in tools and integrates
       // from a second client. The complete finishes the duty: the landing waits for it, and then must
-      // leave the tools remote alone.
+      // leave the tools remote alone. That the landing waited is in its answer — only the board's
+      // answer to the complete can make it "complete" — not in which reply reaches the session first:
+      // the two go back over separate clients once the board has answered.
       const toolsBefore = toolsHead();
       const race = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] [deploy-finish-race] Finish a clean tree while tools lands", brief: "Anything." }, human);
       between.delay = { duty: race.duty_id, ms: 2500, marker: log + ".complete-held" };
@@ -968,7 +1049,7 @@ async function main() {
       const raceDone = await get(race.duty_id);
       check(
         "a complete passed on for a clean tree finishes the duty, and a landing that waited for it leaves the tools remote alone",
-        raceEvent?.entered === true && !raceEvent.cleanError && raceEvent.order?.join(",") === "complete,integrate" && !raceEvent.completeError &&
+        raceEvent?.entered === true && !raceEvent.cleanError && raceEvent.order?.length === 2 && !raceEvent.completeError &&
           /^nothing was landed: this duty is complete/.test(raceEvent.integrateError || "") && !raceEvent.tools && toolsHead() === toolsBefore &&
           raceDone.status === "done" && raceDone.outcome_summary === "Nothing to land: the tree was clean." && sessions(race.duty_id) === 1,
         { raceEvent, status: raceDone.status, summary: raceDone.outcome_summary },

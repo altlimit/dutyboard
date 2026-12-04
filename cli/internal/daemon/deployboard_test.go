@@ -43,6 +43,14 @@ type waitBoard struct {
 	wait          *board.DeployWait // as stored: By, ReportID and Status are empty until it ends
 	// old is a function without the two routes: it answers them 404.
 	old bool
+	// fence is the duty's landing fence; noFence a function from before fences, which answers
+	// /duty/fence 404 and looks at no complete's fence.
+	fence   int64
+	noFence bool
+	fences  []int64 // the fences asked for, in order
+	// unread is a person's note written while the session worked: the next complete is refused for it,
+	// once, as the function refuses it.
+	unread bool
 
 	// What it took, and what it was asked.
 	holds     []map[string]any // holds taken
@@ -89,6 +97,29 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	text := func(key string) string { s, _ := body[key].(string); return s }
 	b.log = append(b.log, r.URL.Path)
 	switch r.URL.Path {
+	case "/duty/fence":
+		n, _ := body["landing_fence"].(float64)
+		b.fences = append(b.fences, int64(n))
+		details := func(reason string) map[string]any {
+			return map[string]any{"reason": reason, "status": b.status, "fence": b.fence, "deploy_wait": b.view()}
+		}
+		switch {
+		case b.old || b.noFence:
+			refuse(http.StatusNotFound, "no route '/duty/fence' — see /health", nil)
+		case b.gone:
+			refuse(http.StatusNotFound, "duty not found", nil)
+		case b.status == "done" || b.status == "failed":
+			refuse(http.StatusConflict, "the duty is already "+b.status, details("finished"))
+		case b.view() != nil && b.view().Waiting:
+			refuse(http.StatusConflict, "the duty waits for its deploy", details("waiting_for_deploy"))
+		case b.status != "active" || text("agent_id") != b.agent:
+			refuse(http.StatusConflict, "the duty is not an active work duty this agent holds", details("not_held"))
+		case int64(n) <= b.fence:
+			answer(map[string]any{"ok": true, "landing_fence": b.fence, "raised": false})
+		default:
+			b.fence = int64(n)
+			answer(map[string]any{"ok": true, "landing_fence": b.fence, "raised": true})
+		}
 	case "/duty/deploy-wait":
 		b.holdAsks++
 		id := text("wait_id")
@@ -103,6 +134,8 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			answer(map[string]any{"ok": true, "status": "blocked", "repeated": true, "deploy_wait": b.view()})
 		case b.wait != nil && b.wait.ID == id:
 			refuse(http.StatusConflict, "this deploy wait has ended", map[string]any{"reason": "wait_ended", "status": b.status, "assigned_agent_id": b.agent, "deploy_wait": b.view()})
+		case b.fenced(body):
+			refuse(http.StatusConflict, "sent before its machine landed more", map[string]any{"reason": "fenced", "fence": b.fence, "status": b.status, "deploy_wait": b.view()})
 		case b.status != "active" || text("agent_id") != b.agent:
 			refuse(http.StatusConflict, "the duty is not an active work duty this agent holds", map[string]any{"status": b.status, "deploy_wait": b.view()})
 		case text("outcome_summary") == "" || len(utf16.Encode([]rune(text("outcome_summary")))) > 4000:
@@ -151,6 +184,9 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		duty := map[string]any{"id": "duty_1", "title": "Ship the change", "kind": "work", "status": b.status, "assigned_agent_id": b.agent}
+		if b.fence > 0 {
+			duty["landing_fence"] = b.fence
+		}
 		if v := b.view(); v != nil {
 			duty["deploy_wait"] = v
 			if v.Waiting {
@@ -163,8 +199,16 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		args, _ := params["arguments"].(map[string]any)
 		said := "completed by the board"
 		isError := false
+		var structured map[string]any
 		if params["name"] == "duty_complete" {
 			switch v := b.view(); {
+			case b.fenced(args):
+				b.refused++
+				said, isError = "CONFLICT: sent before its machine landed more", true
+				structured = map[string]any{"error": map[string]any{"code": "CONFLICT", "details": map[string]any{"reason": "fenced", "fence": b.fence, "status": b.status}}}
+			case b.unread && b.status == "active":
+				b.unread = false
+				said, isError = "CONFLICT: a person wrote a note on this duty while you worked: act on it, then complete again", true
 			case v != nil && v.Waiting:
 				// As the function does: an agent cannot finish a duty that waits for its deploy.
 				b.refused++
@@ -178,13 +222,23 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				b.finishes++
 			}
 		}
-		answer(map[string]any{"jsonrpc": "2.0", "id": body["id"],
-			"result": map[string]any{"content": []any{map[string]any{"type": "text", "text": said}}, "isError": isError}})
+		result := map[string]any{"content": []any{map[string]any{"type": "text", "text": said}}, "isError": isError}
+		if structured != nil {
+			result["structuredContent"] = structured
+		}
+		answer(map[string]any{"jsonrpc": "2.0", "id": body["id"], "result": result})
 	case "/machine/state":
 		_, _ = io.WriteString(w, "{}")
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// fenced is a complete or a hold carrying a landing fence below the duty's: refused, as the function
+// refuses it. One with none, or any on a function from before fences, is not looked at.
+func (b *waitBoard) fenced(args map[string]any) bool {
+	n, ok := args["landing_fence"].(float64)
+	return ok && !b.old && !b.noFence && int64(n) < b.fence
 }
 
 // boardSeen is a copy of what the board took and where its duty is.
@@ -194,6 +248,8 @@ type boardSeen struct {
 	holds, reports, fixes                    []map[string]any
 	notes, completes, log                    []string
 	holdAsks, asked, refused, finishes, gets int
+	fence                                    int64
+	fences                                   []int64
 }
 
 func (b *waitBoard) seen() boardSeen {
@@ -201,7 +257,7 @@ func (b *waitBoard) seen() boardSeen {
 	defer b.mu.Unlock()
 	return boardSeen{status: b.status, wait: b.view(), holds: slices.Clone(b.holds), reports: slices.Clone(b.reports),
 		fixes: slices.Clone(b.fixes), notes: slices.Clone(b.notes), completes: slices.Clone(b.completes), log: slices.Clone(b.log),
-		holdAsks: b.holdAsks, asked: b.asked, refused: b.refused, finishes: b.finishes, gets: b.gets}
+		holdAsks: b.holdAsks, asked: b.asked, refused: b.refused, finishes: b.finishes, gets: b.gets, fence: b.fence, fences: slices.Clone(b.fences)}
 }
 
 func (b *waitBoard) set(change func(*waitBoard)) {
@@ -474,7 +530,7 @@ func (f *waitFixture) session() {
 	f.d.mu.Unlock()
 	f.d.extendRunMask(run, secretValue{Label: "SMOKE_TOKEN", Value: runTestSecret}, secretValue{Label: runTokenLabel, Value: run.Token})
 	f.d.endWait(f.ctx, run, f.board.seen().wait)
-	run.loadRecord()
+	run.sentBefore(run.loadRecord(), false)
 	f.run = run
 }
 
