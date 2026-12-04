@@ -4,7 +4,19 @@ import AgentPriority from "./AgentPriority.vue";
 import McpServers from "./McpServers.vue";
 import RepoFields from "./RepoFields.vue";
 import { expiryChoices } from "../lib/duties.js";
-import { GIT_MODES, PROJECT_TYPES, noRepo, availableOptions, permissionEffects, permissionModes, repoDraft, repoNameFromUrl } from "../lib/runners.js";
+import { UPDATE_COMMAND } from "../lib/secrets.js";
+import {
+  GIT_MODES,
+  MAX_DEPLOY_SECRETS,
+  PROJECT_TYPES,
+  noRepo,
+  availableOptions,
+  permissionEffects,
+  permissionModes,
+  repoDraft,
+  repoNameFromUrl,
+  withoutDeployChecks,
+} from "../lib/runners.js";
 
 // The questions a board is created with, and edited with later: what the project is, how its work
 // lands, and how agents run on it. The model is a draft from lib/runners.js `profileDraft`; the
@@ -24,8 +36,16 @@ const props = defineProps({
   mainSaved: { type: Boolean, default: false },
   offerNewRepo: { type: Boolean, default: false },
   mcp: { type: Boolean, default: true },
+  // The board's declared secrets, for picking the ones its deploy command needs. Null on a board being
+  // made, which has none to pick yet.
+  secrets: { type: Array, default: null },
+  // Your machines working the board, with their readiness reports: those too old to check deploys are named.
+  reportingMachines: { type: Array, default: () => [] },
 });
+const emit = defineEmits(["secrets-tab"]);
 const disabled = computed(() => props.disabled || props.readOnly);
+const notChecking = computed(() => (draft.value.deploy_check_after ? withoutDeployChecks(props.reportingMachines) : []));
+const secretsFull = computed(() => draft.value.deploy_secrets.length >= MAX_DEPLOY_SECRETS);
 
 // The agents that may work the board — the machines' defaults, or its own priority list — each take
 // the one permission choice in their own terms, so what it means for each is said where it is chosen.
@@ -228,6 +248,33 @@ const removeTarget = (i) => {
           <div><button type="button" :disabled="(draft.deploy_targets || []).length >= 10" @click="addTarget">Add a target</button></div>
         </fieldset>
       </template>
+      <template #deploy-secrets>
+        <fieldset v-if="secrets" class="stack">
+          <legend class="label">Secrets it needs</legend>
+          <template v-if="secrets.length">
+            <p :id="`${idPrefix}-deploy-secrets-hint`" class="hint" style="margin: 0">
+              The session runs the deploy command with these, through <code class="mono">dutyboard with-secrets</code>.
+              Up to {{ MAX_DEPLOY_SECRETS }}.
+            </p>
+            <div class="choices">
+              <label v-for="s in secrets" :key="s.name" class="choice">
+                <input
+                  v-model="draft.deploy_secrets"
+                  type="checkbox"
+                  :value="s.name"
+                  :disabled="secretsFull && !draft.deploy_secrets.includes(s.name)"
+                  :aria-describedby="`${idPrefix}-deploy-secrets-hint`"
+                />
+                <span class="mono">{{ s.name }}</span>
+              </label>
+            </div>
+          </template>
+          <p v-else class="hint" style="margin: 0">
+            This board has no secrets yet. Declare what the command needs under
+            <button type="button" class="link" @click="emit('secrets-tab')">Secrets</button>, then pick them here.
+          </p>
+        </fieldset>
+      </template>
     </RepoFields>
     <RepoFields
       v-for="(repo, i) in draft.repos"
@@ -245,6 +292,39 @@ const removeTarget = (i) => {
     <div v-if="!readOnly">
       <button ref="addButton" type="button" :disabled="disabled || draft.repos.length >= 8" @click="addRepo">Add a repository</button>
       <p class="hint">Each duty starts in the main repository. Machines clone every repository and land changes in this order.</p>
+    </div>
+  </fieldset>
+
+  <fieldset v-if="!files" class="stack" :disabled="disabled">
+    <legend class="label">Once it deploys</legend>
+    <label class="choice choice--block">
+      <input v-model="draft.deploy_check_after" type="checkbox" :aria-describedby="`${idPrefix}-check-hint`" />
+      <span>
+        Check each deploy before a duty is done
+        <span :id="`${idPrefix}-check-hint`" class="hint" style="display: block; margin: 0">
+          After a duty's work lands and its deploy finishes, the agent that landed it is woken to check the deployed
+          work. One more session per deploy.
+        </span>
+      </span>
+    </label>
+    <div v-if="notChecking.length" class="notice notice--warn" role="status">
+      <p v-for="m in notChecking" :key="m.machine_id" style="margin: 0">
+        <strong>{{ m.name }}</strong> runs an older dutyboard and completes duties without checking: update it.
+      </p>
+      <p style="margin: 0.4rem 0 0">On {{ notChecking.length === 1 ? "it" : "each" }}, run <code class="mono">{{ UPDATE_COMMAND }}</code></p>
+    </div>
+    <div v-if="draft.deploy_check_after" class="field">
+      <label :for="`${idPrefix}-check-note`">What to check <span class="muted">(optional)</span></label>
+      <textarea
+        :id="`${idPrefix}-check-note`"
+        v-model="draft.deploy_check_note"
+        maxlength="1000"
+        :aria-describedby="`${idPrefix}-check-note-hint`"
+        placeholder="https://example.com/health shows the new version, and the sign-in page loads."
+      />
+      <p :id="`${idPrefix}-check-note-hint`" class="hint">
+        Every agent on the board reads this. Name a board secret it needs; never paste one.
+      </p>
     </div>
   </fieldset>
 

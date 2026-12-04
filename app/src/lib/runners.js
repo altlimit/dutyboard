@@ -304,6 +304,17 @@ export function mergeMcpServers(base, mine, fresh) {
   return { servers, conflicts };
 }
 
+/** Board secrets one deploy command may name, as the function allows (functions/src/profile.js). */
+export const MAX_DEPLOY_SECRETS = 10;
+
+/**
+ * Machines whose readiness report has no `deploy_checks` item: they run a dutyboard that completes a
+ * duty as soon as it lands, whatever the board says about checking deploys. One that has not reported
+ * yet is not named — it may be a new one about to.
+ */
+export const withoutDeployChecks = (machines) =>
+  (machines || []).filter((m) => m.readiness && !(m.readiness.items || []).some((it) => it.key === "deploy_checks"));
+
 function deployDraft(deploy) {
   const { method, workflows, workflow, command } = deploy || {};
   const files = workflows ?? (workflow ? [workflow] : []);
@@ -384,6 +395,11 @@ export function profileDraft(profile, runner) {
       ...((p.deploy && p.deploy.altengine_targets) || []).map((t) => ({ kind: t.kind, instance: t.instance })),
       ...((p.deploy && p.deploy.altengine_instances) || []).map((instance) => ({ kind: "any", instance })),
     ],
+    // Board-wide, though they sit with the main deploy (docs/design/post-deploy.md): whether a duty is done
+    // only once its deploy is checked, what to check, and which board secrets the deploy command needs.
+    deploy_check_after: !!(p.deploy && p.deploy.check_after),
+    deploy_check_note: (p.deploy && p.deploy.check_note) || "",
+    deploy_secrets: [...((p.deploy && p.deploy.secrets) || [])],
     git_mode: (p.git && p.git.mode) || "push",
     git_author_name: (p.git && p.git.author_name) || "",
     git_author_email: (p.git && p.git.author_email) || "",
@@ -434,6 +450,10 @@ export function profilePayload(d) {
   const targets = (d.deploy_targets || []).map((t) => ({ kind: t.kind, instance: String(t.instance || "").trim() })).filter((t) => t.instance);
   deploy.altengine_targets = targets.filter((t) => t.kind !== "any");
   deploy.altengine_instances = targets.filter((t) => t.kind === "any").map((t) => t.instance);
+  deploy.check_after = !!d.deploy_check_after;
+  deploy.check_note = (d.deploy_check_note || "").trim();
+  // Only a deploy command is run with board secrets; like the command itself, they go with that method.
+  deploy.secrets = d.deploy_method === "command" ? [...(d.deploy_secrets || [])] : [];
   return {
     profile: {
       workspace: d.workspace || "repo",

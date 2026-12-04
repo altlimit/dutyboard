@@ -302,6 +302,10 @@ No browser grant changes: the console already reads `duties` rows.
   field (`check_note`). For the `command` method, "Secrets it needs": checkboxes listing the board's
   declared secrets. `profileDraft` and `profilePayload` in `app/src/lib/runners.js` map the three
   fields. Build this after deploy-watch piece 4, which reworks the same section.
+  As built: deploy-watch piece 4 made "how it ships" a per-repository panel that is closed on a saved
+  board, so the board-wide checkbox and "What to check" are a section of their own, "Once it deploys",
+  under the repositories. "Secrets it needs" is in the main repository's panel, under its command.
+  With no secrets declared it points at the Secrets tab; on a board being made it is not shown.
 - A waiting duty's card, and its drawer (`DutyDrawer.vue`), say "Deploying". The drawer adds *"Landed;
   waiting for its deploy before it is done. If the machine following it does not report back, it is
   woken at <wake_at>."*, with `pending_outcome` under it. The labels go in `app/src/lib/duties.js`.

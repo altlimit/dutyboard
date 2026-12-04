@@ -3,7 +3,7 @@ import { computed, inject } from "vue";
 import { useClock } from "../lib/useClock.js";
 import QuotaRetry from "./QuotaRetry.vue";
 import { dutyRoleId, roleNameFromId } from "../lib/team.js";
-import { ago, delayLabel, exactTime, originLabel, priorityLabel } from "../lib/duties.js";
+import { ago, delayLabel, dutyStatusLabel, exactTime, isDeploying, originLabel, priorityLabel } from "../lib/duties.js";
 import { activityLine } from "../lib/runners.js";
 import { plain } from "../lib/markdown.js";
 import { user } from "../lib/session.js";
@@ -45,6 +45,7 @@ const role = computed(() => {
       <span class="duty__title">{{ d.title }}</span>
 
       <span class="duty__meta">
+        <span v-if="isDeploying(d)" class="badge badge--active" title="Its work landed; it is done once its deploy has been checked">{{ dutyStatusLabel(d) }}</span>
         <span v-if="showPriority" class="badge" :class="`badge--${d.priority}`">{{ priorityLabel(d.priority) }}</span>
         <span v-if="d.kind === 'setup' || d.kind === 'rules'" class="badge badge--active">{{ d.kind }}</span>
         <span v-if="d.kind === 'roster'" class="badge badge--active" title="Drafts the board's team for its owner to accept">team</span>

@@ -143,6 +143,7 @@ defineExpose({ focusField });
           <label :for="`${idPrefix}-cmd`">Deploy command</label>
           <input :id="`${idPrefix}-cmd`" v-model="repo.deploy_command" class="mono" placeholder="npm run deploy" />
         </div>
+        <slot v-if="main && repo.deploy_method === 'command'" name="deploy-secrets" />
         <slot v-if="main && repo.deploy_method === 'altengine'" name="deploy-targets" />
       </component>
     </fieldset>

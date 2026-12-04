@@ -9,7 +9,7 @@ import { announceDutyWrite, useDutyWrites } from "../lib/useDutyPanel.js";
 import { api, getDocs, query, subscribeLive } from "../lib/altengine.js";
 import { dutyRoleId, roleNameFromId, duration } from "../lib/team.js";
 import { useClock } from "../lib/useClock.js";
-import { ALL_STATUSES, PRIORITIES, delayLabel, THREAD_KIND_LABELS, ago, exactTime, expiryChoices, originLabel, priorityLabel, statusLabel } from "../lib/duties.js";
+import { ALL_STATUSES, PRIORITIES, delayLabel, deployingNote, dutyStatusLabel, isDeploying, THREAD_KIND_LABELS, ago, exactTime, expiryChoices, originLabel, priorityLabel, statusLabel } from "../lib/duties.js";
 import { activityByDuty, activityLine, optionLabel } from "../lib/runners.js";
 import NoteActions from "../components/NoteActions.vue";
 import QuotaRetry from "../components/QuotaRetry.vue";
@@ -415,7 +415,7 @@ onUnmounted(() => {
       <div>
         <h1>{{ duty.title }}</h1>
         <p class="row small muted" style="margin: 0">
-          <span class="badge" :class="`badge--${duty.status}`">{{ statusLabel(duty.status) }}</span>
+          <span class="badge" :class="isDeploying(duty) ? 'badge--active' : `badge--${duty.status}`">{{ dutyStatusLabel(duty) }}</span>
           <span v-if="duty.kind !== 'note'" class="badge" :class="`badge--${duty.priority}`">{{ priorityLabel(duty.priority) }}</span>
           <span v-if="duty.kind === 'setup'" class="badge badge--active" title="Gets one machine ready for the project">setup</span>
           <span v-if="duty.kind === 'rules'" class="badge badge--active" title="Drafts the board's rules for the owner to accept">rules</span>
@@ -524,6 +524,12 @@ onUnmounted(() => {
       </p>
       <p v-if="!editing && duty.kind !== 'note'" class="hint">Model priority: {{ duty.agent_options?.length ? duty.agent_options.map(optionLabel).join(' → ') : roleLabel ? `chosen for ${roleLabel}'s level by the machine that works it` : 'Board defaults' }}</p>
       <Attachments :duty-id="dutyId" :items="attachments" :busy="posting" :accept-paste="editing" @changed="reloadChanged" />
+
+      <div v-if="isDeploying(duty)" class="panel" style="border-left: 3px solid var(--accent)">
+        <div class="panel__head"><h2>Deploying</h2></div>
+        <p style="margin: 0">{{ deployingNote(duty) }}</p>
+        <div v-if="duty.pending_outcome" class="md" v-html="markdown(duty.pending_outcome)"></div>
+      </div>
 
       <div v-if="duty.outcome_summary" class="panel" :style="`border-left: 3px solid var(--${duty.status === 'failed' ? 'danger' : 'ok'})`">
         <div class="panel__head"><h2>Outcome</h2></div>

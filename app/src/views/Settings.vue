@@ -1104,6 +1104,9 @@ function tabKey(event) {
           :disabled="busy"
           :read-only="!isOwner"
           :main-saved="mainRepoSaved"
+          :secrets="boardSecrets"
+          :reporting-machines="boardMachines"
+          @secrets-tab="selectTab('secrets', { focus: true })"
         />
         <div v-if="isOwner"><button class="primary" type="submit" :disabled="busy">Save</button></div>
       </form>
