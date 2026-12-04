@@ -410,6 +410,9 @@ func guard(s *session, name string, args map[string]any) string {
 	if name == "duty_handoff" && team == nil {
 		return "this duty is not being worked by a team, so there is no role to hand it to: finish it yourself, or put a question on the board"
 	}
+	if name == "board_profile_propose" && s.run.Kind != "setup" {
+		return "only a setup duty records the project's profile"
+	}
 	if name == "board_roster_submit" && !proposesTeam(s.run.Kind) {
 		return "only a duty that drafts the board's team, or proposes changes to it, hands one in"
 	}
@@ -448,16 +451,16 @@ func handoffTool(t map[string]any, team *board.Team) {
 		}
 		lines = append(lines, fmt.Sprintf("`%s` (%s): %s", r.ID, r.Name, what))
 	}
-	desc := fmt.Sprintf("Pass this duty to another role on the board's team, with a note. You are working it as %s. It stays the same duty — its thread, files and workspace go with it — and it is no longer yours once this succeeds: stop. ", team.Role.Name)
+	desc := fmt.Sprintf("Pass this duty to another role on the team (you are working it as %s); thread, files and workspace go with it, then stop. ", team.Role.Name)
 	switch {
 	case team.MustHandOff():
-		desc += fmt.Sprintf("This is how your work is finished: you cannot land or complete it yourself. When it is committed and checked, hand it to %s. ", roleNames(team.Reviewers()))
+		desc += fmt.Sprintf("You cannot land or complete it yourself; commit, check, and hand it to %s. ", roleNames(team.Reviewers()))
 	case team.Role.Reviews:
-		desc += "If the work does not pass, hand it back to the role that did it with every finding in one pass; if it passes, land and complete it yourself instead. "
+		desc += "If it fails review, hand it back with every finding in one pass; if it passes, land and complete it yourself. "
 	case team.Role.Intake:
-		desc += "You read this duty first: route it to the role that should work it. "
+		desc += "You read this duty first: route it to the right role. "
 	}
-	desc += "The note is the next role's whole brief, read with none of your context: lead with the point, then what you did or decided, what is left, where to look and how you checked it. A question only a person can answer is not a handoff — use duty_checkpoint with set_status needs_decision. You can hand it to: " + strings.Join(lines, " · ")
+	desc += "Roles: " + strings.Join(lines, " · ")
 	t["description"] = desc
 	schema, _ := t["inputSchema"].(map[string]any)
 	properties, _ := schema["properties"].(map[string]any)
@@ -478,13 +481,25 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 	if err := json.Unmarshal(reply, &env); err != nil || len(env.Error) > 0 {
 		return reply, nil
 	}
+	var team *board.Team
+	var intake bool
+	if s.run != nil {
+		team = s.run.Team()
+		intake = team != nil && team.Role.Intake && (s.run.Kind == "" || s.run.Kind == "work")
+	}
 	var out []map[string]any
 	for _, t := range env.Result.Tools {
 		name, _ := t["name"].(string)
-		if s.run != nil && name == "duty_claim" {
+		if s.run != nil && (name == "duty_claim" || name == "duty_poll" || name == "duty_changes" || name == "duty_cancel") {
+			continue
+		}
+		if s.run != nil && name == "board_profile_propose" && s.run.Kind != "setup" {
 			continue
 		}
 		if s.run != nil && s.run.Kind == "note_review" && reviewForbiddenTool(name) {
+			continue
+		}
+		if intake && (strings.HasPrefix(name, "duty_schedule_") || name == "board_rules_submit" || name == "duty_attachment_delete" || name == "duty_children" || name == "duty_wait_children") {
 			continue
 		}
 		if s.run != nil && s.run.Kind == "note_review" && name == "board_call" {
@@ -507,10 +522,6 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 		if s.run != nil && s.run.Kind != "note_review" && name == "duty_suggest" {
 			continue
 		}
-		var team *board.Team
-		if s.run != nil {
-			team = s.run.Team()
-		}
 		// What a session cannot use is not offered: a duty with no team has nobody to hand it to, only a
 		// roster duty hands a team in, and a role whose work is reviewed does not complete it.
 		if s.run != nil && (name == "duty_handoff" && team == nil || name == "board_roster_submit" && !proposesTeam(s.run.Kind) || name == "duty_complete" && team.MustHandOff()) {
@@ -523,17 +534,30 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 			handoffTool(t, team)
 		}
 		if s.run != nil {
+			// Strip fields the daemon fills in or that do not apply to this session kind, saving tokens on every turn.
+			if takesAgent[name] {
+				stripSchemaFields(t, "agent_id")
+			}
+			if name == "board_call" {
+				stripSchemaFields(t, "source_duty_id")
+			}
+			if name == "duty_enqueue" {
+				if s.run.Kind != "note_review" {
+					stripSchemaFields(t, "source_note_ids")
+				}
+				if team == nil {
+					stripSchemaFields(t, "role")
+				}
+			}
 			switch name {
-			case "duty_poll":
-				t["description"] = "Read the held duty and runnable queue for context, including human answers in unblocked_context and prior failures in reopened. This daemon session already holds " + s.run.DutyID + "; do not poll for more work or claim another duty. Stop when your assignment completes or parks."
 			case "duty_enqueue":
 				if s.run.Kind == "note_review" {
 					t["description"] = "Propose work from the note being reviewed. During this review, every enqueue is linked to the source note and stays in Needs you until a person approves it. Prefer duty_suggest to include a clarification question. Use a stable external_ref for retries. Never implement the proposal."
 				} else if s.run.Child {
 					t["description"] = "File work discovered outside this duty. While holding a delivery child, everything filed joins the same delivery parent (" + s.run.Parent + "), an immediate_blocker too; it cannot join another group or board. " + prompt.DeliveryGuidance + " Use a distinct external_ref per attempt."
 				} else {
-					t["description"] = "File work discovered outside this duty. Use next or backlog to file it and continue. immediate_blocker parks your assigned duty behind the new one: stop this session, and the daemon will schedule the blocker. The daemon supplies spawned_by for provenance. For a one-time retry use priority delayed with delay_seconds (integer 1–31536000); it becomes eligible as Next after that delay without interrupting or repeating. Use a distinct external_ref per attempt; reusing a ref preserves the original deadline. " +
-						"To deliver this duty in pieces, commit first, then file each piece with delivery_parent_id set to " + s.run.DutyID + " and call duty_wait_children: the daemon records your committed work as the group's starting point before the first piece is filed. " +
+					t["description"] = "File work discovered outside this duty. Use next or backlog only when asked; immediate_blocker parks this duty behind the new one (stop so the daemon will schedule the blocker); the daemon supplies spawned_by. Priority delayed + delay_seconds (1–31536000) schedules a one-time follow-up; use distinct external_ref per attempt. " +
+						"To deliver this duty in pieces, commit first, then file each piece with delivery_parent_id " + s.run.DutyID + " and call duty_wait_children: the daemon records your committed work as the group's starting point before the first piece is filed. " +
 						prompt.DeliveryGuidance + " An immediate_blocker or parent_id is a legacy blocking dependency, not a delivery child: it lands on its own."
 				}
 			case "duty_set_blocker":
@@ -545,13 +569,16 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 			case "duty_wait_children":
 				t["description"] = "After filing this duty's delivery children (duty_enqueue with delivery_parent_id), park it until they have all finished, then stop: the daemon resumes it with their combined work merged into this worktree, to review, test and land once with duty_integrate. If they have all finished already it stays active and merges their work now. Commit everything first. " + prompt.DeliveryGuidance
 			case "duty_checkpoint":
-				t["description"] = "Record a milestone or ask a question on your assigned duty. To request a human decision, use set_status needs_decision, a concrete message and suggested_options, then stop this session. The daemon resumes it when a person answers; do not wait or claim other work."
+				t["description"] = "Record a milestone or ask a question on your assigned duty. For a human decision, use set_status needs_decision, a concrete message and suggested_options, then stop this session."
 			}
 		}
 		out = append(out, t)
 	}
 	for _, t := range localTools {
 		if s.run != nil && s.run.Kind == "note_review" && reviewForbiddenTool(t["name"].(string)) {
+			continue
+		}
+		if intake && (t["name"] == "tools_list" || t["name"] == "tools_register") {
 			continue
 		}
 		if s.run == nil && (t["name"] == "duty_integrate" || t["name"] == "duty_repo_open") {
@@ -585,6 +612,28 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 		}
 	}
 	return rpcResult(env.ID, map[string]any{"tools": out}), nil
+}
+
+// stripSchemaFields removes properties (and any matching required entries) from a tool's inputSchema
+// when the daemon supplies them itself or they do not apply to the session's duty kind.
+func stripSchemaFields(t map[string]any, fields ...string) {
+	schema, _ := t["inputSchema"].(map[string]any)
+	if schema == nil {
+		return
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for _, f := range fields {
+		delete(props, f)
+	}
+	if req, ok := schema["required"].([]any); ok && len(req) > 0 {
+		filtered := req[:0]
+		for _, r := range req {
+			if name, _ := r.(string); !slices.Contains(fields, name) {
+				filtered = append(filtered, r)
+			}
+		}
+		schema["required"] = filtered
+	}
 }
 
 func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, name string, args map[string]any) (json.RawMessage, bool) {

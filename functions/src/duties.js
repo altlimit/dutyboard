@@ -1232,7 +1232,17 @@ export async function getDuty(ctx, body) {
   };
 }
 
-const usageView = (row) => ({ ms: (row && row.ms) || 0, sessions: (row && row.sessions) || 0 });
+const usageView = (row) => {
+  const out = { ms: (row && row.ms) || 0, sessions: (row && row.sessions) || 0 };
+  if (row && (row.input_tokens || row.cache_read_tokens || row.cache_create_tokens || row.output_tokens || row.cost_usd)) {
+    out.input_tokens = row.input_tokens || 0;
+    out.cache_read_tokens = row.cache_read_tokens || 0;
+    out.cache_create_tokens = row.cache_create_tokens || 0;
+    out.output_tokens = row.output_tokens || 0;
+    out.cost_usd = row.cost_usd || 0;
+  }
+  return out;
+};
 
 /** Read a page of any lane without polling or touching an agent's state. */
 export async function listDuties(ctx, body) {
@@ -3056,16 +3066,60 @@ async function withinBudget(ctx, duty, board, project, now, deliveryRoot) {
  * Time is kept in a row of its own. Its write shares the duty revision so a late report cannot
  * recreate usage after the duty is removed.
  */
+const MAX_REPORT_TOKENS = 1_000_000_000;
+const MAX_REPORT_COST_USD = 10_000;
+
+function costIn(v, field) {
+  if (v == null) return 0;
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > MAX_REPORT_COST_USD) {
+    throw badRequest(`'${field}' must be a number between 0 and ${MAX_REPORT_COST_USD}`);
+  }
+  return Math.round(v * 1e6) / 1e6;
+}
+
 export async function reportUsage(ctx, body) {
   if (!ctx.caller.machineId) throw forbidden("only the machine that ran a session reports its time");
   const duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   if (deliveryMember(duty)) await requireDeliveryMachine(ctx, body, duty);
   const ms = intIn(body.ms, "ms", 0, 24 * 60 * 60 * 1000, 0);
+  const inTok = intIn(body.input_tokens, "input_tokens", 0, MAX_REPORT_TOKENS, 0);
+  const cacheRead = intIn(body.cache_read_tokens, "cache_read_tokens", 0, MAX_REPORT_TOKENS, 0);
+  const cacheCreate = intIn(body.cache_create_tokens, "cache_create_tokens", 0, MAX_REPORT_TOKENS, 0);
+  const outTok = intIn(body.output_tokens, "output_tokens", 0, MAX_REPORT_TOKENS, 0);
+  const cost = costIn(body.cost_usd, "cost_usd");
   const row = await ctx.store.get("duty_usage", duty.key);
-  const next = { project_id: project.key, owner_uid: project.owner_uid, duty_id: duty.key, ms: ((row && row.ms) || 0) + ms, sessions: ((row && row.sessions) || 0) + 1, updated_at: Date.now() };
+  const hasTokenMetrics = !!(inTok || cacheRead || cacheCreate || outTok || cost ||
+    (row && (row.input_tokens || row.cache_read_tokens || row.cache_create_tokens || row.output_tokens || row.cost_usd)));
+  const next = {
+    project_id: project.key,
+    owner_uid: project.owner_uid,
+    duty_id: duty.key,
+    ms: ((row && row.ms) || 0) + ms,
+    sessions: ((row && row.sessions) || 0) + 1,
+    ...(hasTokenMetrics ? {
+      input_tokens: ((row && row.input_tokens) || 0) + inTok,
+      cache_read_tokens: ((row && row.cache_read_tokens) || 0) + cacheRead,
+      cache_create_tokens: ((row && row.cache_create_tokens) || 0) + cacheCreate,
+      output_tokens: ((row && row.output_tokens) || 0) + outTok,
+      cost_usd: Math.round((((row && row.cost_usd) || 0) + cost) * 1e6) / 1e6,
+    } : {}),
+    updated_at: Date.now(),
+  };
   await writeDutyEntry(ctx, duty, [putOp("duty_usage", duty.key, next)]);
-  return { ok: true, duty_id: duty.key, ms: next.ms, sessions: next.sessions };
+  return {
+    ok: true,
+    duty_id: duty.key,
+    ms: next.ms,
+    sessions: next.sessions,
+    ...(hasTokenMetrics ? {
+      input_tokens: next.input_tokens,
+      cache_read_tokens: next.cache_read_tokens,
+      cache_create_tokens: next.cache_create_tokens,
+      output_tokens: next.output_tokens,
+      cost_usd: next.cost_usd,
+    } : {}),
+  };
 }
 
 /**

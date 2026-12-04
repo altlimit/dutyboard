@@ -2,7 +2,7 @@
 {{- if .Moved}}
 You are resuming duty `{{.Duty.ID}}`. Its {{if .Files}}folder{{else}}worktree{{end}} has moved to a new place since it was last worked, so this is a new conversation: the earlier progress is in the files and in the duty's thread (`duty_thread`). Read both, then pick up where it stopped.
 {{- else}}
-You are resuming duty `{{.Duty.ID}}` in the same {{if .Files}}folder{{else}}worktree{{end}}{{if .Attempt}} (attempt {{.Attempt}}){{end}}. Your earlier progress is in the files and in the duty's thread (`duty_thread`). Pick up where it stopped.
+You are resuming duty `{{.Duty.ID}}` in the same {{if .Files}}folder{{else}}worktree{{end}}{{if .Attempt}} (attempt {{.Attempt}}){{end}}. Pick up where you stopped; check the files or `duty_thread` only if you need earlier context.
 {{- end}}
 {{- if .Duty.UnblockedContext}}
 
@@ -73,12 +73,19 @@ This machine ran the project's tests (`{{.Command}}`) on commit `{{.Commit}}` as
 {{- end}}
 {{- end}}
 {{- if .Role.Reviews}}
+{{- if .Bounces}}
+
+This work has already been sent back {{.Bounces}} time(s); at {{.Settings.MaxBounces}} a person is asked what should change. For a recurring structural flaw, hand to the planner or park for a person instead of requesting another patch.
+{{- end}}
 {{- if eq .Risk "high"}}
 
 **This duty is high risk.** Review it line by line, not by sampling: who may call each changed path and what stops everyone else, every input from outside, what happens to stored data when it fails half-way, secrets, and the paths nobody tested. Exercise it end to end yourself.
 {{- else if eq .Risk "low"}}
 
 This duty is low risk: check that it does what was asked and breaks nothing next to it. Do not audit beyond the change.
+{{- else}}
+
+Normal risk: review the diff, verify changed acceptance criteria and tests, and skip throwaway fuzz harnesses unless touching auth, concurrency, migrations, or public interfaces.
 {{- end}}
 {{- end}}{{end}}
 

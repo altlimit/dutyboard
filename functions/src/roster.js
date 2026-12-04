@@ -215,9 +215,17 @@ export function optionsForLevel(machineOptions, level, avoid = null) {
     const at = LEVELS.indexOf(levelOf(o));
     return at === want ? 0 : at > want ? at - want : LEVELS.length + (want - at);
   };
-  // `avoid` is the model the work was built with: among combinations equally near the level, one on a
-  // different model goes first, so the reviewer does not share the builder's blind spots.
-  const same = (o) => (avoid && (o.model || "") === (avoid.model || "") && (o.model || o.agent === avoid.agent) ? 1 : 0);
+  // `avoid` is the agent/model the work was built with: among combinations equally near the level,
+  // prefer a different provider (agent) first, then a different model on the same provider — so
+  // independent review avoids shared blind spots and does not double-hit one provider's quota.
+  const same = (o) => {
+    if (!avoid) return 0;
+    const sameAgent = !!avoid.agent && o.agent === avoid.agent;
+    const sameModel = (o.model || "") === (avoid.model || "") && (o.model || sameAgent);
+    if (sameModel) return 2;
+    if (sameAgent) return 1;
+    return 0;
+  };
   return machineOptions
     .filter((o) => !o.disabled)
     .map((o, i) => ({ o, i, d: distance(o), s: same(o) }))

@@ -159,6 +159,64 @@ func TestToolsOfferedFollowTheRole(t *testing.T) {
 	}
 }
 
+// Daemon tool filtering omits tools and schema fields that do not apply to the session's kind or role.
+func TestDaemonToolFilteringTrimsContextOverhead(t *testing.T) {
+	d := &Daemon{views: map[string]board.BoardView{}}
+	raw := json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"tools":[
+		{"name":"board_profile_propose","inputSchema":{"type":"object","properties":{"duty_id":{"type":"string"},"agent_id":{"type":"string"}},"required":["duty_id"]}},
+		{"name":"duty_poll"},{"name":"duty_changes"},{"name":"duty_cancel"},
+		{"name":"duty_schedule_create"},{"name":"board_rules_submit"},
+		{"name":"duty_enqueue","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"agent_id":{"type":"string"},"source_note_ids":{"type":"array"},"role":{"type":"string"}},"required":["title"]}},
+		{"name":"duty_handoff","description":"generic","inputSchema":{"type":"object","properties":{"to_role":{"type":"string"},"agent_id":{"type":"string"}}}}
+	]}}`)
+
+	parse := func(s *session) map[string]map[string]any {
+		t.Helper()
+		out, err := d.filterTools(raw, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env struct {
+			Result struct {
+				Tools []map[string]any `json:"tools"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(out, &env); err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]map[string]any{}
+		for _, tool := range env.Result.Tools {
+			m[tool["name"].(string)] = tool
+		}
+		return m
+	}
+
+	work := parse(&session{board: "b", run: &Run{DutyID: "d1", Kind: "work"}})
+	for _, hidden := range []string{"board_profile_propose", "duty_poll", "duty_changes", "duty_cancel"} {
+		if _, ok := work[hidden]; ok {
+			t.Errorf("work session should not be advertised %s", hidden)
+		}
+	}
+	enqProps := work["duty_enqueue"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	for _, stripped := range []string{"agent_id", "source_note_ids", "role"} {
+		if _, ok := enqProps[stripped]; ok {
+			t.Errorf("work duty_enqueue should strip %s", stripped)
+		}
+	}
+
+	setup := parse(&session{board: "b", run: &Run{DutyID: "d1", Kind: "setup"}})
+	if _, ok := setup["board_profile_propose"]; !ok {
+		t.Error("setup session must keep board_profile_propose")
+	}
+
+	intake := parse(&session{board: "b", run: &Run{DutyID: "d1", Kind: "work", team: softwareTeam("duty-officer")}})
+	for _, hidden := range []string{"duty_schedule_create", "board_rules_submit", "tools_list", "tools_register"} {
+		if _, ok := intake[hidden]; ok {
+			t.Errorf("intake session should not be advertised %s", hidden)
+		}
+	}
+}
+
 // The instructions a session's MCP connection opens with say who it is and what to write down.
 func TestSessionInstructionsNameTheRole(t *testing.T) {
 	reply := json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"instructions":"generic"}}`)

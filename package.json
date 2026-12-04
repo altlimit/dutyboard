@@ -23,6 +23,8 @@
     "smoke:runner": "node scripts/smoke-runner.mjs",
     "smoke:team": "node scripts/smoke-team.mjs",
     "check:team": "node scripts/roster-check.mjs",
+    "harness": "node scripts/harness.mjs",
+    "harness:all": "node scripts/harness.mjs --all",
     "build:deploy": "node scripts/build-deploy.mjs"
   },
   "devDependencies": {

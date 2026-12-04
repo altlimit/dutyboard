@@ -208,10 +208,12 @@ func antigravityAllowed(j Job) []string {
 }
 
 // antigravityInput is the prompt as the one message of a stream-json session, which ends when its
-// turn does, since stdin is then closed.
+// turn does, since stdin is then closed. Resuming an existing Antigravity conversation omits
+// Instructions so the system prompt is not duplicated into conversation history on every turn.
 func antigravityInput(j Job) io.Reader {
+	resuming := j.Resume && strings.HasPrefix(j.SessionID, antigravitySessionPrefix)
 	prompt := j.Prompt
-	if j.Instructions != "" {
+	if j.Instructions != "" && !resuming {
 		prompt = j.Instructions + "\n\n---\n\n" + j.Prompt
 	}
 	line, _ := json.Marshal(map[string]any{"event": "user", "message": map[string]string{"content": prompt}})
@@ -369,7 +371,14 @@ func (s *antigravityStream) Read(line []byte, out *Outcome) string {
 			Status         string `json:"status"`
 			Response       string `json:"response"`
 			Error          string `json:"error"`
-			Denied         []struct {
+			Usage          *struct {
+				InputTokens              int64 `json:"input_tokens"`
+				CachedInputTokens        int64 `json:"cached_input_tokens"`
+				CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+				CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+				OutputTokens             int64 `json:"output_tokens"`
+			} `json:"usage"`
+			Denied []struct {
 				Action string `json:"action"`
 				Name   string `json:"display_name"`
 			} `json:"denied_actions"`
@@ -400,6 +409,18 @@ func (s *antigravityStream) Read(line []byte, out *Outcome) string {
 		r := ev.Result
 		out.IsError = r.Status != "SUCCESS"
 		out.Result = r.Response
+		if r.Usage != nil {
+			cacheRead := r.Usage.CacheReadInputTokens
+			if cacheRead == 0 {
+				cacheRead = r.Usage.CachedInputTokens
+			}
+			out.Usage = Usage{
+				InputTokens:       r.Usage.InputTokens,
+				CacheReadTokens:   cacheRead,
+				CacheCreateTokens: r.Usage.CacheCreationInputTokens,
+				OutputTokens:      r.Usage.OutputTokens,
+			}
+		}
 		if out.IsError && r.Error != "" {
 			out.Result = r.Error
 		}

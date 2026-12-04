@@ -338,7 +338,13 @@ func readClaudeEvent(line []byte, out *Outcome) {
 		Result       string  `json:"result"`
 		IsError      bool    `json:"is_error"`
 		TotalCostUSD float64 `json:"total_cost_usd"`
-		Denials      []struct {
+		Usage        *struct {
+			InputTokens              int64 `json:"input_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+		} `json:"usage"`
+		Denials []struct {
 			ToolName  string         `json:"tool_name"`
 			ToolInput map[string]any `json:"tool_input"`
 		} `json:"permission_denials"`
@@ -363,6 +369,14 @@ func readClaudeEvent(line []byte, out *Outcome) {
 		}
 	case "result":
 		out.Result, out.IsError, out.Cost = ev.Result, ev.IsError, ev.TotalCostUSD
+		if ev.Usage != nil {
+			out.Usage = Usage{
+				InputTokens:       ev.Usage.InputTokens,
+				CacheReadTokens:   ev.Usage.CacheReadInputTokens,
+				CacheCreateTokens: ev.Usage.CacheCreationInputTokens,
+				OutputTokens:      ev.Usage.OutputTokens,
+			}
+		}
 		for _, dn := range ev.Denials {
 			what := dn.ToolName
 			if c, ok := dn.ToolInput["command"].(string); ok {

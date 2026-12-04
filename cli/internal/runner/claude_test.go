@@ -197,3 +197,11 @@ func TestClaudeEnvRaisesTheCommandCeiling(t *testing.T) {
 		t.Fatalf("the machine owner's ceiling was overridden: %q", got)
 	}
 }
+
+func TestClaudeResultUsageParsing(t *testing.T) {
+	var out Outcome
+	readClaudeEvent([]byte(`{"type":"result","session_id":"s1","result":"ok","total_cost_usd":0.42,"usage":{"input_tokens":1000,"cache_read_input_tokens":800,"cache_creation_input_tokens":150,"output_tokens":250}}`), &out)
+	if out.Cost != 0.42 || out.Usage.InputTokens != 1000 || out.Usage.CacheReadTokens != 800 || out.Usage.CacheCreateTokens != 150 || out.Usage.OutputTokens != 250 {
+		t.Fatalf("usage parsed = %+v (cost %v)", out.Usage, out.Cost)
+	}
+}

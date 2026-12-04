@@ -188,6 +188,19 @@ type Access struct {
 	Tools []string
 }
 
+// Usage is the token count reported by an agent CLI for one session, when available.
+type Usage struct {
+	InputTokens       int64 `json:"input_tokens,omitempty"`
+	CacheReadTokens   int64 `json:"cache_read_tokens,omitempty"`
+	CacheCreateTokens int64 `json:"cache_create_tokens,omitempty"`
+	OutputTokens      int64 `json:"output_tokens,omitempty"`
+}
+
+// Empty reports whether no token counts were reported.
+func (u Usage) Empty() bool {
+	return u.InputTokens == 0 && u.CacheReadTokens == 0 && u.CacheCreateTokens == 0 && u.OutputTokens == 0
+}
+
 // Outcome is how a session ended. Whether the duty was done is not in here: that is asked of the
 // board afterwards, because what the agent says about its work is not what the board says.
 type Outcome struct {
@@ -200,6 +213,7 @@ type Outcome struct {
 	Result   string
 	IsError  bool
 	Cost     float64
+	Usage    Usage
 	Session  string
 	// Denied is each tool call the permission rules refused, as "Tool: input".
 	Denied []string

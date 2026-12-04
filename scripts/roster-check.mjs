@@ -635,6 +635,19 @@ assert.equal(levelFor({ level: "standard", reviewed: true }, { risk: "high" }), 
 const codexX = { agent: "codex", model: "gpt-x", effort: "xhigh" };
 assert.deepEqual(optionsForLevel([...all, codexX], "senior"), [opusX, codexX, fable, opus, haiku]);
 assert.deepEqual(optionsForLevel([...all, codexX], "senior", { agent: "claude-code", model: "claude-opus-5-5" }), [codexX, opusX, fable, opus, haiku], "a reviewer on another model than the builder, where the level has one");
+// Cross-provider preference: when builder ran on Claude opus, QA at senior prefers Codex over another Claude model at the same level.
+const fableMed = { agent: "claude-code", model: "claude-fable-5-2", effort: "medium" };
+assert.deepEqual(
+  optionsForLevel([fableMed, codexX], "senior", { agent: "claude-code", model: "opus" }),
+  [codexX, fableMed],
+  "independent review prefers a different provider before another model on the same provider",
+);
+// With only one provider at the level, a different model still beats the exact same model.
+assert.deepEqual(
+  optionsForLevel([opusX, fableMed], "senior", { agent: "claude-code", model: "claude-opus-5-5" }),
+  [fableMed, opusX],
+  "within one provider, independent review still avoids the exact same model",
+);
 await store.putOne("machines", "mk", { ...table("machines").get("mk"), agent_options: [...all, codexX] });
 
 const risky = await file("Risky");
@@ -712,6 +725,25 @@ await setMinutes(1);
 await reopenDuty(ctx(), { duty_id: long.duty_id, note: "Still wrong." });
 assert.equal(table("duties").get(long.duty_id).budget_extra_ms, 181000);
 await claimDuty(ctx(machine()), { duty_id: long.duty_id, agent_id: "laptop/1" });
+// Optional token & cost metrics accumulate without breaking legacy ms-only usage calls.
+const tok1 = await reportUsage(ctx(machine()), {
+  duty_id: long.duty_id, ms: 5000,
+  input_tokens: 12000, cache_read_tokens: 9000, cache_create_tokens: 1500, output_tokens: 800, cost_usd: 0.1234,
+});
+assert.deepEqual(
+  [tok1.input_tokens, tok1.cache_read_tokens, tok1.cache_create_tokens, tok1.output_tokens, tok1.cost_usd],
+  [12000, 9000, 1500, 800, 0.1234],
+);
+const tok2 = await reportUsage(ctx(machine()), {
+  duty_id: long.duty_id, ms: 3000,
+  input_tokens: 4000, cache_read_tokens: 3000, output_tokens: 200, cost_usd: 0.05,
+});
+assert.deepEqual(
+  [tok2.input_tokens, tok2.cache_read_tokens, tok2.cache_create_tokens, tok2.output_tokens, tok2.cost_usd],
+  [16000, 12000, 1500, 1000, 0.1734],
+);
+assert.equal((await getDuty(ctx(), { duty_id: long.duty_id })).duty.usage.cost_usd, 0.1734);
+await rejects(() => reportUsage(ctx(machine()), { duty_id: long.duty_id, ms: 1000, cost_usd: -1 }), /cost_usd/);
 await failDuty(ctx(), { duty_id: long.duty_id, reason: "test over" });
 const { duty_minutes: _unset, ...runnerBefore } = boardRow().runner;
 await store.putOne("projects", "team", { ...boardRow(), runner: runnerBefore });

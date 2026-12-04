@@ -297,6 +297,11 @@ func (s *codexStream) Read(line []byte, out *Outcome) string {
 		Error    *struct {
 			Message string `json:"message"`
 		} `json:"error"`
+		Usage *struct {
+			InputTokens       int64 `json:"input_tokens"`
+			CachedInputTokens int64 `json:"cached_input_tokens"`
+			OutputTokens      int64 `json:"output_tokens"`
+		} `json:"usage"`
 		Item map[string]any `json:"item"`
 	}
 	if json.Unmarshal(line, &ev) != nil {
@@ -309,6 +314,11 @@ func (s *codexStream) Read(line []byte, out *Outcome) string {
 		}
 	case "turn.completed":
 		out.IsError = false
+		if ev.Usage != nil {
+			out.Usage.InputTokens += ev.Usage.InputTokens
+			out.Usage.CacheReadTokens += ev.Usage.CachedInputTokens
+			out.Usage.OutputTokens += ev.Usage.OutputTokens
+		}
 	case "turn.failed":
 		msg := ev.Message
 		if ev.Error != nil {

@@ -1004,10 +1004,40 @@ func (c *Client) Checkpoint(ctx context.Context, board, dutyID, agentID, kind, m
 	return c.Call(ctx, "/duty/checkpoint", board, body, nil)
 }
 
+// UsageMetrics are optional token and cost figures a session reported alongside its wall time.
+type UsageMetrics struct {
+	InputTokens       int64
+	CacheReadTokens   int64
+	CacheCreateTokens int64
+	OutputTokens      int64
+	CostUSD           float64
+}
+
 // ReportUsage tells the board how long a session this machine ran on a duty lasted. The board adds
 // them up, and asks a person before a duty uses more than its allowance.
 func (c *Client) ReportUsage(ctx context.Context, board, dutyID string, d time.Duration) error {
-	return c.Call(ctx, "/duty/usage", board, map[string]any{"duty_id": dutyID, "ms": d.Milliseconds(), "delivery_protocol": DeliveryProtocol}, nil)
+	return c.ReportUsageMetrics(ctx, board, dutyID, d, UsageMetrics{})
+}
+
+// ReportUsageMetrics reports session duration along with optional token and cost totals.
+func (c *Client) ReportUsageMetrics(ctx context.Context, board, dutyID string, d time.Duration, m UsageMetrics) error {
+	body := map[string]any{"duty_id": dutyID, "ms": d.Milliseconds(), "delivery_protocol": DeliveryProtocol}
+	if m.InputTokens > 0 {
+		body["input_tokens"] = m.InputTokens
+	}
+	if m.CacheReadTokens > 0 {
+		body["cache_read_tokens"] = m.CacheReadTokens
+	}
+	if m.CacheCreateTokens > 0 {
+		body["cache_create_tokens"] = m.CacheCreateTokens
+	}
+	if m.OutputTokens > 0 {
+		body["output_tokens"] = m.OutputTokens
+	}
+	if m.CostUSD > 0 {
+		body["cost_usd"] = m.CostUSD
+	}
+	return c.Call(ctx, "/duty/usage", board, body, nil)
 }
 
 // DeployWait is what the board says of a duty's latest deploy wait: who holds it, whether the duty

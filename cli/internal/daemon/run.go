@@ -564,7 +564,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 				d.log.Printf("closing the session log for %s: %v", run.DutyID, err)
 			}
 		}
-		d.reportUsage(dctx, run, time.Since(started))
+		d.reportUsage(dctx, run, time.Since(started), outcome.Usage, outcome.Cost)
 		rec.Repos = run.openRepos()
 		if len(outcome.Denied) > 0 {
 			// Refused tools are the runner's business, so they are said here, where its owner looks —
@@ -767,16 +767,33 @@ func routesOnly(duty *board.Duty) bool {
 	return duty.Team != nil && duty.Team.Role.Intake && (duty.Kind == "" || duty.Kind == "work")
 }
 
-// reportUsage tells the board how long a session ran, which it adds up against the duty's allowance.
-// Best effort: a board too old to keep count is not asked again by this session, and a failure costs
-// only the count.
-func (d *Daemon) reportUsage(ctx context.Context, run *Run, took time.Duration) {
+// reportUsage tells the board how long a session ran (plus token and cost totals when reported),
+// which it adds up against the duty's allowance. Best effort: a board too old to keep count is not
+// asked again by this session, and a failure costs only the count.
+func (d *Daemon) reportUsage(ctx context.Context, run *Run, took time.Duration, usage runner.Usage, cost float64) {
+	if !usage.Empty() || cost > 0 {
+		c := run.Choice()
+		role := ""
+		if t := run.Team(); t != nil {
+			role = " role=" + t.Role.ID
+		}
+		d.log.Printf("%s: usage %s (%s/%s%s) in=%d cache_read=%d cache_create=%d out=%d cost=$%.4f (%s)",
+			run.Board, run.DutyID, c.Agent, c.Model, role,
+			usage.InputTokens, usage.CacheReadTokens, usage.CacheCreateTokens, usage.OutputTokens, cost, took.Round(time.Second))
+	}
 	if took <= 0 || run.Kind == "note_review" {
 		return
 	}
 	report, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if err := d.api.ReportUsage(report, run.Board, run.DutyID, took); err != nil && !board.IsStatus(err, 404) && ctx.Err() == nil {
+	metrics := board.UsageMetrics{
+		InputTokens:       usage.InputTokens,
+		CacheReadTokens:   usage.CacheReadTokens,
+		CacheCreateTokens: usage.CacheCreateTokens,
+		OutputTokens:      usage.OutputTokens,
+		CostUSD:           cost,
+	}
+	if err := d.api.ReportUsageMetrics(report, run.Board, run.DutyID, took, metrics); err != nil && !board.IsStatus(err, 404) && ctx.Err() == nil {
 		d.log.Printf("reporting %s of session time on %s: %v", took.Round(time.Second), run.DutyID, err)
 	}
 }

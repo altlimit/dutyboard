@@ -26,9 +26,13 @@ func TestCursorArgs(t *testing.T) {
 		t.Errorf("a new session with default access: %q", args)
 	}
 	j.Resume, j.SessionID, j.Access.Mode = true, "cursor:abc-123", "bypassPermissions"
-	line = strings.Join(cursorArgs(j), " ")
+	resumed := cursorArgs(j)
+	line = strings.Join(resumed, " ")
 	if !strings.Contains(line, "--resume abc-123") || !strings.Contains(line, "--sandbox disabled") {
 		t.Errorf("resuming with permissions bypassed: %s", line)
+	}
+	if last := resumed[len(resumed)-1]; last != "the duty" {
+		t.Errorf("resuming an existing Cursor conversation must not re-prepend Instructions: %q", last)
 	}
 }
 

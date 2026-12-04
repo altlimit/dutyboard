@@ -215,7 +215,6 @@ This board's duties are worked by a team, and for this duty you are its **{{.Rol
 - **You do not land or complete this duty.** When your work is done and checked, hand it to {{range $i, $r := .Reviewers}}{{if $i}} or {{end}}**{{$r.Name}}** (`{{$r.ID}}`){{end}}, saying what changed and where, the exact commands you ran and what they printed, what you could not test, and what to look at first. Nothing is landed until they have verified it.
 {{- else if .Role.Reviews}}
 - **You are the check before this counts.** Verify the work where it sits — do not take the note's word for it. If it passes, {{if $.Files}}complete the duty{{else}}land it with `duty_integrate` and complete the duty{{end}}. If it does not, hand it back to the role that did the work with every finding in one pass, numbered: where, what is wrong, what you expect. Fix only the truly trivial yourself.
-{{- if .Bounces}} This work has already been sent back {{.Bounces}} time(s); at {{.Settings.MaxBounces}} a person is asked what should change.{{end}}
 {{- end}}
 {{- if .Role.Intake}}
 - **You read this duty first.** Decide who should work it and hand it on quickly; do it yourself only when it is trivial and safe. Nobody else chooses the role, so a duty you do not route goes nowhere.

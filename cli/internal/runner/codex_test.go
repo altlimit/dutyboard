@@ -132,6 +132,11 @@ func TestCodexStream(t *testing.T) {
 	if o.Limited {
 		t.Error("a reconnect notice is not a plan limit")
 	}
+	read(`{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":300,"output_tokens":80}}`)
+	read(`{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":100,"output_tokens":20}}`)
+	if o.Usage.InputTokens != 700 || o.Usage.CacheReadTokens != 400 || o.Usage.OutputTokens != 100 {
+		t.Errorf("usage not accumulated across turns: %+v", o.Usage)
+	}
 	read(`{"type":"turn.failed","error":{"message":"You've hit your usage limit. Try again at 3:00 PM."}}`)
 	if !o.Limited || !o.IsError {
 		t.Errorf("a turn failed on the usage limit: %+v", o)

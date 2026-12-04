@@ -108,6 +108,20 @@ func TestAntigravityPromptGoesOnStdin(t *testing.T) {
 	if msg.Event != "user" || msg.Message.Content != "the rules\n\n---\n\n# the duty\n\nline two" {
 		t.Errorf("the instructions first, then the duty: %+v", msg)
 	}
+	// Resuming an existing Antigravity conversation omits Instructions to avoid duplicating the system prompt.
+	rb, err := io.ReadAll(antigravityInput(Job{Prompt: "follow-up", Instructions: "the rules", Resume: true, SessionID: "antigravity:c-1"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumed struct {
+		Message struct{ Content string `json:"content"` } `json:"message"`
+	}
+	if err := json.Unmarshal(rb, &resumed); err != nil {
+		t.Fatal(err)
+	}
+	if resumed.Message.Content != "follow-up" {
+		t.Errorf("resumed Antigravity session duplicated instructions: %q", resumed.Message.Content)
+	}
 }
 
 // The events are as agy 1.5.22 printed them.
@@ -135,9 +149,12 @@ func TestAntigravityStream(t *testing.T) {
 			t.Errorf("%s → %q, want %q", c.line, got, c.want)
 		}
 	}
-	read(`{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"Finished.\n","duration_seconds":0.1,"num_turns":1,"usage":{"input_tokens":10},"denied_actions":[{"action":"command","display_name":"Bash"}]}}`)
+	read(`{"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"Finished.\n","duration_seconds":0.1,"num_turns":1,"usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":7},"denied_actions":[{"action":"command","display_name":"Bash"}]}}`)
 	if o.IsError || o.Limited || o.Result != "Finished.\n" || len(o.Denied) != 1 || o.Denied[0] != "Bash: command" {
 		t.Errorf("a turn that ended with a step refused: %+v", o)
+	}
+	if o.Usage.InputTokens != 10 || o.Usage.CacheReadTokens != 4 || o.Usage.OutputTokens != 7 {
+		t.Errorf("usage not parsed: %+v", o.Usage)
 	}
 }
 

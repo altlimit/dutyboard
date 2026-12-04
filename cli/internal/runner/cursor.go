@@ -96,10 +96,13 @@ func (c Cursor) Run(ctx context.Context, j Job) Outcome {
 
 const cursorSessionPrefix = "cursor:"
 
-// cursorArgs builds the command line. The prompt is the last argument, with the instructions first.
+// cursorArgs builds the command line. The prompt is the last argument, with the instructions first
+// on a new conversation (omitted when resuming an existing Cursor session so instructions are not
+// duplicated into the conversation history).
 func cursorArgs(j Job) []string {
 	args := []string{"-p", "--output-format", "stream-json", "--trust", "--approve-mcps", "--workspace", j.Dir}
-	if j.Resume && strings.HasPrefix(j.SessionID, cursorSessionPrefix) {
+	resuming := j.Resume && strings.HasPrefix(j.SessionID, cursorSessionPrefix)
+	if resuming {
 		args = append(args, "--resume", strings.TrimPrefix(j.SessionID, cursorSessionPrefix))
 	}
 	// Nobody is there to approve a command: run them, as the other agents do. A board that bypasses
@@ -118,7 +121,7 @@ func cursorArgs(j Job) []string {
 		args = append(args, "--add-dir", d)
 	}
 	prompt := j.Prompt
-	if j.Instructions != "" {
+	if j.Instructions != "" && !resuming {
 		prompt = j.Instructions + "\n\n---\n\n" + j.Prompt
 	}
 	return append(args, prompt)

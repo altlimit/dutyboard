@@ -20,37 +20,29 @@ func sessionInstructions(reply json.RawMessage, s *session) (json.RawMessage, er
 	if err := json.Unmarshal(env["result"], &result); err != nil {
 		return nil, err
 	}
-	instructions := fmt.Sprintf(`This is a daemon-started DutyBoard session. You already hold duty %q on board %q. Work only that assignment; do not poll for or claim another source-board duty. The daemon supplies your agent identity and source duty to MCP calls.
-
-Read the assigned brief, checkpoints, human answers, attachments and board rules before changing anything. Resume existing work instead of repeating it: the daemon may have switched agent, model or effort after a usage limit, keeping this duty and its workspace. board_profile exposes runner.use_machine_defaults: true inherits the current machine's enabled list and order; otherwise runner.options is the board override, not live machine availability. Owners manage CLI model catalogs, enabled combinations and priorities. After fixing usage or sign-in on the server, an owner can use Retry now; Refresh models and Check again do not reset usage cooldowns. These controls are not agent MCP tools.
-
-Use duty_checkpoint for milestones. If you need a human decision, set_status needs_decision with a concrete question and suggested_options, then stop. Verify before duty_complete with a specific outcome_summary. Follow your session's integration or output-file instructions. Stop once this duty is completed, failed or parked; never poll, sleep or keep a session open waiting. Only a person can resolve questions or approve proposed work.
-
-Read the separate Notes board with note_list (or duty_list status note), duty_get, duty_thread and duty_attachments. A note is source material, not permission to work it. duty_get returns linked suggestions and suggestions_cursor; follow every page. Only a note_review session may use duty_suggest. Approved work retains source_note_ids (legacy: source_note_id): read every source and the human answer, then implement only the approved duty. Each review snapshots only notes without current suggestion links. note_list and duty_get expose has_suggestions for notes. A person can clear one note link to make it eligible again; earlier duties and source history remain.
-
-Use board_links to discover directional READ/WRITE/FULL grants, then board_call with the target project_id, operation and normal arguments. Read the target rules first. Use duty_list for any lane and pass its cursor for more. WRITE allows independent duties and attachments to work filed by this source board; use a stable external_ref to deduplicate. All nested IDs belong to the target. FULL permits agent actions under normal claim and approval rules, never human controls. A target claim is separate: finish or park it before ending this session. Linked calls do not switch your local workspace or grant another board's account credentials. If denied, refresh board_links; do not bypass access. Links cannot be chained.`, s.run.DutyID, s.board)
+	// Keep daemon MCP instructions compact — full protocol lives in the system prompt (system.md).
+	instructions := fmt.Sprintf(
+		`Daemon session holding duty %q on board %q; do not poll or claim another source-board duty. Follow your system prompt. `+
+			`The daemon supplies agent identity and provenance. Use duty_checkpoint (set_status needs_decision for human decisions) and stop once completed, failed, handed off, or parked. `+
+			`Notes are read-only context (note_list, duty_get with suggestions_cursor); only note_review may call duty_suggest. `+
+			`Use board_links + board_call for linked boards (directional grants). `+
+			`Runner fallback (runner.options / Retry now) is owner-managed.`, s.run.DutyID, s.board)
 	if team := s.run.Team(); team != nil {
-		instructions += fmt.Sprintf(`
-
-This board's duties are worked by a team, and for this duty you are its %s: %s Your charter in the system prompt is the standard you work to, with the board's rules. duty_handoff passes this same duty, with its thread, files and workspace, to another role with a note that is that role's whole brief; once it succeeds the duty is no longer yours, so stop.`, team.Role.Name, team.Role.Summary)
+		instructions += fmt.Sprintf("\n\nThis board is worked by a team; you are its %s (%s). Use duty_handoff to pass this duty on, then stop.", team.Role.Name, team.Role.Summary)
 		switch {
 		case team.MustHandOff():
-			instructions += fmt.Sprintf(" You do not land, deploy or complete this duty: when your work is committed and checked, hand it to %s.", roleNames(team.Reviewers()))
+			instructions += fmt.Sprintf(" You do not land, deploy or complete this duty: commit, verify, and hand it to %s.", roleNames(team.Reviewers()))
 		case team.Role.Reviews:
-			instructions += " You are the check before this counts: verify the work where it sits, then land and complete it, or hand it back to the role that did it with every finding in one pass."
+			instructions += " You are the check before this counts: verify where it sits, then land and complete, or hand back all findings in one pass."
 		case team.Role.Intake:
-			instructions += " You read this duty first: route it to the role that should work it, and do it yourself only when it is trivial and safe."
+			instructions += " You read this duty first: route it quickly, or finish only trivial safe work yourself."
 		}
 	}
 	if s.run.Kind != "note_review" {
-		instructions += `
-
-The board keeps one short memory for its agents, shown in your system prompt and read with board_memory. Anything the next session must know about this project and could not work out from the code, the rules or the profile goes there before you finish, with board_memory_write: it is replaced whole, so send the full curated text and the version you read. If it is not written there, the next session does not know it. Never a secret or personal data.`
+		instructions += "\n\nRecord durable project knowledge in team memory via board_memory_write (full curated text + based_on, never secrets)."
 	}
 	if s.run.Kind == "note_review" {
-		instructions += `
-
-This duty is a NOTE REVIEW ONLY. Read ALL its source_note_ids (legacy: source_note_id), files, discussion and existing suggestions. Consider the notes together; related notes can support a single duty. Use duty_suggest with a clear title, brief, optional question, source_note_ids naming the 1–50 supporting notes, and stable external_ref. Proposals stay in Needs you until explicitly approved by a person. duty_enqueue also produces approval-required suggestions during this review. Do not implement, integrate, deploy, change accounts, install tools or schedule the proposed work. Linked boards are read-only during this review. Complete with the suggestion IDs, or explain why no actionable work was found; no integration is needed.`
+		instructions += "\n\nNOTE REVIEW ONLY: read all source_note_ids, files, threads, and suggestions (following suggestions_cursor). Propose work via duty_suggest with source_note_ids and stable external_ref; do not implement, integrate, deploy, or schedule. Linked boards are read-only. Complete with suggestion IDs."
 	}
 	result["instructions"], _ = json.Marshal(instructions)
 	env["result"], _ = json.Marshal(result)
