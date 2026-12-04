@@ -470,6 +470,24 @@ async function main() {
     check("in the same conversation", resumedStart?.session === firstSession, { first: firstSession, resumed: resumedStart?.session });
     check("and the same folder: the file it left there landed too", sh("git", ["--git-dir", remote, "show", "main:half-done.txt"]).includes("colour"));
 
+    // --- parked behind a duty already on the board (duty_set_blocker) -------------
+    const prior = await call("/duty/enqueue", { project_id: boardId, title: "Land the schema", brief: "Not started yet.", priority: "delayed", delay_seconds: 3600 }, human);
+    const dependent = await call("/duty/enqueue", { project_id: boardId, title: `[wait-for ${prior.duty_id}] Read the schema`, brief: "Needs the schema first." }, human);
+    const behind = await until("parked behind the other duty", async () => {
+      const d = await get(dependent.duty_id);
+      return d.status === "blocked" && d;
+    });
+    const waitingEvent = events(log).find((e) => e.event === "waiting" && e.dutyId === dependent.duty_id);
+    check("a session parks its duty behind one already on the board", behind?.blocked_by === prior.duty_id && waitingEvent?.listed && !waitingEvent.error, { behind, waitingEvent });
+    check("signed by the daemon and kept for this machine", behind?.affinity?.machine_id === paired.machine_id &&
+      (await call("/duty/thread", { duty_id: dependent.duty_id, limit: 100 }, human)).entries.some((e) => e.metadata?.blocked_by === prior.duty_id && e.author_id !== "someone/else" && e.message.endsWith("It lands the schema this reads.")), behind?.affinity);
+    check("but may not link two duties that are not its own", /may only link its own duty/.test(waitingEvent?.others || "") && (await get(prior.duty_id)).status === "queued", waitingEvent?.others);
+    check("its worktree waits, with the draft in it", existsSync(join(worktreesRoot, boardId, dependent.duty_id, "waiting-draft.txt")));
+    await call("/duty/update", { duty_id: prior.duty_id, status: "done" }, human);
+    check("when the other duty is done, it is resumed and finished", !!await until("dependent resumed and done", async () => (await get(dependent.duty_id)).status === "done", 60_000));
+    check("in the same folder: the draft landed", sh("git", ["--git-dir", remote, "show", "main:waiting-draft.txt"]).includes("waiting for the other duty"));
+    check("as the same conversation", events(log).some((e) => e.event === "start" && e.dutyId === dependent.duty_id && e.resumed));
+
     await call("/projects/profile", { project_id: boardId, runner: { parallel: 2 } }, human);
     const idleRetry = await call("/duty/enqueue", { project_id: boardId, title: "[idle-retry] Resume unfinished work", brief: "Keep the draft." }, human);
     await until("plain park on an empty board", async () => (await get(idleRetry.duty_id)).status === "blocked");

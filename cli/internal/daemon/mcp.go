@@ -29,7 +29,8 @@ var dutyScoped = map[string]bool{
 // Tools that take an agent id, which the bridge fills in so a session cannot sign as anyone else.
 var takesAgent = map[string]bool{
 	"board_call": true, "duty_poll": true, "duty_claim": true, "duty_enqueue": true, "duty_suggest": true, "duty_checkpoint": true, "duty_complete": true,
-	"duty_fail": true, "duty_attach": true, "board_profile_propose": true, "board_rules_submit": true,
+	"duty_set_blocker": true,
+	"duty_fail":        true, "duty_attach": true, "board_profile_propose": true, "board_rules_submit": true,
 	"duty_handoff": true, "board_roster_submit": true, "board_memory_write": true, "note_add": true,
 }
 
@@ -239,6 +240,13 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 				p.Arguments["affinity"] = true
 			}
 		}
+		// What the board takes only from the machine is said by the machine, never passed through.
+		if p.Name == "duty_set_blocker" {
+			delete(p.Arguments, "affinity")
+			if id, _ := p.Arguments["duty_id"].(string); id == s.run.DutyID {
+				p.Arguments["affinity"] = true
+			}
+		}
 	}
 	params, _ := json.Marshal(p)
 	msg.Params = params
@@ -266,6 +274,14 @@ func guard(s *session, name string, args map[string]any) string {
 	if dutyScoped[name] {
 		if id, _ := args["duty_id"].(string); id != s.run.DutyID {
 			return fmt.Sprintf("this session may only change its own duty, %s — not %q", s.run.DutyID, id)
+		}
+	}
+	if name == "duty_set_blocker" {
+		// Either side of the link, but always its own duty: it parks behind another, or holds another back.
+		waiting, _ := args["duty_id"].(string)
+		blocker, _ := args["blocked_by"].(string)
+		if waiting != s.run.DutyID && blocker != s.run.DutyID {
+			return fmt.Sprintf("this session may only link its own duty, %s: pass it as duty_id to wait for another duty, or as blocked_by to make another wait for it", s.run.DutyID)
 		}
 	}
 	team := s.run.Team()
@@ -388,6 +404,8 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 				} else {
 					t["description"] = "File work discovered outside this duty. Use next or backlog to file it and continue. immediate_blocker parks your assigned duty behind the new one: stop this session, and the daemon will schedule the blocker. The daemon supplies spawned_by for provenance. For a one-time retry use priority delayed with delay_seconds (integer 1–31536000); it becomes eligible as Next after that delay without interrupting or repeating. Use a distinct external_ref per attempt; reusing a ref preserves the original deadline."
 				}
+			case "duty_set_blocker":
+				t["description"] = "Link your assigned duty and another duty already on this board. With duty_id " + s.run.DutyID + " and blocked_by the other, your duty parks until that one is done or failed: commit what you have and stop this session; the daemon resumes it then. With blocked_by " + s.run.DutyID + " and duty_id the other, that duty waits for yours and you carry on; it must not be being worked. Use duty_enqueue with immediate_blocker instead when the work you depend on is not filed yet. Refused for a finished blocker, a link that would make duties wait for each other, and delivery group members."
 			case "duty_checkpoint":
 				t["description"] = "Record a milestone or ask a question on your assigned duty. To request a human decision, use set_status needs_decision, a concrete message and suggested_options, then stop this session. The daemon resumes it when a person answers; do not wait or claim other work."
 			}

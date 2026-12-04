@@ -20,7 +20,7 @@
 // other refusal stays the text alone, as clients have always had it.
 
 import { HttpError, badRequest, json, readBoundedText } from "./http.js";
-import { listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
+import { listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, setDutyBlocker, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
 import { getRoster, submitRoster, LEVELS, RISKS, MAX_CHARTER_CHARS, MAX_ROLES } from "./roster.js";
 import { getMemory, writeMemory, MAX_MEMORY_CHARS } from "./memory.js";
 import { deleteAttachment, attachToDuty, listAttachments, MAX_BYTES, MAX_INLINE_BYTES } from "./attachments.js";
@@ -69,7 +69,7 @@ THE TEAM'S MEMORY
 The board keeps one short memory for its agents — what the next session must know about this project that it cannot work out from the code, the rules or the profile: decisions and why, how things are really run, traps, where things live. It comes with the duty you claim ('memory'), and board_memory reads it. Anything worth remembering goes there, with board_memory_write, before you finish: if it is not written there, the next session does not know it. It is small and it is replaced whole, so read it, edit it — cut what is stale, merge what repeats — and write back the full text with the version you read. Never put a secret, a credential or anyone's personal data in it.
 
 WHAT YOU FIND ALONG THE WAY
-Do not widen the duty you are on. A discovery that blocks it: duty_enqueue with priority 'immediate_blocker' and spawned_by set to the duty you are holding — yours parks behind it, you claim the new one, and finishing it returns the parent to the front of the queue on its own. A discovery that does not block it — a missing test elsewhere, an outdated dependency, a finding of a review that should not hold this work up: note_add, then carry on. A note runs nothing: it waits on the board's Notes until duties are suggested from them — when a person asks, or by the board itself if its owner turned that on — and a person approves the ones worth doing. Use duty_enqueue with 'next' or 'backlog' only when the duty you hold asks you to file work, or a person told you to.
+Do not widen the duty you are on. A discovery that blocks it: duty_enqueue with priority 'immediate_blocker' and spawned_by set to the duty you are holding — yours parks behind it, you claim the new one, and finishing it returns the parent to the front of the queue on its own. When the work that blocks it is already a duty on the board, do not file it again: duty_set_blocker with duty_id yours and blocked_by the other parks yours behind it the same way. A discovery that does not block it — a missing test elsewhere, an outdated dependency, a finding of a review that should not hold this work up: note_add, then carry on. A note runs nothing: it waits on the board's Notes until duties are suggested from them — when a person asks, or by the board itself if its owner turned that on — and a person approves the ones worth doing. Use duty_enqueue with 'next' or 'backlog' only when the duty you hold asks you to file work, or a person told you to.
 
 WHEN YOU DO NOT KNOW
 An ambiguity in the brief, a choice with consequences you cannot take back, a credential you do not have: duty_checkpoint with set_status 'needs_decision', the actual question in message, and suggested_options whenever the answer is a choice between things you can name. THEN POLL AND CLAIM SOMETHING ELSE. Do not wait for the answer, do not guess and continue, and do not ask in your own output and hope someone reads it — a question that is not on the board does not exist. You cannot answer your own question; only a person can.
@@ -374,6 +374,23 @@ const TOOLS = [
       required: ["duty_id", "message"],
     },
     handler: checkpointDuty,
+  },
+  {
+    name: "duty_set_blocker",
+    title: "Make a duty wait for another",
+    description:
+      "Link two duties already on the board: duty_id moves to blocked and waits for blocked_by, then returns to the front of the queue when that one is done or failed. To say that A blocks B, pass duty_id B and blocked_by A. You must be holding one of the two. When duty_id is the duty you hold, it parks and you are released: stop working it. Any other duty can be made to wait only while nobody is working it. Use this when the work you depend on is already filed; file it with duty_enqueue as 'immediate_blocker' when it is not. Refused for a blocker that is already finished, a link that would make duties wait for each other, a duty on another board, and delivery group members.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        duty_id: s("The duty that waits."),
+        blocked_by: s("The duty it waits for, on the same board."),
+        reason: s("Why it has to wait, in a line. Kept on the waiting duty's thread."),
+        agent_id: s("Which agent you are. Defaults to the id configured on this connection."),
+      },
+      required: ["duty_id", "blocked_by"],
+    },
+    handler: setDutyBlocker,
   },
   {
     name: "duty_children",

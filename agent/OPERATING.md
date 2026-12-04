@@ -310,6 +310,11 @@ are doing.
 - **It blocks this duty:** `duty_enqueue` it as `immediate_blocker`. The duty you are holding
   moves to `blocked` behind the new one, you are freed to claim it, and finishing it puts the
   parent back at the front of the queue on its own.
+- **It blocks this duty and is already on the board:** do not file it twice. `duty_set_blocker`
+  with `duty_id` the duty you hold and `blocked_by` the other: yours moves to `blocked`, you are
+  freed, and it returns to the front of the queue when the other is done or failed. The other way
+  round (`blocked_by` the duty you hold) makes a duty nobody is working wait for yours. You must
+  hold one of the two, and a link that would make duties wait for each other is refused.
 - **It does not:** leave a note with `note_add` (see *Leaving a note for later*). It costs nothing
   until a person decides it is worth doing.
 - `duty_enqueue` with `next` or `backlog` only when your duty asks you to file work, or a person

@@ -516,6 +516,117 @@ async function unblockWaiting(ctx, duty, now, ops, except = null) {
   return waitingDuties.map((r) => r.key);
 }
 
+/** The longest chain of blockers a new link is checked along. A longer one is refused, not trusted. */
+export const MAX_BLOCKER_CHAIN = 20;
+const isFinished = (duty) => duty.status === "done" || duty.status === "failed";
+
+/**
+ * The blocker and everything it waits behind in turn, refusing a link that would make `duty` wait
+ * for itself. A stale `blocked_by` on a duty a person moved out of `blocked` is followed too: moving
+ * it back makes the link live again.
+ */
+async function blockerChain(ctx, duty, blocker) {
+  const chain = [blocker];
+  for (let row = blocker; row.blocked_by;) {
+    if (row.blocked_by === duty.key) {
+      throw conflict(`duty '${blocker.key}' already waits for '${duty.key}', so each would wait for the other`, { cycle: [...chain.map((r) => r.key), duty.key] });
+    }
+    const next = await ctx.store.get("duties", row.blocked_by);
+    if (!next || next.project_id !== duty.project_id || isFinished(next)) break;
+    if (chain.length >= MAX_BLOCKER_CHAIN) {
+      throw conflict(`duty '${blocker.key}' is at the end of more than ${MAX_BLOCKER_CHAIN} duties waiting for each other, which is too many to check for a loop`);
+    }
+    chain.push(next);
+    row = next;
+  }
+  return chain;
+}
+
+/**
+ * `POST /duty/blocker` — `{ duty_id, blocked_by, reason?, agent_id }`. Make one existing duty wait
+ * for another: `duty_id` moves to `blocked` behind `blocked_by`, and returns to the front of the
+ * queue when that one is done, failed or deleted, by the same release as a blocker filed with
+ * `/duty/enqueue`. "A blocks B" is the same call with the two ids the other way round.
+ *
+ * An agent must be holding one of the two. Its own active duty parks and frees it; any other duty
+ * can only be made to wait while nobody is working it. The link is written against the revision of
+ * every duty in the blocker's chain, so two links that would close a loop between them cannot both
+ * commit, and a blocker finishing meanwhile refuses the link instead of stranding the duty.
+ */
+export async function setDutyBlocker(ctx, body) {
+  const duty = await loadDuty(ctx, body.duty_id);
+  const project = await projectOfDuty(ctx.caller, duty, ctx.store);
+  const blockerId = str(body.blocked_by, "blocked_by", { required: true, max: 64 });
+  const reason = str(body.reason, "reason", { max: 500 });
+  const agentId = agentIdFrom(ctx, body, { required: ctx.caller.kind === "agent" });
+  const now = Date.now();
+
+  if (blockerId === duty.key) throw badRequest("a duty cannot be blocked by itself");
+  const blocker = await ctx.store.get("duties", blockerId);
+  // A duty on another board is answered like one that does not exist: this caller has no view of it.
+  if (!blocker || blocker.project_id !== project.key) throw notFound(`duty '${blockerId}' not found on this board`);
+  if (blocker.kind === "note" || blocker.approval_required) throw conflict(`'${blocker.key}' is a note or an unapproved suggestion: nobody will work it, so nothing can wait for it`);
+  if (isFinished(blocker)) throw conflict(`duty '${blocker.key}' is already ${blocker.status}, so there is nothing left to wait for`, { status: blocker.status });
+  if ((duty.kind || "work") !== "work" || duty.approval_required) throw conflict("only a work duty can be made to wait for another");
+  if (deliveryMember(duty) || deliveryMember(blocker)) {
+    throw conflict("a delivery group orders its own duties: file the work as its child, or wait with duty_wait_children");
+  }
+
+  const result = { ok: true, duty_id: duty.key, status: "blocked", blocked_by: blocker.key };
+  if (duty.status === "blocked" && duty.blocked_by === blocker.key && !hasRecordedWait(duty)) return { ...result, changed: false };
+
+  const holds = (row) => row.status === "active" && row.assigned_agent_id === agentId;
+  if (ctx.caller.kind === "agent" && !holds(duty) && !holds(blocker)) {
+    throw conflict(`you are holding neither '${duty.key}' nor '${blocker.key}': an agent links only the duty it is working`);
+  }
+  if (duty.status === "active" && !(ctx.caller.kind === "agent" && holds(duty))) {
+    throw conflict(`duty '${duty.key}' is being worked: only the agent holding it can park it`, { status: duty.status, assigned_agent_id: duty.assigned_agent_id || null });
+  }
+  if (duty.status !== "active" && duty.status !== "queued" && duty.status !== "blocked") {
+    throw conflict(`duty '${duty.key}' is ${duty.status}, and cannot be made to wait`, { status: duty.status });
+  }
+  if (hasRecordedWait(duty)) throw conflict(`duty '${duty.key}' is already waiting for its ${duty.waiting_on || "deploy"}`);
+  if (duty.status === "blocked" && duty.blocked_by) {
+    const current = await ctx.store.get("duties", duty.blocked_by);
+    if (current && current.project_id === project.key && !isFinished(current)) {
+      throw conflict(`duty '${duty.key}' is already blocked by '${current.key}'`, { blocked_by: current.key });
+    }
+  }
+  const chain = await blockerChain(ctx, duty, blocker);
+
+  const parking = duty.status === "active";
+  const ops = [
+    ...putDuty(duty, {
+      ...PARKED, status: "blocked", blocked_by: blocker.key, holder: null, lane: null, updated_at: now,
+      // A daemon parking its own duty keeps it for the machine that has the worktree (see claimBlocker).
+      ...(parking && body.affinity === true && ctx.caller.machineId ? { affinity: machineAffinity(ctx, now) } : {}),
+    }),
+    ...chain.flatMap((row) => putDuty(row, {})),
+    putOp("threads", threadId(), {
+      duty_id: duty.key,
+      project_id: project.key,
+      owner_uid: project.owner_uid,
+      ...authorOf(ctx.caller, agentId),
+      kind: "note",
+      message: `Waiting for "${blocker.title}" (\`${blocker.key}\`) to be done or failed before this continues.${reason ? ` ${reason}` : ""}`,
+      metadata: { blocked_by: blocker.key },
+      created_at: now,
+    }),
+  ];
+  let freed = null;
+  if (parking) {
+    const aKey = agentKey(project.key, agentId);
+    const agent = await ctx.store.get("agents", aKey);
+    if (agent && agent.active_duty_id === duty.key) {
+      ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
+      freed = agentId;
+    }
+  }
+  await writeDutyOps(ctx, ops);
+  await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "blocked", ...(freed ? { ag: agentEvent(freed, null, now) } : {}) });
+  return { ...result, changed: true };
+}
+
 /**
  * A machine's setup duty, then the board's rules duty, then everything else in queue order.
  *

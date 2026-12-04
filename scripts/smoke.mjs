@@ -1643,6 +1643,52 @@ async function main() {
     await call("/duty/update", { duty_id: blocker.duty_id, status: "done" }, human);
     const woke = (await call("/duty/get", { duty_id: plain }, human)).duty;
     check("finishing a blocker by hand wakes its dependent", woke.status === "queued" && !woke.blocked_by && woke.priority === "immediate_blocker", woke);
+
+    // Two duties already on the board, linked with /duty/blocker: the held one parks behind the other.
+    const duty = async id => (await call("/duty/get", { duty_id: id }, human)).duty;
+    const link = (body, token = mkey) => call("/duty/blocker", body, token, { ...(token === mkey ? onBoard : {}), expectStatus: true });
+    const filed = await file("Filed earlier", "next");
+    const waits = await file("Waits its turn", "backlog");
+    const bystander = lanes.find(lane => lane !== winner);
+    await call("/duty/claim", { duty_id: plain, agent_id: winner }, mkey, onBoard);
+    const refusals = [
+      await link({ duty_id: plain, blocked_by: filed, agent_id: bystander }),
+      await link({ duty_id: plain, blocked_by: plain, agent_id: winner }),
+      await link({ duty_id: plain, blocked_by: filed, agent_id: winner, reason: "r".repeat(501) }),
+      await link({ duty_id: plain, blocked_by: rules_duty_id, agent_id: winner }),
+      await link({ duty_id: plain, blocked_by: filed }, human),
+    ];
+    check("a link is refused to an agent holding neither duty, to itself, with an overlong reason, to finished work and under a working agent",
+      refusals.map(r => r.status).join() === "409,400,400,409,409" && await status(plain) === "active", refusals);
+    const reason = "r".repeat(500);
+    const linkedUp = await link({ duty_id: plain, blocked_by: filed, agent_id: winner, affinity: true, reason });
+    const parkedBehind = await duty(plain);
+    const linkNote = (await call("/duty/thread", { duty_id: plain, limit: 100 }, human)).entries.at(-1);
+    check("a held duty parks behind one already filed, with the reason on its thread",
+      linkedUp.status === 200 && linkedUp.json.changed === true && parkedBehind.status === "blocked" && parkedBehind.blocked_by === filed &&
+      linkNote.message.includes(filed) && linkNote.message.endsWith(reason), { linkedUp, parkedBehind, linkNote });
+    const repeated = await link({ duty_id: plain, blocked_by: filed, agent_id: winner });
+    check("asking again changes nothing", repeated.json.changed === false &&
+      (await call("/duty/thread", { duty_id: plain, limit: 100 }, human)).entries.at(-1).id === linkNote.id, repeated);
+    const freedClaim = await call("/duty/claim", { duty_id: filed, agent_id: winner }, mkey, { ...onBoard, expectStatus: true });
+    check("parking freed the agent, which takes the blocker", freedClaim.status === 200, freedClaim);
+    const viaMcp = await (await fetch(`${API}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${mkey}`, "x-dutyboard-board": project_id },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "duty_set_blocker", arguments: { duty_id: waits, blocked_by: filed, agent_id: winner } } }),
+    })).json();
+    const held = await duty(filed);
+    check("through MCP, a duty nobody started waits for the one being worked, which carries on",
+      viaMcp.result?.structuredContent?.changed === true && await status(waits) === "blocked" && held.status === "active" && held.assigned_agent_id === winner, viaMcp);
+    const loop = await link({ duty_id: filed, blocked_by: plain, agent_id: winner });
+    check("a link that would make two duties wait for each other is refused", loop.status === 409 && await status(filed) === "active", loop);
+    const idleLinked = await call("/duty/poll", { agent_id: bystander }, mkey, onBoard);
+    check("neither linked duty is runnable while the blocker is worked",
+      !idleLinked.runnable_duties.some(d => d.id === plain || d.id === waits), idleLinked.runnable_duties);
+    await call("/duty/update", { duty_id: filed, status: "done" }, human);
+    const [released, releasedToo] = [await duty(plain), await duty(waits)];
+    check("finishing the blocker returns both to the queue", [released, releasedToo].every(d => d.status === "queued" && !d.blocked_by), { released, releasedToo });
+    await call("/duty/update", { duty_id: waits, status: "done" }, human);
     if (LOCAL) {
       await call("/duty/update", { duty_id: plain, status: "done" }, human);
       // Two open duties already exist. Seed the remaining 498 as old rows, with
@@ -3432,6 +3478,7 @@ async function main() {
     "/duty/deploy-wait": (d) => ({ duty_id: d, agent_id: "x", wait_id: "0".repeat(32), outcome_summary: "no" }),
     "/duty/deploy-report": (d) => ({ duty_id: d, agent_id: "x", wait_id: "0".repeat(32), report_id: "1".repeat(32), report: "no", complete: true }),
     "/duty/children": (d) => ({ duty_id: d }),
+    "/duty/blocker": (d) => ({ duty_id: d, blocked_by: d, agent_id: "x" }),
     "/duty/wait-children": (d) => ({ duty_id: d, agent_id: "x", message: "wait", delivery_protocol: 1 }),
     "/duty/child-exclude": (d) => ({ duty_id: d, reason: "exclude" }),
     "/duty/delivery/prepare": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", unpublished: true, repos: [{ name: "_main", head: "1".repeat(40) }] }),

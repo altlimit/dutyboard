@@ -21,7 +21,7 @@ All eight records had a `split_from` design reference and empty `blocked_by`, `p
 
 When an agent holding ordinary work files a **new** immediate blocker, `enqueueDuty` records its ID in the held duty's `blocked_by`. At completion, `unblockParent` checks the matching parent link and `unblockWaiting` finds other blocked rows on the board that reference the finishing duty. This explains why even a completed prerequisite wakes none of these eight. The console's manual status change goes through the human-only `/duty/update` handler.
 
-The product gap is a way to record one or more **already-filed** siblings as prerequisites and wake their dependent after all have succeeded. Reusing an enqueue `external_ref` returns the existing filing before the blocker-linking step. Delivery-group waits cover the group's own children. Neither operation attaches a prerequisite to these ordinary split duties.
+The product gap is a way to record one or more **already-filed** siblings as prerequisites and wake their dependent after all have succeeded. Reusing an enqueue `external_ref` returns the existing filing before the blocker-linking step. Delivery-group waits cover the group's own children. Neither operation attaches a prerequisite to these ordinary split duties. Since then, `/duty/blocker` (`duty_set_blocker`) records one already-filed duty as the prerequisite of another, and wakes the dependent when it is done or failed.
 
 ## Scheduler behavior after the fix
 
