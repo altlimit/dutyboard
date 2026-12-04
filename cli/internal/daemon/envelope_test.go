@@ -22,6 +22,7 @@ type seen struct {
 	Guards  string
 	Params  map[string]any
 	HasBody bool
+	Raw     string
 }
 
 func readAsBoard(body []byte) seen {
@@ -52,6 +53,7 @@ func envelopeBoard(t *testing.T) (*httptest.Server, func() []seen) {
 		}
 		s := readAsBoard(body)
 		s.Guards = r.Header.Get("x-dutyboard-guards")
+		s.Raw = string(body)
 		mu.Lock()
 		got = append(got, s)
 		mu.Unlock()
@@ -139,6 +141,40 @@ func TestOrdinaryProtocolCallsReachTheBoardAsSent(t *testing.T) {
 	_, forwarded, err := readRPC(json.RawMessage(`{"jsonrpc":"2.0","id":9007199254740993,"method":"x","params":{"n":9007199254740993}}`))
 	if err != nil || strings.Count(string(forwarded), "9007199254740993") != 2 {
 		t.Fatalf("numbers were changed: %s, %v", forwarded, err)
+	}
+}
+
+// What reaches the board is the bridge's own writing of what it decoded, on every path and not only
+// tools/call: a field the bridge did not read does not ride along to the board, where it might mean
+// something the bridge never checked.
+func TestEveryPathForwardsWhatTheBridgeDecoded(t *testing.T) {
+	srv, got := envelopeBoard(t)
+	d, runs := envelopeSessions(t, srv.URL)
+	for _, run := range runs {
+		before := len(got())
+		raws := []string{
+			`{"jsonrpc":"2.0","id":0,"method":"initialize","smuggled":{"method":"tools/call"},"params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}`,
+			`{"jsonrpc":"2.0","smuggled":1,"id":1,"method":"tools/list","params":{}}`,
+			`{"smuggled":"x","jsonrpc":"2.0","id":2,"method":"ping"}`,
+		}
+		for _, raw := range raws {
+			if _, err := sendRaw(d, run, raw); err != nil {
+				t.Fatalf("%s was refused: %v", raw, err)
+			}
+		}
+		sent := got()[before:]
+		if len(sent) != len(raws) {
+			t.Fatalf("%d of %d calls reached the board", len(sent), len(raws))
+		}
+		for i, s := range sent {
+			_, want, err := readRPC(json.RawMessage(raws[i]))
+			if err != nil {
+				t.Fatalf("readRPC(%s): %v", raws[i], err)
+			}
+			if strings.Contains(s.Raw, "smuggled") || s.Raw != string(want) {
+				t.Fatalf("%s reached the board as written by the session, not as the bridge decoded it:\n got  %s\n want %s", raws[i], s.Raw, want)
+			}
+		}
 	}
 }
 
