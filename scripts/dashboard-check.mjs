@@ -13,7 +13,7 @@ import { enqueueDuty, claimDuty, completeDuty, failDuty, cancelDuty, reopenDuty,
 import { createSchedule, updateSchedule, upcomingSchedules } from "../functions/src/schedules.js";
 import { listUpcoming } from "../functions/src/projects.js";
 import { reportState } from "../functions/src/machines.js";
-import { countsByBoard, finishesByDay, finishesRequest, lastDays, machinesOnline, rowCounts, runNote, runsByDuty, sortBoards, totals, TREND_DAYS } from "../app/src/lib/boards.js";
+import { countsByBoard, finishesByDay, finishesRequest, isQuiet, lastDays, machinesOnline, QUIET_AFTER_MS, rowCounts, runNote, runsByDuty, sortBoards, totals, TREND_DAYS } from "../app/src/lib/boards.js";
 import { activityByDuty } from "../app/src/lib/runners.js";
 import { until } from "../app/src/lib/duties.js";
 import { testStore } from "./test-store.mjs";
@@ -283,6 +283,12 @@ await check("a board's row on the Boards page carries its unread reports beside 
   assert.equal(rowCounts(null, unread, "a"), null);
   // The order of the rows does not look at reports: a report does not hold up work.
   assert.deepEqual(sortBoards(boards, counts).map((b) => b.project_id), ["b", "a", "new"]);
+  // But a board with a report waiting is not quiet, however long it has sat still: it does not fold away.
+  const later = 60 + QUIET_AFTER_MS + 1;
+  const idle = { project_id: "new", created_at: 3 };
+  assert.equal(isQuiet(idle, counts, later), true);
+  assert.equal(isQuiet(idle, counts, later, unread), false);
+  assert.equal(isQuiet(idle, counts, later, { new: { n: 0, last: 30 } }), true);
 });
 
 await check("one board's In tray is one query of its rows, with no count first", async () => {

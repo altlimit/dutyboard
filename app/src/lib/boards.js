@@ -72,10 +72,12 @@ export function sortBoards(boards, counts) {
   );
 }
 
-/** Nothing open, and nothing has moved for a fortnight. */
-export function isQuiet(board, counts, now = Date.now()) {
+/** Nothing open, no report waiting to be read (`unread`, when it has been counted), and nothing has moved for a fortnight. */
+export function isQuiet(board, counts, now = Date.now(), unread = null) {
   const c = counts[board.project_id];
   if (c && c.open) return false;
+  // A report waiting to be read is something on the board for this person, however old.
+  if (unread && unread[board.project_id]?.n > 0) return false;
   const last = (c && c.last) || board.created_at || 0;
   return now - last > QUIET_AFTER_MS;
 }

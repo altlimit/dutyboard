@@ -22,9 +22,10 @@ const { boards, shared, all, loading, error, counts, unread, runners, upcoming }
 
 // Sorted only once the counts are in, so the rows do not reshuffle under the pointer — and a board
 // with nothing open and nothing moving for a fortnight folds into "Quiet" rather than taking a row.
-// Unless every board is quiet, when folding them all would leave a page that looks empty.
+// Unless every board is quiet, when folding them all would leave a page that looks empty. A board with
+// a report waiting to be read is not quiet.
 const sortedOwn = computed(() => (counts.value ? sortBoards(boards.value, counts.value) : boards.value));
-const quietOwn = computed(() => (counts.value ? sortedOwn.value.filter((b) => isQuiet(b, counts.value)) : []));
+const quietOwn = computed(() => (counts.value ? sortedOwn.value.filter((b) => isQuiet(b, counts.value, Date.now(), unread.value)) : []));
 const foldQuiet = computed(() => quietOwn.value.length > 0 && quietOwn.value.length < sortedOwn.value.length);
 const busyOwn = computed(() => (foldQuiet.value ? sortedOwn.value.filter((b) => !quietOwn.value.includes(b)) : sortedOwn.value));
 const sortedShared = computed(() => (counts.value ? sortBoards(shared.value, counts.value) : shared.value));
@@ -42,7 +43,8 @@ function rowInfo(b) {
     runner,
     next: upcoming.value ? upcoming.value.next[b.project_id] || null : null,
     when: c ? (c.last ? ago(c.last) : "none yet") : `created ${ago(b.created_at)}`,
-    idle: c && !c.open,
+    // Dimmed when nothing on it is for anyone: no open work, and no report waiting to be read.
+    idle: c && !c.open && !c.reports,
   };
 }
 const info = computed(() => Object.fromEntries(all.value.map((b) => [b.project_id, rowInfo(b)])));
