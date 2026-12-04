@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
@@ -491,6 +492,31 @@ func heldAnswer(run *Run, rec *state.DeployWait) string {
 		" and will wake this conversation with its outcome. Stop now."
 }
 
+// landedNow is every commit the run's duty has landed, by repository.
+func (r *Run) landedNow() map[string]string {
+	r.repoMu.Lock()
+	defer r.repoMu.Unlock()
+	landed := make(map[string]string, len(r.landed))
+	for repo, commit := range r.landed {
+		if commit != "" {
+			landed[repo] = commit
+		}
+	}
+	return landed
+}
+
+// follows marks a wait's landings as followed for this run: they are not waited for, or watched, again.
+func (r *Run) follows(rec *state.DeployWait) {
+	r.repoMu.Lock()
+	defer r.repoMu.Unlock()
+	if r.followed == nil {
+		r.followed = map[string]string{}
+	}
+	for _, l := range rec.Landings {
+		r.followed[l.Repo] = l.Commit
+	}
+}
+
 // confirm records that the board holds the run's duty in rec's wait: its commits are followed from
 // here on, on record and for this run.
 func (d *Daemon) confirm(run *Run, rec *state.DeployWait) {
@@ -498,14 +524,7 @@ func (d *Daemon) confirm(run *Run, rec *state.DeployWait) {
 		// Still held by the board: the worker confirms it again when it reads the duty.
 		d.log.Printf("recording the deploy %s waits for: %v", run.DutyID, err)
 	}
-	run.repoMu.Lock()
-	defer run.repoMu.Unlock()
-	if run.followed == nil {
-		run.followed = map[string]string{}
-	}
-	for _, l := range rec.Landings {
-		run.followed[l.Repo] = l.Commit
-	}
+	run.follows(rec)
 }
 
 // unknown is whether the board's answer to a question about a wait is no answer: nothing is known
@@ -551,8 +570,8 @@ func (d *Daemon) holdForDeploy(ctx context.Context, s *session, id json.RawMessa
 	case rec != nil && rec.Held:
 		// Held: the same answer, whatever the board's settings say by now.
 		return toolText(id, heldAnswer(run, rec), false), true
-	case rec != nil && !slices.ContainsFunc(rec.Landings, func(l state.DeployLanding) bool { return run.landedCommit(l.Repo) != l.Commit }):
-		// Asked before, for what is still landed: asked again as it was.
+	case rec != nil && maps.Equal(rec.Seen, run.landedNow()):
+		// Asked before, and nothing has landed since, in any repository: asked again as it was.
 	case rec != nil:
 		// Asked before, and the session has landed more since: what became of that hold comes first.
 		duty, err := d.api.Get(ctx, run.Board, run.DutyID)
@@ -575,7 +594,7 @@ func (d *Daemon) holdForDeploy(ctx context.Context, s *session, id json.RawMessa
 		if len(landings) == 0 {
 			return nil, false
 		}
-		rec = &state.DeployWait{ID: waitID(run.DutyID, landings), Since: time.Now().UnixMilli(), Landings: recordLandings(landings)}
+		rec = &state.DeployWait{ID: waitID(run.DutyID, landings), Since: time.Now().UnixMilli(), Landings: recordLandings(landings), Seen: run.landedNow()}
 		// On record before the board is asked: whatever happens to the answer, what was asked is known.
 		if err := state.AskRunDeploy(run.DutyID, *rec); err != nil {
 			return again("recording what is asked", err)
@@ -772,27 +791,24 @@ func (d *Daemon) driveWait(ctx, wctx context.Context, id string, w *waitWorker) 
 	}
 	run := d.waitRun(ctx, id, rec, duty)
 	if here := d.waitsHere(duty); here != held.ID {
-		if here != "" {
-			d.wakeUnknown(wctx, run, duty)
-		}
 		// Asked for and never taken, or held and over: either way the record's wait has ended.
 		d.closeWait(ctx, run, held.ID, nil, duty.DeployWait)
-		return
-	}
-	if !held.Held {
-		if ok, err := state.ConfirmRunDeploy(id, rec, held); err != nil || !ok {
-			d.log.Printf("recording the deploy %s waits for: confirmed %t, %v", id, ok, err)
-			return
+		if here != "" {
+			// And the board has the duty waiting here in a wait nothing follows.
+			d.wakeUnknown(wctx, run, here)
 		}
+		return
 	}
 
 	// 2. Follow what was asked.
 	landings := landingsOf(rec.Board, id, &held)
 	wait := newDeployWait(held.ID, time.UnixMilli(held.Since), landings, run.mask)
 	wait.opts = d.followOptions()
-	d.mu.Lock()
-	w.wait = wait
-	d.mu.Unlock()
+	if !d.takeUp(id, w, &held, wait) {
+		return
+	}
+	// What this wait follows is followed: when the duty is finished, none of it is watched again.
+	run.follows(&held)
 	d.log.Printf("%s: following the deploy %q waits for (%s)", rec.Board, clip(run.mask(run.Title), 60), run.mask(waitingFor(landings)))
 	opts := wait.opts
 	opts.Since = wait.since
@@ -822,7 +838,7 @@ func (d *Daemon) driveWait(ctx, wctx context.Context, id string, w *waitWorker) 
 		}
 		if refusedOnce {
 			// The board would not take the report as it was written: it is told where to look.
-			snap = waitSnapshot{report: lookYourself(landings)}
+			snap = waitSnapshot{report: cutEnd(run.mask(lookYourself(landings)), maxDeployReport)}
 		}
 		reportID := reportID(snap.report, snap.complete)
 		// On record before it is sent: when the board says which report ended the wait, what that
@@ -876,6 +892,25 @@ func (d *Daemon) driveWait(ctx, wctx context.Context, id string, w *waitWorker) 
 	}
 }
 
+// takeUp makes a worker's wait the duty's, once the board has said it holds the duty in it: the
+// record is confirmed and the wait registered in one step with the worker still being the duty's.
+// A worker a session displaced meanwhile — the session ended its wait and forgot what was asked —
+// confirms nothing, restores nothing and follows nothing.
+func (d *Daemon) takeUp(duty string, w *waitWorker, held *state.DeployWait, wait *deployWait) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.waits[duty] != w {
+		return false
+	}
+	confirmed, err := state.ConfirmAskedRunDeploy(duty, held.ID)
+	if err != nil || !confirmed {
+		d.log.Printf("the deploy wait of %s is no longer on record (confirmed %t, %v): not followed", duty, confirmed, err)
+		return false
+	}
+	w.wait = wait
+	return true
+}
+
 // lookYourself is the report for a deploy this machine cannot say more about.
 func lookYourself(landings []landing) string {
 	lines := make([]string, len(landings))
@@ -888,37 +923,72 @@ func lookYourself(landings []landing) string {
 // wakeUnknown wakes a duty the board has waiting on this machine in a wait this machine has no
 // record of: its record was lost, or was forgotten before a late request of its own arrived. Nothing
 // follows such a wait, so the duty is told to look for itself rather than left for the board's clock.
-func (d *Daemon) wakeUnknown(ctx context.Context, run *Run, duty *board.Duty) {
-	run.repoMu.Lock()
-	repos := make([]string, 0, len(run.landed))
-	for repo := range run.landed {
-		repos = append(repos, repo)
-	}
-	slices.Sort(repos)
+// The board is told until it answers: the same report each time, so the same report id. It stops
+// when ctx ends, which a session taking the duty makes it do.
+func (d *Daemon) wakeUnknown(ctx context.Context, run *Run, wait string) {
+	landed := run.landedNow()
+	repos := slices.Sorted(maps.Keys(landed))
 	lines := make([]string, 0, len(repos)+1)
 	lines = append(lines, "The runner on this machine does not know which workflows this duty's deploy wait was following, so it did not follow them.")
 	for _, repo := range repos {
-		l := landing{spec: worktree.Spec{Name: repo}, commit: run.landed[repo]}
+		l := landing{spec: worktree.Spec{Name: repo}, commit: landed[repo]}
 		lines = append(lines, "Look at the deploy of "+l.label()+" yourself: `gh run list --commit "+l.commit+"`.")
 	}
-	run.repoMu.Unlock()
 	report := cutEnd(run.mask(strings.Join(lines, "\n")), maxDeployReport)
-	call, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	if _, err := d.api.ReportDeploy(call, run.Board, run.DutyID, run.Agent, duty.DeployWait.ID, reportID(report, false), report, false); err != nil {
-		d.log.Printf("waking %s, which waits for a deploy nothing here follows: %v; the board's clock wakes it", run.DutyID, err)
-		return
+	for attempt := 1; ; attempt++ {
+		call, cancel := context.WithTimeout(ctx, 30*time.Second)
+		_, err := d.api.ReportDeploy(call, run.Board, run.DutyID, run.Agent, wait, reportID(report, false), report, false)
+		cancel()
+		switch {
+		case err == nil:
+			d.log.Printf("%s waited for a deploy nothing here followed; woken to look for itself", run.DutyID)
+			d.wake()
+			return
+		case !unknown(err):
+			// Refused: it is another wait by now, or not this machine's. Whoever has it sees to it.
+			d.log.Printf("waking %s, which waited for a deploy nothing here follows: %v", run.DutyID, err)
+			return
+		}
+		if attempt == 1 || attempt%10 == 0 {
+			d.log.Printf("waking %s, which waits for a deploy nothing here follows, try %d: %v", run.DutyID, attempt, err)
+		}
+		if !pause(ctx, attempt, nil) {
+			return
+		}
 	}
-	d.log.Printf("%s waited for a deploy nothing here followed; woken to look for itself", run.DutyID)
-	d.wake()
 }
 
 // wakeIfUnknown wakes the run's duty when the board has it waiting here and this machine has no
-// wait on record for it at all. With one on record the duty's worker starts, and sees to it.
+// wait on record for it at all. With one on record the duty's worker starts, and sees to it. The
+// waking is the duty's worker until the board has answered: a session taking the duty ends it.
 func (d *Daemon) wakeIfUnknown(ctx context.Context, run *Run, duty *board.Duty) {
-	if d.waitsHere(duty) != "" && deployRecord(run.DutyID) == nil {
-		d.wakeUnknown(ctx, run, duty)
+	here := d.waitsHere(duty)
+	if here == "" || deployRecord(run.DutyID) != nil {
+		return
 	}
+	d.mu.Lock()
+	if d.waits == nil {
+		d.waits = map[string]*waitWorker{}
+	}
+	if d.waits[run.DutyID] != nil {
+		d.mu.Unlock()
+		return
+	}
+	wctx, cancel := context.WithCancel(ctx)
+	w := &waitWorker{cancel: cancel}
+	d.waits[run.DutyID] = w
+	d.wg.Add(1)
+	d.mu.Unlock()
+	go func() {
+		defer d.wg.Done()
+		defer cancel()
+		d.wakeUnknown(wctx, run, here)
+		d.mu.Lock()
+		if d.waits[run.DutyID] == w {
+			delete(d.waits, run.DutyID)
+		}
+		d.mu.Unlock()
+	}()
 }
 
 // endWait ends whatever wait this machine has for a duty a session is about to work, or works
@@ -1009,8 +1079,18 @@ func (d *Daemon) closeWait(ctx context.Context, run *Run, id string, wait *deplo
 // when the wait turned out to be over.
 func (d *Daemon) dispatchHeld(ctx context.Context, run *Run, l landing, wait *deployWait, unseen func(string)) ([]string, bool) {
 	var follow []string
+	// Everything here is done in what is left of the wait's time: reading, pausing, and deciding to
+	// dispatch. A workflow not started by then is never started.
 	deadline := wait.since.Add(orDuration(wait.opts.Within, 60*time.Minute))
+	timed, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	workflows := l.settings.Watched()
+	late := func(from int) ([]string, bool) {
+		if ctx.Err() == nil {
+			unseen(fmt.Sprintf("Did not start %s for %s: the board could not be asked in time whether this duty still waits for it.", strings.Join(workflows[from:], ", "), l.label()))
+		}
+		return follow, ctx.Err() == nil && len(follow) > 0
+	}
 	for i, workflow := range workflows {
 		rec := deployRecord(run.DutyID)
 		if rec == nil || rec.ID != wait.id || wait.closed() {
@@ -1022,7 +1102,7 @@ func (d *Daemon) dispatchHeld(ctx context.Context, run *Run, l landing, wait *de
 		}
 		var duty *board.Duty
 		for attempt := 1; duty == nil; attempt++ {
-			call, cancel := context.WithTimeout(ctx, 20*time.Second)
+			call, cancel := context.WithTimeout(timed, 20*time.Second)
 			read, err := d.api.Get(call, run.Board, run.DutyID)
 			cancel()
 			switch {
@@ -1031,14 +1111,16 @@ func (d *Daemon) dispatchHeld(ctx context.Context, run *Run, l landing, wait *de
 			case board.IsStatus(err, http.StatusNotFound):
 				d.closeWait(ctx, run, wait.id, wait, nil)
 				return nil, false
-			case time.Now().After(deadline) || !pause(ctx, attempt, nil):
-				// Never confirmed, never started: what is left is followed, and said not to have been seen.
-				return append(follow, workflows[i:]...), ctx.Err() == nil
+			case !pause(timed, attempt, nil):
+				return late(i)
 			}
 		}
 		if d.waitsHere(duty) != wait.id {
 			d.closeWait(ctx, run, wait.id, wait, duty.DeployWait)
 			return nil, false
+		}
+		if timed.Err() != nil {
+			return late(i)
 		}
 		begun, err := state.MarkRunDispatched(run.DutyID, wait.id, l.spec.Name, workflow)
 		if err != nil || !begun {

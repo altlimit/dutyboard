@@ -354,6 +354,177 @@ func TestLandingMoreAfterAHoldWasAsked(t *testing.T) {
 	}
 }
 
+// The hold was asked for the main repository's landing and refused, or lost. Before the session
+// completes again it lands in another repository. What was asked no longer covers what landed: the
+// hold asked for now is for both, and the duty is not done while the second deploys.
+func TestLandingInAnotherRepositoryAfterAHoldWasAsked(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	for _, tc := range []struct {
+		name  string
+		first fault
+	}{
+		{"the first hold was refused for its summary", fault{status: 400}},
+		{"the first hold never arrived", fault{never: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWaitFixture(t)
+			f.net.add("/duty/deploy-wait", tc.first)
+			if _, isError := f.complete("First landing"); !isError {
+				t.Fatal("the fixture's first hold was taken")
+			}
+			tools := f.twoRepositories()
+			f.d.github = shipGitHub{list: func(repo, _ string) ([]deploy.Run, error) {
+				if repo == tools {
+					return []deploy.Run{shipRun("tools.yml", 55, "completed", "success")}, nil
+				}
+				return nil, nil
+			}}
+			text, isError := f.complete("Both repositories landed")
+			if isError || !strings.Contains(text, "deploy-site.yml for 0123456789ab; tools.yml for abcdef012345 in `tools`") {
+				t.Fatalf("duty_complete answered %q (error %t); want both landings held", text, isError)
+			}
+			rec, _ := f.record()
+			if len(rec.Deploy.Landings) != 2 || rec.Followed["tools"] != toolsSHA {
+				t.Fatalf("the hold on record is %+v, followed %v", rec.Deploy, rec.Followed)
+			}
+			f.follow()
+			seen := f.board.seen()
+			if seen.status != "queued" || seen.finishes != 0 || seen.reports[0]["complete"] != false || !strings.Contains(reportOf(seen), "Deployed: tools.yml passed for abcdef012345 in `tools`") {
+				t.Fatalf("the duty is %s after %d finishes, told %q; want it woken with the second repository's deploy", seen.status, seen.finishes, reportOf(seen))
+			}
+		})
+	}
+}
+
+// The board took the hold and its answer was lost, so the worker is who confirms it. What that wait
+// follows is followed from then on: when nothing deployed and the duty is finished, its landing is
+// not watched a second time — whatever the profile says by then, nothing is noted twice or dispatched.
+func TestALandingTheWorkerConfirmedIsNotWatchedAgain(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the gh transport double is a POSIX shell script")
+	}
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\necho \"$*\" >> '"+calls+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, method := range []string{"ci", "ci-dispatch"} {
+		f := newWaitFixture(t)
+		f.github()
+		f.net.add("/duty/deploy-wait", fault{lose: true})
+		f.complete("Shipped it")
+		f.d.views[f.run.Board].Profile.Deploy.Method = method
+		f.follow()
+		seen := f.board.seen()
+		said, _ := os.ReadFile(calls)
+		if seen.status != "done" || !slices.Equal(seen.notes, []string{nothingDeployed}) || strings.Contains(string(said), "workflow run") {
+			t.Fatalf("with the profile now %s: the duty is %s, notes %q, gh was asked %q; want one note and nothing started", method, seen.status, seen.notes, said)
+		}
+	}
+}
+
+// A worker a session displaced must not put back what the session ended: paused between its read of
+// the duty and taking the wait up, it finds the duty's worker is another, or none, and does nothing.
+func TestADisplacedWorkerRestoresNothing(t *testing.T) {
+	f := newWaitFixture(t)
+	f.net.add("/duty/deploy-wait", fault{lose: true})
+	f.complete("Shipped it") // asked, taken by the board, not confirmed here
+	rec, _ := f.record()
+	asked := *rec.Deploy
+	wait := newDeployWait(asked.ID, time.Now(), landingsOf(f.run.Board, f.run.DutyID, &asked), f.run.mask)
+	old := &waitWorker{cancel: func() {}}
+	f.d.waits = map[string]*waitWorker{f.run.DutyID: old}
+	// The worker has read the duty waiting here. Before it takes the wait up, the board's clock
+	// wakes the duty and a session claims it.
+	f.board.clock()
+	f.session()
+	if rec, _ := f.record(); rec.Deploy != nil {
+		t.Fatalf("the fixture's session left the wait on record: %+v", rec.Deploy)
+	}
+	if f.d.takeUp(f.run.DutyID, old, &asked, wait) || old.wait != nil {
+		t.Fatal("a displaced worker took the wait up")
+	}
+	rec, _ = f.record()
+	if rec.Deploy != nil || len(rec.Followed) != 0 {
+		t.Fatalf("a displaced worker put the wait back: %+v, followed %v", rec.Deploy, rec.Followed)
+	}
+	// So the session's own complete is asked of the board, not answered from a wait that is over.
+	if text, _ := f.complete("Checked it"); text == heldText {
+		t.Fatal("the session of a woken duty was told its duty still waits")
+	}
+	// Nor does a worker still registered take up a wait the record no longer names.
+	f.d.waits = map[string]*waitWorker{f.run.DutyID: old}
+	if f.d.takeUp(f.run.DutyID, old, &asked, wait) {
+		t.Fatal("a worker took up a wait that is not on record")
+	}
+	if rec, _ := f.record(); rec.Deploy != nil && rec.Deploy.ID == asked.ID && rec.Deploy.Held && rec.Followed[""] == "" {
+		t.Fatalf("a wait not on record was confirmed: %+v", rec.Deploy)
+	}
+}
+
+// A wait nobody follows is woken until the board answers, with the same report each time, and no
+// longer once a session has the duty.
+func TestAWaitNobodyFollowsIsWokenUntilTheBoardAnswers(t *testing.T) {
+	unfollowed := func(t *testing.T) (*waitFixture, *board.Duty) {
+		f := newWaitFixture(t)
+		f.complete("Shipped it")
+		duty, err := f.d.api.Get(f.ctx, f.run.Board, f.run.DutyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := state.EndRunDeploy(f.run.DutyID, duty.DeployWait.ID); err != nil {
+			t.Fatal(err)
+		}
+		return f, duty
+	}
+	t.Run("the board cannot be reached at first", func(t *testing.T) {
+		f, duty := unfollowed(t)
+		f.net.add("/duty/deploy-report", fault{status: 503}, fault{never: true}, fault{lose: true})
+		f.d.wakeIfUnknown(f.ctx, f.run, duty)
+		f.d.wakeIfUnknown(f.ctx, f.run, duty) // seen again while it is being woken: one waking
+		f.settle()
+		seen := f.board.seen()
+		if seen.status != "queued" || len(seen.reports) != 1 || seen.asked != 2 || seen.reports[0]["complete"] != false || !strings.Contains(reportOf(seen), "does not know which workflows") {
+			t.Fatalf("the duty is %s after %d reports applied of %d; want it woken once the board answered", seen.status, len(seen.reports), seen.asked)
+		}
+	})
+	t.Run("the board refuses", func(t *testing.T) {
+		f, duty := unfollowed(t)
+		f.net.add("/duty/deploy-report", fault{status: 409})
+		f.d.wakeIfUnknown(f.ctx, f.run, duty)
+		f.settle()
+		if seen := f.board.seen(); seen.asked != 0 || f.net.left("/duty/deploy-report") != 0 {
+			t.Fatalf("a refused waking was sent again: %d reports", seen.asked)
+		}
+	})
+	t.Run("a session takes the duty meanwhile", func(t *testing.T) {
+		f, duty := unfollowed(t)
+		t.Setenv("DUTYBOARD_RETRY_SECONDS", "30")
+		f.net.add("/duty/deploy-report", fault{status: 503})
+		f.d.wakeIfUnknown(f.ctx, f.run, duty)
+		f.until("the first try", func() bool { return f.net.left("/duty/deploy-report") == 0 })
+		f.board.clock()
+		start := time.Now()
+		f.session()
+		f.settle()
+		if took := time.Since(start); took > 5*time.Second || f.board.seen().asked != 0 {
+			t.Fatalf("after %s, %d reports reached the board; want the waking stopped by the session", took, f.board.seen().asked)
+		}
+	})
+	t.Run("there is a wait on record, or the duty does not wait", func(t *testing.T) {
+		f := newWaitFixture(t)
+		f.complete("Shipped it")
+		duty, _ := f.d.api.Get(f.ctx, f.run.Board, f.run.DutyID)
+		f.d.wakeIfUnknown(f.ctx, f.run, duty)
+		f.d.wakeIfUnknown(f.ctx, f.run, &board.Duty{Status: "needs_decision"})
+		f.settle()
+		if seen := f.board.seen(); seen.asked != 0 {
+			t.Fatalf("%d reports were sent for a wait that has its record", seen.asked)
+		}
+	})
+}
+
 // The summary a session completes with is the board's to judge, as for any completion: all of a
 // summary the board takes is kept, and one it refuses is refused, not shortened to fit.
 func TestTheHeldSummaryIsKeptWhole(t *testing.T) {
@@ -1017,6 +1188,44 @@ func TestDispatchesOfAHeldDuty(t *testing.T) {
 		}
 	})
 
+	t.Run("stopped between recording a dispatch and sending it: never sent, and said so", func(t *testing.T) {
+		f, calls := dispatching(t, "")
+		f.complete("Shipped it")
+		// On record as begun, and the daemon stopped before the GitHub CLI was started.
+		if begun, err := state.MarkRunDispatched(f.run.DutyID, f.firstWait(), "", "one.yml"); err != nil || !begun {
+			t.Fatal(begun, err)
+		}
+		only := shipRun("two.yml", 42, "completed", "success")
+		only.Event = "workflow_dispatch"
+		f.github(only)
+		f.restart()
+		f.settle()
+		seen := f.board.seen()
+		if got := sent(calls); !slices.Equal(got, []string{"two.yml"}) || seen.status != "queued" ||
+			!strings.Contains(reportOf(seen), "Did not see one.yml start for 0123456789ab after dispatching it.") || !strings.Contains(reportOf(seen), "Deployed: two.yml passed") {
+			t.Fatalf("dispatched %v, the duty is %s, told %q; want one.yml never sent and reported missing", got, seen.status, reportOf(seen))
+		}
+	})
+
+	t.Run("the wait's time runs out while the board is asked: nothing is started after it", func(t *testing.T) {
+		f, calls := dispatching(t, "")
+		f.d.follow.Within = 80 * time.Millisecond
+		f.complete("Shipped it")
+		gate, arrived := make(chan struct{}), make(chan struct{}, 1)
+		// The worker's own read; then the read before the first dispatch fails once, and its retry's
+		// answer is held past the wait's time.
+		f.net.add("/duty/get", fault{}, fault{status: 503}, fault{after: gate, arrived: arrived})
+		f.sessionEnds()
+		<-arrived
+		time.Sleep(120 * time.Millisecond)
+		close(gate)
+		f.settle()
+		seen := f.board.seen()
+		if got := sent(calls); len(got) != 0 || seen.status != "queued" || !strings.Contains(reportOf(seen), "Did not start one.yml, two.yml for 0123456789ab") {
+			t.Fatalf("dispatched %v after the wait's time, the duty is %s, told %q", got, seen.status, reportOf(seen))
+		}
+	})
+
 	t.Run("a restart after one dispatch sends only the other", func(t *testing.T) {
 		f, calls := dispatching(t, "#!/bin/sh\necho \"$*\" >> 'DIR/calls'\nif [ \"$3\" = two.yml ]; then : > 'DIR/entered'; while [ ! -e 'DIR/continue' ]; do sleep 0.01; done; fi\n")
 		dir := filepath.Dir(calls)
@@ -1153,6 +1362,7 @@ func TestRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.d.wakeIfUnknown(f.ctx, f.run, duty)
+		f.settle()
 		seen := f.board.seen()
 		if seen.status != "queued" || seen.reports[0]["complete"] != false || !strings.Contains(reportOf(seen), "does not know which workflows") || !strings.Contains(reportOf(seen), "gh run list --commit "+landedSHA) {
 			t.Fatalf("the duty is %s, told %q; want it woken to look for itself", seen.status, reportOf(seen))
@@ -1627,7 +1837,9 @@ func TestTheProtocolUnderFaults(t *testing.T) {
 		}
 		// 4.
 		said, _ := os.ReadFile(calls)
-		if n := strings.Count(string(said), "workflow run deploy-site.yml"); n > 1 || (dispatch && held && n != 1) || (!dispatch && n != 0) {
+		// A daemon stopped between putting a dispatch on record and sending it never sends it: with a
+		// restart, none is allowed; without one, a held duty's workflow is dispatched exactly once.
+		if n := strings.Count(string(said), "workflow run deploy-site.yml"); n > 1 || (dispatch && held && !restart && n != 1) || (!dispatch && n != 0) {
 			t.Fatalf("the workflow was dispatched %d times%s", n, why)
 		}
 	}

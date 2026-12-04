@@ -53,6 +53,29 @@ func TestRunDeployOutlivesTheSessionsRecord(t *testing.T) {
 		t.Fatalf("forgetting what was only asked: %t, %v", forgot, err)
 	}
 
+	// Whoever did not ask for the hold confirms only what the record still names, and puts nothing back.
+	if ok, err := ConfirmAskedRunDeploy(duty, "aaaa"); err != nil || ok || readRun(t, duty).Deploy != nil {
+		t.Fatalf("confirmed a wait the record had forgotten: %t, %v", ok, err)
+	}
+	if err := AskRunDeploy(duty, first); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := ConfirmAskedRunDeploy(duty, "other"); err != nil || ok || readRun(t, duty).Deploy.Held {
+		t.Fatalf("confirmed another wait: %t, %v", ok, err)
+	}
+	if ok, err := ConfirmAskedRunDeploy(duty, "aaaa"); err != nil || !ok || !readRun(t, duty).Deploy.Held || readRun(t, duty).Followed["tools"] != "bbb" {
+		t.Fatalf("confirming what the record names: %t, %v, %+v", ok, err, readRun(t, duty))
+	}
+	if _, err := EndRunDeploy(duty, "aaaa"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveRunRecord(duty, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveRunRecord(duty, &session); err != nil {
+		t.Fatal(err)
+	}
+
 	// Confirmed, its commits are followed; confirming another wait meanwhile is refused.
 	if err := AskRunDeploy(duty, first); err != nil {
 		t.Fatal(err)

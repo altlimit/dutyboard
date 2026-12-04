@@ -248,3 +248,31 @@ func (f *waitFixture) posted(wait *deployWait) string {
 	}
 	return reportOf(f.board.seen())
 }
+
+// The report sent in place of one the board refused names the landings, and so is masked and
+// bounded like any other before it is named and sent.
+func TestTheReplacementReportIsMasked(t *testing.T) {
+	f := newWaitFixture(t)
+	f.twoRepositories()
+	// A repository whose name is a value registered with the redactor.
+	const name = "qaexamplerepository"
+	f.d.secretValues[f.run.Board] = append(f.d.secretValues[f.run.Board], secretValue{Label: "REPO_NAME", Value: name})
+	f.d.extendRunMask(f.run, secretValue{Label: "REPO_NAME", Value: name})
+	f.d.views[f.run.Board].Profile.Repos[0].Name = name
+	f.d.workspaces[workspaceKey(f.run.Board, name)] = t.TempDir()
+	f.run.landed[name] = toolsSHA
+	delete(f.run.landed, "tools")
+	f.github()
+	f.net.add("/duty/deploy-report", fault{status: 413})
+	f.complete("Shipped it")
+	f.follow()
+	seen := f.board.seen()
+	report := reportOf(seen)
+	if seen.status != "queued" || strings.Contains(report, name) || !strings.Contains(report, "in `[secret:REPO_NAME]` and could not report how it went") ||
+		seen.reports[0]["report_id"] != reportID(report, false) {
+		t.Fatalf("the duty is %s, told %q; want the replacement report masked, and named by what was sent", seen.status, report)
+	}
+	if strings.Contains(fmt.Sprint(seen.holds, seen.notes), name) {
+		t.Fatalf("the value reached the board elsewhere: %v %q", seen.holds, seen.notes)
+	}
+}

@@ -119,6 +119,9 @@ type DeployWait struct {
 	// Landings are what is followed, as it was when the hold was first asked for: a retry, the end
 	// of the session and a restart all follow these, whatever the board's profile says by then.
 	Landings []DeployLanding `json:"landings"`
+	// Seen is everything the duty had landed when the hold was first asked for, by repository: a
+	// landing since then means what was asked no longer covers what landed.
+	Seen map[string]string `json:"seen,omitempty"`
 	// Dispatched are the workflows a dispatch was begun for ("repository NUL workflow"), written
 	// before each is sent: none is ever dispatched twice.
 	Dispatched []string `json:"dispatched,omitempty"`
@@ -253,6 +256,28 @@ func ConfirmRunDeploy(duty string, base RunRecord, wait DeployWait) (bool, error
 	rec.Followed = followed
 	all[duty] = rec
 	return true, WriteJSON(Path("state.json"), all, 0o600)
+}
+
+// ConfirmAskedRunDeploy is ConfirmRunDeploy for whoever did not ask for the hold itself, and so may
+// have been overtaken: it confirms only a wait the record still names, and puts nothing back.
+func ConfirmAskedRunDeploy(duty, id string) (confirmed bool, err error) {
+	err = changeRun(duty, func(rec *RunRecord) {
+		if rec.Deploy == nil || rec.Deploy.ID != id {
+			return
+		}
+		held := *rec.Deploy
+		held.Held = true
+		rec.Deploy, confirmed = &held, true
+		followed := make(map[string]string, len(rec.Followed)+len(held.Landings))
+		for repo, commit := range rec.Followed {
+			followed[repo] = commit
+		}
+		for _, l := range held.Landings {
+			followed[l.Repo] = l.Commit
+		}
+		rec.Followed = followed
+	})
+	return confirmed, err
 }
 
 // ForgetRunDeploy removes the wait id from a duty's record if the board never held it, and says

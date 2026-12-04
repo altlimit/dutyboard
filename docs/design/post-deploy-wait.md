@@ -338,6 +338,25 @@ Without this it waits for the clock.
 - A report is put in `Sent` before it is sent, and is sent whether or not that write could be made:
   a report missing from `Sent` only means a failure is not filed apart (the "record lost" row).
 - `DUTYBOARD_DEPLOY_SECONDS` still shortens `Follow` for the smokes. Go tests set `Daemon.follow`.
+- The record also keeps `Seen`: everything the duty had landed, in every repository, when the hold
+  was first asked for. "Its commits are still what the run has landed" (step 2 of `holdForDeploy`)
+  is `Seen` equal to what is landed now, so a landing in another repository since makes the record
+  stale too, and the hold then asked for covers all of it.
+- The worker confirms an asked record and registers its wait in one step, under the daemon's lock,
+  only while it is still the duty's worker and the record still names the wait (`takeUp`,
+  `state.ConfirmAskedRunDeploy`). Only the session that asked uses the confirmation that puts a
+  removed record back. A worker a session displaced restores nothing and follows nothing.
+- Once the worker has taken a wait up, its landings are followed for the worker's run too, so the
+  watch of a duty finished for nothing deploying skips them.
+- The replacement for a refused report is masked and cut like any report before it is named.
+- A wait nobody follows is woken by a worker of its own, which sends the same report until the
+  board answers or refuses, or a session takes the duty. It is not on record: after a restart the
+  board's clock is the backstop.
+- Before each dispatch, the reads, the pauses between them and the decision are all inside what is
+  left of `Within`. A workflow not started by then is not started, and the report says so ("Did not
+  start …"), instead of `missing`.
+- A daemon stopped between recording a dispatch and sending it never sends it; that workflow is
+  reported `missing`. So across a restart a workflow is dispatched once or not at all.
 
 ## What the findings become
 
