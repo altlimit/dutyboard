@@ -433,6 +433,11 @@ found nothing new.
 6. *The hosted datastore answering a query without a row another request has just put.* The
    handshake in `fileUnread` assumes a query sees committed writes, as the rest of the function
    does (locks, unique indexes). If it did not, the result is (3).
+7. *Newest first is by the clock each finish read.* `finished_at` is the wall clock of the request
+   that finished, so a clock stepped back between two finishes a moment apart lists the later one
+   below the earlier. Nothing but the order depends on it. `scripts/smoke.mjs` checks the order
+   against the times the duties recorded for that reason: a WSL2 clock that runs fast is pulled back
+   about half a second every 32 seconds, and one such step made the check fail once.
 
 **Compatibility and rollback**
 

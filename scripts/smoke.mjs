@@ -1021,6 +1021,22 @@ async function main() {
     };
     /** Which finish of a report is waiting to be read, as the console reads it from the duty. */
     const finishOf = async (duty_id) => (await dsGet("duties", duty_id, human)).report_id;
+    /**
+     * Whether the reports unread for `uid` are `want`, newest first, each row carrying the time its duty
+     * recorded for that finish. Newest is by that recorded time, which is what the rows are listed by, and
+     * not by which request came first: each finish reads the wall clock in a request of its own, and a
+     * clock can be stepped back between two requests a moment apart. A WSL2 clock that runs fast is pulled
+     * back about half a second every 32 seconds; two finishes either side of that record the later one as
+     * earlier, and it is rightly listed below. With a steady clock this is `want` in exactly the order given.
+     */
+    const unreadAre = async (token, uid, want) => {
+      const res = await dsQuery("unread_reports", { where: [{ field: "uid", op: "=", value: uid }], ...newest }, token);
+      const rows = res.docs.map((d) => ({ duty_id: d.data.duty_id, finished_at: d.data.finished_at }));
+      const recorded = await Promise.all(rows.map(async (r) => (await dsGet("duties", r.duty_id, human)).finished_at));
+      const ok = res.status === 200 && rows.length === want.length && want.every((id) => rows.some((r) => r.duty_id === id)) &&
+        rows.every((r, i) => typeof r.finished_at === "number" && r.finished_at === recorded[i] && (i === 0 || rows[i - 1].finished_at >= r.finished_at));
+      return { ok, want, status: res.status, rows };
+    };
     const boardAt = (await dsGet("projects", board, human)).created_at;
     const fileReport = async (title) => (await call("/duty/enqueue", { project_id: board, title, brief: "Summarize the readings.", report: true }, human)).duty_id;
     const finishReport = async (duty_id) => {
@@ -1134,7 +1150,8 @@ async function main() {
     // Who it is unread for, and what clears it.
     const byHand = await fileReport("Marked done by hand");
     await call("/duty/update", { duty_id: byHand, status: "done" }, member);
-    check("marked done by a member, it is unread for the owner, newest first", isDeepStrictEqual(await unread(human, ownerUid), [byHand, first]));
+    const afterByHand = await unreadAre(human, ownerUid, [byHand, first]);
+    check("marked done by a member, it is unread for the owner, newest first", afterByHand.ok, afterByHand);
     check("and not for the member who did it", isDeepStrictEqual(await unread(member, memberUid), []));
     const plain = (await call("/duty/enqueue", { project_id: board, title: "Not a report", brief: "Work." }, human)).duty_id;
     await finishReport(plain);
@@ -1146,7 +1163,8 @@ async function main() {
     const again = await rpc("tools/call", { name: "duty_complete", arguments: { duty_id: first, outcome_summary: "Steady, north gauge included." } }, 1, reporter);
     const secondId = await finishOf(first);
     check("finished again over MCP, it is another finish", !again.result.isError && /^[0-9A-HJKMNP-TV-Z]{26}$/.test(secondId || "") && secondId !== firstId, { again: again.result, firstId, secondId });
-    check("unread for everyone, at the top, including the member who read the first", isDeepStrictEqual(await unread(human, ownerUid), [first, byHand]) && isDeepStrictEqual(await unread(member, memberUid), [first]));
+    const atTheTop = await unreadAre(human, ownerUid, [first, byHand]);
+    check("unread for everyone, at the top, including the member who read the first", atTheTop.ok && isDeepStrictEqual(await unread(member, memberUid), [first]), atTheTop);
     const staleRead = await call("/reports/read", { report_ids: [firstId] }, member);
     check("reading the first finish again does not read the second", staleRead.removed === 0 && isDeepStrictEqual(await unread(member, memberUid), [first]), staleRead);
     await call("/duty/update", { duty_id: first, report: false }, human);
@@ -1161,12 +1179,16 @@ async function main() {
     await finishReport(kept);
     await call("/duty/claim", { duty_id: added }, reporter);
     await call("/duty/complete", { duty_id: added, outcome_summary: "Only an answer.", report: true }, reporter);
-    check("an agent that says so at completion makes it a report", isDeepStrictEqual(await unread(member, memberUid), [added, kept, removed]));
+    const saidSo = await unreadAre(member, memberUid, [added, kept, removed]);
+    check("an agent that says so at completion makes it a report", saidSo.ok, saidSo);
     await call("/duty/delete", { duty_id: removed, confirm: removed }, human);
-    check("a deleted report is unread for nobody", isDeepStrictEqual(await unread(human, ownerUid), [added, kept]) && isDeepStrictEqual(await unread(member, memberUid), [added, kept]));
+    const ownerAfterDelete = await unreadAre(human, ownerUid, [added, kept]);
+    const memberAfterDelete = await unreadAre(member, memberUid, [added, kept]);
+    check("a deleted report is unread for nobody", ownerAfterDelete.ok && memberAfterDelete.ok, { owner: ownerAfterDelete, member: memberAfterDelete });
     const oneBoard = await call("/reports/read", { all: true, project_id: board }, member);
     check("mark all read on one board clears the caller's rows there", oneBoard.removed === 2 && oneBoard.more === false && isDeepStrictEqual(await unread(member, memberUid), []), oneBoard);
-    check("and nobody else's", isDeepStrictEqual(await unread(human, ownerUid), [added, kept]));
+    const nobodyElses = await unreadAre(human, ownerUid, [added, kept]);
+    check("and nobody else's", nobodyElses.ok, nobodyElses);
 
     let ownerUnread = [added, kept];
     // More unread than one request takes: 201 of the owner's on this board, seeded as finishes left them.
@@ -1275,12 +1297,14 @@ async function main() {
     const leftBoard = await withAccess(other0);
     check("a member removed from the board keeps their row", isDeepStrictEqual(await unread(leftBoard, memberUid), [extra]));
     check("which names a duty they can no longer read", (await dsGet("duties", extra, leftBoard)).title === undefined);
-    check("and the owner keeps theirs", isDeepStrictEqual(await unread(human, ownerUid), [extra, ...ownerUnread]));
+    const ownerKeeps = await unreadAre(human, ownerUid, [extra, ...ownerUnread]);
+    check("and the owner keeps theirs", ownerKeeps.ok, ownerKeeps);
     const backAgain = await call("/board/members/add", { project_id: board, email: bystanderEmail }, human);
     check("they can be added again at once", backAgain.ok === true && backAgain.already === undefined, backAgain);
     const sinceRejoining = await fileReport("Since rejoining");
     await finishReport(sinceRejoining);
-    check("and what was unread is unread again, under what is finished since", isDeepStrictEqual(await unread(await withAccess(other0), memberUid), [sinceRejoining, extra]));
+    const unreadAgain = await unreadAre(await withAccess(other0), memberUid, [sinceRejoining, extra]);
+    check("and what was unread is unread again, under what is finished since", unreadAgain.ok, unreadAgain);
     await call("/reports/read", { all: true }, await withAccess(other0));
     await call("/board/members/remove", { project_id: board, uid: memberUid }, human);
     await call("/reports/read", { report_ids: [await finishOf(sinceRejoining)] }, human);
