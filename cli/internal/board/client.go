@@ -113,7 +113,9 @@ func (c *Client) Call(ctx context.Context, path, board string, body, out any) er
 }
 
 // RawMCP forwards one JSON-RPC message to the hosted MCP endpoint for board and returns the raw
-// answer (nil for a notification, which the server answers 202 with no body).
+// answer (nil for a notification, which the server answers 202 with no body). It goes with the
+// guards header, so msg must be what the bridge decoded and checked, written out again — never the
+// bytes a session sent, which the board could read as something else.
 func (c *Client) RawMCP(ctx context.Context, board string, msg []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Server+"/mcp", bytes.NewReader(msg))
 	if err != nil {

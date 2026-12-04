@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,6 +90,74 @@ type rpc struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 }
 
+// readRPC reads one message from a session the way the board will, and answers what to send it: the
+// message as decoded here, written out again. The board reads exact field names and Go matches them
+// in any case, so bytes passed through as a session wrote them can be one operation here and another
+// there ({"method":"tools/call","Method":"ping"} is a ping here and a tool call there), and every
+// request the bridge forwards carries the header that says its tool calls were checked. Only what was
+// decoded is forwarded, so the board runs the operation the checks were made for. A message that
+// could be read two ways is refused rather than guessed at: a field named twice, or one of the
+// envelope's fields (or a tool call's) spelled other than exactly. So is anything but one object: no
+// batches, which MCP no longer has and no agent sends.
+func readRPC(raw json.RawMessage) (rpc, json.RawMessage, error) {
+	var msg rpc
+	if err := plainObject(raw, "jsonrpc", "id", "method", "params"); err != nil {
+		return msg, nil, fmt.Errorf("not a JSON-RPC message the bridge forwards: %w", err)
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return msg, nil, errors.New("not a JSON-RPC message")
+	}
+	if len(msg.Params) > 0 {
+		if msg.Method == "tools/call" {
+			if err := plainObject(msg.Params, "name", "arguments"); err != nil {
+				return msg, nil, fmt.Errorf("not a tool call the bridge forwards: %w", err)
+			}
+		}
+		// Written out again too, so nothing beneath the envelope is named twice either.
+		dec := json.NewDecoder(bytes.NewReader(msg.Params))
+		dec.UseNumber()
+		var params any
+		if err := dec.Decode(&params); err != nil {
+			return msg, nil, errors.New("not a JSON-RPC message")
+		}
+		msg.Params, _ = json.Marshal(params)
+	}
+	forwarded, err := json.Marshal(msg)
+	return msg, forwarded, err
+}
+
+// plainObject says why obj is not a JSON object whose fields each have one name and appear once, with
+// any of fields spelled exactly. Only its own fields are looked at, not what they hold.
+func plainObject(obj json.RawMessage, fields ...string) error {
+	dec := json.NewDecoder(bytes.NewReader(obj))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return errors.New("send one JSON object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return errors.New("send one JSON object")
+		}
+		key, _ := t.(string)
+		if seen[key] {
+			return fmt.Errorf("%q is given twice", key)
+		}
+		seen[key] = true
+		for _, f := range fields {
+			// The same folding encoding/json matches field names by, so "paramſ" counts as "params".
+			if key != f && strings.EqualFold(key, f) {
+				return fmt.Errorf("%q must be spelled %q", key, f)
+			}
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return errors.New("send one JSON object")
+		}
+	}
+	return nil
+}
+
 func rpcResult(id json.RawMessage, result any) json.RawMessage {
 	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 	return b
@@ -135,9 +204,10 @@ func within(p, dir string) bool {
 
 // MCP answers one message from `dutyboard mcp`.
 func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMessage) (json.RawMessage, error) {
-	var msg rpc
-	if err := json.Unmarshal(raw, &msg); err != nil {
-		return nil, errors.New("not a JSON-RPC message")
+	// From here on the session's own bytes are not sent anywhere: only what was decoded from them.
+	msg, decoded, err := readRPC(raw)
+	if err != nil {
+		return nil, err
 	}
 	s, err := d.sessionFor(runToken, cwd)
 	if err != nil {
@@ -146,13 +216,13 @@ func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMess
 
 	switch msg.Method {
 	case "initialize":
-		reply, err := d.forwardMCP(ctx, s, raw)
+		reply, err := d.forwardMCP(ctx, s, decoded)
 		if err != nil || reply == nil || s.run == nil {
 			return reply, err
 		}
 		return sessionInstructions(reply, s)
 	case "tools/list":
-		reply, err := d.forwardMCP(ctx, s, raw)
+		reply, err := d.forwardMCP(ctx, s, decoded)
 		if err != nil || reply == nil {
 			return reply, err
 		}
@@ -169,7 +239,7 @@ func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMess
 		// A person who wrote on the duty since the session last looked is heard now, not at the finish.
 		return d.withNotes(ctx, s.run, p.Name, reply), nil
 	default:
-		return d.forwardMCP(ctx, s, raw)
+		return d.forwardMCP(ctx, s, decoded)
 	}
 }
 
