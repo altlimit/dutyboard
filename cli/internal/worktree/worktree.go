@@ -30,6 +30,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/altlimit/dutyboard/cli/internal/redact"
 )
@@ -252,6 +253,10 @@ func (m *Manager) Exists(s Spec) bool {
 // if there is one (a snapshot left by another machine is restored on top), else a new branch from
 // the latest base. A new worktree takes the board's caches, gets the linked folder's untracked files
 // the profile names, and runs prep when its inputs differ from what the caches were built from.
+//
+// The base is the remote's, as just fetched — never the linked folder's own branch, which is the
+// person's and may be far behind; Ensure leaves it where it is. A remote that cannot be fetched is an
+// error, not a reason to start the duty from whatever was fetched last.
 func (m *Manager) Ensure(ctx context.Context, s Spec) (path string, created bool, err error) {
 	if !safeID.MatchString(s.Board) || !safeID.MatchString(s.DutyID) || (s.Name != "" && !safeID.MatchString(s.Name)) {
 		return "", false, fmt.Errorf("refusing a worktree for board %q duty %q", s.Board, s.DutyID)
@@ -267,22 +272,31 @@ func (m *Manager) Ensure(ctx context.Context, s Spec) (path string, created bool
 	}
 
 	remote := Remote(ctx, s.Repo)
+	if remote != "" {
+		if err := m.fetch(ctx, s, remote); err != nil {
+			return "", false, err
+		}
+		if s.Base == "" {
+			m.learnRemoteHead(ctx, s.Repo, remote)
+		}
+	}
 	base := s.Base
 	if base == "" {
 		base = DefaultBranch(ctx, s.Repo, remote)
 	}
 	baseRef := base
 	if remote != "" {
-		if _, err := git(ctx, s.Repo, "fetch", "--quiet", remote); err != nil {
-			m.logf("fetch failed, starting from what is here: %v", err)
-		} else {
-			baseRef = remote + "/" + base
-		}
+		baseRef = remote + "/" + base
 	}
 
 	if _, err := git(ctx, s.Repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+s.Branch()); err == nil {
 		if _, err := git(ctx, s.Repo, "worktree", "add", path, s.Branch()); err != nil {
 			return "", false, err
+		}
+		// A snapshot is the branch's head plus edits made on it: moving the branch under one would
+		// turn everything the base changed since into edits that undo it.
+		if remote != "" && !m.restoreSnapshot(ctx, s, path, remote) {
+			m.catchUp(ctx, s, path, baseRef)
 		}
 	} else {
 		// The folder may be left from a worktree git no longer knows about; clear it so add can work.
@@ -290,11 +304,65 @@ func (m *Manager) Ensure(ctx context.Context, s Spec) (path string, created bool
 		if _, err := git(ctx, s.Repo, "worktree", "add", "-b", s.Branch(), path, baseRef); err != nil {
 			return "", false, err
 		}
-	}
-	if remote != "" {
-		m.restoreSnapshot(ctx, s, path, remote)
+		if remote != "" {
+			m.restoreSnapshot(ctx, s, path, remote)
+		}
 	}
 	return path, true, m.prepareNew(ctx, s, path)
+}
+
+// fetchAttempts and fetchRetryDelay bound how long a new worktree waits for its remote: a moment's
+// network trouble is tried again, a remote that stays unreachable is reported.
+var (
+	fetchAttempts   = 3
+	fetchRetryDelay = 2 * time.Second
+)
+
+// fetch brings the linked folder's view of the remote up to date before a worktree is made from it.
+// Starting from what was fetched last would build the duty on code the remote may have moved past,
+// and nobody would know; so when every attempt fails, the error says so and no worktree is made.
+func (m *Manager) fetch(ctx context.Context, s Spec, remote string) error {
+	var err error
+	for attempt := 1; ; attempt++ {
+		if _, err = git(ctx, s.Repo, "fetch", "--quiet", remote); err == nil {
+			return nil
+		}
+		if attempt == fetchAttempts {
+			break
+		}
+		m.logf("fetching %s failed (attempt %d of %d), trying again: %v", remote, attempt, fetchAttempts, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(fetchRetryDelay * time.Duration(attempt)):
+		}
+	}
+	// The remote's URL can carry a token, and git's message names the URL.
+	return fmt.Errorf("could not fetch from remote %q after %d attempts, so no worktree was made from a base that may be out of date: %s",
+		remote, fetchAttempts, s.maskOutput(err.Error()))
+}
+
+// learnRemoteHead records which branch is the remote's default when the clone has no record of it —
+// a clone made with `git init` and `remote add`, or one whose record was deleted. Without it,
+// DefaultBranch falls back to the linked folder's current branch, which may be a person's feature
+// branch. Best-effort: a remote that will not say leaves that fallback in place.
+func (m *Manager) learnRemoteHead(ctx context.Context, repo, remote string) {
+	if _, err := git(ctx, repo, "symbolic-ref", "--quiet", "refs/remotes/"+remote+"/HEAD"); err == nil {
+		return
+	}
+	if _, err := git(ctx, repo, "remote", "set-head", remote, "--auto"); err != nil {
+		m.logf("could not learn the default branch of %s: %v", remote, err)
+	}
+}
+
+// catchUp fast-forwards a duty branch a worktree was just made from to the fresh base, so a branch
+// with no commits of its own starts from the latest code: nothing on it can be lost. A branch with
+// commits the base lacks cannot fast-forward, and keeps them as they are — integration rebases them
+// onto the base when they land.
+func (m *Manager) catchUp(ctx context.Context, s Spec, path, baseRef string) {
+	if _, err := git(ctx, path, "merge", "--ff-only", "--quiet", baseRef); err != nil {
+		m.logf("%s stays where it is, with commits %s does not have: %v", s.Branch(), baseRef, err)
+	}
 }
 
 func (m *Manager) prepareNew(ctx context.Context, s Spec, path string) error {
@@ -509,16 +577,19 @@ func (m *Manager) Snapshot(ctx context.Context, s Spec, mask *redact.Masker) err
 	return err
 }
 
-func (m *Manager) restoreSnapshot(ctx context.Context, s Spec, path, remote string) {
+// restoreSnapshot puts back the state another machine left the duty's worktree in, and answers
+// whether there was a snapshot to restore.
+func (m *Manager) restoreSnapshot(ctx context.Context, s Spec, path, remote string) bool {
 	ref := "refs/dutyboard/wip/" + s.DutyID
 	if _, err := git(ctx, path, "fetch", "--quiet", remote, "+"+ref+":"+ref); err != nil {
-		return // no snapshot: the common case
+		return false // no snapshot: the common case
 	}
 	if _, err := git(ctx, path, "restore", "--source="+ref, "--worktree", "--", "."); err != nil {
 		m.logf("restoring the snapshot of %s failed: %v", s.DutyID, err)
-		return
+		return true // there is one, half restored: the branch must not move under it
 	}
 	m.logf("restored the snapshot another machine left for %s", s.DutyID)
+	return true
 }
 
 func tail(s string, n int) string {
