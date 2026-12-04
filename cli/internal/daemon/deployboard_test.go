@@ -307,7 +307,15 @@ func (t *faultTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		case f.arrived <- struct{}{}:
 		default:
 		}
-		<-f.after
+		select {
+		case <-f.after:
+		case <-req.Context().Done():
+			// The daemon gave up on the answer, as the real transport lets it.
+			if err == nil {
+				res.Body.Close()
+			}
+			return nil, req.Context().Err()
+		}
 	}
 	if f.lose && err == nil {
 		res.Body.Close()

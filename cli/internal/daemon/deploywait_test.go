@@ -453,6 +453,46 @@ func TestADisplacedWorkerRestoresNothing(t *testing.T) {
 	if text, _ := f.complete("Checked it"); text == heldText {
 		t.Fatal("the session of a woken duty was told its duty still waits")
 	}
+	// The session asks for the same wait again, and nothing is known of the answer. The displaced
+	// worker, which once read the duty waiting, must not confirm what the session only asked.
+	f.board.set(func(b *waitBoard) { b.status, b.wait = "active", nil })
+	f.net.add("/duty/deploy-wait", fault{never: true})
+	f.run.followed = nil
+	if err := state.SaveRunRecord(f.run.DutyID, nil); err != nil {
+		t.Fatal(err)
+	}
+	fresh := state.RunRecord{Board: f.run.Board, Agent: f.run.Agent, Landed: map[string]string{"": landedSHA}}
+	if err := state.SaveRunRecord(f.run.DutyID, &fresh); err != nil {
+		t.Fatal(err)
+	}
+	if text, isError := f.complete("Shipped it"); !isError || !strings.Contains(text, "call duty_complete again") {
+		t.Fatalf("the fixture's second hold answered %q", text)
+	}
+	f.d.mu.Lock()
+	delete(f.d.waits, f.run.DutyID)
+	f.d.mu.Unlock()
+	if f.d.takeUp(f.run.DutyID, old, &asked, wait) {
+		t.Fatal("a displaced worker confirmed what a later session asked")
+	}
+	if rec, _ := f.record(); rec.Deploy == nil || rec.Deploy.Held || len(rec.Followed) != 0 {
+		t.Fatalf("what the session asked is on record as %+v, followed %v; want it asked, not held", rec.Deploy, rec.Followed)
+	}
+	// And a worker that is not the duty's follows and reports nothing, whatever the board says.
+	f.board.set(func(b *waitBoard) {
+		b.status, b.wait = "blocked", &board.DeployWait{ID: asked.ID, MachineID: waitMachine}
+	})
+	f.d.github = shipGitHub{list: func(string, string) ([]deploy.Run, error) {
+		t.Error("a displaced worker followed the deploy")
+		return nil, nil
+	}}
+	f.d.driveWait(f.ctx, f.ctx, f.run.DutyID, old)
+	f.settle()
+	if seen := f.board.seen(); seen.asked != 0 {
+		t.Fatalf("a displaced worker reported %d times", seen.asked)
+	}
+	if _, err := state.ForgetRunDeploy(f.run.DutyID, asked.ID); err != nil {
+		t.Fatal(err)
+	}
 	// Nor does a worker still registered take up a wait the record no longer names.
 	f.d.waits = map[string]*waitWorker{f.run.DutyID: old}
 	if f.d.takeUp(f.run.DutyID, old, &asked, wait) {
@@ -1226,6 +1266,30 @@ func TestDispatchesOfAHeldDuty(t *testing.T) {
 		}
 	})
 
+	t.Run("the board cannot be asked: the dispatch is given up when the wait's time is out, not later", func(t *testing.T) {
+		for _, stuck := range []string{"every read fails, with long pauses between", "a read's answer never comes"} {
+			f, calls := dispatching(t, "")
+			t.Setenv("DUTYBOARD_RETRY_SECONDS", "30")
+			f.d.follow.Within = 150 * time.Millisecond
+			f.complete("Shipped it")
+			gate := make(chan struct{})
+			if stuck == "a read's answer never comes" {
+				f.net.add("/duty/get", fault{}, fault{after: gate, arrived: make(chan struct{}, 1)})
+			} else {
+				f.net.add("/duty/get", fault{}, fault{status: 503})
+			}
+			start := time.Now()
+			f.sessionEnds()
+			f.until("the report", func() bool { return f.board.seen().status == "queued" })
+			took := time.Since(start)
+			close(gate)
+			f.settle()
+			if got := sent(calls); took > 5*time.Second || len(got) != 0 || !strings.Contains(reportOf(f.board.seen()), "Did not start one.yml, two.yml") {
+				t.Fatalf("%s: after %s, dispatched %v, told %q", stuck, took, got, reportOf(f.board.seen()))
+			}
+		}
+	})
+
 	t.Run("a restart after one dispatch sends only the other", func(t *testing.T) {
 		f, calls := dispatching(t, "#!/bin/sh\necho \"$*\" >> 'DIR/calls'\nif [ \"$3\" = two.yml ]; then : > 'DIR/entered'; while [ ! -e 'DIR/continue' ]; do sleep 0.01; done; fi\n")
 		dir := filepath.Dir(calls)
@@ -1460,13 +1524,15 @@ func TestOneWorkerAndNoSessionBesideIt(t *testing.T) {
 		t.Fatal("a worker was started beside the duty's session")
 	}
 	f.sessionEnds()
-	f.d.startWait(f.ctx, f.run.DutyID)
-	f.d.startWaits(f.ctx)
 	f.until("the worker's watch", func() bool {
 		f.d.mu.Lock()
 		defer f.d.mu.Unlock()
 		return f.d.waits[f.run.DutyID] != nil && f.d.waits[f.run.DutyID].wait != nil
 	})
+	// With the worker following, another is asked for: there is one already.
+	f.d.startWait(f.ctx, f.run.DutyID)
+	f.d.startWaits(f.ctx)
+	time.Sleep(50 * time.Millisecond)
 	close(release)
 	f.settle()
 	if seen := f.board.seen(); listings != 1 || len(seen.reports) != 1 || seen.asked != 1 {

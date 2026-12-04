@@ -352,8 +352,9 @@ Without this it waits for the clock.
 - A wait nobody follows is woken by a worker of its own, which sends the same report until the
   board answers or refuses, or a session takes the duty. It is not on record: after a restart the
   board's clock is the backstop.
-- Before each dispatch, the reads, the pauses between them and the decision are all inside what is
-  left of `Within`. A workflow not started by then is not started, and the report says so ("Did not
+- Before each dispatch, the reads and the pauses between them are inside what is left of `Within`,
+  and a read is acted on only if it was answered inside it. A workflow not started by then is not
+  started, and the report says so ("Did not
   start …"), instead of `missing`.
 - A daemon stopped between recording a dispatch and sending it never sends it; that workflow is
   reported `missing`. So across a restart a workflow is dispatched once or not at all.

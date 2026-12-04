@@ -1119,9 +1119,6 @@ func (d *Daemon) dispatchHeld(ctx context.Context, run *Run, l landing, wait *de
 			d.closeWait(ctx, run, wait.id, wait, duty.DeployWait)
 			return nil, false
 		}
-		if timed.Err() != nil {
-			return late(i)
-		}
 		begun, err := state.MarkRunDispatched(run.DutyID, wait.id, l.spec.Name, workflow)
 		if err != nil || !begun {
 			// Not on record, not sent: the wait is no longer this record's, or cannot be written.
