@@ -21,6 +21,7 @@
 // minutes; board channel events tell it when to call sooner.
 
 import { badRequest, conflict, forbidden, notFound, str, oneOf, intIn } from "./http.js";
+import { canAfford } from "./budget.js";
 import { mintMachineKey, mintDeviceCode, userCode, machineId, requestId, sha256Hex, slugify } from "./ids.js";
 import { putOp, deleteOp } from "./store.js";
 import { writeBoard } from "./board-write.js";
@@ -622,18 +623,23 @@ async function mayRunAgents(ctx, project, uid) {
 export async function machineMe(ctx) {
   const caller = requireMachine(ctx.caller);
   const links = await myLinks(ctx);
-  const [projects, requests] = await Promise.all([
+  const checkBoardLinks = links.length > 0 && canAfford(ctx, links.length + 2);
+  const [projects, requests, boardLinkCounts] = await Promise.all([
     ctx.store.getMany("projects", links.map((l) => l.project_id)),
     openRequests(ctx, [caller.machineId]),
+    checkBoardLinks
+      ? Promise.all(links.map((l) => ctx.store.countAtMost("board_access", [{ field: "source_project_id", op: "=", value: l.project_id }], 1)))
+      : Promise.resolve(null),
   ]);
   return {
     machine: { ...machineView(caller.machineRow), agent_options: enabledAgentOptions(caller.machineRow.agent_options) },
-    links: links.map((l) => {
+    links: links.map((l, i) => {
       const p = projects.get(l.project_id);
       return {
         ...linkView(l),
         ...(p ? profileView(p) : { name: "", profile: null, runner: null, rules_version: 0 }),
         role: p && p.owner_uid === caller.ownerUid ? "owner" : "member",
+        ...(boardLinkCounts ? { has_board_links: boardLinkCounts[i] > 0 } : {}),
       };
     }),
     requests: requests.map(machineRequestView),

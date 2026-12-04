@@ -165,7 +165,8 @@ func TestDaemonToolFilteringTrimsContextOverhead(t *testing.T) {
 	raw := json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"tools":[
 		{"name":"board_profile_propose","inputSchema":{"type":"object","properties":{"duty_id":{"type":"string"},"agent_id":{"type":"string"}},"required":["duty_id"]}},
 		{"name":"duty_poll"},{"name":"duty_changes"},{"name":"duty_cancel"},
-		{"name":"duty_schedule_create"},{"name":"board_rules_submit"},
+		{"name":"duty_schedule_create"},{"name":"duty_schedule_update"},{"name":"duty_schedule_delete"},{"name":"duty_schedule_list"},{"name":"board_rules_submit"},
+		{"name":"board_links"},{"name":"board_call","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"operation":{"type":"string"},"source_duty_id":{"type":"string"}}}},
 		{"name":"duty_enqueue","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"agent_id":{"type":"string"},"source_note_ids":{"type":"array"},"role":{"type":"string"}},"required":["title"]}},
 		{"name":"duty_handoff","description":"generic","inputSchema":{"type":"object","properties":{"to_role":{"type":"string"},"agent_id":{"type":"string"}}}}
 	]}}`)
@@ -210,9 +211,42 @@ func TestDaemonToolFilteringTrimsContextOverhead(t *testing.T) {
 	}
 
 	intake := parse(&session{board: "b", run: &Run{DutyID: "d1", Kind: "work", team: softwareTeam("duty-officer")}})
-	for _, hidden := range []string{"duty_schedule_create", "board_rules_submit", "tools_list", "tools_register"} {
+	for _, hidden := range []string{"duty_schedule_create", "duty_schedule_list", "board_rules_submit", "tools_list", "tools_register"} {
 		if _, ok := intake[hidden]; ok {
 			t.Errorf("intake session should not be advertised %s", hidden)
+		}
+	}
+
+	qa := parse(&session{board: "b", run: &Run{DutyID: "d1", Kind: "work", team: softwareTeam("qa")}})
+	for _, hidden := range []string{"duty_schedule_create", "duty_schedule_update", "duty_schedule_delete", "tools_register"} {
+		if _, ok := qa[hidden]; ok {
+			t.Errorf("reviewer session should not be advertised %s", hidden)
+		}
+	}
+	if _, ok := qa["duty_schedule_list"]; !ok {
+		t.Error("reviewer session should still read schedules with duty_schedule_list")
+	}
+
+	// Older servers (HasBoardLinks == nil) keep board_links/board_call visible.
+	if _, ok := work["board_links"]; !ok {
+		t.Error("work session with unknown board links should keep board_links")
+	}
+	if _, ok := work["board_call"]; !ok {
+		t.Error("work session with unknown board links should keep board_call")
+	}
+	noLinks, hasLinks := false, true
+	d.views["b"] = board.BoardView{ProjectID: "b", HasBoardLinks: &noLinks}
+	unlinked := parse(&session{board: "b", run: &Run{DutyID: "d1", Kind: "work"}})
+	for _, hidden := range []string{"board_links", "board_call"} {
+		if _, ok := unlinked[hidden]; ok {
+			t.Errorf("unlinked board should not advertise %s", hidden)
+		}
+	}
+	d.views["b"] = board.BoardView{ProjectID: "b", HasBoardLinks: &hasLinks}
+	linked := parse(&session{board: "b", run: &Run{DutyID: "d1", Kind: "work"}})
+	for _, shown := range []string{"board_links", "board_call"} {
+		if _, ok := linked[shown]; !ok {
+			t.Errorf("linked board should advertise %s", shown)
 		}
 	}
 }

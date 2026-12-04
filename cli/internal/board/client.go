@@ -398,6 +398,8 @@ type BoardView struct {
 	Profile      *Profile `json:"profile"`
 	Runner       *Runner  `json:"runner"`
 	RulesVersion int      `json:"rules_version"`
+	// HasBoardLinks is non-nil when the server reports whether this board has any outgoing board_access grants.
+	HasBoardLinks *bool `json:"has_board_links,omitempty"`
 	// Roster says whether the board has a team; nil or an empty Intake means it has none.
 	Roster *struct {
 		Version int    `json:"version"`

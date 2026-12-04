@@ -82,6 +82,25 @@ func TestClaudeArgs(t *testing.T) {
 	if strings.Contains(allowed, "mcp__playwright,") {
 		t.Errorf("a server that lists its tools should not be allowed whole: %q", allowed)
 	}
+	if strings.Contains(","+allowed+",", ",Agent,") {
+		t.Errorf("nested Claude Agent subagents should not be enabled by default: %q", allowed)
+	}
+	jWithAgent := j
+	jWithAgent.Access.Tools = append([]string{}, j.Access.Tools...)
+	jWithAgent.Access.Tools = append(jWithAgent.Access.Tools, "Agent")
+	withAgentArgs, err := claudeArgs(jWithAgent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allowedWithAgent string
+	for i, a := range withAgentArgs {
+		if a == "--allowedTools" && i+1 < len(withAgentArgs) {
+			allowedWithAgent = withAgentArgs[i+1]
+		}
+	}
+	if !strings.Contains(","+allowedWithAgent+",", ",Agent,") {
+		t.Errorf("explicitly allowed Agent tool should be passed through: %q", allowedWithAgent)
+	}
 
 	b, err := os.ReadFile(flag("--mcp-config"))
 	if err != nil {

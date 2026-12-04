@@ -81,7 +81,9 @@ func bytesTrim(b []byte) []byte {
 // PowerShell is Claude Code's shell tool on Windows, as Bash is elsewhere: without it every command a
 // Windows session runs — node, npm, godot, the project's own scripts — waits for an approval nobody
 // is there to give.
-var claudeTools = []string{"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep", "Bash", "PowerShell", "Agent", "TodoWrite", "WebFetch", "WebSearch"}
+// Nested subagents ("Agent") are intentionally omitted by default because DutyBoard already splits
+// work across roles and duties; boards that explicitly want them can add "Agent" to allowed_tools.
+var claudeTools = []string{"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep", "Bash", "PowerShell", "TodoWrite", "WebFetch", "WebSearch"}
 
 func (c Claude) Run(ctx context.Context, j Job) Outcome {
 	if err := c.Check(ctx); err != nil {

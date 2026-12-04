@@ -38,8 +38,8 @@ const BUDGETS = {
   systemMdBytes: 24_000,
   workMdBytes: 6_500,
   daemonMcpInstructionsBytes: 4_000,
-  mcpInitInstructionsBytes: 13_000,
-  mcpToolsListBytes: 46_000,
+  mcpInitInstructionsBytes: 4_500,
+  mcpToolsListBytes: 28_000,
   maxCharterChars: 6_000,
 };
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { testStore } from "./test-store.mjs";
 import { setBoardAccess, removeBoardAccess, listBoardAccess, linkedBoards, sweepBoardAccess, BOARD_OPERATIONS } from "../functions/src/board-access.js";
 import { callLinkedBoard, handleMcp } from "../functions/src/mcp.js";
+import { machineMe } from "../functions/src/machines.js";
 import { enqueueDuty, getDuty, resolveDuty, claimDuty } from "../functions/src/duties.js";
 const { store, table } = testStore();
 const owner = { kind: "human", uid: "owner", name: "Owner" };
@@ -104,8 +105,18 @@ assert.equal((await rpc("tools/call", { name: "board_call", arguments: request("
 await removeBoardAccess(ctx(owner), { project_id: "b", source_project_id: "a" });
 assert.equal((await rpc("tools/call", { name: "board_call", arguments: request("board_rules") })).result.isError, true);
 await setBoardAccess(ctx(owner), { project_id: "b", source_project_id: "a", level: "read" });
+// machineMe reports whether each linked board has any outgoing board_access grants.
+await store.putOne("machines", "m1", { owner_uid: "other", name: "Box", created_at: 1 });
+await store.putOne("machine_links", "a:m1", { machine_id: "m1", project_id: "a", owner_uid: "other", created_at: 1 });
+await store.putOne("machine_links", "c:m1", { machine_id: "m1", project_id: "c", owner_uid: "owner", created_at: 1 });
+const machineCaller = { kind: "machine", machineId: "m1", ownerUid: "other", machineRow: { key: "m1", owner_uid: "other", name: "Box", created_at: 1 } };
+const meWithLink = await machineMe(ctx(machineCaller));
+assert.equal(meWithLink.links.find((l) => l.project_id === "a").has_board_links, true);
+assert.equal(meWithLink.links.find((l) => l.project_id === "c").has_board_links, false);
 await store.putOne("projects", "a", { owner_uid: "other", name: "Recreated A", created_at: 2 });
 await denied(() => call("board_rules"));
 assert.equal(await sweepBoardAccess(ctx(owner), "b"), 2);
 assert.equal(table("board_access").size, 0);
+const meAfterSweep = await machineMe(ctx(machineCaller));
+assert.equal(meAfterSweep.links.find((l) => l.project_id === "a").has_board_links, false);
 console.log("Board access passed: directional READ/WRITE/FULL, live membership checks, revocation, no chaining or human escalation, scoped references, isolated identities, source provenance, note approvals, MCP and deletion cleanup.");

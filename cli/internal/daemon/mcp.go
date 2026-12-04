@@ -482,10 +482,15 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 		return reply, nil
 	}
 	var team *board.Team
-	var intake bool
+	var intake, reviewer, noLinks bool
 	if s.run != nil {
 		team = s.run.Team()
-		intake = team != nil && team.Role.Intake && (s.run.Kind == "" || s.run.Kind == "work")
+		isWork := s.run.Kind == "" || s.run.Kind == "work"
+		intake = team != nil && team.Role.Intake && isWork
+		reviewer = team != nil && team.Role.Reviews && isWork
+		if v := d.view(s.board); v.HasBoardLinks != nil && !*v.HasBoardLinks {
+			noLinks = true
+		}
 	}
 	var out []map[string]any
 	for _, t := range env.Result.Tools {
@@ -496,10 +501,16 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 		if s.run != nil && name == "board_profile_propose" && s.run.Kind != "setup" {
 			continue
 		}
+		if noLinks && (name == "board_links" || name == "board_call") {
+			continue
+		}
 		if s.run != nil && s.run.Kind == "note_review" && reviewForbiddenTool(name) {
 			continue
 		}
 		if intake && (strings.HasPrefix(name, "duty_schedule_") || name == "board_rules_submit" || name == "duty_attachment_delete" || name == "duty_children" || name == "duty_wait_children") {
+			continue
+		}
+		if reviewer && (name == "duty_schedule_create" || name == "duty_schedule_update" || name == "duty_schedule_delete") {
 			continue
 		}
 		if s.run != nil && s.run.Kind == "note_review" && name == "board_call" {
@@ -579,6 +590,9 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 			continue
 		}
 		if intake && (t["name"] == "tools_list" || t["name"] == "tools_register") {
+			continue
+		}
+		if reviewer && t["name"] == "tools_register" {
 			continue
 		}
 		if s.run == nil && (t["name"] == "duty_integrate" || t["name"] == "duty_repo_open") {

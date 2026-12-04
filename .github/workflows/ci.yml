@@ -38,6 +38,10 @@ jobs:
       # The deploy folder the deploy link reads: the manifest builds from what was just built.
       - run: node scripts/build-deploy.mjs
 
+      # Static harness gates: syntax across all JS/MJS, backend access/index invariants,
+      # prompt/MCP token budgets, and CI parity for offline scripts/*-check.mjs.
+      - run: node scripts/harness.mjs --gates-only --strict-ci
+
       # Web Push encryption and VAPID signing, checked against an independent receiver. Nothing else
       # can prove them without a real browser and push service.
       - run: node scripts/webpush-check.mjs
@@ -53,7 +57,9 @@ jobs:
       - run: node scripts/readiness-check.mjs
       - run: node scripts/release-check.mjs
       - run: node scripts/release-publication-check.mjs
+      - run: node scripts/build-version-check.mjs
       - run: node scripts/notes-check.mjs
+      - run: node scripts/note-suggestions-check.mjs
       - run: node scripts/board-access-check.mjs
       - run: node scripts/mcp-features-check.mjs
       # A board's team: who reads a duty first, handing it on, the review gate, levels, the memory,
@@ -61,6 +67,24 @@ jobs:
       - run: node scripts/roster-check.mjs
       # And what the console draws from it: the record, its ranking and the office.
       - run: node scripts/team-ui-check.mjs
+      - run: node scripts/blocked-retry-check.mjs
+      - run: node scripts/budget-check.mjs
+      - run: node scripts/dashboard-check.mjs
+      - run: node scripts/delayed-check.mjs
+      - run: node scripts/delivery-check.mjs
+      - run: node scripts/deploy-profile-check.mjs
+      - run: node scripts/deploy-settings-check.mjs
+      - run: node scripts/deploy-wait-check.mjs
+      - run: node scripts/duty-removal-check.mjs
+      - run: node scripts/finished-search-check.mjs
+      - run: node scripts/livesocket-check.mjs
+      - run: node scripts/profile-stale-check.mjs
+      - run: node scripts/queued-priority-check.mjs
+      - run: node scripts/report-check.mjs
+      - run: node scripts/reports-check.mjs
+      - run: node scripts/repos-check.mjs
+      - run: node scripts/save-feedback-check.mjs
+      - run: node scripts/secrets-check.mjs
 
       # Every script parses. They are not imported by either build, so a syntax error in one
       # would otherwise surface the first time someone ran a release step.
