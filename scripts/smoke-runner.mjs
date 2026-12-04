@@ -699,10 +699,22 @@ async function main() {
     const parkedAway = await call("/duty/enqueue", { project_id: boardId, title: "[park] Then never mind", brief: "Ask, then do it." }, human);
     await until("parked before cancelling", async () => (await get(parkedAway.duty_id)).status === "needs_decision");
     check("a parked duty's worktree is kept", worktrees().includes(parkedAway.duty_id), worktrees());
-    await call("/duty/cancel", { duty_id: parkedAway.duty_id }, human);
+    // The session can still be writing its last word on the duty as it parks: a cancel that meets
+    // that write is refused as a concurrent write ("try again"), and a person tries again.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await call("/duty/cancel", { duty_id: parkedAway.duty_id }, human);
+        break;
+      } catch (err) {
+        if (attempt >= 3 || !/→ 409 .*"concurrent_write":true/.test(err.message)) throw err;
+        await sleep(500);
+      }
+    }
     const parkedGone = await until("parked worktree removed", () => !worktrees().includes(parkedAway.duty_id), 20_000);
     check("cancelling a parked duty removes the worktree it was keeping", !!parkedGone, worktrees());
-    check("and says that too", !!(await until("removal noted", async () => /Removed this duty's worktree on /.test(await thread(parkedAway.duty_id)), 20_000)),
+    // Which note the machine leaves depends on whether the session had ended when the cancel came:
+    // it stopped the session and removed the worktree, or it removed the worktree it was keeping.
+    check("and says that too", !!(await until("removal noted", async () => /Removed this duty's worktree on |Stopped this duty's session on .*removed its worktree/.test(await thread(parkedAway.duty_id)), 20_000)),
       daemonOut.split("\n").filter((l) => l.includes(parkedAway.duty_id)).slice(-12).join("\n"));
 
     // --- a board of one-off tasks: files in, files out, no repository ------------

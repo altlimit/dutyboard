@@ -34,6 +34,14 @@ async function post(url, body, token, board, expectStatus = false) {
 const auth = await post(`${base}/v1/auth/dutyboard-auth/signin`, { identifier: email, password });
 const human = auth.id_token;
 const call = (path, body, token = human, board) => post(`${base}/fn/dutyboard/board${path}`, body, token, board);
+/** A token that reads the datastore directly, as the console gets one: the function writes this
+ *  person's `boards` claim (`/me/access`), and a sign-in after that carries it. The token signed in
+ *  with at the start of a fresh emulator has no such claim, and a rule naming it refuses the read. */
+async function readToken() {
+  const access = await call("/me/access", {});
+  if (!access.refresh) return human;
+  return (await post(`${base}/v1/auth/dutyboard-auth/signin`, { identifier: email, password })).id_token;
+}
 const refused = (path, body) => post(`${base}/fn/dutyboard/board${path}`, body, human, undefined, true);
 const health = await call("/health", {});
 
@@ -139,7 +147,7 @@ async function seed(stamp) {
       const res = await post(`${base}/v1/datastore/dutyboard/ns/_default/col/duties/aggregate`, {
         where: [{ field: "project_id", op: "=", value: board }, { field: "status", op: "in", value: ["queued", "active", "needs_decision", "blocked", "failed"] }],
         metrics: [{ fn: "count", as: "n" }],
-      }, human);
+      }, await readToken());
       const have = res.groups?.[0]?.metrics?.n ?? 0;
       for (let i = have; i < to; i += 25) {
         await Promise.all(Array.from({ length: Math.min(25, to - i) }, (_, j) => call("/duty/enqueue", { project_id: board, title: `Filler ${i + j}`, brief: "x", priority: "backlog" })));

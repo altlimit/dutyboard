@@ -431,7 +431,8 @@ async function main() {
         const d = await get(id);
         return d.status === "done" && d;
       }, 180_000)));
-      const childReviews = children.map((id) => teamEvents(id).find((e) => e.event === "team-review"));
+      // The session records its review only after duty_complete returns: wait for that, too.
+      const childReviews = await Promise.all(children.map((id) => until("a piece's review recorded", () => teamEvents(id).find((e) => e.event === "team-review"), 30_000)));
       check("each piece is built, checked by QA, and integrated only into the parent",
         childDone.every((d) => d && /^Integrated into parent; not deployed\./.test(d.outcome_summary)) &&
           childReviews.every((r) => r?.role === "QA" && r.integrate?.destination === "parent" && !r.completeError && !/Not done yet/.test(r.completeText || "")) && headOf() === before && pushes().length === pushed,
