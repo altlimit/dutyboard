@@ -554,6 +554,37 @@ on `origin/main`, not inferred from queue order. Builders hand their work to QA.
    Group prepare/enqueue/wait, claims, receipts, parent import/seal/landing, retries,
    all deploy exclusions, MCP/prompt advertising, capability activation, workflow
    guard regression checks. `smoke:runner` and `smoke:team`. Roughly 2 days.
+   As built, the daemon also settles these details:
+   - The daemon sends `delivery_protocol: 1` on every request it makes for a duty (claim, both
+     polls, checkpoint, usage, notes, deploy wait/report) and on every tool call it passes on for
+     a session it runs. It drops the field from what a session sends; an interactive session in a
+     linked folder never sends it, so it can never create or join a group.
+   - A group needs a profile that names its main repository (`repo_url`), and a clone on the
+     bound machine of every configured repository. Prepare is refused otherwise; nothing is filed.
+   - The prepare operation ID is derived from the generation and seed heads, so a lost reply is
+     replayed. `duty_wait_children` records committed parent changes since filing as new seeds
+     with the same prepare call; a dirty parent or one that diverged from its accumulator is refused.
+   - A child that finds a sibling's contribution pending waits for it, for up to three minutes, and
+     then asks the session to integrate again. A begin whose reply was lost is adopted from the
+     parent's `delivery_pending`. A conflict or failed test before any ref moved aborts the
+     reservation, so siblings continue; the conflict stays in the child's worktree.
+   - The seal operation ID is written to the parent's run record before it is sent, and reused
+     until it is known to have been taken. Seal inputs are the accumulator heads. The parent's own
+     reviewed commits since its import are published on top of them; each sealed head must be in
+     the published history. A repository the parent opened after filing is refused at seal.
+   - Publication intents and per-repository outcomes are kept in `RunRecord.Delivery` until the
+     duty's record ends. A failure before any intent was recorded unseals the group at once; after
+     one, the group stays sealed and a retry integrates only the repositories without an outcome.
+   - A claim's brief carries only the group summary, so a parent resumed after its children reads
+     the duty for the announced heads before importing. Resumed while sealed or delivered (a restart
+     under its landing), it is told so and nothing is imported again.
+   - A pull request without a number (no GitHub CLI, so only a compare link) is recorded as `branch`.
+   - Once delivered, `duty_integrate` answers the delivered commit with `no_op: true`, so nothing
+     is deployed twice; the record's landings are restored from the board's result if missing.
+   - Children keep the board's general secrets section, which a test command may need, and are told
+     never to use a secret to deploy, push or publish. Deploy commands, deploy targets, CI watch
+     lines and post-deploy instructions are omitted for them.
+   - `scripts/workflow-guard-check.mjs` checks both release workflows and the publisher's ref check.
 4. **Console relationship and progress** — Engineer, `parent-delivery-4-console`.
    Duty `duty_01M8Y4HDND9MZWSVZSTXV721PK`.
    Depends on 1 and uses 3 for complete browser exercise. Parent/child detail and row

@@ -167,7 +167,7 @@ func Check(ctx context.Context, linked []board.BoardView, enabled []board.AgentO
 		items = append(items, it)
 	}
 	items = append(items, dutyLinksItem())
-	items = append(items, deployChecksItem(linked))
+	items = append(items, deployChecksItem(linked), deliveryItem())
 
 	// What a board is waiting on first, then the rest, each in the order above.
 	sort.SliceStable(items, func(i, j int) bool { return rank(items[i]) < rank(items[j]) })
@@ -405,6 +405,17 @@ func deployChecksItem(linked []board.BoardView) Item {
 		}
 	}
 	return it
+}
+
+// DeliveryKey is the readiness item that tells the board this dutyboard runs grouped delivery
+// (protocol 1): private child contributions, parent-only publication, and every deploy guard for
+// children. The board offers, and lets this machine claim or change, a delivery group's duties only
+// while it reports this item as ok and sends the protocol with each request.
+const DeliveryKey = "parent_child_delivery_v1"
+
+func deliveryItem() Item {
+	return Item{Key: DeliveryKey, Label: "Grouped delivery", State: OK,
+		Detail: "delivery children integrate privately into their parent; only the parent lands and deploys the combined work"}
 }
 
 // boardSecretsItem is present when a board this machine works names a secret of its own. Its presence

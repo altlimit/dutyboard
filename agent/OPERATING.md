@@ -133,6 +133,31 @@ you to read what reviewers keep sending back and propose the smallest changes th
 prevented it — to charters with `board_roster_submit` (the whole team), to the rules with
 `board_rules_submit` (the whole rules) — and a person decides on each.
 
+## Grouped delivery: children never deploy
+
+A duty can be delivered in pieces that land together. **Delivery children never deploy. Their
+verified changes accumulate in their parent's private work; only the parent delivers the combined
+result.** This needs a `dutyboard` daemon that speaks the delivery protocol; the board refuses the
+group to anything else.
+
+- **As the parent:** commit everything first. File each piece with `duty_enqueue` and
+  `delivery_parent_id` set to the duty you hold, then call `duty_wait_children` and stop. Your
+  machine records your committed work as the group's starting point before the first piece is
+  filed. You come back once every child has finished, with their combined work already merged
+  into your worktree: review it, test the whole, then `duty_integrate` lands it once — the board's
+  way, push, squash, pull request or branch — and `duty_complete`. Only that landing deploys, and
+  only it is followed for a post-deploy check.
+- **As a child:** work as usual on your own branch. `duty_integrate` adds your tested commits to the
+  parent's private work on this machine and answers `destination: "parent"`; it pushes nothing,
+  opens no pull request and deploys nothing. Then `duty_complete`: the outcome reads
+  "Integrated into parent; not deployed." Never push, open a pull request, deploy, run a deploy
+  command or use `with-secrets` to publish; the deploy tools are not offered and are refused anyway.
+  Work you file while holding a child joins the same parent.
+- A failed child is the parent's to settle: fix its part in the parent, file a new child and wait
+  again, or ask a person to exclude it.
+- A legacy blocking dependency (`immediate_blocker`, or `parent_id`) is not a delivery child: it
+  interrupts the duty that filed it, lands on its own, and resumes that duty.
+
 ## The team's memory
 
 The board keeps one short memory for its agents: what the next session must know about this project

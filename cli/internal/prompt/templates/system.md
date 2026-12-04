@@ -102,7 +102,8 @@ These are in force on this board. Follow them in everything you do for this duty
 {{- end}}
 {{- if .Deploy.Method}}
 - Deploys by: {{.Deploy.Method}}{{with .Deploy.Watched}} ({{join . ", "}}){{end}}{{if and (eq .Deploy.Method "command") (not $.HasDeployCommand)}} (no deploy command configured){{else if .Deploy.Command}} — `{{.Deploy.Command}}`{{end}}
-{{- if eq .Deploy.Method "ci" "ci-dispatch"}} — the daemon watches CI after your work lands; do not trigger or wait for it yourself.{{if .Deploy.CheckAfter}} This board checks each deploy before a duty is done: when your landing deploys, `duty_complete` answers that the duty waits for its deploy. Stop then; the runner wakes this conversation with the outcome, to check the deployed work.{{end}}{{end}}
+{{- if $.Child}} — not by this duty: it is a delivery child, and only its parent delivers.
+{{- else if eq .Deploy.Method "ci" "ci-dispatch"}} — the daemon watches CI after your work lands; do not trigger or wait for it yourself.{{if .Deploy.CheckAfter}} This board checks each deploy before a duty is done: when your landing deploys, `duty_complete` answers that the duty waits for its deploy. Stop then; the runner wakes this conversation with the outcome, to check the deployed work.{{end}}{{end}}
 {{- if $.CanDeployAfterIntegration}}
 {{- $command := ""}}
 {{- if eq .Deploy.Method "command"}}
@@ -126,6 +127,22 @@ These are in force on this board. Follow them in everything you do for this duty
 {{- end}}
 {{- end}}
 {{- end}}{{end}}
+
+{{- if .Child}}
+
+# This duty is a delivery child
+
+It is one piece of `{{.Duty.DeliveryParentID}}`, delivered together with its siblings. **{{.DeliveryGuidance}}**
+
+- `duty_integrate` merges the parent's combined work into this branch, runs the tests, and adds your commits to the parent's private work. Nothing is pushed, no pull request is opened and nothing deploys; its answer says `destination: "parent"`. If it reports conflicts, resolve them here, `git add` them, `git commit --no-edit`, and integrate again.
+- Never push, open a pull request, deploy, run a deploy command, or use `with-secrets` to publish anything, and never trigger or wait for CI. The parent does all of that once, for the whole.
+- Then `duty_complete`: the board records the outcome as integrated into the parent, not deployed. Work you file while holding this duty joins the same parent.
+{{- else if and .MayGroup (not .MustHandOff)}}
+
+# Delivering in pieces
+
+To split this duty into pieces that are delivered together, commit everything first, then `duty_enqueue` each piece with `delivery_parent_id: "{{.Duty.ID}}"`, then call `duty_wait_children` and stop. **{{.DeliveryGuidance}}** This duty comes back when every child has finished, with their combined work merged into this worktree: review it, test the whole, then `duty_integrate` lands it once, and `duty_complete`. A legacy blocking dependency (`immediate_blocker`) is not a delivery child: it lands on its own.
+{{- end}}
 
 {{- if and .Tools (not .Slim)}}
 
@@ -162,6 +179,9 @@ Give a command the secrets it needs with `with-secrets`. It puts each one in tha
 
 To use one inside a command line, run a shell under it with the line in single quotes, so your own shell does not expand the variable first: `{{.WithSecrets}} API_KEY -- sh -c 'curl -H "Authorization: Bearer $API_KEY" https://…'`
 
+{{- if .Child}}
+- This duty is a delivery child: never use a secret to deploy, push or publish anything.
+{{- end}}
 - Use a secret only through `with-secrets`. Never print, echo, copy or write one to a file, commit one, or post one on the board, and never read one any other way.
 - When the duty needs a secret this machine does not have, ask on the board for the owner to set it under board settings → Secrets (`duty_checkpoint` with `set_status: "needs_decision"`), and stop. Never ask for the value itself.
 {{- end}}

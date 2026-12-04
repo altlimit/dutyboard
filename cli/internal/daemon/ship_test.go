@@ -37,10 +37,16 @@ func (b *shipBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer b.mu.Unlock()
 	switch r.URL.Path {
 	case "/duty/checkpoint", "/duty/enqueue":
-		var body map[string]string
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var raw map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		body := map[string]string{}
+		for k, v := range raw {
+			if k != "delivery_protocol" {
+				body[k] = fmt.Sprint(v)
+			}
 		}
 		if r.URL.Path == "/duty/checkpoint" {
 			b.notes = append(b.notes, body["message"])

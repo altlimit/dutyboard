@@ -407,7 +407,7 @@ const TOOLS = [
   {
     name: "duty_wait_children",
     title: "Wait for delivery children",
-    description: "Park the held delivery parent until all children are terminal, freeing its lane. When it is already ready, stay active. Requires a compatible daemon. " + DELIVERY_GUIDANCE,
+    description: "Park the held delivery parent until all children are terminal, freeing its lane, then stop: it resumes with their combined work merged in, to review, test and land once with duty_integrate. When it is already ready, stay active. Commit everything first. Requires a compatible daemon. " + DELIVERY_GUIDANCE,
     inputSchema: { type: "object", properties: {
       duty_id: s("The delivery parent you hold."),
       message: s("A checkpoint for the parent's thread."),
@@ -419,7 +419,7 @@ const TOOLS = [
     name: "duty_complete",
     title: "Finish a duty",
     description:
-      "Mark the duty done. The outcome summary is permanent and is the only record of what happened — write what changed and where, not that you finished. If this duty was blocking a parent, the parent returns to the front of the queue. Refused, once, if a person wrote a note on the duty while you worked: the refusal carries the note — act on it, then complete again." + " " + DELIVERY_GUIDANCE,
+      "Mark the duty done. The outcome summary is permanent and is the only record of what happened — write what changed and where, not that you finished. If this duty was blocking a parent, the parent returns to the front of the queue. A delivery child completes once its work is integrated into its parent; its outcome is recorded as integrated into the parent and not deployed. Refused, once, if a person wrote a note on the duty while you worked: the refusal carries the note — act on it, then complete again." + " " + DELIVERY_GUIDANCE,
     inputSchema: {
       type: "object",
       properties: {

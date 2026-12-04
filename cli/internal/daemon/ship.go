@@ -66,6 +66,9 @@ func (d *Daemon) landings(ctx context.Context, run *Run, v board.BoardView, unfo
 
 // watchDeploy follows each landing off the session's lane.
 func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, opts deploy.Options) {
+	if run.Child {
+		return // a delivery child lands nothing: only its parent's landing is watched
+	}
 	_, unfollowed := run.commits()
 	for _, l := range d.landings(ctx, run, v, unfollowed) {
 		d.wg.Add(1)
@@ -95,6 +98,9 @@ func (d *Daemon) followDeploy(ctx context.Context, run *Run, l landing, opts dep
 		}
 	}
 	defer settle()
+	if run.Child {
+		return // never a watcher or a dispatch for a delivery child, whatever its record says
+	}
 	workflows := l.settings.Watched()
 	unseen := func(msg string) {
 		watch.add(deploy.Missing, reportLine{head: msg, rest: " Look at it yourself: `gh run list --commit " + l.commit + "`.",
@@ -298,6 +304,9 @@ var altengineTools = []map[string]any{
 // deployKey is the key projects are deployed with: the deploy key, else — on a machine set up before
 // there was one — the provisioning key, if it was kept. Not one from "Sign in with altengine": that
 // reaches only the `dutyboard…` instances, never a project's own.
+// readDeployKey is how a direct deploy reads deployKey; tests count its reads.
+var readDeployKey = deployKey
+
 func deployKey() string {
 	if k, err := state.Credential(state.DeployKey); err == nil && k != "" {
 		return k
@@ -405,6 +414,11 @@ func deploysAs(v board.BoardView, kind string) bool {
 // session names only a folder or file in its own worktree and an instance the board allows.
 func (d *Daemon) altengineDeploy(ctx context.Context, s *session, name string, args map[string]any) (any, error) {
 	run := s.run
+	// Hidden from a delivery child, and refused here as well, before any key, file, lock or upload:
+	// hiding a tool is not authorization. A delivery parent deploys only what it delivered.
+	if err := d.deployRefusal(ctx, run); err != nil {
+		return nil, err
+	}
 	v := d.view(run.Board)
 	if !deploysToAltengine(v) {
 		return nil, errors.New("this board's profile does not deploy to altengine")
@@ -427,7 +441,7 @@ func (d *Daemon) altengineDeploy(ctx context.Context, s *session, name string, a
 	if !allowed {
 		return nil, fmt.Errorf("%q is not a %s instance this board may deploy to (it may deploy %s to: %s)", instance, kind, kind, strings.Join(mayDeploy, ", "))
 	}
-	key := deployKey()
+	key := readDeployKey()
 	if key == "" {
 		return nil, d.deployRefused(run, instance, "this machine has no altengine deploy key")
 	}

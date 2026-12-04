@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
+	"github.com/altlimit/dutyboard/cli/internal/prompt"
 	"github.com/altlimit/dutyboard/cli/internal/tools"
 )
 
@@ -25,6 +27,7 @@ type session struct {
 var dutyScoped = map[string]bool{
 	"duty_checkpoint": true, "duty_complete": true, "duty_fail": true, "duty_attach": true,
 	"board_profile_propose": true, "board_rules_submit": true, "duty_handoff": true, "board_roster_submit": true,
+	"duty_wait_children": true,
 }
 
 // Tools that take an agent id, which the bridge fills in so a session cannot sign as anyone else.
@@ -33,6 +36,7 @@ var takesAgent = map[string]bool{
 	"duty_set_blocker": true,
 	"duty_fail":        true, "duty_attach": true, "board_profile_propose": true, "board_rules_submit": true,
 	"duty_handoff": true, "board_roster_submit": true, "board_memory_write": true, "note_add": true,
+	"duty_wait_children": true,
 }
 
 var localTools = []map[string]any{
@@ -260,6 +264,8 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 	if s.run != nil && s.run.byBoard.Load() {
 		return toolText(msg.ID, "this duty was moved on the board and this session is being stopped: stop now", true), nil
 	}
+	// Only the daemon says it speaks the delivery protocol, and only for the sessions it runs.
+	delete(p.Arguments, "delivery_protocol")
 	if refusal := guard(s, p.Name, p.Arguments); refusal != "" {
 		return toolText(msg.ID, refusal, true), nil
 	}
@@ -324,6 +330,17 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 		if (p.Name == "duty_enqueue" || p.Name == "duty_suggest") && (s.run.Kind == "note_review" || p.Arguments["spawned_by"] == nil) {
 			p.Arguments["spawned_by"] = s.run.DutyID
 		}
+		if p.Name == "duty_enqueue" {
+			if refusal := d.beforeGroupedFiling(ctx, s.run, p.Arguments); refusal != "" {
+				return toolText(msg.ID, s.run.mask(refusal), true), nil
+			}
+		}
+		if p.Name == "duty_wait_children" {
+			if refusal := d.beforeWaitChildren(ctx, s.run); refusal != "" {
+				return toolText(msg.ID, s.run.mask(refusal), true), nil
+			}
+		}
+		p.Arguments["delivery_protocol"] = board.DeliveryProtocol
 		// A session parking its duty keeps it for this machine, where its worktree is.
 		if p.Name == "duty_checkpoint" {
 			if st, _ := p.Arguments["set_status"].(string); st == "needs_decision" || st == "blocked" {
@@ -344,6 +361,9 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 	reply, err := d.forwardMCP(ctx, s, forwarded)
 	if finishing != nil {
 		d.passedOn(ctx, finishing, reply, err)
+	}
+	if p.Name == "duty_wait_children" && s.run != nil && err == nil {
+		reply = d.afterWaitChildren(ctx, s.run, reply)
 	}
 	return reply, err
 }
@@ -384,6 +404,9 @@ func guard(s *session, name string, args map[string]any) string {
 	}
 	if name == "board_roster_submit" && !proposesTeam(s.run.Kind) {
 		return "only a duty that drafts the board's team, or proposes changes to it, hands one in"
+	}
+	if s.run.Child && strings.HasPrefix(name, "altengine_deploy_") {
+		return childNoDeploy
 	}
 	if team.MustHandOff() && (name == "duty_integrate" || name == "duty_complete" || strings.HasPrefix(name, "altengine_deploy_")) {
 		return fmt.Sprintf("as %s you do not land, deploy or complete this duty: its work is verified first. Commit it, then duty_handoff to %s with what changed, how you tested it and what to look at. Nothing is landed until they have seen it work.",
@@ -485,6 +508,9 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 		if s.run != nil && (name == "duty_handoff" && team == nil || name == "board_roster_submit" && !proposesTeam(s.run.Kind) || name == "duty_complete" && team.MustHandOff()) {
 			continue
 		}
+		if s.run != nil && s.run.Child && name == "duty_wait_children" {
+			continue // a child has no children to wait for
+		}
 		if name == "duty_handoff" && team != nil {
 			handoffTool(t, team)
 		}
@@ -495,11 +521,21 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 			case "duty_enqueue":
 				if s.run.Kind == "note_review" {
 					t["description"] = "Propose work from the note being reviewed. During this review, every enqueue is linked to the source note and stays in Needs you until a person approves it. Prefer duty_suggest to include a clarification question. Use a stable external_ref for retries. Never implement the proposal."
+				} else if s.run.Child {
+					t["description"] = "File work discovered outside this duty. While holding a delivery child, everything filed joins the same delivery parent (" + s.run.Parent + "), an immediate_blocker too; it cannot join another group or board. " + prompt.DeliveryGuidance + " Use a distinct external_ref per attempt."
 				} else {
-					t["description"] = "File work discovered outside this duty. Use next or backlog to file it and continue. immediate_blocker parks your assigned duty behind the new one: stop this session, and the daemon will schedule the blocker. The daemon supplies spawned_by for provenance. For a one-time retry use priority delayed with delay_seconds (integer 1–31536000); it becomes eligible as Next after that delay without interrupting or repeating. Use a distinct external_ref per attempt; reusing a ref preserves the original deadline."
+					t["description"] = "File work discovered outside this duty. Use next or backlog to file it and continue. immediate_blocker parks your assigned duty behind the new one: stop this session, and the daemon will schedule the blocker. The daemon supplies spawned_by for provenance. For a one-time retry use priority delayed with delay_seconds (integer 1–31536000); it becomes eligible as Next after that delay without interrupting or repeating. Use a distinct external_ref per attempt; reusing a ref preserves the original deadline. " +
+						"To deliver this duty in pieces, commit first, then file each piece with delivery_parent_id set to " + s.run.DutyID + " and call duty_wait_children: the daemon records your committed work as the group's starting point before the first piece is filed. " +
+						prompt.DeliveryGuidance + " An immediate_blocker or parent_id is a legacy blocking dependency, not a delivery child: it lands on its own."
 				}
 			case "duty_set_blocker":
 				t["description"] = "Link your assigned duty and another duty already on this board. With duty_id " + s.run.DutyID + " and blocked_by the other, your duty parks until that one is done or failed: commit what you have and stop this session; the daemon resumes it then. With blocked_by " + s.run.DutyID + " and duty_id the other, that duty waits for yours and you carry on; it must not be being worked. Use duty_enqueue with immediate_blocker instead when the work you depend on is not filed yet. Refused for a finished blocker, a link that would make duties wait for each other, and delivery group members."
+			case "duty_complete":
+				if s.run.Child {
+					t["description"] = "Mark this delivery child done once duty_integrate has added its work to the parent's private work. The board records the outcome as integrated into the parent and not deployed. Refused, once, if a person wrote a note on the duty while you worked: act on it, then complete again. " + prompt.DeliveryGuidance
+				}
+			case "duty_wait_children":
+				t["description"] = "After filing this duty's delivery children (duty_enqueue with delivery_parent_id), park it until they have all finished, then stop: the daemon resumes it with their combined work merged into this worktree, to review, test and land once with duty_integrate. If they have all finished already it stays active and merges their work now. Commit everything first. " + prompt.DeliveryGuidance
 			case "duty_checkpoint":
 				t["description"] = "Record a milestone or ask a question on your assigned duty. To request a human decision, use set_status needs_decision, a concrete message and suggested_options, then stop this session. The daemon resumes it when a person answers; do not wait or claim other work."
 			}
@@ -522,9 +558,15 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 		if s.run != nil && t["name"] == "duty_integrate" && s.run.Team().MustHandOff() {
 			continue // landing it is the reviewer's
 		}
+		if s.run != nil && s.run.Child && t["name"] == "duty_integrate" {
+			t = maps.Clone(t)
+			t["description"] = "Integrate this delivery child's committed work into its parent's private work: merge the parent's combined work into this branch, run the project's tests and add the result to the parent's work on this machine. Nothing is pushed, no pull request is opened and nothing deploys; the answer says destination: parent. " +
+				"Commit first. If it reports conflicts, resolve them, `git add` them, `git commit --no-edit`, and call it again; if tests fail, fix them, commit and call it again. duty_complete is refused until this succeeds. " + prompt.DeliveryGuidance
+		}
 		out = append(out, t)
 	}
-	if s.run != nil && s.run.Kind != "note_review" && !s.run.Team().MustHandOff() {
+	// A delivery child is never offered a deploy (and refused one it asks for anyway: deployRefusal).
+	if s.run != nil && s.run.Kind != "note_review" && !s.run.Team().MustHandOff() && !s.run.Child {
 		// Only the tools for the kinds the board allows: a board that publishes a site is not offered a
 		// function deploy it would only refuse.
 		v := d.view(s.board)
@@ -551,17 +593,43 @@ func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, 
 		// by what the board answered it (landsNoMore).
 		run.holdMu.Lock()
 		defer run.holdMu.Unlock()
+		v := d.view(run.Board)
+		if run.Child {
+			// A delivery child's work goes to its parent's private work, and nowhere else. It lands
+			// nothing anyone deploys or waits for, so it raises no landing fence: the fence keeps a late
+			// complete from finishing a duty past a landing whose deploy is unchecked, and a child has
+			// none. Its parent's publication is a landing, and is fenced (landsNoMore below).
+			if run.finish == finishDone {
+				return toolText(id, finishedWords, true), true
+			}
+			run.set("integrating", "")
+			d.report(ctx, run.Board)
+			defer run.set("working", "")
+			answer, refusal := d.contributeChild(ctx, run, v)
+			if refusal != "" {
+				return toolText(id, run.mask(refusal), true), true
+			}
+			return toolJSON(id, answer, false), true
+		}
 		if words, held := d.landsNoMore(ctx, run, s.agent); held {
 			return toolText(id, words, true), true
 		}
-		v := d.view(run.Board)
 		run.set("integrating", "")
 		d.report(ctx, run.Board)
+		defer run.set("working", "")
+		// A delivery parent — one prepared on this machine or claimed as one — delivers its group.
+		if run.grouped.Load() {
+			if answer, isErr, refusal := d.integrateGroup(ctx, run, v); refusal != "" {
+				return toolText(id, run.mask(refusal), true), true
+			} else if answer != nil {
+				return toolJSON(id, answer, isErr), true
+			}
+		}
 		if failed := d.prepared(ctx, run); failed != "" {
 			run.set("working", "")
 			return toolText(id, "this worktree was not prepared yet, and preparing it failed, so nothing was landed — get it ready (the board's prep command below), then integrate again:\n\n"+failed, true), true
 		}
-		main, all, err := d.integrateAll(ctx, run, v)
+		main, all, err := d.integrateAll(ctx, run, v, nil)
 		run.set("working", "")
 		if err != nil {
 			return toolText(id, "integration failed: "+err.Error(), true), true
@@ -576,12 +644,7 @@ func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, 
 		if len(boardRepos(v)) == 0 {
 			return toolJSON(id, main, !main.OK), true
 		}
-		// The main repository's answer, as on a board with one repository, with every repository's beside it.
-		answer := map[string]any{}
-		if b, err := json.Marshal(main); err == nil {
-			_ = json.Unmarshal(b, &answer)
-		}
-		answer["ok"], answer["repos"] = ok, all
+		answer := integrationAnswer(main, all, v)
 		return toolJSON(id, answer, !ok), true
 	case "duty_repo_open":
 		if s.run == nil {

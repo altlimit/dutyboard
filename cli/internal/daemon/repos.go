@@ -93,7 +93,11 @@ func (d *Daemon) openRepo(ctx context.Context, run *Run, v board.BoardView, name
 	if spec.Repo == "" {
 		return "", "", fmt.Errorf("repository %q is not cloned on this machine yet", name)
 	}
-	path, _, err = d.wt.Ensure(ctx, spec)
+	if run.Child {
+		path, err = d.openChild(ctx, run, v, name)
+	} else {
+		path, _, err = d.wt.Ensure(ctx, spec)
+	}
 	var prepErr *worktree.PrepError
 	switch {
 	case errors.As(err, &prepErr) && path != "":
@@ -203,8 +207,9 @@ type RepoResult struct {
 // integrateAll lands the main repository, then each opened one in the board's order, stopping at the
 // first that does not land. Repositories already landed come back as nothing to integrate, so calling
 // it again after fixing one carries on where it stopped. Answers the main repository's result and
-// every repository's.
-func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView) (*worktree.Result, []RepoResult, error) {
+// every repository's. publish is set for a delivery parent's sealed combined work: only the sealed
+// repositories are integrated, merged rather than rebased, each once, with its outcome recorded.
+func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView, publish *groupPublish) (*worktree.Result, []RepoResult, error) {
 	run.repoMu.Lock()
 	defer run.repoMu.Unlock()
 	opts := worktree.IntegrateOptions{Mode: modeFor(ctx, v, run.Spec), Title: run.mask(run.Title), Body: "DutyBoard duty " + run.DutyID, Mask: run.masker}
@@ -216,8 +221,13 @@ func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView) 
 		opts worktree.IntegrateOptions
 	}
 	repos := []integration{{spec: run.Spec, opts: opts}}
+	if publish != nil {
+		if _, sealed := publish.sealedHead(""); !sealed {
+			repos = nil
+		}
+	}
 	for _, r := range boardRepos(v) {
-		if !run.isOpen(r.Name) {
+		if _, sealed := publish.sealedHeadOf(r.Name); !run.isOpen(r.Name) || publish != nil && !sealed {
 			continue
 		}
 		spec := d.repoSpec(ctx, run.Board, run.DutyID, r)
@@ -228,6 +238,9 @@ func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView) 
 	}
 	for i := range repos {
 		repo := &repos[i]
+		if publish != nil {
+			repo.opts.Grouped = publish.options(run.DutyID, repo.spec.Name)
+		}
 		head, err := d.wt.CheckSecrets(ctx, repo.spec, run.masker())
 		if err != nil {
 			return nil, nil, repoError(repo.spec, err)
@@ -237,9 +250,21 @@ func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView) 
 	var main *worktree.Result
 	var results []RepoResult
 	for _, repo := range repos {
-		res, err := d.wt.Integrate(ctx, repo.spec, d.lock(workspaceKey(run.Board, repo.spec.Name)), repo.opts)
-		if err != nil {
-			return main, results, repoError(repo.spec, err)
+		var res *worktree.Result
+		var err error
+		if o, done := publish.doneOf(repo.spec.Name); done {
+			// Settled by an earlier attempt: delivered once, never again.
+			res = &worktree.Result{OK: true, Mode: worktree.Mode(o.Mode), Commit: o.Head, NoOp: o.Mode == "no_changes", Message: "already delivered"}
+		} else {
+			res, err = d.wt.Integrate(ctx, repo.spec, d.lock(workspaceKey(run.Board, repo.spec.Name)), repo.opts)
+			if err != nil {
+				return main, results, repoError(repo.spec, err)
+			}
+			if publish != nil && res.OK {
+				if err := publish.settle(run.DutyID, repo.spec.Name, res); err != nil {
+					return main, results, repoError(repo.spec, fmt.Errorf("recording its delivery: %w", err))
+				}
+			}
 		}
 		if main == nil {
 			main = res

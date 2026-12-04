@@ -369,7 +369,7 @@ func TestIntegrationPreflightsSecondaryBeforePushingMain(t *testing.T) {
 	v.Profile.Repos = []board.Repo{{Name: second.Name, DefaultBranch: "main"}}
 	commitGuardFile(t, d.wt.PathOf(run.Spec), "clean.txt", "clean")
 	commitGuardFile(t, d.wt.PathOf(second), "leak.txt", runTestSecret)
-	_, _, err := d.integrateAll(ctx, run, v)
+	_, _, err := d.integrateAll(ctx, run, v, nil)
 	if err == nil || !strings.Contains(err.Error(), `repository "tools"`) || !strings.Contains(err.Error(), runTestMarker) || strings.Contains(err.Error(), runTestSecret) {
 		t.Fatalf("secondary repository did not stop integration: %v", err)
 	}

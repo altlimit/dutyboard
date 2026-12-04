@@ -29,6 +29,25 @@ This board checks each deploy before a duty is done.{{with .Board.Profile}}{{if 
 - Never wait for or poll a deploy yourself.
 {{- end}}
 
+{{- with .Delivery}}
+
+Every delivery child of this duty has finished:
+{{range .Children}}- `{{.ID}}` {{.Title}} — {{.Status}}, contribution {{.State}}{{if .Reason}} ({{.Reason}}){{end}}
+{{end}}
+{{- if eq .Phase "delivered"}}
+Their combined work has already landed. `duty_integrate` answers that landing again without landing anything twice; then `duty_complete`. {{$.DeliveryGuidance}}
+{{- else if eq .Phase "sealed"}}
+Their combined work is sealed and being landed. `duty_integrate` finishes landing it, once for every child; then `duty_complete`. {{$.DeliveryGuidance}}
+{{- else}}
+{{- if .Imported}}
+Their combined work is merged into this worktree ({{join .Imported ", "}}).{{end}}
+{{- if .Problem}}
+Merging their combined work into this worktree stopped: {{.Problem}}
+Resolve that here first (`git status` shows where; commit the resolution).{{end}}
+Review the combined work and test the whole. Then `duty_integrate` lands it once for every child, and `duty_complete`. A failed child is yours to settle: fix its part here, file a new child and `duty_wait_children` again, or ask a person to exclude it. {{$.DeliveryGuidance}}
+{{- end}}
+{{- end}}
+
 {{- if .Duty.Reopened}}
 
 THIS DUTY CAME BACK. It was finished before ({{.Duty.Reopened.Times}} time(s)) and a person sent it back:

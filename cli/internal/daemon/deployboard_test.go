@@ -51,6 +51,8 @@ type waitBoard struct {
 	// unread is a person's note written while the session worked: the next complete is refused for it,
 	// once, as the function refuses it.
 	unread bool
+	// extra is what else a read of the duty says: its delivery fields, for a group's duties.
+	extra map[string]any
 
 	// What it took, and what it was asked.
 	holds     []map[string]any // holds taken
@@ -186,6 +188,9 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		duty := map[string]any{"id": "duty_1", "title": "Ship the change", "kind": "work", "status": b.status, "assigned_agent_id": b.agent}
 		if b.fence > 0 {
 			duty["landing_fence"] = b.fence
+		}
+		for k, v := range b.extra {
+			duty[k] = v
 		}
 		if v := b.view(); v != nil {
 			duty["deploy_wait"] = v

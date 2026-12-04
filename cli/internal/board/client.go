@@ -551,7 +551,7 @@ type Poll struct {
 // Poll reads every linked board at once.
 func (c *Client) Poll(ctx context.Context) (*Poll, error) {
 	var p Poll
-	return &p, c.Call(ctx, "/machine/poll", "", map[string]any{"limit": 5}, &p)
+	return &p, c.Call(ctx, "/machine/poll", "", map[string]any{"limit": 5, "delivery_protocol": DeliveryProtocol}, &p)
 }
 
 // ScheduleZones is the answer to /schedules/sync: what a board believes each of its recurring
@@ -679,8 +679,20 @@ type Duty struct {
 	// until WakeAt (Unix milliseconds) at the latest. PendingOutcome is what its session said it did.
 	// DeployReport is how that deploy went, for the session woken to check it.
 	// DeliveryParentID names the duty whose landing delivers this one's work, for a child of a delivery.
-	DeliveryParentID string `json:"delivery_parent_id"`
-	WaitingOn        string `json:"waiting_on"`
+	// DeliveryProtocol and DeliveryMachineID are the group's protocol and the machine bound to it, and
+	// DeliveryContribution the child's latest receipt. A delivery parent has DeliveryGroup instead, with
+	// what a read of it tells: the accumulator's heads, a pending contribution, its seal and its result.
+	DeliveryParentID        string                `json:"delivery_parent_id"`
+	DeliveryProtocol        int                   `json:"delivery_protocol"`
+	DeliveryMachineID       string                `json:"delivery_machine_id"`
+	DeliveryContribution    *DeliveryContribution `json:"delivery_contribution"`
+	DeliveryParentAvailable *bool                 `json:"delivery_parent_available"`
+	DeliveryGroup           *DeliveryGroup        `json:"delivery_group"`
+	DeliveryHeads           []DeliveryRepo        `json:"delivery_heads"`
+	DeliveryPending         *DeliveryPending      `json:"delivery_pending"`
+	DeliverySeal            *DeliverySeal         `json:"delivery_seal"`
+	DeliveryResult          *DeliveryResult       `json:"delivery_result"`
+	WaitingOn               string                `json:"waiting_on"`
 	// DeployWait is the duty's latest deploy wait, waiting or ended; nil when it never had one.
 	DeployWait *DeployWait `json:"deploy_wait"`
 	// LandingFence is how far its machine has fenced the duty (Fence): a complete carries at least this.
@@ -696,6 +708,161 @@ type Duty struct {
 	// Team is who this session is on the board's team for this duty, as a claim or a read of the
 	// duty says. Nil on a board with no team.
 	Team *Team `json:"-"`
+}
+
+// DeliveryProtocol is the grouped-delivery protocol this dutyboard speaks. It goes with every request
+// that may touch a delivery group's duty; the board refuses a group's work to a request without it.
+const DeliveryProtocol = 1
+
+// IsDeliveryChild is a duty whose work is delivered through its parent's landing, never its own.
+func (d *Duty) IsDeliveryChild() bool { return d != nil && d.DeliveryParentID != "" }
+
+// IsDeliveryParent is a duty with a delivery group of children.
+func (d *Duty) IsDeliveryParent() bool {
+	return d != nil && d.DeliveryGroup != nil && d.DeliveryParentID == ""
+}
+
+// DeliveryGroup is what a delivery parent says of its group.
+type DeliveryGroup struct {
+	Protocol   int            `json:"protocol"`
+	Phase      string         `json:"phase"` // open, sealed, delivered or cancelled
+	MachineID  string         `json:"machine_id"`
+	Generation int64          `json:"generation"`
+	Counts     DeliveryCounts `json:"counts"`
+	Pending    bool           `json:"pending"`
+	Historical bool           `json:"historical"`
+}
+
+// DeliveryCounts are a group's children by what became of them.
+type DeliveryCounts struct {
+	Total      int `json:"total"`
+	Terminal   int `json:"terminal"`
+	Integrated int `json:"integrated"`
+	NoChanges  int `json:"no_changes"`
+	Excluded   int `json:"excluded"`
+	Failed     int `json:"failed"`
+}
+
+// DeliveryRepo is one repository's accumulator head ("_main" for the main one); nil when unopened.
+type DeliveryRepo struct {
+	Name string  `json:"name"`
+	Head *string `json:"head"`
+}
+
+// DeliveryReceiptRepo is one repository of a child's acknowledged contribution.
+type DeliveryReceiptRepo struct {
+	Name string `json:"name"`
+	Base string `json:"base"`
+	Head string `json:"head"`
+}
+
+// DeliveryContribution is a child's latest contribution: pending, integrated, no_changes or excluded.
+type DeliveryContribution struct {
+	State       string                `json:"state"`
+	Generation  int64                 `json:"generation"`
+	OperationID string                `json:"operation_id"`
+	Repos       []DeliveryReceiptRepo `json:"repos"`
+	Reason      string                `json:"reason"`
+}
+
+// DeliveryPending is the one contribution a group has reserved and not yet settled.
+type DeliveryPending struct {
+	DutyID      string `json:"duty_id"`
+	OperationID string `json:"operation_id"`
+	Generation  int64  `json:"generation"`
+}
+
+// DeliverySeal is the combined work a parent sealed for publication.
+type DeliverySeal struct {
+	OperationID string         `json:"operation_id"`
+	Generation  int64          `json:"generation"`
+	Repos       []DeliveryRepo `json:"repos"`
+}
+
+// DeliveryOutcome is how one sealed repository was delivered: push, squash, pr, branch or no_changes.
+type DeliveryOutcome struct {
+	Name   string `json:"name"`
+	Head   string `json:"head"`
+	Mode   string `json:"mode"`
+	Number int    `json:"number,omitempty"`
+}
+
+// DeliveryResult is a delivered group's recorded outcome.
+type DeliveryResult struct {
+	OperationID string            `json:"operation_id"`
+	Generation  int64             `json:"generation"`
+	Repos       []DeliveryOutcome `json:"repos"`
+}
+
+// DeliveryReply is the board's answer to one machine delivery operation.
+type DeliveryReply struct {
+	OK                 bool   `json:"ok"`
+	DutyID             string `json:"duty_id"`
+	ParentID           string `json:"parent_id"`
+	Protocol           int    `json:"delivery_protocol"`
+	Generation         int64  `json:"generation"`
+	OperationID        string `json:"operation_id"`
+	Phase              string `json:"phase"`
+	ReservedGeneration *int64 `json:"reserved_generation"`
+}
+
+// Delivery sends one machine delivery operation — prepare, begin, ack, abort, seal, unseal or result —
+// for dutyID held by agentID. The answer is checked against what was asked: a board that does not
+// speak protocol 1 (an older one answers 404) is an error, never leave to carry on without it.
+func (c *Client) Delivery(ctx context.Context, board, action, dutyID, agentID string, generation int64, operationID string, fields map[string]any) (*DeliveryReply, error) {
+	body := map[string]any{"duty_id": dutyID, "agent_id": agentID, "delivery_protocol": DeliveryProtocol, "generation": generation, "operation_id": operationID}
+	for k, v := range fields {
+		body[k] = v
+	}
+	var out DeliveryReply
+	if err := c.Call(ctx, "/duty/delivery/"+action, board, body, &out); err != nil {
+		return nil, err
+	}
+	if !out.OK || out.Protocol != DeliveryProtocol || out.DutyID != dutyID || out.OperationID != operationID || out.ParentID == "" {
+		return nil, fmt.Errorf("the board's answer to delivery %s does not match the request", action)
+	}
+	if want := map[string]string{"seal": "sealed", "result": "delivered"}[action]; want != "" && out.Phase != want || want == "" && out.Phase != "open" {
+		return nil, fmt.Errorf("the board's answer to delivery %s has phase %q", action, out.Phase)
+	}
+	if action == "begin" && (out.ReservedGeneration == nil || *out.ReservedGeneration != out.Generation+1) {
+		return nil, errors.New("the board's answer to delivery begin reserves no next generation")
+	}
+	return &out, nil
+}
+
+// DeliveryChild is one child of a delivery group, as the parent's list shows it.
+type DeliveryChild struct {
+	ID                   string                `json:"id"`
+	Title                string                `json:"title"`
+	Status               string                `json:"status"`
+	Role                 string                `json:"role"`
+	DeliveryContribution *DeliveryContribution `json:"delivery_contribution"`
+	ExclusionReason      string                `json:"exclusion_reason"`
+	OutcomeSummary       string                `json:"outcome_summary"`
+}
+
+// DeliveryChildren lists a delivery parent's children, every page of them.
+func (c *Client) DeliveryChildren(ctx context.Context, board, parentID string) ([]DeliveryChild, error) {
+	var all []DeliveryChild
+	cursor := ""
+	for range 10 {
+		body := map[string]any{"duty_id": parentID, "limit": 50}
+		if cursor != "" {
+			body["cursor"] = cursor
+		}
+		var out struct {
+			Children []DeliveryChild `json:"children"`
+			Cursor   string          `json:"cursor"`
+		}
+		if err := c.Call(ctx, "/duty/children", board, body, &out); err != nil {
+			return nil, err
+		}
+		all = append(all, out.Children...)
+		if cursor = out.Cursor; cursor == "" {
+			break
+		}
+	}
+	return all, nil
 }
 
 // Role is one member of a board's team, as other roles see it.
@@ -808,7 +975,7 @@ type Claimed struct {
 // Claim claims dutyID on board as agentID.
 func (c *Client) Claim(ctx context.Context, board, dutyID, agentID string) (*Claimed, error) {
 	var out Claimed
-	err := c.Call(ctx, "/duty/claim", board, map[string]any{"duty_id": dutyID, "agent_id": agentID}, &out)
+	err := c.Call(ctx, "/duty/claim", board, map[string]any{"duty_id": dutyID, "agent_id": agentID, "delivery_protocol": DeliveryProtocol}, &out)
 	out.Duty.Team = out.Roster
 	return &out, err
 }
@@ -827,7 +994,7 @@ func (c *Client) Get(ctx context.Context, board, dutyID string) (*Duty, error) {
 // Checkpoint posts to a duty's thread; setStatus may be empty. affinity keeps a parked duty for
 // this machine.
 func (c *Client) Checkpoint(ctx context.Context, board, dutyID, agentID, kind, message, setStatus string, affinity bool) error {
-	body := map[string]any{"duty_id": dutyID, "agent_id": agentID, "kind": kind, "message": message}
+	body := map[string]any{"duty_id": dutyID, "agent_id": agentID, "kind": kind, "message": message, "delivery_protocol": DeliveryProtocol}
 	if setStatus != "" {
 		body["set_status"] = setStatus
 	}
@@ -840,7 +1007,7 @@ func (c *Client) Checkpoint(ctx context.Context, board, dutyID, agentID, kind, m
 // ReportUsage tells the board how long a session this machine ran on a duty lasted. The board adds
 // them up, and asks a person before a duty uses more than its allowance.
 func (c *Client) ReportUsage(ctx context.Context, board, dutyID string, d time.Duration) error {
-	return c.Call(ctx, "/duty/usage", board, map[string]any{"duty_id": dutyID, "ms": d.Milliseconds()}, nil)
+	return c.Call(ctx, "/duty/usage", board, map[string]any{"duty_id": dutyID, "ms": d.Milliseconds(), "delivery_protocol": DeliveryProtocol}, nil)
 }
 
 // DeployWait is what the board says of a duty's latest deploy wait: who holds it, whether the duty
@@ -870,7 +1037,7 @@ func (c *Client) HoldForDeploy(ctx context.Context, board, dutyID, agentID, wait
 	var out DeployWaitAnswer
 	err := c.Call(ctx, "/duty/deploy-wait", board, map[string]any{
 		"duty_id": dutyID, "agent_id": agentID, "wait_id": waitID, "outcome_summary": summary, "waiting_for": waitingFor,
-		"landing_fence": fence,
+		"landing_fence": fence, "delivery_protocol": DeliveryProtocol,
 	}, &out)
 	return &out, err
 }
@@ -894,7 +1061,7 @@ func (c *Client) Fence(ctx context.Context, board, dutyID, agentID string, fence
 func (c *Client) ReportDeploy(ctx context.Context, board, dutyID, agentID, waitID, reportID, report string, complete bool) (*DeployWaitAnswer, error) {
 	var out DeployWaitAnswer
 	err := c.Call(ctx, "/duty/deploy-report", board, map[string]any{
-		"duty_id": dutyID, "agent_id": agentID, "wait_id": waitID, "report_id": reportID, "report": report, "complete": complete,
+		"duty_id": dutyID, "agent_id": agentID, "wait_id": waitID, "report_id": reportID, "report": report, "complete": complete, "delivery_protocol": DeliveryProtocol,
 	}, &out)
 	return &out, err
 }
@@ -932,7 +1099,7 @@ func (c *Client) NewNotes(ctx context.Context, board, dutyID, agentID string) ([
 	var out struct {
 		Notes []Note `json:"notes"`
 	}
-	err := c.Call(ctx, "/duty/notes", board, map[string]any{"duty_id": dutyID, "agent_id": agentID}, &out)
+	err := c.Call(ctx, "/duty/notes", board, map[string]any{"duty_id": dutyID, "agent_id": agentID, "delivery_protocol": DeliveryProtocol}, &out)
 	return out.Notes, err
 }
 

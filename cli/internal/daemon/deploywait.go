@@ -537,7 +537,9 @@ func unknown(err error) bool {
 // once a read has shown the duty still active.
 func (d *Daemon) holdForDeploy(ctx context.Context, s *session, id json.RawMessage, args map[string]any) (json.RawMessage, bool) {
 	run := s.run
-	if run == nil {
+	// A delivery child's complete is never held for a deploy, whatever its record says: it deploys
+	// nothing. Only its parent's landing is followed.
+	if run == nil || run.Child {
 		return nil, false
 	}
 	again := func(why string, err error) (json.RawMessage, bool) {
@@ -1052,7 +1054,7 @@ func (d *Daemon) waitRun(ctx context.Context, id string, rec state.RunRecord, du
 	d.mu.Unlock()
 	run := &Run{Board: rec.Board, DutyID: id, Agent: rec.Agent, Kind: duty.Kind, Title: duty.Title,
 		Files: v.Folder(), Service: v.Service(), Spec: d.specFor(ctx, rec.Board, id, v), opened: rec.Repos,
-		landed: rec.Landed, followed: rec.Followed}
+		landed: rec.Landed, followed: rec.Followed, Child: duty.IsDeliveryChild(), Parent: duty.DeliveryParentID}
 	run.redactions.add(secrets...)
 	// And what its sessions were given for the board's MCP servers, as a session's own run masks.
 	servers, _ := d.boardMCPServers(v)
@@ -1108,6 +1110,13 @@ func (d *Daemon) driveWait(ctx, wctx context.Context, id string, w *waitWorker) 
 		return
 	}
 	if duty == nil {
+		return
+	}
+	if duty.IsDeliveryChild() {
+		// A recovered wait of a delivery child follows nothing and asks the board nothing: its work
+		// was never deployed. Only its parent's landing is followed.
+		d.log.Printf("%s is a delivery child: dropping the deploy wait on its record", id)
+		d.owned(w, func() { _, _ = state.EndRunDeploy(id, held.ID) })
 		return
 	}
 	run := d.waitRun(ctx, id, rec, duty)
@@ -1462,6 +1471,9 @@ func (d *Daemon) closeWait(ctx context.Context, run *Run, id string, owner *wait
 // is sent twice, and none for a wait that has moved. It answers the workflows to follow, and false
 // when the wait turned out to be over.
 func (d *Daemon) dispatchHeld(ctx context.Context, run *Run, l landing, watch *landingWatch, unseen func(string)) ([]string, bool) {
+	if run.Child {
+		return nil, false // a delivery child starts no workflow
+	}
 	wait := watch.wait
 	var follow []string
 	// Everything here is done in what is left of the wait's time: asking the board, finding the

@@ -701,7 +701,13 @@ func (d *Daemon) sweepFinished(ctx context.Context) {
 		if !run.Files && run.Spec.Repo == "" {
 			continue // the board's clone is not here yet, so there is nothing to remove it from
 		}
-		d.removeWork(ctx, run, v, keepBranch)
+		if !gone && duty.IsDeliveryChild() {
+			// Its branch goes only once its work is in the parent's private work.
+			run.Child, run.Parent = true, duty.DeliveryParentID
+			d.cleanupChild(ctx, run, v, duty.Status != "done")
+		} else {
+			d.removeWork(ctx, run, v, keepBranch)
+		}
 		_ = state.SaveRunRecord(id, nil)
 		d.log.Printf("%s: removed what was kept for %s, which has ended", rec.Board, id)
 		if !gone && duty.Status == "failed" {

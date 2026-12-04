@@ -61,7 +61,36 @@ type Input struct {
 	// Sandboxed is a session the kernel keeps from writing outside its own folders
 	// (docs/design/session-sandbox.md): it is told where it can write.
 	Sandboxed bool
+	// Delivery is what a delivery parent resumed after its children finished is told of them.
+	Delivery *Delivery
 }
+
+// DeliveryGuidance is said wherever a session can file, integrate or finish grouped work.
+const DeliveryGuidance = "Delivery children never deploy. Their verified changes accumulate in their parent's private work; only the parent delivers the combined result."
+
+// Delivery is a resumed delivery parent's children and how their combined work came into its worktree.
+type Delivery struct {
+	Phase    string // the group's: open (imported here), sealed (landing) or delivered (landed)
+	Children []DeliveryChild
+	Imported []string // the repositories the combined work was merged into ("main" for the main one)
+	Problem  string   // why it could not be merged, for the session to sort out
+}
+
+// DeliveryChild is one child as its parent is told of it.
+type DeliveryChild struct {
+	ID, Title, Status, State, Reason string
+}
+
+// Child is a delivery child: its work goes to its parent, never anywhere it deploys from.
+func (in Input) Child() bool { return in.Duty.IsDeliveryChild() }
+
+// MayGroup is a session that may split its duty into delivery children.
+func (in Input) MayGroup() bool {
+	return (in.Duty.Kind == "work" || in.Duty.Kind == "") && !in.Child() && in.Files == nil
+}
+
+// DeliveryGuidance is said wherever a session can file, integrate or finish grouped work.
+func (in Input) DeliveryGuidance() string { return DeliveryGuidance }
 
 // MustHandOff reports whether this session's role hands its work to a reviewer instead of landing
 // and completing the duty itself.

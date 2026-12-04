@@ -40,7 +40,7 @@ func shellQuote(s string, powershell bool) string {
 
 // CanDeployAfterIntegration limits deployment instructions to work sessions that can land commits.
 func (in Input) CanDeployAfterIntegration() bool {
-	return (in.Duty.Kind == "work" || in.Duty.Kind == "") && !in.MustHandOff() &&
+	return (in.Duty.Kind == "work" || in.Duty.Kind == "") && !in.MustHandOff() && !in.Child() &&
 		(in.Mode == string(worktree.ModePush) || in.Mode == string(worktree.ModeSquash))
 }
 

@@ -75,8 +75,11 @@ type Run struct {
 	// board too old to have fences: what was done before them is done instead.
 	fence, fenceAsked   int64
 	fenceDue, fenceless bool
-	// Child is a duty whose work is delivered through its parent's landing, never its own.
-	Child bool
+	// Child is a duty whose work is delivered through its parent's landing, never its own; Parent is
+	// that parent. grouped is a delivery parent: a duty with a group of children.
+	Child   bool
+	Parent  string
+	grouped atomic.Bool
 
 	mu         sync.Mutex
 	st, det    string
@@ -222,9 +225,10 @@ func (r *Run) commits() (landed, unfollowed map[string]string) {
 func (d *Daemon) launch(ctx context.Context, boardID, agent string, duty *board.Duty, resuming bool) {
 	rctx, cancel := context.WithCancel(ctx)
 	run := &Run{Board: boardID, DutyID: duty.ID, Agent: agent, Kind: duty.Kind, Title: duty.Title, Token: randomHex(24), cancel: cancel, team: duty.Team, Report: duty.Report,
-		Child:      duty.DeliveryParentID != "",
+		Child: duty.IsDeliveryChild(), Parent: duty.DeliveryParentID,
 		fence:      duty.LandingFence,
 		SecretsDir: state.Path("run", "secrets", randomHex(12))}
+	run.grouped.Store(duty.IsDeliveryParent())
 	// A claim hands over the notes so far. A duty resumed after this daemon was stopped may have more,
 	// written while nothing was listening.
 	run.notesWaiting.Store(resuming)
@@ -336,8 +340,16 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 	spec.MaskOutput = run.mask
 	// The role that reads duties first mostly reads and passes on: it does not wait for the project to
 	// install. Whoever builds gets a prepared worktree, and nothing lands unprepared (see prepared).
-	spec.PrepLater = routesOnly(duty)
+	spec.PrepLater = routesOnly(duty) && !run.Child
 	run.Spec, run.Files, run.Service = spec, v.Folder(), v.Service()
+	if run.Child {
+		// A delivery child is worked only on the machine its group is bound to, from its parent's
+		// private work: never from a fresh worktree of the base somewhere else.
+		if err := d.childReady(duty); err != nil {
+			d.park(dctx, run, v, "This delivery child cannot be worked on this machine: "+err.Error())
+			return
+		}
+	}
 	run.set("working", "preparing its worktree")
 	d.report(dctx, run.Board)
 
@@ -367,7 +379,12 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			}
 		}
 	} else {
-		path, created, err = d.wt.Ensure(rctx, spec)
+		if run.Child {
+			created = !d.wt.Exists(spec)
+			path, err = d.openChild(rctx, run, v, "")
+		} else {
+			path, created, err = d.wt.Ensure(rctx, spec)
+		}
 		if rctx.Err() != nil {
 			// Whatever went wrong in there is the stopping, not something to ask a person about.
 			d.settleStopped(dctx, run, v)
@@ -410,6 +427,8 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			prepFailed += fmt.Sprintf("\n\nIn repository %s (%s):\n%s", r.Name, d.wt.PathOf(d.repoSpec(dctx, run.Board, run.DutyID, r)), failed)
 		}
 	}
+	// A delivery parent back from its children reviews their combined work: it is merged in first.
+	delivery := d.importChildren(rctx, run, duty)
 	resume, newRole, continuing := prepareSessions(&rec, roleID(duty), path, created, resuming)
 	var limitedOn *board.AgentOption // the option the last session stopped on for its usage limit
 
@@ -456,7 +475,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			Mode: string(modeFor(dctx, v, spec)), Resuming: resume || switched || continuing, Moved: continuing, Attempt: rec.Attempts,
 			ProjectRoot: spec.Repo, LocalDir: spec.CopyFrom, Tools: d.tools.Describe(d.hidden), PrepFailed: prepFailed,
 			Repos: d.promptRepos(dctx, run, v), Check: rec.Check, Memory: d.memoryFor(rctx, run.Board),
-			Slim: routesOnly(duty), Sandboxed: sandboxed,
+			Slim: routesOnly(duty), Sandboxed: sandboxed, Delivery: delivery,
 		}
 		if run.Files {
 			in.Files = &files
@@ -563,7 +582,11 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			}
 			res := run.integration()
 			keepBranch := res != nil && res.Mode == worktree.ModeBranch && !res.NoOp
-			d.removeWork(dctx, run, v, keepBranch)
+			if run.Child {
+				d.cleanupChild(dctx, run, v, fresh.Status != "done")
+			} else {
+				d.removeWork(dctx, run, v, keepBranch)
+			}
 			_ = state.SaveRunRecord(run.DutyID, nil)
 			d.log.Printf("%s: %s %q", run.Board, fresh.Status, fresh.Title)
 			if run.byBoard.Load() {
@@ -1041,7 +1064,8 @@ func (d *Daemon) afterPark(ctx context.Context, run *Run, rec state.RunRecord) {
 	d.mu.Lock()
 	machines := d.polled[run.Board].Machines
 	d.mu.Unlock()
-	if machines > 1 {
+	// A delivery group's work stays on the machine it is bound to: no snapshot is shared.
+	if machines > 1 && !run.groupMember() {
 		run.repoMu.Lock()
 		if d.wt.Exists(run.Spec) {
 			d.snapshotRepo(ctx, run, run.Spec)
