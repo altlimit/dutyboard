@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The boards page's numbers, checked without a datastore.
+// The boards page's and the Dashboard's numbers, checked without a datastore.
 //
 // What it counts has to be true in the cases that are easy to get wrong: a duty sent back and
 // finished again, a cancellation, a suggestion turned down, a duty marked done by hand, a board
@@ -8,6 +8,7 @@
 //   node scripts/dashboard-check.mjs
 
 import assert from "node:assert/strict";
+import { build } from "esbuild";
 import { enqueueDuty, claimDuty, completeDuty, failDuty, cancelDuty, reopenDuty, updateDuty, sweepOldFinishes, FINISHES_KEPT_MS } from "../functions/src/duties.js";
 import { createSchedule, updateSchedule, upcomingSchedules } from "../functions/src/schedules.js";
 import { listUpcoming } from "../functions/src/projects.js";
@@ -201,6 +202,181 @@ await check("time until a run, in words", () => {
   assert.equal(until(now + 40 * 60_000, now), "in 40m");
   assert.equal(until(now + 3 * 3600_000, now), "in 3h");
   assert.equal(until(now + 50 * 3600_000, now), "in 2d");
+});
+
+console.log("unread reports");
+// lib/reports.js as the browser runs it, against a stand-in for the datastore and the function.
+globalThis.localStorage = {
+  getItem: (key) => ({ "dutyboard.id_token": "test-token", "dutyboard.user": JSON.stringify({ uid: "ann" }) })[key] ?? null,
+  setItem() {},
+  removeItem() {},
+};
+const { outputFiles: [bundle] } = await build({
+  entryPoints: ["app/src/lib/reports.js"],
+  bundle: true,
+  format: "esm",
+  external: ["vue"],
+  define: { "import.meta.env": "{}" },
+  write: false,
+});
+const reportsCode = bundle.text.replaceAll('from "vue"', `from ${JSON.stringify(import.meta.resolve("vue"))}`);
+const { UNREAD_COUNTS_REQUEST, mine, markAllRead, markRead, removedIn, unreadByBoard, unreadReports, unreadTotal } = await import(
+  "data:text/javascript;base64," + Buffer.from(reportsCode).toString("base64")
+);
+
+/** Every request the console made, and what each kind is answered with. */
+let sent = [];
+let answer = {};
+globalThis.fetch = async (url, { body }) => {
+  const path = new URL(url).pathname;
+  const req = { path, body: JSON.parse(body) };
+  sent.push(req);
+  const kind = path.endsWith("/col/unread_reports/query") ? "rows" : path.endsWith("/col/duties/documents/get") ? "duties" : path.endsWith("/reports/read") ? "read" : null;
+  assert.ok(kind, `unexpected request to ${path}`);
+  const json = await answer[kind](req.body);
+  return { ok: true, status: 200, json: async () => json };
+};
+const doc = (key, data) => ({ key, data });
+const unreadRow = (project_id, board_at, n, finished_at) => ({ uid: "ann", project_id, board_at, duty_id: `d-${n}`, report_id: `r-${n}`, finished_at });
+const reportDuty = (n, over = {}) => ({ project_id: "board", title: `report ${n}`, status: "done", report: true, report_id: `r-${n}`, ...over });
+
+await check("each board counts only the group made under its own created_at", () => {
+  assert.deepEqual(UNREAD_COUNTS_REQUEST.group, ["project_id", "board_at"]);
+  assert.deepEqual(mine(), [{ field: "uid", op: "=", value: "ann" }]);
+  const boards = [{ project_id: "a", created_at: 10 }, { project_id: "b", created_at: 20 }];
+  const groups = [
+    { group: { project_id: "a", board_at: 10 }, metrics: { n: 2, last: 500 } },
+    { group: { project_id: "a", board_at: 5 }, metrics: { n: 40, last: 900 } },
+    { group: { project_id: "b", board_at: 7 }, metrics: { n: 3, last: 800 } },
+    { group: { project_id: "gone", board_at: 1 }, metrics: { n: 9, last: 999 } },
+  ];
+  const unread = unreadByBoard(groups, boards);
+  assert.deepEqual(unread, { a: { n: 2, last: 500 } });
+  assert.equal(unreadTotal(unread), 2);
+  assert.equal(unreadTotal(null), 0);
+});
+
+await check("only boards with unread reports are asked, newest first, by their id and when they were made", async () => {
+  sent = [];
+  const boards = [
+    { project_id: "quiet", created_at: 1 },
+    { project_id: "old", created_at: 2 },
+    { project_id: "new", created_at: 3 },
+    { project_id: "third", created_at: 4 },
+  ];
+  const unread = { quiet: { n: 0, last: 0 }, old: { n: 1, last: 100 }, new: { n: 1, last: 300 }, third: { n: 1, last: 200 } };
+  answer.rows = () => ({ documents: [] });
+  assert.deepEqual(await unreadReports({ limit: 2, boards, unread }), []);
+  assert.deepEqual(sent.map((r) => r.body.where[1].value), ["new", "third"]);
+  assert.deepEqual(sent[0].body, {
+    where: [{ field: "uid", op: "=", value: "ann" }, { field: "project_id", op: "=", value: "new" }, { field: "board_at", op: "=", value: 3 }],
+    order: [{ field: "finished_at", dir: "desc" }],
+    limit: 2,
+  });
+
+  sent = [];
+  assert.deepEqual(await unreadReports({ limit: 8, boards, unread: { quiet: { n: 0, last: 9 } } }), []);
+  assert.deepEqual(sent, [], "nothing to ask when no board has any");
+});
+
+await check("a row shows only while its duty is that finish of a done report, and the rest are cleared", async () => {
+  sent = [];
+  const boards = [{ project_id: "board", created_at: 7 }, { project_id: "other", created_at: 8 }];
+  const unread = { board: { n: 6, last: 600 }, other: { n: 1, last: 50 } };
+  answer.rows = (req) =>
+    req.where[1].value === "board"
+      ? { documents: [6, 5, 4, 3, 2, 1].map((n) => doc(`ann:r-${n}`, unreadRow("board", 7, n, n * 100))) }
+      : { documents: [doc("ann:r-9", unreadRow("other", 8, 9, 50))] };
+  answer.duties = (req) => {
+    assert.deepEqual(req.keys, ["d-6", "d-5", "d-4", "d-3", "d-2", "d-1", "d-9"]);
+    return {
+      documents: [
+        doc("d-6", reportDuty(6)),
+        doc("d-5", reportDuty(5, { status: "queued" })),
+        doc("d-4", reportDuty(4, { report: false })),
+        doc("d-3", reportDuty(3, { report_id: "r-later" })),
+        // d-2 did not come back: deleted, or on a board this person can no longer read.
+        doc("d-1", reportDuty(1, { outcome_summary: "All quiet." })),
+        doc("d-9", reportDuty(9, { project_id: "other" })),
+      ],
+    };
+  };
+  answer.read = () => ({ ok: true, removed: 3 });
+  const shown = await unreadReports({ limit: 8, boards, unread });
+  assert.deepEqual(shown.map((d) => [d.key, d.report_id, d.finished_at]), [["d-6", "r-6", 600], ["d-1", "r-1", 100], ["d-9", "r-9", 50]]);
+  assert.equal(shown[1].outcome_summary, "All quiet.");
+  await new Promise((resolve) => setImmediate(resolve));
+  const reads = sent.filter((r) => r.path.endsWith("/reports/read"));
+  assert.deepEqual(reads.map((r) => r.body), [{ report_ids: ["r-5", "r-4", "r-3"] }]);
+});
+
+await check("the newest are kept across boards, with a few spare for rows that do not count", async () => {
+  const boards = ["a", "b", "c"].map((project_id, i) => ({ project_id, created_at: i }));
+  answer.rows = (req) => ({
+    documents: Array.from({ length: req.limit }, (_, i) => {
+      const n = i * 3 + req.where[2].value;
+      return doc(`ann:r-${n}`, unreadRow(req.where[1].value, req.where[2].value, n, 1000 - n));
+    }),
+  });
+  answer.duties = (req) => {
+    assert.equal(req.keys.length, 3 + 4);
+    return { documents: req.keys.map((k) => doc(k, reportDuty(k.slice(2)))) };
+  };
+  sent = [];
+  const shown = await unreadReports({ limit: 3, boards, unread: { a: { n: 9, last: 1000 }, b: { n: 9, last: 999 }, c: { n: 9, last: 998 } } });
+  assert.deepEqual(shown.map((d) => d.key), ["d-0", "d-1", "d-2"]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.filter((r) => r.path.endsWith("/reports/read")).length, 0, "nothing to clear when every row counts");
+});
+
+await check("a failed read is the caller's to show, not an empty list", async () => {
+  globalThis.fetch = async () => ({ ok: false, status: 503, json: async () => ({ error: { message: "datastore down" } }) });
+  await assert.rejects(() => unreadReports({ limit: 8, boards: [{ project_id: "a", created_at: 1 }], unread: { a: { n: 1, last: 1 } } }), /datastore down/);
+});
+
+// Back to the stand-in for the rest.
+globalThis.fetch = async (url, { body }) => {
+  const path = new URL(url).pathname;
+  sent.push({ path, body: JSON.parse(body) });
+  const json = await answer.read(JSON.parse(body));
+  return { ok: true, status: 200, json: async () => json };
+};
+
+await check("mark read names the finishes, and mark all read pages while there is more, ten at most", async () => {
+  sent = [];
+  answer.read = () => ({ ok: true, removed: 1 });
+  assert.equal(await markRead(["r-1"]), 1);
+  assert.deepEqual(sent.map((r) => [r.path.replace(/.*\/board/, ""), r.body]), [["/reports/read", { report_ids: ["r-1"] }]]);
+
+  sent = [];
+  let left = 3;
+  answer.read = () => ({ ok: true, removed: 200, more: --left > 0 });
+  assert.equal(await markAllRead("board"), 600);
+  assert.deepEqual(sent.map((r) => r.body), Array(3).fill({ all: true, project_id: "board" }));
+
+  sent = [];
+  answer.read = () => ({ ok: true, removed: 200, more: true });
+  assert.equal(await markAllRead(), 2000);
+  assert.equal(sent.length, 10);
+  assert.deepEqual(sent[0].body, { all: true });
+
+  sent = [];
+  let pages = 0;
+  answer.read = () => {
+    if (++pages === 2) throw new Error("gone away");
+    return { ok: true, removed: 200, more: true };
+  };
+  await assert.rejects(() => markAllRead(), /gone away/);
+  assert.equal(sent.length, 2);
+});
+
+await check("an unread report says when its board removes it", () => {
+  const now = 1_000_000_000_000;
+  const day = 24 * 3600_000;
+  assert.equal(removedIn(now + 3 * day, now), "removed in 3 days");
+  assert.equal(removedIn(now + 2 * day + 1, now), "removed in 3 days");
+  assert.equal(removedIn(now + 3600_000, now), "removed in 1 day");
+  assert.equal(removedIn(now - 1, now), "removed soon");
 });
 
 console.log(failed ? `\n${failed} failed` : "\nall passed");

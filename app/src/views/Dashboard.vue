@@ -1,9 +1,10 @@
 <script setup>
-// The dashboard: everything across your boards in a few numbers, what is waiting on you, what is
-// being worked, which roles' work holds up best, and what the schedules file next. The boards
+// The dashboard: everything across your boards in a few numbers, what is waiting on you, the reports
+// you have not read, what is being worked, which roles' work holds up best, and what the schedules
+// file next. The boards
 // themselves are on the Boards page as a table, and on the Office page as a building.
 import DutyLink from "../components/DutyLink.vue";
-import { computed, ref } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import { aggregate, query } from "../lib/altengine.js";
 import { ago, localWhen, until } from "../lib/duties.js";
 import { TREND_DAYS, finishesByDay, finishesRequest, lastDays, machinesOnline, runNote as noteFor, runsByDuty, totals } from "../lib/boards.js";
@@ -15,6 +16,8 @@ import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 import { plainClick } from "../lib/clicks.js";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
+import { markAllRead, unreadReports, unreadTotal, useReportsRead } from "../lib/reports.js";
+import UnreadReports from "../components/UnreadReports.vue";
 
 /** Questions agents have asked, across every board, longest-waiting first. */
 const waiting = ref([]);
@@ -64,10 +67,62 @@ async function loadDashboard() {
   if (team.status === "fulfilled") roles.value = topRoles(roleRecord(team.value.groups), ROLES_SHOWN);
 }
 
-const { all, nameOf, loading, error, counts, runners, upcoming, loadStatus } = useBoards({ onStatus: loadDashboard });
+const { all, nameOf, loading, error, counts, unread, unreadError, runners, upcoming, loadStatus } = useBoards({ onStatus: loadDashboard });
 // A duty, or what is next on a schedule, read over the dashboard in a panel (see useDutyPanel).
 const { reading, readingSchedule, openDuty, openSchedule, closeDuty, closeSchedule } = useDutyPanel();
 useDutyWrites({ changed: loadStatus, deleted: loadStatus });
+
+/** Reports finished on your boards that you have not opened, newest first; null until first read. */
+const reports = ref(null);
+const reportsError = ref("");
+const REPORTS_SHOWN = 8;
+let reportsRead = 0;
+const unreadCount = computed(() => unreadTotal(unread.value));
+const unreadList = ref(null);
+
+/** The list, read again each time the counts are: it asks only the boards they say have any. */
+async function loadReports() {
+  if (loading.value || !unread.value) return;
+  const read = ++reportsRead;
+  try {
+    const rows = await unreadReports({ limit: REPORTS_SHOWN, boards: all.value, unread: unread.value });
+    if (read !== reportsRead) return;
+    reports.value = rows;
+    reportsError.value = "";
+  } catch (err) {
+    if (read === reportsRead) reportsError.value = err.message;
+  }
+}
+watch([unread, loading], loadReports);
+// A report read anywhere in this tab, in the panel or with a button, comes off the list and the count.
+useReportsRead({ changed: loadStatus });
+
+// A report opened in the panel is read, so the link that opened it can be gone by the time the panel
+// closes, and focus falls to the page. It goes to the report that took the link's place instead.
+watch(reading, async () => {
+  await nextTick();
+  if (document.activeElement === document.body) unreadList.value?.focusOpened();
+});
+
+const markingAll = ref(false);
+const markAllError = ref("");
+async function readAll() {
+  if (markingAll.value) return;
+  markingAll.value = true;
+  markAllError.value = "";
+  try {
+    await markAllRead();
+    // A list read before this must not put them back.
+    reportsRead++;
+    reports.value = [];
+    await nextTick();
+    unreadList.value?.focusEmpty();
+  } catch (err) {
+    markAllError.value = `Could not mark them all read: ${err.message}`;
+  } finally {
+    markingAll.value = false;
+  }
+}
 /** "Up next": a plain click reads the recurring duty over the dashboard; a modified one opens its settings. */
 function scheduleClick(event, s, navigate) {
   if (!plainClick(event)) return navigate(event);
@@ -176,6 +231,22 @@ const runNote = (d) => noteFor(runs.value[d.key]);
           <p v-if="waitingTotal > waiting.length" class="feed__more">
             {{ waitingTotal - waiting.length }} more — the boards below say where.
           </p>
+        </section>
+
+        <!-- Reports are work whose whole result is something to read, so each waits here until you have. -->
+        <section aria-labelledby="reports-h" class="panel">
+          <div class="panel__head">
+            <h2 id="reports-h">Unread reports <span v-if="unreadCount" class="badge badge--done">{{ unreadCount }}</span></h2>
+            <button
+              v-if="unreadCount || (reports && reports.length)"
+              type="button"
+              class="link small"
+              :aria-disabled="markingAll || undefined"
+              @click="readAll"
+            >Mark all read</button>
+          </div>
+          <p v-if="markAllError" class="notice notice--error" role="alert">{{ markAllError }}</p>
+          <UnreadReports ref="unreadList" :reports="reports" :name-of="nameOf" :error="reportsError || unreadError" />
         </section>
 
         <!-- What came of the work, so the page shows results and not only what is pending. -->

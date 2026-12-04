@@ -17,6 +17,7 @@ import Attachments from "../components/Attachments.vue";
 import SaveFeedback from "../components/SaveFeedback.vue";
 import { markdown, plain } from "../lib/markdown.js";
 import { user } from "../lib/session.js";
+import { markRead } from "../lib/reports.js";
 
 const props = defineProps({
   projectId: { type: String, required: true },
@@ -134,6 +135,7 @@ async function load() {
       boardRoster.value = boardRes.roster || null;
       duty.value = nextDuty;
     });
+    readReport(nextDuty);
     const ids = nextDuty?.source_note_ids || (nextDuty?.source_note_id ? [nextDuty.source_note_id] : []);
     const sources = [];
     for (let i = 0; i < ids.length; i += 100) {
@@ -159,6 +161,25 @@ async function load() {
     applyDutyRead(read, () => { error.value = err.message; });
   } finally {
     applyDutyRead(read, () => { loading.value = false; });
+  }
+}
+
+/** The finish of this report already looked up among the reader's unread ones, so a refresh does not
+ *  ask again. */
+let reportLookedUp = null;
+
+/** Opening a report reads it: when this finish is unread for the reader, it no longer is. Best-effort —
+ *  it stays unread if this fails, and the next refresh tries again. Only a done report carries a
+ *  `report_id`: every write that takes it out of done, or turns the flag off, clears it. */
+async function readReport(d) {
+  if (!d?.report_id || !user.value || reportLookedUp === d.report_id) return;
+  reportLookedUp = d.report_id;
+  try {
+    const res = await getDocs("unread_reports", [`${user.value.uid}:${d.report_id}`]);
+    if ((res.documents || []).length) await markRead([d.report_id]);
+  } catch (err) {
+    reportLookedUp = null;
+    console.warn("marking the report read:", err.message);
   }
 }
 

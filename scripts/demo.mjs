@@ -133,6 +133,27 @@ async function main() {
   );
 
   // --- the agent's afternoon ----------------------------------------------------------
+  // 0. Two reports: duties whose whole output is what they found. Finished by the agent, each waits
+  //    unread for the demo account on the Dashboard until it is opened or marked read.
+  const reports = [
+    {
+      title: "Weekly failed-charge review",
+      brief: "Read last week's declined and failed charges and say what stands out. Change nothing.",
+      outcome:
+        "312 failed charges last week, up 18%.\n\n- 61% are `insufficient_funds`, as usual.\n- The rise is all `card_velocity_exceeded` from one merchant account, starting Tuesday.\n\nWorth asking that merchant what changed.",
+    },
+    {
+      title: "Audit which services still call /v1/pay",
+      brief: "Check the last 30 days of access logs for /v1/pay and list the callers.",
+      outcome: "No calls to `/v1/pay` in 30 days from any service. The last caller was the old invoicing cron, retired in June.",
+    },
+  ];
+  for (const r of reports) {
+    const { duty_id } = await call("/duty/enqueue", { project_id: slug, title: r.title, brief: r.brief, priority: "backlog", report: true }, human);
+    await call("/duty/claim", { duty_id, agent_id: "alpha" }, agent);
+    await call("/duty/complete", { duty_id, agent_id: "alpha", outcome_summary: r.outcome }, agent);
+  }
+
   // 1. It takes the top of the queue and finishes it.
   await call("/duty/claim", { duty_id: migrate.duty_id, agent_id: "alpha" }, agent);
   await call(
@@ -191,7 +212,8 @@ async function main() {
 
   console.log(`✔ demo board ready\n`);
   console.log(`    board       Payments rewrite  (${slug})`);
-  console.log(`    columns     1 needs a decision · 1 active · 1 blocked · 2 queued · 1 done`);
+  console.log(`    columns     1 needs a decision · 1 active · 1 blocked · 2 queued · 3 done`);
+  console.log(`    reports     2 unread, on the Dashboard`);
   console.log(`\n  Sign in at http://localhost:5173/`);
   console.log(`    email       ${EMAIL}`);
   console.log(`    password    ${PASSWORD}${fresh ? "" : "   (existing demo account)"}`);
