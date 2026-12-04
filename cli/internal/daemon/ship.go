@@ -64,6 +64,12 @@ func (d *Daemon) landings(ctx context.Context, run *Run, v board.BoardView, unfo
 	return out
 }
 
+// followLanding is how watchDeploy starts each landing's watcher; a test counts the starts. It is
+// set in init, as followDeploy reaches watchDeploy again.
+var followLanding func(d *Daemon, ctx context.Context, run *Run, l landing, opts deploy.Options, watch *landingWatch)
+
+func init() { followLanding = (*Daemon).followDeploy }
+
 // watchDeploy follows each landing off the session's lane.
 func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, opts deploy.Options) {
 	if run.Child {
@@ -74,7 +80,7 @@ func (d *Daemon) watchDeploy(ctx context.Context, run *Run, v board.BoardView, o
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
-			d.followDeploy(ctx, run, l, opts, nil)
+			followLanding(d, ctx, run, l, opts, nil)
 		}()
 	}
 }
