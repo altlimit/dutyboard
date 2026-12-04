@@ -20,8 +20,8 @@
 // every change back through here.
 
 import { liveMe, pushKey, pushSubscribe, pushTest, pushUnsubscribe } from "./notify.js";
-import { readReports, sweepStaleUnread } from "./reports.js";
-import { HttpError, errorResponse, json, readJson, forbidden, notFound, str } from "./http.js";
+import { readReports, sweepDeletedBoardsUnread, sweepStaleUnread } from "./reports.js";
+import { HttpError, badRequest, errorResponse, json, readJson, forbidden, notFound, str } from "./http.js";
 import { makeStore } from "./store.js";
 import { identify } from "./identity.js";
 import { makePublisher, liveToken } from "./live.js";
@@ -422,6 +422,8 @@ export default {
         await sweepOldRoleEvents(ctx, at).catch((err) => console.log("forgetting old role events:", err && err.message));
         // And unread rows for reports nobody opened in all that time.
         await sweepStaleUnread(ctx, at).catch((err) => console.log("forgetting old unread reports:", err && err.message));
+        // And those of deleted boards that had more than the request deleting them could take.
+        await sweepDeletedBoardsUnread(ctx).catch((err) => console.log("deleting unread reports of deleted boards:", err && err.message));
         // Last, with what the run has left: notes whose work is done that a finish left for later. Each
         // waits in note_cleanups until a run has the calls to judge it.
         const notesRemoved = await sweepNoteCleanups(ctx, at).catch((err) => {
@@ -528,6 +530,7 @@ export default {
       }
 
       const body = await readJson(request, (path === "/duty/attach" || path === "/board/call") ? { max: ATTACH_BODY_BYTES } : undefined);
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw badRequest("body must be a JSON object");
       // A `project_id` in the query string is a convenience for curl and for the
       // console's own links; the body wins where both are present.
       if (!body.project_id && url.searchParams.get("project_id")) {

@@ -625,8 +625,8 @@
       "for": "the function: one report's rows, when it is reopened, unflagged or removed"
     },
     {
-      "fields": ["project_id"],
-      "for": "the function: deleting a board's unread rows with it"
+      "fields": ["project_id", "finished_at"],
+      "for": "the function: deleting a deleted board's unread rows from before it was deleted, in its request and then by the tick"
     },
     {
       "fields": ["finished_at"],

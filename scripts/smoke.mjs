@@ -1082,6 +1082,19 @@ async function main() {
       const res = await call("/reports/read", body, human, { expectStatus: true });
       check(`/reports/read refuses ${label}`, res.status === 400 && message.test(res.json.error?.message), res);
     }
+    for (const [label, body, message] of [
+      ["a board that is an object", { all: true, project_id: {} }, /'project_id' must be a string/],
+      ["a board that is a list", { all: true, project_id: [] }, /'project_id' must be a string/],
+      ["a board id past 64 characters", { all: true, project_id: "b".repeat(65) }, /at most 64/],
+    ]) {
+      const res = await call("/reports/read", body, human, { expectStatus: true });
+      check(`/reports/read refuses ${label}`, res.status === 400 && message.test(res.json.error?.message), res);
+    }
+    for (const [label, text] of [["null", "null"], ["a list", "[]"], ["a number", "7"]]) {
+      const res = await fetch(`${API}/reports/read`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${human}` }, body: text });
+      const json = await res.json().catch(() => ({}));
+      check(`/reports/read refuses a body that is ${label}`, res.status === 400 && /JSON object/.test(json.error?.message), { status: res.status, json });
+    }
     const fifty = await call("/reports/read", { duty_ids: Array.from({ length: 50 }, (_, n) => `duty_${n}`) }, human);
     check("and takes 50 ids at once", fifty.ok === true && fifty.removed === 0, fifty);
     check("a refused request removed nothing", isDeepStrictEqual(await unread(human, ownerUid), [first]));
@@ -1125,12 +1138,45 @@ async function main() {
     check("mark all read on one board clears the caller's rows there", oneBoard.removed === 2 && oneBoard.more === false && isDeepStrictEqual(await unread(member, memberUid), []), oneBoard);
     check("and nobody else's", isDeepStrictEqual(await unread(human, ownerUid), [added, kept]));
 
+    let ownerUnread = [added, kept];
+    // More unread than one request takes: 201 of the owner's on this board, seeded as finishes left them.
+    if (LOCAL) {
+      const at = Date.now();
+      const documents = Array.from({ length: 201 }, (_, n) => ({
+        key: `${ownerUid}:duty_many_${n}`,
+        data: { uid: ownerUid, project_id: board, duty_id: `duty_many_${n}`, finished_at: at + n, created_at: at + n },
+      }));
+      for (let i = 0; i < documents.length; i += 67) {
+        const seeded = await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/unread_reports/documents`, {
+          method: "POST", headers: { "content-type": "application/json", authorization: "Bearer dev" },
+          body: JSON.stringify({ documents: documents.slice(i, i + 67) }),
+        });
+        if (!seeded.ok) throw new Error(`seeding unread rows returned ${seeded.status}`);
+      }
+      const many = await fileReport("One of many");
+      await finishReport(many);
+      const page = await call("/reports/read", { all: true, project_id: board }, human);
+      check("mark all read takes a page of 200 and says there are more", page.removed === 200 && page.more === true, page);
+      const rest = await call("/reports/read", { all: true, project_id: board }, human);
+      check("and the next request takes the rest", rest.removed === 4 && rest.more === false && isDeepStrictEqual(await unread(human, ownerUid), []), rest);
+      check("another reader's row survives every page", isDeepStrictEqual(await unread(member, memberUid), [many]));
+      const none = await call("/reports/read", { all: true, project_id: board }, human);
+      check("and a request with nothing left removes nothing", none.removed === 0 && none.more === false, none);
+      await call("/reports/read", { duty_ids: [many] }, member);
+      const keptAgain = await fileReport("Kept again");
+      const addedAgain = await fileReport("Added again");
+      await finishReport(keptAgain);
+      await finishReport(addedAgain);
+      await call("/reports/read", { all: true }, member);
+      ownerUnread = [addedAgain, keptAgain];
+    }
+
     const extra = await fileReport("One more");
     await finishReport(extra);
     check("the member has one unread again", isDeepStrictEqual(await unread(member, memberUid), [extra]));
     await call("/board/members/remove", { project_id: board, uid: memberUid }, human);
     check("a member removed from the board loses their unread rows on it", isDeepStrictEqual(await unread(await withAccess(other0), memberUid), []));
-    check("and the owner keeps theirs", isDeepStrictEqual(await unread(human, ownerUid), [extra, added, kept]));
+    check("and the owner keeps theirs", isDeepStrictEqual(await unread(human, ownerUid), [extra, ...ownerUnread]));
     const everything = await call("/reports/read", { all: true }, human);
     check("mark all read clears every board's", everything.removed === 3 && everything.more === false && isDeepStrictEqual(await unread(human, ownerUid), []), everything);
 

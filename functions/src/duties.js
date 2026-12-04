@@ -42,7 +42,7 @@
 import { dutyAgentOptions, isFolderBoard } from "./profile.js";
 import { olderRelease } from "./version.js";
 import { notifyNeedsYou } from "./notify.js";
-import { clearUnread, fileUnread } from "./reports.js";
+import { clearUnreadOps, fileUnreadOps, removeUnread } from "./reports.js";
 import { badRequest, conflict, forbidden, notFound, unavailable, str, oneOf, intIn, clip } from "./http.js";
 import { dutyId, threadId, ulid, sha256Hex } from "./ids.js";
 import { rosterInForce, hasRoster, roleFor, roleContext, dutyOptions, intakeOf, settingsFrom, ROSTER_MIN_RELEASE, RISKS, RETRO_EVERY, SENT_BACKS_KEPT } from "./roster.js";
@@ -3153,6 +3153,13 @@ ${clip(summary, 3960)}`;
   // finished or failed: a failed setup must not hold the board for ever.
   const waiting = await unblockWaiting(ctx, duty, now, ops, parent);
 
+  // A report waits, unread, for everyone on its board but a person who finished it themselves. Filed
+  // with the finish, so that the rows are those of whichever finish or reopen the duty row holds.
+  if (terminal === "done" && (report || duty.report)) {
+    const unread = await fileUnreadOps(ctx, project, duty, { except: ctx.caller.kind === "human" ? ctx.caller.uid : null, now });
+    ops.push(...unread.ops);
+  }
+
   await writeFinishedDuty(ctx, project.key, now, ops);
   await ctx.publish(project.key, duty.key, {
     t: "duty",
@@ -3176,10 +3183,6 @@ ${clip(summary, 3960)}`;
   // And, if a schedule filed this duty, what it should tell the next run. Same reasoning as the
   // line above: after the transaction, and unable to fail the finish.
   await noteScheduleOutcome(ctx, duty, summary);
-  // And a report waits, unread, for everyone on its board but a person who finished it themselves.
-  if (terminal === "done" && (report || duty.report)) {
-    await fileUnread(ctx, project, duty, { except: ctx.caller.kind === "human" ? ctx.caller.uid : null, now });
-  }
   // And the notes it came from, when the board says a note goes once its work is done. Same again.
   await removeFinishedSourceNotes(ctx, project.key, duty, terminal);
 
@@ -4056,6 +4059,8 @@ export async function reopenDuty(ctx, body) {
 
   const parent = contribution
     ? childTransition(await deliveryRootOf(ctx, duty), duty, { ...duty, status: "queued", delivery_contribution: contribution }, ops, now) : null;
+  // Not finished any more, so not a report anyone has yet to read either.
+  if (terminal === "done" && duty.report) ops.push(...(await clearUnreadOps(ctx, duty)));
   await writeDutyOps(ctx, ops);
   if (parent) await publishDelivery(ctx, project.key, parent);
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "queued" });
@@ -4064,8 +4069,6 @@ export async function reopenDuty(ctx, body) {
   // finished any more, and a search for completed work that returns something sitting in
   // the queue is how an agent concludes a thing is done when it is not.
   await unindexDuties(ctx, [duty.key]);
-  // Nor is it a report anyone has yet to read.
-  if (terminal === "done" && duty.report) await clearUnread(ctx, duty);
 
   return { ok: true, status: "queued", duty_id: duty.key, priority, reopened_from: terminal, reopen_count: (duty.reopen_count || 0) + 1 };
 }
@@ -4208,6 +4211,14 @@ export async function updateDuty(ctx, body) {
   const isTerminal = next.status === "done" || next.status === "failed";
   const waiting = isTerminal && !wasTerminal ? await unblockWaiting(ctx, duty, now, ops) : [];
 
+  // A report marked done by hand is unread for everyone else on the board. One that leaves done, or
+  // stops being a report, is unread for nobody. Turning the flag on for one already done files nothing,
+  // and clears what an earlier clear may have left. All in this edit's own write.
+  const wasUnread = duty.status === "done" && duty.report === true;
+  const isUnread = next.status === "done" && next.report === true;
+  if (isUnread && duty.status !== "done") ops.push(...(await fileUnreadOps(ctx, project, duty, { except: ctx.caller.uid, now })).ops);
+  else if (wasUnread !== isUnread) ops.push(...(await clearUnreadOps(ctx, duty)));
+
   // A note through its guard (note-write.js): what this edit changed, onto the note as it is now.
   if (duty.kind === "note") await changeNote(ctx, duty.key, () => editsOf(duty, next));
   else if (isTerminal && !wasTerminal) await writeFinishedDuty(ctx, project.key, now, [...putDuty(duty, next), ...ops]);
@@ -4221,12 +4232,6 @@ export async function updateDuty(ctx, body) {
   // leave the same world behind it. A duty that is no longer finished must not still be in
   // the index of finished work.
   if (wasTerminal && !isTerminal) await unindexDuties(ctx, [duty.key]);
-  // A report marked done by hand is unread for everyone else on the board. One that left done, or
-  // stopped being a report, is unread for nobody; turning the flag on for one already done files nothing.
-  const wasUnread = duty.status === "done" && duty.report === true;
-  const isUnread = next.status === "done" && next.report === true;
-  if (isUnread && duty.status !== "done") await fileUnread(ctx, project, duty, { except: ctx.caller.uid, now });
-  else if (wasUnread && !isUnread) await clearUnread(ctx, duty);
   // Finished by hand is finished: the notes it came from go as they would on duty_complete.
   if (isTerminal && next.status !== duty.status) await removeFinishedSourceNotes(ctx, project.key, duty, next.status);
 
@@ -4307,7 +4312,7 @@ async function cleanRemovedDuty(ctx, duty) {
   if (attachments.more) return false;
   await unindexDuties(ctx, [duty.key]);
   await ctx.store.delete("duty_usage", [duty.key]);
-  if (duty.report) await clearUnread(ctx, duty);
+  if (duty.report) await removeUnread(ctx, duty.key);
   if (!(await removeLinks(ctx, duty.key))) return false;
   if (await ctx.store.delete(DUTY_DELETIONS, [duty.key])) {
     await ctx.publish(duty.project_id, duty.key, { t: "duty", id: duty.key, status: "deleted" }, duty);

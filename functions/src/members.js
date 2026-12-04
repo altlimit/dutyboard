@@ -190,13 +190,14 @@ export async function removeMember(ctx, body) {
   const key = memberKey(project.key, uid);
   const existing = await ctx.store.get("memberships", key);
   if (!existing) return { ok: true, removed: false };
+  // The reports of this board they had not read, while they are still on it: once the membership row is
+  // gone they can be added again, and a removal still deleting rows would take the new member's.
+  await dropUnreadOf(ctx, project.key, uid);
   await ctx.store.delete("memberships", [key]);
   // Their machines go with them. The link would stop working anyway — linking checks membership —
   // but only when it was made; a link is checked on every call by its own row, so it has to go.
   await unlinkPersonFromBoard(ctx, project.key, uid);
   await writeBoardsClaim(ctx, uid).catch((err) => console.log("claim write failed (healed on next load):", err && err.message));
-  // And the reports of this board they had not read: they can no longer open them.
-  await dropUnreadOf(ctx, project.key, uid);
   return { ok: true, removed: true, uid };
 }
 
