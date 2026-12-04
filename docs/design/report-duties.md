@@ -93,9 +93,10 @@ data  { uid, project_id, duty_id, finished_at, created_at }
   and outcome are always the ones shown.
 - **The key makes every write idempotent.** A retried finish, or a report reopened and finished
   again, rewrites the same rows. The new `finished_at` puts it back at the top.
-- **A duty's rows are written with the duty.** A finish files them, and a reopen or an edit clears
-  them, in the transaction that moves the duty row, under the duty's revision (`duty-write.js`). See
-  [Concurrency](#concurrency).
+- **A duty's rows are written after the duty, in the duty's order.** A finish files them, and a
+  reopen or an edit clears them, after the transaction that moves the duty row, and cannot fail it.
+  Each such write carries the revision that transition left on the duty row and is applied only
+  when it is newer than the report's mark (`unread_marks`, below). See [Concurrency](#concurrency).
 - **Bounded:** at most 26 rows per report (owner plus 25 members). The clock drops rows whose
   `finished_at` is more than 90 days old (`UNREAD_KEPT_MS`, the same age as `FINISHES_KEPT_MS`).
 - **The browser may read its own rows.** In `backend/access.json`:
@@ -120,22 +121,48 @@ row means reports are off.
 | `unread_reports` | `uid`, `finished_at:desc` | console: Unread reports across your boards, newest first; the function's "mark all read" |
 | `unread_reports` | `uid`, `project_id`, `finished_at:desc` | console: one board's In tray, and unread counts per board; the function: one member's rows when they leave a board, and "mark all read" for one board |
 | `unread_reports` | `duty_id` | the function: one report's rows, when it is reopened, unflagged or removed |
-| `unread_reports` | `project_id`, `finished_at` | the function: deleting a deleted board's rows from before it was deleted, in its request and then by the clock |
+| `unread_reports` | `project_id`, `finished_at` | the function: a deleted board's rows up to its deletion, oldest first, in its request and then by the clock |
 | `unread_reports` | `finished_at` | the function's clock: forgetting rows older than 90 days |
+| `unread_marks` | `project_id` | the function: deleting a board's marks with it |
+| `member_exits` | `project_id`, `uid` | the function: whether a removal of this person from this board is still being settled |
 
 `duties` needs no new index: nothing queries duties by `report`.
 
-### `unread_sweeps`: one row per deleted board with unread rows left
+### `unread_marks`: one row per report whose rows were ever filed or cleared
 
 ```
-key   "<project_id>"
+key   "<duty_id>"
+data  { project_id, gen, at, rev }
+```
+
+Function-only. `gen` is the duty row's revision after the transition whose rows were settled last.
+Every filing, clearing and expiry of a report's rows is one transaction that also writes this row
+under its own revision (`row-write.js`, with its locks in `duty_writes`). Removed with its duty,
+with its board, and by the clock with rows whose duty is gone.
+
+### `unread_sweeps`: one row per board deletion with unread rows left
+
+```
+key   "<project_id>:<ulid>"
 data  { project_id, before }
 ```
 
-Function-only. Written before a board's row is deleted and removed with the last page of its unread
-rows. The clock goes on from it when the request deleting the board could not delete them all.
-`before` is when the board was deleted: only rows with an earlier `finished_at` are taken, so a
-board made later under the same id keeps its own.
+Function-only. Written before a board's row is deleted, and deleted by whichever worker reads the
+last page of that deletion's rows. One row for each deletion, so finishing an earlier deletion of a
+board never retires a later deletion's row. `before` is when the board was deleted.
+
+### `member_exits`: one row per removal of a member that is not settled
+
+```
+key   "<project_id>:<uid>:<membership id>"
+data  { project_id, uid, started_at, at, rev }
+```
+
+Function-only. Written in the transaction that deletes the membership row. What the removal still
+owes is settled from it (the member's machines unlinked, their claim rewritten, their unread rows
+on the board deleted), by the request and then by the clock, and it is deleted when no unread row
+is left. While one exists that person cannot be added to that board again. A membership row gets
+an id of its own (`joined_id`) when it is made; a row from before uses its `created_at`.
 
 ## Interfaces
 
@@ -164,29 +191,37 @@ A new module, `functions/src/reports.js`:
 | Function | What it does | Calls |
 | --- | --- | --- |
 | `boardPeople(ctx, project)` | The owner's uid plus every member's. Moved out of `notifyNeedsYou`, which then calls it. | 1 |
-| `fileUnreadOps(ctx, project, duty, { except, now })` | Answers `{ ops, uids }`: a put for each person but `except`, and a delete of `except`'s own row, for the transaction that finishes the duty. Answers no ops unless `canAfford(ctx, 1)`. Never throws. | 1 |
-| `clearUnreadOps(ctx, duty)` | Answers a delete for each of one report's rows (a query by `duty_id`, limit 60), for the transaction that takes the duty out of done or turns its flag off. Never throws. | 1 |
-| `removeUnread(ctx, dutyKey)` | Deletes the rows of a duty whose row is already gone: a query, then a delete. Never throws. | 2 |
-| `dropUnreadOf(ctx, projectKey, uid)` | Deletes one person's rows on one board, a page of 200 at a time, while `canAfford(ctx, 2)`. Called before their membership row is deleted. Never throws. | 2 per page |
-| `sweepStaleUnread(ctx, now, limit = 100)` | The clock: rows with `finished_at` older than 90 days. Rows whose duty is gone are deleted. The others are read again after their duties and deleted under those duties' revisions. Guarded by `affordable(ctx, 7, 1)`. | 3 to 7 |
-| `markBoardUnread(ctx, projectKey, now)` | Writes the board's `unread_sweeps` row. Never throws. | 1 |
-| `sweepBoardUnread(ctx, projectKey, before, pages = 20)` | Deletes a deleted board's rows from before `before`, a page of 200 at a time, while `canAfford(ctx, 3)`, and its `unread_sweeps` row with the last page. Never throws. | 2 per page, 1 to finish |
-| `sweepDeletedBoardsUnread(ctx)` | The clock: up to 5 `unread_sweeps` rows, 20 pages between them in one run. | 1, and the above |
-| `readReports(ctx, body)` | The route below. | 1 to 3 |
+| `fileUnread(ctx, project, duty, { gen, except, now })` | One transaction: the mark at `gen`, a row for each person but `except`, and a delete of `except`'s own row. Skipped when the mark is already at `gen` or later, or the run cannot afford it. Answers the uids it filed for. Never throws. | 3 to 4; twice when another write of the mark wins first |
+| `clearUnread(ctx, projectKey, duty, { gen })` | One transaction: the mark at `gen`, and a delete of each of the report's rows (a query by `duty_id`, limit 60). The mark is written even with no rows, so an older finish that files late is refused. Same skips. Never throws. | 3 to 4; twice likewise |
+| `removeUnread(ctx, dutyKey, { rows })` | For a duty whose row is gone: deletes its rows (when it was a report) and its mark. Never throws. | 1 to 3 |
+| `dropUnreadOf(ctx, projectKey, uid, commit)` | One page of 200 of a person's rows on one board, deleted by `commit` (the member's exit, below). | 2 |
+| `sweepStaleUnread(ctx, now, limit = 100)` | The clock: rows with `finished_at` older than 90 days. Rows whose duty is gone are deleted with their marks. The others are read again after their marks and deleted in a transaction that writes each mark under its revision. The duty row is not written. Guarded by `affordable(ctx, 8, 1)`. | 1 idle, at most 8 |
+| `markBoardUnread(ctx, projectKey, now)` | Writes the deletion's `unread_sweeps` row. Never throws. | 1 |
+| `sweepBoardUnread(ctx, record, pages = 20)` | Deletes rows of the board with `finished_at` up to `before` whose duty is gone, a page of 200 at a time while `canAfford(ctx, 4)`, and the record after the last page. Never throws. | 3 per page, 1 to finish |
+| `sweepDeletedBoardsUnread(ctx)` | The clock: up to 5 `unread_sweeps` rows, 20 pages between them in one run. | 1 idle, at most 66 (1, 60 for pages, 5 to finish) |
+| `readReports(ctx, body)` | The route below. | 1 by ids; 2 for all; 4 for one board as a member (the board, the membership, the rows, the delete) |
 
-Where they are called. Nothing here can fail the transition: what is read to build the operations
-is read before the transaction and a failed read answers no operations.
+In `functions/src/members.js`: `removeMember` commits the removal (`commitExit`), then `settleExit`
+unlinks the member's machines and rewrites their claim (at most 64 calls for 20 machines), and only
+then deletes unread rows, 2 calls a page for up to 20 pages while `canAfford(ctx, 4)`.
+`sweepMemberExits` is the clock's turn: up to 5 exits a run, each taken only when the run can
+afford 68 calls.
+
+Where they are called. Every call comes after the transition's transaction, cannot fail it, and
+comes before `removeFinishedSourceNotes`, which takes whatever the run has left:
 
 | Where | When | Call |
 | --- | --- | --- |
-| `finishDuty` | `terminal === "done"` and the duty is (now) a report | `fileUnreadOps(..., { except: human caller's uid })`, in the finish's transaction |
-| `updateDuty` | status moves to `done` on a report | `fileUnreadOps(..., { except: caller.uid })`, in the edit's transaction |
-| `updateDuty` | a `done` report leaves `done`, or its `report` is turned off, or `report` is turned on for a duty already `done` (which clears what a failed clear left) | `clearUnreadOps`, in the edit's transaction |
-| `reopenDuty` | the duty was a done report | `clearUnreadOps`, in the reopen's transaction |
-| `removeDuty` | the duty was a report (deleted or expired) | `removeUnread`, in `cleanRemovedDuty`, after the duty row is gone. `REMOVAL_CALLS` goes up by 2. |
-| `deleteProject` | always, last | `markBoardUnread` before the board row is deleted, then `sweepBoardUnread` for what the request can afford |
-| `removeMember` | always | `dropUnreadOf(ctx, project.key, uid)`, before the membership row is deleted |
-| cron in `index.js` | each run, after `sweepOldRoleEvents` | `sweepStaleUnread(ctx, at)`, then `sweepDeletedBoardsUnread(ctx)` |
+| `finishDuty` | `terminal === "done"` and the duty is (now) a report | `fileUnread(..., { gen: rev + 1, except: human caller's uid })` |
+| `updateDuty` | status moves to `done` on a report | `fileUnread(..., { gen: rev + 1, except: caller.uid })` |
+| `updateDuty` | a `done` report leaves `done`, or its `report` is turned off, or `report` is turned on for a duty already `done` (which clears what a failed clear left) | `clearUnread` |
+| `reopenDuty` | the duty was a done report | `clearUnread` |
+| `removeDuty` | any work duty (deleted or expired) | `removeUnread`, in `cleanRemovedDuty`, after the duty row is gone: the mark always, the rows when it was a report. `REMOVAL_CALLS` goes up by 3. |
+| `deleteProject` | always | `unread_marks` swept with the board's other rows; then, last, `markBoardUnread` before the board row is deleted and `sweepBoardUnread` for what the request can afford |
+| `removeMember` | always | `dropUnreadOf`, from `settleExit`, after the membership row is deleted and the machines and claim are settled |
+| cron in `index.js` | each run, after `sweepOldRoleEvents` | `sweepStaleUnread(ctx, at)`, `sweepDeletedBoardsUnread(ctx)`, `sweepMemberExits(ctx)` |
+
+`rev + 1` is the revision the transition's own write gives the duty row.
 
 **`POST /reports/read`**: people only (`requireHuman`). It is not offered over MCP and not in
 `SUBMIT_ROUTES`.
@@ -219,7 +254,7 @@ ask. The console repeats `all` while `more` is true, at most 10 times per click.
 - **`POST /notify/settings`**: people only, and acts on the caller alone. `{ reports?: boolean }`
   writes the setting when present. It answers `{ reports }`. Not offered over MCP.
 - **`notifyReport(ctx, project, duty, uids)`** in `notify.js`, called after the finish's transaction
-  commits with the uids `fileUnreadOps` answered. It never throws. It does a `getMany("notify_settings", uids)` and keeps those with
+  commits with the uids `fileUnread` answered. It never throws. It does a `getMany("notify_settings", uids)` and keeps those with
   `reports: true`. Then it reads the board's name once, the same way `notifyNeedsYou` does. For each
   person it can afford, it does `liveTo` and `pushTo` (topic: the duty id) with:
 
@@ -289,12 +324,17 @@ brief allows. An older daemon simply leaves the block out. Nothing is gated on a
 
 **Performance**
 
-- Finishing a report costs 1 more call (the members query; its rows ride in the finish's
-  transaction, at most 27 operations). Reopening or unflagging one costs 1 more. Notifying
-  costs at most `1 + (2 + 2 * MAX_DEVICES)` per person told, bounded by `affordable`.
-- Removing a report costs 2 more calls (`REMOVAL_CALLS` + 2). The clock costs 2 more per idle run,
-  at most 7 for the 90-day sweep and 41 for deleted boards' rows.
-- Deleting a board costs 2 more calls, and 2 for each page of unread rows up to 20 pages.
+- Finishing a report costs at most 4 more calls (the mark, the members query, the lock index on a
+  cold start, one transaction of at most 29 operations), or 8 when another write of the same mark
+  wins first. Reopening or unflagging one costs the same. Notifying costs at most
+  `1 + (2 + 2 * MAX_DEVICES)` per person told, bounded by `affordable`.
+- Removing a duty costs up to 3 more calls (`REMOVAL_CALLS` + 3). The clock costs 3 more per idle
+  run (one query each for stale rows, deleted boards and member exits), at most 8 for the 90-day
+  sweep, 66 for deleted boards' rows, and 68 for each member exit it takes up.
+- Deleting a board costs 2 more calls, a page or more for its marks, and 3 for each page of unread
+  rows up to 20 pages. Removing a member with nothing unread costs 2 more (a query for their rows and
+  retiring the exit; the lock index too on a cold start), and 2 for each page of unread rows up to
+  20. Adding one costs 1 more.
 - The Dashboard costs 2 more browser reads per refresh (unread query of 8, `getDocs` of at most 8),
   plus one aggregate shared with the Boards page. Opening a `done` report costs one `getDocs`, and one
   function call only when it was unread.
@@ -302,39 +342,54 @@ brief allows. An older daemon simply leaves the block out. Nothing is gated on a
 
 **Failure**
 
-- Unread rows cannot fail the transition they belong to. The reads behind them (the board's people,
-  a report's rows) happen before the transaction, and one that fails, or that the run cannot afford,
-  answers no operations: the duty moves and its rows stay as they were.
-- A finish whose filing was skipped leaves the report readable in Done and in "Recently finished".
-- A clear that was skipped leaves a stale row. The console never shows one, because it keeps only
+- Unread rows are written after the transition's transaction and can never fail it, the same rule
+  as indexing. Whether the read behind them fails, the transaction that writes them fails, or the
+  run cannot afford them, the duty, its holder and its outcome are as they would be for a duty that
+  is not a report.
+- A finish whose filing failed leaves the report readable in Done and in "Recently finished".
+- A clear that failed leaves a stale row. The console never shows one, because it keeps only
   duties that are `done` and `report`. The next finish rewrites the same keys and deletes the row of
   the person who finished it; turning `report` back on for a done duty clears them; and the clock
   drops them at 90 days.
-- Unread cleanup cannot fail a board's deletion or a member's removal. A board with more rows than
-  its request deletes (20 pages, 4,000 rows) leaves an `unread_sweeps` row and the clock takes 20
-  pages a run. Without that row the rows age out at 90 days.
-- Every write is idempotent by key. Mark-all-read is paged.
+- A removal of a member either commits or changes nothing: the membership row goes in one
+  transaction with its exit row, and unread rows are deleted only after it. A request that fails or
+  runs out of calls after that leaves the exit row; the owner removing them again, or the clock,
+  settles it. Machines and the claim come before unread rows.
+- Unread cleanup cannot fail a board's deletion. A board with more rows than its request deletes
+  (20 pages, 4,000 rows) leaves its `unread_sweeps` row and the clock takes 20 pages a run. If that
+  row could not be written the rows age out at 90 days.
+- Mark-all-read is paged.
 
 <a id="concurrency"></a>**Concurrency**
 
-- *Finish, reopen and edit of one report.* Their unread operations are in the transaction that
-  writes the duty row, which claims the revision it read. Of two that overlap, one commits and the
-  other is refused whole (409) with its unread operations. So the rows are always those of the
-  transition the duty row shows: a stale reopen cannot delete a newer finish's rows, and a stale
-  finish cannot overwrite them or put back a row someone acknowledged. No timestamp is compared, so
-  the same holds within one millisecond.
-- *The 90-day sweep.* It reads old rows, then their duties, then the rows again, and deletes those
-  still old in a transaction that claims each duty's revision. A finish before the second read
-  shows in it; a finish after it changes the duty's revision and the sweep's write is refused. The
-  next run tries again.
-- *A member removed and added again.* Their rows are deleted while the membership row still exists,
-  and that row is deleted last. Until then adding them again changes nothing, so a removal still
-  running never meets a new membership's rows. A report finished during the removal can leave them
-  a row, which they cannot open and which ages out.
-- *A board deleted and made again under the same id.* The sweep takes only rows with a
-  `finished_at` before the deletion, and a duty's id is never reused.
-- *Accepted.* `/reports/read` deletes by key without the duty's revision. A person's "mark read"
-  that overlaps the same report being finished again can clear the newer finish for that one person.
+- *Finish, reopen and edit of one report.* Each one's unread write is a transaction of its own,
+  after the duty's. It reads the report's mark, does nothing if the mark's `gen` is already at or
+  past its own, and otherwise writes the mark at its `gen` with its rows, under the mark's revision.
+  Of two that overlap, one commits; the other is refused by the lock, reads the mark again and
+  either finds itself overtaken or goes again. So however late a write lands, the rows are those of
+  the newest transition that settled: a late reopen cannot delete a newer finish's rows, and a late
+  finish cannot overwrite them or put back a row someone acknowledged. `gen` is the duty row's
+  revision, not a time, so the same holds within one millisecond.
+- *The 90-day sweep.* It reads old rows, then their marks, then the rows again, and deletes those
+  still old in a transaction that writes each mark again under the revision read. A filing before
+  the second read shows in it; a filing after it has moved the mark, and the sweep's write is
+  refused and tried again by the next run. It never writes the duty row, so a reopen or any other
+  transition of the duty that overlaps it is not refused.
+- *Two removals of one member in flight.* The delete of the membership row takes a lock on that
+  membership's own id. One removal commits; the other finds the lock, deletes nothing, and so cannot
+  remove a membership the person was given since.
+- *A member removed and added again.* Nobody is added while an exit of theirs on that board exists,
+  so the rows an exit deletes are never a new membership's. Each page is deleted in a transaction
+  that writes the exit row under its revision, and retiring the exit takes the same lock: a page
+  read before the exit was retired is refused after it. A report finished during the removal can
+  leave them a row, which they cannot open and which ages out.
+- *A board deleted and made again under the same id.* The sweep deletes only rows whose duty row is
+  gone. A duty's id is never reused, so such a row can never be filed again, and a row of the new
+  board is kept even if finished in the millisecond the old board went. Each deletion has a record
+  of its own, so a worker retiring an earlier one leaves a later one for the clock.
+- *Accepted.* `/reports/read` deletes by key without the mark. A person's "mark read" that overlaps
+  the same report being finished again can clear the newer finish for that one person.
+- *Not changed here.* `setMemberAgents` rewrites a membership row it read without a lock, as before.
 
 **Compatibility and rollback**
 
@@ -380,7 +435,8 @@ emulator seeded, at desktop width and at 390 px.
 | Risk | How it is checked |
 | --- | --- |
 | A rule on a field other than `owner_uid` or `project_id` might not be honoured by the datastore. | Checked by piece 2 on the emulator (altengine 0.2.23) before anything was built on it, and kept in `smoke.mjs`: the rule is honoured. The owner and a member each read only their own rows, by query with or without a filter, by key and by aggregate, and a stranger reads none. The `/reports/unread` fallback was not needed. The hosted datastore is first exercised when piece 3's console reads it. |
-| A finish and a reopen of the same report overlap, and their unread writes land out of order. | They cannot: the rows are written in each transition's own transaction, under the duty's revision. See Concurrency. |
+| A finish and a reopen of the same report overlap, and their unread writes land out of order. | Each write carries its transition's revision and is applied only when newer than the report's mark. See Concurrency. |
+| Re-adding a member is refused for a while after removing one with thousands of unread rows. | Accepted: the request takes 4,000 rows and the clock 4,000 a minute, and the 409 says to try again in a minute. |
 | A report removed by its "Once it is done" setting leaves Unread reports unread. This board's default is 7 days. | Accepted: the form already says when a duty goes. Piece 3 shows "removed from the board in N days" on an unread item with `expires_at`. Keeping unread reports would make the expiry sweep read rows per duty. |
 | Agents mark ordinary work as reports and fill the list. | The flag can only be added at completion, the MCP description says when, and a person can turn it off, which clears the rows. |
 | A finish on a large shared board runs out of calls. | Every new step asks `canAfford` at its upper bound, and `budget-check.mjs` covers it. |

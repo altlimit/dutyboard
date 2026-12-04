@@ -3,9 +3,9 @@
 // are cleared, and `/reports/read`.
 import assert from "node:assert/strict";
 import { claimDuty, completeDuty, deleteDuty, enqueueDuty, failDuty, reopenDuty, sweepExpiredDuties, updateDuty } from "../functions/src/duties.js";
-import { addMember, removeMember } from "../functions/src/members.js";
+import { MEMBER_EXITS, addMember, removeMember, sweepMemberExits } from "../functions/src/members.js";
 import { deleteProject } from "../functions/src/projects.js";
-import { UNREAD_KEPT_MS, UNREAD_SWEEPS, clearUnreadOps, dropUnreadOf, fileUnreadOps, readReports, removeUnread, sweepBoardUnread, sweepDeletedBoardsUnread, sweepStaleUnread } from "../functions/src/reports.js";
+import { UNREAD_KEPT_MS, UNREAD_MARKS, UNREAD_SWEEPS, clearUnread, fileUnread, readReports, removeUnread, sweepBoardUnread, sweepDeletedBoardsUnread, sweepStaleUnread } from "../functions/src/reports.js";
 import { RUN_RESERVE } from "../functions/src/budget.js";
 import { interleaveStoreCall, testStore } from "./test-store.mjs";
 
@@ -134,60 +134,95 @@ assert.equal(duty(brief), undefined);
 assert.deepEqual(unreadFor(brief), []);
 assert.deepEqual(unreadFor(first), everyone, "a removal takes only its own rows");
 
-// --- writes that overlap ----------------------------------------------------------------------
+// --- writes that land late --------------------------------------------------------------------
 //
-// A report's rows are written in the transaction that moves the duty, under the duty's revision. Each
-// case pauses one writer after its last read, commits what competes with it, and lets it go on.
+// A report's rows are written after the write that moved the duty, in a transaction with the report's
+// mark, and only for a transition newer than the mark's. Each case pauses one writer at that
+// transaction, lets what competes with it finish, and lets it go on.
 
 /** Pause the first call of `method` that `matches`, started by `start`, while `meanwhile` commits. */
 const paused = (method, matches, start, meanwhile) => interleaveStoreCall(store, method, matches, start, meanwhile);
-const touchesUnread = (ops) => ops.some((op) => op.collection === "unread_reports");
-const refused = { status: 409 };
+const touches = (collection) => (ops) => ops.some((op) => op.collection === collection);
+const touchesUnread = touches("unread_reports");
+const marksUnread = touches(UNREAD_MARKS);
+const mark = (id) => table(UNREAD_MARKS).get(id);
+assert.equal(mark(first).gen, duty(first).rev, "the mark is at the finish that filed");
 
-// A reopen about to clear, and the report sent back and finished again by others first: the stale
-// reopen is refused whole, and the newer finish stays unread for everyone. In the same millisecond or not.
+// A reopen whose clear is late, after the report was claimed and finished again: the reopen stands, and
+// the newer finish stays unread for everyone. Nothing here depends on the clock: all in one millisecond.
 const raced = await finished();
-const lateReopen = await paused("transaction", touchesUnread, () => reopen(raced), async () => {
-  await reopen(raced);
+const lateClear = await paused("transaction", marksUnread, () => reopen(raced), async () => {
   await claim(raced);
   await finish(raced);
   assert.deepEqual(unreadFor(raced), everyone);
 });
-assert.equal(lateReopen.error?.status, 409);
+assert.equal(lateClear.value.status, "queued");
 assert.equal(duty(raced).status, "done");
 assert.deepEqual(unreadFor(raced), everyone);
 assert.equal(table("unread_reports").get(`ann:${raced}`).finished_at, duty(raced).finished_at);
+assert.equal(mark(raced).gen, duty(raced).rev);
 // And the next reopen, in its turn, clears them.
 await reopen(raced);
 assert.deepEqual(unreadFor(raced), []);
 
-// An agent's finish about to file, and a person marking the report done first, which another then
-// reads: the stale finish is refused, and neither overwrites the newer finish nor puts back a row
-// that was acknowledged.
+// An agent's finish whose filing is late, after the report was reopened, marked done by Ann and read
+// by Bob: it neither overwrites the newer finish nor puts back a row that was acknowledged.
 const outrun = await file({ report: true });
 await claim(outrun);
-const lateFinish = await paused("transaction", touchesUnread, () => finish(outrun), async () => {
+const lateFiling = await paused("transaction", marksUnread, () => finish(outrun), async () => {
+  await reopen(outrun);
   await update(outrun, { status: "done" }, "ann");
   await read("bob", { duty_ids: [outrun] });
   assert.deepEqual(unreadFor(outrun), ["owner"]);
 });
-assert.equal(lateFinish.error?.status, 409);
+assert.equal(lateFiling.value.status, "done");
 assert.deepEqual(unreadFor(outrun), ["owner"]);
 assert.equal(table("unread_reports").get(`owner:${outrun}`).finished_at, duty(outrun).finished_at);
-assert.ok(!duty(outrun).outcome_summary, "the stale finish wrote nothing");
+assert.equal(mark(outrun).gen, duty(outrun).rev);
 
-// An edit turning the flag off, and the report reopened and finished again first: refused the same way.
+// The same finish, late after a reopen alone: the report is back in the queue, unread for nobody.
+const requeued = await file({ report: true });
+await claim(requeued);
+await paused("transaction", marksUnread, () => finish(requeued), () => reopen(requeued));
+assert.equal(duty(requeued).status, "queued");
+assert.deepEqual(unreadFor(requeued), []);
+
+// An edit turning the flag off whose clear is late, after the flag was turned back on and the report
+// reopened and finished again: the newer finish stays.
 const reflagged = await finished();
-const lateUnflag = await paused("transaction", touchesUnread, () => update(reflagged, { report: false }), async () => {
+await paused("transaction", marksUnread, () => update(reflagged, { report: false, title: "Not a report" }), async () => {
+  await update(reflagged, { report: true });
   await reopen(reflagged);
   await claim(reflagged);
   await finish(reflagged);
 });
-assert.equal(lateUnflag.error?.status, 409);
 assert.equal(duty(reflagged).report, true);
 assert.deepEqual(unreadFor(reflagged), everyone);
 
-// --- reads that fail, and runs with nothing to spare ------------------------------------------
+// Two filings built from the same mark: the second is built again, and the later transition's rows win.
+const twice = await file({ report: true });
+await claim(twice);
+await paused("transaction", marksUnread, () => finish(twice), async () => {
+  await fileUnread(ctx(), { key: "board", owner_uid: "owner" }, { key: twice }, { gen: 1, now: 3 });
+  assert.equal(mark(twice).gen, 1);
+});
+assert.equal(mark(twice).gen, duty(twice).rev);
+assert.ok(rows().filter((r) => r.duty_id === twice).every((r) => r.finished_at === duty(twice).finished_at));
+
+// A filing built before a later transition's was committed is built again, finds it, and answers that
+// it filed for nobody.
+const overtaken = await paused("transaction", marksUnread,
+  () => fileUnread(ctx(), { key: "board", owner_uid: "owner" }, { key: "overtaken" }, { gen: 5, now: 5 }),
+  async () => assert.deepEqual((await fileUnread(ctx(), { key: "board", owner_uid: "owner" }, { key: "overtaken" }, { gen: 9, now: 9 })).sort(), everyone));
+assert.deepEqual(overtaken.value, []);
+assert.ok(rows().filter((r) => r.duty_id === "overtaken").every((r) => r.finished_at === 9));
+await removeUnread(ctx(), "overtaken");
+assert.deepEqual([unreadFor("overtaken"), mark("overtaken")], [[], undefined]);
+
+// --- unread writes that fail ------------------------------------------------------------------
+//
+// The duty has moved by the time its rows are written. Whatever fails then, the transition stands:
+// the duty, its holder and its outcome are what they would be for a duty that is not a report.
 
 /** Run `start` while every `method` on `collection` fails. */
 async function failing(method, collection, start) {
@@ -202,47 +237,93 @@ async function failing(method, collection, start) {
     store[method] = original;
   }
 }
-// The board's people cannot be read: the report is finished, unread for nobody.
+/** Run `start` while every transaction that `matches` fails, and no other. */
+async function transactionsFail(matches, start) {
+  const original = store.transaction;
+  store.transaction = async (ops) => {
+    if (matches(ops)) throw new Error("that write is unavailable");
+    return original(ops);
+  };
+  try {
+    return await start();
+  } finally {
+    store.transaction = original;
+  }
+}
+/** Run `start` while every transaction that writes an unread row or a mark fails. */
+const unreadWritesFail = (start) => transactionsFail((ops) => touchesUnread(ops) || marksUnread(ops), start);
+const holder = () => table("agents").get("board:worker").active_duty_id;
+
 const unfiled = await file({ report: true });
 await claim(unfiled);
-assert.equal((await failing("query", "memberships", () => finish(unfiled))).status, "done");
-assert.equal(duty(unfiled).status, "done");
+assert.equal(holder(), unfiled);
+assert.equal((await unreadWritesFail(() => finish(unfiled))).status, "done");
+assert.deepEqual([duty(unfiled).status, duty(unfiled).outcome_summary, duty(unfiled).report, holder()], ["done", "Levels remained steady.", true, null]);
 assert.deepEqual(unreadFor(unfiled), []);
-const unfiledByHand = await file({ report: true });
-assert.equal((await failing("query", "memberships", () => update(unfiledByHand, { status: "done" }))).status, "done");
-assert.deepEqual(unreadFor(unfiledByHand), []);
-assert.deepEqual(await failing("query", "memberships", () => fileUnreadOps(ctx(), { key: "board", owner_uid: "owner" }, { key: "x" })), { ops: [], uids: [] });
+assert.equal(mark(unfiled), undefined);
 
-// Its rows cannot be read: the report is reopened, and they stay behind, inert.
-assert.equal((await failing("query", "unread_reports", () => reopen(first))).status, "queued");
-assert.equal(duty(first).status, "queued");
+const unfiledByHand = await file({ report: true });
+assert.equal((await unreadWritesFail(() => update(unfiledByHand, { status: "done" }, "ann"))).status, "done");
+assert.equal(duty(unfiledByHand).status, "done");
+assert.ok(duty(unfiledByHand).finished_at);
+assert.deepEqual(unreadFor(unfiledByHand), []);
+
+assert.equal((await unreadWritesFail(() => reopen(first))).status, "queued");
+assert.deepEqual([duty(first).status, duty(first).outcome_summary, duty(first).reopen_count], ["queued", null, 2]);
 assert.deepEqual(unreadFor(first), everyone, "left behind: the duty is no longer done");
-assert.deepEqual(await failing("query", "unread_reports", () => clearUnreadOps(ctx(), { key: first })), []);
-assert.equal(await failing("query", "unread_reports", () => removeUnread(ctx(), first)), 0);
-assert.equal(await failing("query", "unread_reports", () => dropUnreadOf(ctx(), "board", "ann")), 0);
-// The person who then marks it done by hand does not keep the row that was left: they have read it.
+
+const stillFlagged = await finished();
+assert.equal((await unreadWritesFail(() => update(stillFlagged, { report: false }))).status, "done");
+assert.equal(duty(stillFlagged).report, false);
+assert.deepEqual(unreadFor(stillFlagged), everyone);
+// Turning the flag back on, for a report already done, does not bring back what that failed clear left.
+await update(stillFlagged, { report: true });
+assert.deepEqual(unreadFor(stillFlagged), []);
+
+// Nor do the reads behind them fail it: the board's people, the report's rows, its mark.
+const unreadable = await file({ report: true });
+await claim(unreadable);
+assert.equal((await failing("query", "memberships", () => finish(unreadable))).status, "done");
+assert.deepEqual([duty(unreadable).status, holder(), unreadFor(unreadable)], ["done", null, []]);
+const unmarked = await file({ report: true });
+await claim(unmarked);
+assert.equal((await failing("get", UNREAD_MARKS, () => finish(unmarked))).status, "done");
+assert.deepEqual([duty(unmarked).status, holder(), unreadFor(unmarked)], ["done", null, []]);
+const uncleared = await finished();
+assert.equal((await failing("query", "unread_reports", () => reopen(uncleared))).status, "queued");
+assert.deepEqual(unreadFor(uncleared), everyone);
+assert.equal(await failing("query", "unread_reports", () => clearUnread(ctx(), "board", { key: uncleared }, { gen: 99 })), false);
+assert.deepEqual(await failing("query", "memberships", () => fileUnread(ctx(), { key: "board", owner_uid: "owner" }, { key: uncleared }, { gen: 99 })), []);
+await failing("query", "unread_reports", () => removeUnread(ctx(), uncleared));
+assert.deepEqual(unreadFor(uncleared), everyone);
+// The person who then marks it done by hand does not keep the row a failed clear left: they have read it.
 await update(first, { status: "done" }, "ann");
 assert.deepEqual(unreadFor(first), ["bob", "owner"]);
 assert.equal(table("unread_reports").get(`bob:${first}`).finished_at, duty(first).finished_at);
-// Nor does turning the flag back on, for a report already done, bring back what a failed clear left.
-assert.equal((await failing("query", "unread_reports", () => update(first, { report: false }))).report, undefined);
-assert.equal(duty(first).report, false);
-assert.deepEqual(unreadFor(first), ["bob", "owner"]);
-await update(first, { report: true });
-assert.deepEqual(unreadFor(first), []);
 
-// A run with no calls to spare files and clears nothing, and the finish stands.
+// A run without the calls for it files and clears nothing, and the finish stands.
 const broke = await file({ report: true });
-await claimDuty(ctx(worker, RUN_RESERVE), { duty_id: broke });
-assert.equal((await completeDuty(ctx(worker, RUN_RESERVE), { duty_id: broke, outcome_summary: "Steady." })).status, "done");
+await claimDuty(ctx(worker, RUN_RESERVE + 3), { duty_id: broke });
+assert.equal((await completeDuty(ctx(worker, RUN_RESERVE + 3), { duty_id: broke, outcome_summary: "Steady." })).status, "done");
+assert.deepEqual([duty(broke).status, holder(), unreadFor(broke)], ["done", null, []]);
+assert.equal(await clearUnread(ctx(worker, RUN_RESERVE + 3), "board", { key: first }, { gen: 99 }), false);
+assert.deepEqual(unreadFor(first), ["bob", "owner"]);
+assert.deepEqual((await fileUnread(ctx(worker, RUN_RESERVE + 4), { key: "board", owner_uid: "owner" }, { key: broke }, { gen: 99, except: "bob", now: 7 })).sort(), ["ann", "owner"]);
+assert.deepEqual(rows().filter((r) => r.duty_id === broke).map((r) => [r.uid, r.finished_at]).sort(), [["ann", 7], ["owner", 7]]);
+assert.equal(mark(broke).gen, 99);
+// A filing or clearing for an older transition than the mark's does nothing.
+assert.deepEqual(await fileUnread(ctx(), { key: "board", owner_uid: "owner" }, { key: broke }, { gen: 99 }), []);
+assert.equal(await clearUnread(ctx(), "board", { key: broke }, { gen: 98 }), false);
+assert.equal(unreadFor(broke).length, 2);
+assert.equal(await clearUnread(ctx(), "board", { key: broke }, { gen: 100 }), true);
 assert.deepEqual(unreadFor(broke), []);
-assert.deepEqual(await clearUnreadOps(ctx(worker, RUN_RESERVE), { key: outrun }), []);
-assert.deepEqual((await clearUnreadOps(ctx(worker, RUN_RESERVE + 1), { key: outrun })).map((op) => [op.op, op.key]), [["delete", `owner:${outrun}`]]);
-const affordedFiling = await fileUnreadOps(ctx(worker, RUN_RESERVE + 1), { key: "board", owner_uid: "owner" }, { key: broke }, { except: "bob", now: 7 });
-assert.deepEqual(affordedFiling.uids.sort(), ["ann", "owner"]);
-assert.deepEqual(affordedFiling.ops.map((op) => [op.op, op.key, op.data?.finished_at]).sort(), [
-  ["delete", `bob:${broke}`, undefined], ["put", `ann:${broke}`, 7], ["put", `owner:${broke}`, 7],
-]);
+
+// A removed duty takes its mark with it, report or not.
+const markedThenGone = await finished();
+await update(markedThenGone, { report: false });
+assert.ok(mark(markedThenGone));
+await deleteDuty(ctx(), { duty_id: markedThenGone });
+assert.equal(mark(markedThenGone), undefined);
 
 // --- /reports/read ----------------------------------------------------------------------------
 
@@ -335,91 +416,148 @@ assert.deepEqual(await read("owner", { duty_ids: ["kept"] }), { ok: true, remove
 
 // --- a member leaving -------------------------------------------------------------------------
 
+const exits = () => [...table(MEMBER_EXITS).values()];
+const isMember = (uid) => table("memberships").has(`board:${uid}`);
+const annRows = () => rows().filter((r) => r.uid === "ann" && r.project_id === "board").map((r) => r.duty_id);
+const addAnn = () => addMember(ctx(), { project_id: "board", email: "ann@example.test" });
+const removeAnn = (left) => removeMember(ctx(undefined, left), { project_id: "board", uid: "ann" });
+const links = () => [...table("machine_links").values()].filter((l) => l.owner_uid === "ann").length;
+const linkAnn = (n) => Promise.all(Array.from({ length: n }, (_, i) => store.putOne("machine_links", `ann-machine-${i}:board`, { project_id: "board", owner_uid: "ann", machine_id: `ann-machine-${i}` })));
+
 // A member removed from a board loses their rows on it: not the rows of others, nor theirs elsewhere.
 table("unread_reports").clear();
 await seed("ann", "board", Array.from({ length: 450 }, (_, n) => `report-${n}`));
 await seed("ann", "other", ["elsewhere-1"]);
 await seed("bob", "board", ["report-1"]);
-// A run that cannot afford a page leaves them, and does not fail.
-assert.equal(await dropUnreadOf(ctx(person("owner"), RUN_RESERVE + 1), "board", "ann"), 0);
-assert.equal(rows().length, 452);
-assert.deepEqual(await removeMember(ctx(), { project_id: "board", uid: "ann" }), { ok: true, removed: true, uid: "ann" });
+assert.deepEqual(await removeAnn(), { ok: true, removed: true, uid: "ann" });
 assert.deepEqual(rows().map((r) => r.key).sort(), ["ann:elsewhere-1", "bob:report-1"]);
+assert.deepEqual([isMember("ann"), exits().length], [false, 0]);
+assert.deepEqual(await removeAnn(), { ok: true, removed: false });
 // And is no longer among the people a report is unread for.
 const afterLeaving = await finished();
 assert.deepEqual(unreadFor(afterLeaving), ["bob", "owner"]);
 
-// A removal still deleting rows cannot take the rows of the same person added again: until its rows
-// are gone the membership is still there, so adding them again adds nothing, and what a report
-// finished meanwhile left them goes with the membership that ends.
-const addAnn = () => addMember(ctx(), { project_id: "board", email: "ann@example.test" });
+// A removal that fails to commit leaves the member on the board with every report still unread.
 assert.equal((await addAnn()).already, undefined);
-await seed("ann", "board", Array.from({ length: 250 }, (_, n) => `again-${n}`));
-for (const pauseAt of ["query", "delete"]) {
-  let during;
-  const leaving = await paused(pauseAt, (collection) => collection === "unread_reports",
-    () => removeMember(ctx(), { project_id: "board", uid: "ann" }),
-    async () => {
-      assert.equal((await addAnn()).already, true, "still a member: nothing to add");
-      during = await finished();
-      assert.deepEqual(unreadFor(during), everyone);
-    });
-  assert.equal(leaving.value.removed, true);
-  assert.equal(table("memberships").has("board:ann"), false);
-  // Rejoined once the removal is over, they keep every row filed from then on.
+assert.ok(table("memberships").get("board:ann").joined_id, "each membership has an id of its own");
+const keptUnread = await finished();
+await assert.rejects(transactionsFail(touches("memberships"), () => removeAnn()), /that write is unavailable/);
+assert.deepEqual([isMember("ann"), exits().length, unreadFor(keptUnread)], [true, 0, everyone]);
+
+// A removal out of calls after it commits has unlinked their machines and rewritten their claim first,
+// and left the unread rows to an exit record. Until that is settled they cannot be added again; the
+// owner removing them again, or the clock, settles it.
+for (const settle of [() => removeAnn(), () => sweepMemberExits(ctx())]) {
+  await seed("ann", "board", Array.from({ length: 450 }, (_, n) => `report-${n}`));
+  await linkAnn(3);
+  assert.deepEqual(await removeAnn(RUN_RESERVE + 3), { ok: true, removed: true, uid: "ann" });
+  assert.deepEqual([isMember("ann"), links(), exits().length], [false, 0, 1]);
+  assert.ok(annRows().length >= 450, "no page of unread rows was afforded");
+  await assert.rejects(addAnn(), { status: 409, message: /still being removed/ });
+  assert.equal(isMember("ann"), false);
+  assert.equal(await sweepMemberExits(ctx(person("owner"), RUN_RESERVE + 60)), 0, "a clock without the calls to settle one waits");
+  await settle();
+  assert.deepEqual([annRows(), exits().length], [[], 0]);
   assert.equal((await addAnn()).already, undefined);
-  const since = await finished();
-  assert.deepEqual(unreadFor(since), everyone);
-  assert.deepEqual(rows().filter((r) => r.uid === "ann" && r.project_id === "board").map((r) => r.duty_id).filter((id) => id !== since && id !== during), [], "the membership that ended left nothing");
-  await seed("ann", "board", Array.from({ length: 250 }, (_, n) => `again-${n}`));
 }
-// The membership row outlives a cleanup that fails, and goes all the same.
-assert.equal((await failing("delete", "unread_reports", () => removeMember(ctx(), { project_id: "board", uid: "ann" }))).removed, true);
-assert.equal(table("memberships").has("board:ann"), false);
+
+// Two removals of one membership in flight: the second cannot delete the membership they were given
+// since, nor that membership's rows.
+const first1 = table("memberships").get("board:ann").joined_id;
+const duplicate = await paused("transaction", touches("memberships"), () => removeAnn(), async () => {
+  assert.deepEqual(await removeAnn(), { ok: true, removed: true, uid: "ann" });
+  assert.equal((await addAnn()).already, undefined);
+});
+assert.deepEqual(duplicate.value, { ok: true, removed: false });
+assert.notEqual(table("memberships").get("board:ann").joined_id, first1);
+const rejoined = await finished();
+assert.deepEqual(unreadFor(rejoined), everyone);
+
+// A worker deleting a page of a removal's rows, and the removal settled and the person added again
+// before it commits: the page is refused, and the rows of the new membership stay.
+await seed("ann", "board", Array.from({ length: 250 }, (_, n) => `again-${n}`));
+await removeAnn(RUN_RESERVE + 3);
+assert.equal(exits().length, 1);
+let since;
+let readsAfter = null;
+const countedQuery = store.query;
+store.query = async (collection, ...args) => {
+  if (readsAfter !== null && collection === "unread_reports") readsAfter++;
+  return countedQuery(collection, ...args);
+};
+const zombie = await paused("transaction", touchesUnread, () => sweepMemberExits(ctx()), async () => {
+  assert.deepEqual(await removeAnn(), { ok: true, removed: true, uid: "ann" });
+  assert.deepEqual([annRows(), exits().length], [[], 0]);
+  assert.equal((await addAnn()).already, undefined);
+  since = await finished();
+  await seed("ann", "board", ["again-0"]);
+  readsAfter = 0;
+});
+store.query = countedQuery;
+assert.equal(zombie.value, 1);
+assert.equal(readsAfter, 0, "refused, it stops");
+assert.deepEqual(annRows().sort(), ["again-0", since].sort(), "what the new membership has is untouched");
+assert.equal(isMember("ann"), true);
+assert.equal(exits().length, 0);
+
+// Unread rows that cannot be deleted do not fail a removal: the exit stays for the clock.
+assert.equal((await failing("query", "unread_reports", () => removeAnn())).removed, true);
+assert.deepEqual([isMember("ann"), exits().length], [false, 1]);
+assert.equal(await sweepMemberExits(ctx()), 1);
+assert.deepEqual([annRows(), exits().length], [[], 0]);
 
 // --- the clock --------------------------------------------------------------------------------
 
 // Rows of reports finished more than 90 days ago are forgotten, a bounded number each run: those of
-// duties that are gone, and those of duties still on the board.
+// duties that are gone, with their marks, and those of duties still on the board.
 table("unread_reports").clear();
 // Ann has left the board.
 const remaining = ["bob", "owner"];
 const now = Date.now();
 const old = now - UNREAD_KEPT_MS - 1;
 await seed("owner", "other", ["old-1", "old-2", "old-3"], old);
+await store.putOne(UNREAD_MARKS, "old-1", { project_id: "other", gen: 4 });
 await seed("owner", "other", ["at-the-line"], now - UNREAD_KEPT_MS);
 await seed("owner", "other", ["recent"], now);
-assert.equal(await sweepStaleUnread(ctx(person("owner"), RUN_RESERVE + 6), now), 0, "a run without the calls for a whole sweep waits");
+assert.equal(await sweepStaleUnread(ctx(person("owner"), RUN_RESERVE + 7), now), 0, "a run without the calls for a whole sweep waits");
 assert.equal(rows().length, 5);
 assert.equal(await sweepStaleUnread(ctx(), now, 2), 2);
 assert.equal(await sweepStaleUnread(ctx(), now, 2), 1);
 assert.equal(await sweepStaleUnread(ctx(), now, 2), 0);
 assert.deepEqual(rows().map((r) => r.duty_id).sort(), ["at-the-line", "recent"]);
+assert.equal(mark("old-1"), undefined);
 
 /** A done report whose rows say it was finished long ago. */
 async function longUnread() {
   const id = await finished();
-  await store.putOne("duties", id, { ...duty(id), key: undefined, finished_at: old });
   await Promise.all(remaining.map((uid) => seed(uid, "board", [id], old)));
   return id;
 }
 const forgotten = await longUnread();
-const revBefore = duty(forgotten).rev;
+const dutyBefore = structuredClone(duty(forgotten));
 assert.equal(await sweepStaleUnread(ctx(), now), 2);
 assert.deepEqual(unreadFor(forgotten), []);
-assert.equal(duty(forgotten).status, "done");
-assert.equal(duty(forgotten).rev, revBefore + 1, "under the duty's revision");
+assert.deepEqual(duty(forgotten), dutyBefore, "the duty row is not written");
+assert.equal(mark(forgotten).gen, dutyBefore.rev, "and the mark keeps its place");
 
+// A sweep and a reopen of the same report, in either order: the reopen is never refused.
+const expiring = await longUnread();
+const reopened = await paused("transaction", touches("duties"), () => reopen(expiring), async () => {
+  assert.equal(await sweepStaleUnread(ctx(), now), 2);
+});
+assert.equal(reopened.value.status, "queued");
+assert.deepEqual([duty(expiring).status, unreadFor(expiring)], ["queued", []]);
 // A sweep that has chosen old rows, and the report reopened and finished again before it deletes them:
-// the fresh rows stay. Whether the finish lands before the sweep reads the duty, or after.
+// the fresh rows stay, wherever the sweep was when the finish landed.
 for (const [method, matches] of [
   ["getMany", (collection) => collection === "duties"],
+  ["getMany", (collection) => collection === UNREAD_MARKS],
   ["getMany", (collection) => collection === "unread_reports"],
   ["transaction", touchesUnread],
 ]) {
   const revived = await longUnread();
   const swept = await paused(method, matches, () => sweepStaleUnread(ctx(), now), async () => {
-    await reopen(revived);
+    assert.equal((await reopen(revived)).status, "queued");
     await claim(revived);
     await finish(revived);
     assert.deepEqual(unreadFor(revived), remaining);
@@ -436,64 +574,115 @@ assert.deepEqual(unreadFor(acknowledged), []);
 
 // --- a board deleted --------------------------------------------------------------------------
 
+const sweeps = () => [...table(UNREAD_SWEEPS).values()];
+const remake = () => store.putOne("projects", "board", { owner_uid: "owner", name: "board again" });
+const deleteBoard = (left) => deleteProject(ctx(undefined, left), { project_id: "board", confirm: "board" });
+
 // Its rows go with it, and no other board's. More than one request deletes are left to the clock,
 // from a record written before the board row goes.
 table("unread_reports").clear();
 await seed("ann", "other", ["elsewhere-1"]);
 await seed("owner", "board", Array.from({ length: 4300 }, (_, n) => `gone-${n}`), now - 5);
-const deletion = await deleteProject(ctx(), { project_id: "board", confirm: "board" });
+const live = await finished();
+const deletion = await deleteBoard();
 assert.equal(deletion.removed.unread_reports, 4000);
 assert.equal(table("projects").has("board"), false);
-assert.equal(rows().length, 301);
-const record = table(UNREAD_SWEEPS).get("board");
+assert.equal(table(UNREAD_MARKS).size, 0, "its marks went with it");
+assert.equal(rows().length, 301 + remaining.length);
+const [record] = sweeps();
 assert.equal(record.project_id, "board");
 assert.ok(record.before > now - 5 && record.before <= Date.now());
-// A board made again under the same id, and a report finished on it, before the clock gets there: even
-// in the millisecond the old board went, its row is not one of the old board's.
-const reborn = "reborn";
-await seed("owner", "board", [reborn], record.before);
-assert.equal(await sweepDeletedBoardsUnread(ctx(person("owner"), RUN_RESERVE + 3)), 0, "a run with no calls to spare waits");
-assert.deepEqual(await sweepBoardUnread(ctx(person("owner"), RUN_RESERVE + 2), "board", record.before), { removed: 0, pages: 0 });
-assert.equal(table(UNREAD_SWEEPS).size, 1);
-assert.equal(rows().length, 302);
-assert.equal(await sweepDeletedBoardsUnread(ctx()), 300);
-assert.equal(table(UNREAD_SWEEPS).size, 0, "the record goes with the last page");
-assert.deepEqual(rows().map((r) => r.key).sort(), ["ann:elsewhere-1", `owner:${reborn}`].sort());
+// A board made again under the same id with a report finished on it in the very millisecond the old one
+// went: its row is not the old board's, because its duty exists.
+await remake();
+await store.putOne("duties", "reborn", { project_id: "board", owner_uid: "owner", kind: "work", status: "done", report: true, title: "Reborn", brief: "Report", finished_at: record.before, created_at: record.before });
+await seed("owner", "board", ["reborn"], record.before);
+assert.equal(await sweepDeletedBoardsUnread(ctx(person("owner"), RUN_RESERVE + 4)), 0, "a run with no calls to spare waits");
+assert.deepEqual(await sweepBoardUnread(ctx(person("owner"), RUN_RESERVE + 3), record), { removed: 0, pages: 0 });
+assert.equal(sweeps().length, 1);
+assert.equal(await sweepDeletedBoardsUnread(ctx()), 300 + remaining.length);
+assert.equal(sweeps().length, 0, "the record goes after the last page");
+assert.deepEqual(rows().map((r) => r.key).sort(), ["ann:elsewhere-1", "owner:reborn"]);
 assert.equal(await sweepDeletedBoardsUnread(ctx()), 0);
+
+// A report finished in the millisecond its board is deleted goes with the board all the same.
+await seed("owner", "board", ["same-ms"], Date.now() + 60_000);
+const realNow = Date.now;
+const frozen = Date.now() + 60_000;
+Date.now = () => frozen;
+try {
+  assert.equal((await deleteBoard()).removed.unread_reports, 2);
+} finally {
+  Date.now = realNow;
+}
+assert.deepEqual([rows().map((r) => r.key), sweeps().length], [["ann:elsewhere-1"], 0]);
+
+// An earlier deletion's sweep about to retire its record, and a board of the same id deleted meanwhile
+// with more rows than its request takes: the later deletion's record stays, and the clock finishes it.
+await remake();
+await seed("owner", "board", ["early"], Date.now() - 5);
+const early = await deleteBoard(RUN_RESERVE + 3);
+assert.deepEqual([early.removed.unread_reports, sweeps().length], [0, 1]);
+const retiring = await paused("delete", (collection) => collection === UNREAD_SWEEPS, () => sweepDeletedBoardsUnread(ctx()), async () => {
+  await remake();
+  await seed("owner", "board", Array.from({ length: 4150 }, (_, n) => `later-${n}`), Date.now() - 5);
+  assert.equal((await deleteBoard()).removed.unread_reports, 4000);
+  assert.equal(sweeps().length, 2);
+});
+assert.equal(retiring.value, 1);
+assert.equal(sweeps().length, 1, "only the earlier deletion's record was retired");
+assert.equal(rows().length, 151);
+assert.equal(await sweepDeletedBoardsUnread(ctx()), 150);
+assert.deepEqual([rows().map((r) => r.key), sweeps().length], [["ann:elsewhere-1"], 0]);
+
+// A board made again under the same id may have any number of unread rows of its own by the time the
+// clock gets to the old one's: from before the deletion's millisecond ended they are read and passed,
+// and later ones are not read, so the sweep reaches the old rows and its end in one run.
+await remake();
+const stamp = Date.now() - 5;
+await seed("owner", "board", ["old-life-1", "old-life-2"], stamp);
+await store.putOne(UNREAD_SWEEPS, "board:earlier", { project_id: "board", before: stamp });
+await store.putOne("duties", "alive", { project_id: "board", owner_uid: "owner", kind: "work", status: "done", report: true, title: "Alive", brief: "Report", finished_at: stamp, created_at: stamp });
+await store.put("unread_reports", Array.from({ length: 250 }, (_, n) => ({ key: `tied-${n}:alive`, data: { uid: `tied-${n}`, project_id: "board", duty_id: "alive", finished_at: stamp - 1, created_at: stamp } })));
+await store.put("unread_reports", Array.from({ length: 4200 }, (_, n) => ({ key: `later-${n}:alive`, data: { uid: `later-${n}`, project_id: "board", duty_id: "alive", finished_at: stamp + 1, created_at: stamp } })));
+assert.equal(await sweepDeletedBoardsUnread(ctx()), 2);
+assert.equal(sweeps().length, 0);
+assert.equal(rows().length, 1 + 250 + 4200);
+assert.equal((await deleteBoard()).removed.unread_reports, 4000);
+assert.equal(await sweepDeletedBoardsUnread(ctx()), 450);
+assert.deepEqual([rows().map((r) => r.key), sweeps().length], [["ann:elsewhere-1"], 0]);
 
 // Unread rows that cannot be read or deleted do not stop a board being deleted: the record stays for
 // the clock, which finishes it.
-await seed("owner", "board", ["stuck-1", "stuck-2"], Date.now() - 5);
 for (const method of ["query", "delete"]) {
-  await store.putOne("projects", "board", { owner_uid: "owner", name: "board once more" });
-  const stuck = await failing(method, "unread_reports", () => deleteProject(ctx(), { project_id: "board", confirm: "board" }));
+  await remake();
+  await seed("owner", "board", ["stuck-1", "stuck-2"], Date.now() - 5);
+  const stuck = await failing(method, "unread_reports", () => deleteBoard());
   assert.deepEqual([stuck.ok, stuck.removed.unread_reports], [true, 0]);
   assert.equal(table("projects").has("board"), false);
-  assert.equal(table(UNREAD_SWEEPS).has("board"), true);
+  assert.equal(sweeps().length, 1);
   assert.equal(unreadFor("stuck-1").length, 1);
+  assert.equal(await failing("delete", "unread_reports", () => sweepDeletedBoardsUnread(ctx())), 0);
+  assert.equal(sweeps().length, 1);
+  assert.equal(await sweepDeletedBoardsUnread(ctx()), 2);
+  assert.equal(sweeps().length, 0);
 }
-// Nor does a record that cannot be written: the rows then age out.
-await store.putOne("projects", "board", { owner_uid: "owner", name: "board once more" });
-table(UNREAD_SWEEPS).clear();
-assert.equal((await failing("putOne", UNREAD_SWEEPS, () => deleteProject(ctx(), { project_id: "board", confirm: "board" }))).removed.unread_reports, 3);
+// Nor does a record that cannot be written: the request takes what it can, and the rest ages out.
+await remake();
 await seed("owner", "board", ["stuck-1", "stuck-2"], Date.now() - 5);
-await store.putOne(UNREAD_SWEEPS, "board", { project_id: "board", before: Date.now() });
-assert.equal(await failing("delete", "unread_reports", () => sweepDeletedBoardsUnread(ctx())), 0);
-assert.equal(table(UNREAD_SWEEPS).size, 1);
-assert.equal(await sweepDeletedBoardsUnread(ctx()), 2);
-assert.equal(table(UNREAD_SWEEPS).size, 0);
-assert.deepEqual(rows().map((r) => r.key), ["ann:elsewhere-1"]);
+assert.equal((await failing("putOne", UNREAD_SWEEPS, () => deleteBoard())).removed.unread_reports, 2);
+assert.deepEqual([rows().map((r) => r.key), sweeps().length], [["ann:elsewhere-1"], 0]);
 
 // Several deleted boards share one run's pages: twenty in all, not twenty each.
 for (const board of ["gone-a", "gone-b"]) {
   await seed("owner", board, Array.from({ length: 3000 }, (_, n) => `${board}-${n}`), Date.now() - 5);
-  await store.putOne(UNREAD_SWEEPS, board, { project_id: board, before: Date.now() });
+  await store.putOne(UNREAD_SWEEPS, `${board}:one`, { project_id: board, before: Date.now() });
 }
-// The first takes sixteen, its last one empty, and the second the four that are left.
-assert.equal(await sweepDeletedBoardsUnread(ctx()), 3800);
+// The first takes fifteen, and the second the five that are left.
+assert.equal(await sweepDeletedBoardsUnread(ctx()), 4000);
 assert.equal(table(UNREAD_SWEEPS).size, 1);
-assert.equal(await sweepDeletedBoardsUnread(ctx()), 2200);
+assert.equal(await sweepDeletedBoardsUnread(ctx()), 2000);
 assert.equal(table(UNREAD_SWEEPS).size, 0);
 assert.deepEqual(rows().map((r) => r.key), ["ann:elsewhere-1"]);
 
-say("Unread reports passed: filed and cleared with the write that moves the duty, so overlapping finishes, reopens, sweeps and removals keep the newest finish; read only by their own person; forgotten after 90 days, and with their board.");
+say("Unread reports passed: filed and cleared after the write that moves the duty and unable to fail it, in the order of the duty's transitions however late they land; a removal settled from its exit record; read only by their own person; forgotten after 90 days, and with their board.");

@@ -58,7 +58,11 @@ function platform(t, { occupancy = 0 } = {}) {
     search: service("search", { index: async () => ({}), delete: async () => ({}), search: async () => ({ hits: [] }) }),
     blob: service("blob", { delete: async () => ({}) }),
     tasks: service("tasks", { add: async () => [{}] }),
-    auth: service("auth", { verifyToken: async () => ({ sub: "owner", profile: { name: "Owner" } }) }),
+    auth: service("auth", {
+      verifyToken: async () => ({ sub: "owner", profile: { name: "Owner" } }),
+      getUser: async (_, uid) => ({ uid, claims: {} }),
+      setClaims: async () => ({}),
+    }),
   };
   return { t, env, count };
 }
@@ -483,7 +487,7 @@ const staleUnread = await (async () => {
     assert.ok(n <= 3, `stale unread rows not forgotten within 3 runs: ${left.join(", ")}`);
     const { body, calls } = await run(p, "cron");
     assert.equal(body.ok, true);
-    assert.ok(calls - idle <= 2, `forgetting unread rows cost the clock ${calls - idle} calls`);
+    assert.ok(calls - idle <= 3, `forgetting unread rows cost the clock ${calls - idle} calls`);
     left.push(t.table("unread_reports").size - 1);
   }
   assert.deepEqual(left, [150, 50, 0]);
@@ -513,12 +517,13 @@ const staleHeld = await (async () => {
     assert.ok(n <= 3, `stale unread rows not forgotten within 3 runs: ${left.join(", ")}`);
     const { body, calls } = await run(p, "cron");
     assert.equal(body.ok, true);
-    assert.ok(calls - idle <= 4, `forgetting unread rows of live reports cost the clock ${calls - idle} calls`);
+    assert.ok(calls - idle <= 5, `forgetting unread rows of live reports cost the clock ${calls - idle} calls`);
     left.push(t.table("unread_reports").size - MAX_MEMBERS - 1);
   }
   assert.deepEqual(left, [150, 50, 0]);
   assert.equal([...t.table("unread_reports").values()].filter((r) => r.duty_id === "again").length, MAX_MEMBERS + 1);
   assert.equal(t.table("duties").size, 11, "the reports themselves stay");
+  assert.ok([...t.table("duties").values()].every((d) => !d.rev), "and are not written");
   return left.length;
 })();
 
@@ -543,7 +548,7 @@ const boardGone = await (async () => {
   assert.ok(!t.table("projects").has("busy") && !t.table("duties").size, "the board and its duties are gone");
   assert.ok(request.calls <= RUN_CALLS - RUN_RESERVE + 3, `deleting the board made ${request.calls} calls, into what is kept back`);
   assert.equal(t.table("unread_reports").size, 52001 - request.body.removed.unread_reports);
-  assert.ok(request.body.removed.unread_reports > 0 && t.table("unread_sweeps").has("busy"), "the rest is on record for the clock");
+  assert.ok(request.body.removed.unread_reports > 0 && t.table("unread_sweeps").size === 1, "the rest is on record for the clock");
   const runs = [];
   for (let n = 1; t.table("unread_sweeps").size; n++) {
     assert.ok(n <= 15, `a deleted board's unread rows not gone within 15 runs: ${runs.join(", ")}`);
@@ -555,6 +560,39 @@ const boardGone = await (async () => {
   }
   assert.deepEqual([...t.table("unread_reports").keys()], ["owner:elsewhere"]);
   return { request: request.calls, taken: request.body.removed.unread_reports, runs };
+})();
+
+// A person removing a member who has every machine a board can have linked to it, and 50,000 unread
+// rows on it. The request deletes the membership, unlinks the machines and rewrites the claim before it
+// spends anything on the rows; the clock deletes the rest, and then they can be added again.
+const memberGone = await (async () => {
+  const t = testStore();
+  const p = platform(t);
+  await t.store.putOne("projects", "busy", { owner_uid: "owner", name: "Busy" });
+  await t.store.putOne("memberships", "busy:ann", { project_id: "busy", uid: "ann", owner_uid: "owner", created_at: 1 });
+  for (let n = 0; n < 20; n++) await t.store.putOne("machine_links", `machine-${n}:busy`, { project_id: "busy", owner_uid: "ann", machine_id: `machine-${n}` });
+  const at = Date.now() - 3600e3;
+  for (let n = 0; n < 50000; n++) t.table("unread_reports").set(`ann:report-${n}`, { key: `ann:report-${n}`, uid: "ann", project_id: "busy", duty_id: `report-${n}`, finished_at: at, created_at: at });
+  await t.store.putOne("unread_reports", "owner:report-0", { uid: "owner", project_id: "busy", duty_id: "report-0", finished_at: at, created_at: at });
+  const request = await run(p, "/board/members/remove", { token: "person", body: { project_id: "busy", uid: "ann" } });
+  assert.equal(request.status, 200, JSON.stringify(request.body));
+  assert.deepEqual(request.body, { ok: true, removed: true, uid: "ann" });
+  assert.ok(!t.table("memberships").size && !t.table("machine_links").size, "the membership and every link are gone");
+  assert.ok(request.calls <= RUN_CALLS - RUN_RESERVE + 4, `removing the member made ${request.calls} calls, into what is kept back`);
+  assert.equal(t.table("member_exits").size, 1, "the rest is on record for the clock");
+  const taken = 50001 - t.table("unread_reports").size;
+  assert.equal(taken, 4000, "twenty pages, whatever the request could still afford");
+  const runs = [];
+  for (let n = 1; t.table("member_exits").size; n++) {
+    assert.ok(n <= 15, `a removed member's unread rows not gone within 15 runs: ${runs.join(", ")}`);
+    const before = t.table("unread_reports").size;
+    const { body, calls } = await run(p, "cron");
+    assert.equal(body.ok, true);
+    assert.ok(t.table("unread_reports").size < before || !t.table("member_exits").size, "each run gets further");
+    runs.push(calls);
+  }
+  assert.deepEqual([...t.table("unread_reports").keys()], ["owner:report-0"]);
+  return { request: request.calls, taken, runs };
 })();
 
 // A body that is not a JSON object is refused at the door, before a handler reads a field of it.
@@ -621,6 +659,7 @@ console.log(
     `A person deleting a 50,000-entry thread: ${deleted.map((a) => `${a.status} in ${a.calls} calls`).join(", ")}. ` +
     `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}. ` +
     `250 stale unread rows forgotten in ${staleUnread} clock runs, and in ${staleHeld} when their reports are still on the board. ` +
+    `A member with 20 machines and 50,000 unread rows removed: ${memberGone.request} calls for the request, which took ${memberGone.taken} rows, the rest in ${memberGone.runs.length} clock runs (${memberGone.runs.join(", ")}). ` +
     `A board deleted with 52,000 unread rows: ${boardGone.request} calls for the request, which took ${boardGone.taken}, the rest in ${boardGone.runs.length} clock runs (${boardGone.runs.join(", ")}). ` +
     `One wake of a stalled deploy at its most: ${wakeBound} calls, against WAKE_CALLS ${WAKE_CALLS}.`,
 );

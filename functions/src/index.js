@@ -66,7 +66,7 @@ import {
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster } from "./roster.js";
 import { getMemory, writeMemory, memoryHistory } from "./memory.js";
 import { handleMcp, callLinkedBoard } from "./mcp.js";
-import { addMember, listMembers, removeMember, setMemberAgents, syncAccess } from "./members.js";
+import { addMember, listMembers, removeMember, setMemberAgents, sweepMemberExits, syncAccess } from "./members.js";
 import { reindexBoard, searchConfigured, searchDuties } from "./searching.js";
 import { getProfile, updateProfile, proposeProfile, getRules, setRules, acceptRules, submitRules } from "./profile.js";
 import {
@@ -424,6 +424,8 @@ export default {
         await sweepStaleUnread(ctx, at).catch((err) => console.log("forgetting old unread reports:", err && err.message));
         // And those of deleted boards that had more than the request deleting them could take.
         await sweepDeletedBoardsUnread(ctx).catch((err) => console.log("deleting unread reports of deleted boards:", err && err.message));
+        // And removals of a member whose request ran out before their machines or unread rows were gone.
+        await sweepMemberExits(ctx).catch((err) => console.log("settling member removals:", err && err.message));
         // Last, with what the run has left: notes whose work is done that a finish left for later. Each
         // waits in note_cleanups until a run has the calls to judge it.
         const notesRemoved = await sweepNoteCleanups(ctx, at).catch((err) => {

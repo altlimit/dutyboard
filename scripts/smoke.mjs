@@ -1177,6 +1177,13 @@ async function main() {
     await call("/board/members/remove", { project_id: board, uid: memberUid }, human);
     check("a member removed from the board loses their unread rows on it", isDeepStrictEqual(await unread(await withAccess(other0), memberUid), []));
     check("and the owner keeps theirs", isDeepStrictEqual(await unread(human, ownerUid), [extra, ...ownerUnread]));
+    const backAgain = await call("/board/members/add", { project_id: board, email: bystanderEmail }, human);
+    check("once the removal is settled they can be added again", backAgain.ok === true && backAgain.already === undefined, backAgain);
+    const sinceRejoining = await fileReport("Since rejoining");
+    await finishReport(sinceRejoining);
+    check("and only what is finished from then on is unread for them", isDeepStrictEqual(await unread(await withAccess(other0), memberUid), [sinceRejoining]));
+    await call("/board/members/remove", { project_id: board, uid: memberUid }, human);
+    await call("/reports/read", { duty_ids: [sinceRejoining] }, human);
     const everything = await call("/reports/read", { all: true }, human);
     check("mark all read clears every board's", everything.removed === 3 && everything.more === false && isDeepStrictEqual(await unread(human, ownerUid), []), everything);
 

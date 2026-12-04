@@ -15,7 +15,7 @@ import { sweepBoardAccess } from "./board-access.js";
 import { sweepAttachments } from "./attachments.js";
 import { searchConfigured, unindexDuties } from "./searching.js";
 import { sharedBoards, sweepMembers, syncAccess } from "./members.js";
-import { markBoardUnread, sweepBoardUnread } from "./reports.js";
+import { UNREAD_MARKS, markBoardUnread, sweepBoardUnread } from "./reports.js";
 import { autoSuggestHours, isFolderBoard, mergeProfile, mergeRunner, stampProfile } from "./profile.js";
 import { rulesDuty, runnersOf, runnersOfBoards, sweepBoardMachines } from "./machines.js";
 import { DUTY_DELETIONS, NOTE_CLEANUPS } from "./duties.js";
@@ -331,6 +331,8 @@ export async function deleteProject(ctx, body) {
     webhooks: await sweep(ctx, "webhooks", project.key),
     finishes: await sweep(ctx, "finishes", project.key),
     role_events: await sweep(ctx, "role_events", project.key),
+    // What kept each report's unread rows in order (reports.js); the rows themselves go last.
+    unread_marks: await sweep(ctx, UNREAD_MARKS, project.key),
     duty_usage: await sweep(ctx, "duty_usage", project.key),
     memory_history: await sweep(ctx, "memory_history", project.key),
     // The locks its row's writes took (board-write.js).
@@ -347,10 +349,9 @@ export async function deleteProject(ctx, body) {
   };
   // Unread rows last, and only what this request can afford: a busy board has 26 for each report nobody
   // opened. The record is written before the board row goes, so the clock deletes the rest.
-  const before = Date.now();
-  await markBoardUnread(ctx, project.key, before);
+  const unread = await markBoardUnread(ctx, project.key);
   await ctx.store.delete("projects", [project.key]);
-  removed.unread_reports = (await sweepBoardUnread(ctx, project.key, before)).removed;
+  removed.unread_reports = (await sweepBoardUnread(ctx, unread)).removed;
   return { ok: true, deleted: project.key, removed };
 }
 

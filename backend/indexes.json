@@ -611,6 +611,18 @@
       "for": "the function: deleting a board's note locks with it"
     }
   ],
+  "unread_marks": [
+    {
+      "fields": ["project_id"],
+      "for": "the function: deleting a board's unread marks with it"
+    }
+  ],
+  "member_exits": [
+    {
+      "fields": ["project_id", "uid"],
+      "for": "the function: whether a removal of this person from this board is still being settled, before they are added again or removed again"
+    }
+  ],
   "unread_reports": [
     {
       "fields": ["uid", "finished_at:desc"],
@@ -618,7 +630,7 @@
     },
     {
       "fields": ["uid", "project_id", "finished_at:desc"],
-      "for": "console: one board's unread reports, and unread counts per board; the function: one member's rows when they leave a board, and mark all read for one board"
+      "for": "console: one board's unread reports, and unread counts per board; the function: one member's rows after they leave a board, and mark all read for one board"
     },
     {
       "fields": ["duty_id"],
@@ -626,7 +638,7 @@
     },
     {
       "fields": ["project_id", "finished_at"],
-      "for": "the function: deleting a deleted board's unread rows from before it was deleted, in its request and then by the tick"
+      "for": "the function: a deleted board's unread rows up to its deletion, oldest first, in its request and then by the tick"
     },
     {
       "fields": ["finished_at"],
