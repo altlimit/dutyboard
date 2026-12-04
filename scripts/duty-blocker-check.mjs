@@ -3,7 +3,7 @@
 // how the link is released, and what happens when the blocker or the chain moves under it.
 import assert from "node:assert/strict";
 import {
-  MAX_BLOCKER_CHAIN, checkpointDuty, claimDuty, completeDuty, deleteDuty, enqueueDuty, failDuty, runnableDuties,
+  DUTY_LINKS_ITEM, MAX_BLOCKED_BEHIND, MAX_BLOCKER_CHAIN, checkpointDuty, claimDuty, completeDuty, deleteDuty, enqueueDuty, failDuty, runnableDuties,
   setDutyBlocker, updateDuty,
 } from "../functions/src/duties.js";
 import { BOARD_OPERATIONS } from "../functions/src/board-access.js";
@@ -18,7 +18,10 @@ const stranger = { kind: "human", uid: "stranger", name: "Stranger" };
 const token = { kind: "agent", projectId: board, tokenKey: "agent" };
 const foreignToken = { kind: "agent", projectId: "other", tokenKey: "foreign" };
 const submit = { kind: "agent", projectId: board, scope: "submit", tokenKey: "submit" };
-const machine = { kind: "agent", projectId: board, machineId: "m1", machineRow: { machine_id: "m1", name: "Laptop" }, agentPrefix: "m1" };
+const machineCaller = (id) => ({ kind: "agent", projectId: board, machineId: id, machineRow: { machine_id: id, name: id }, agentPrefix: id });
+// A machine whose daemon says it guards the tool, and one running a dutyboard from before it.
+const machine = machineCaller("m1");
+const olderMachine = machineCaller("m2");
 
 const refuse = (status, fn, pattern = /./) => assert.rejects(fn, (err) => {
   assert.equal(err.status, status, err.message);
@@ -36,6 +39,8 @@ async function fixture() {
   await store.putOne("projects", board, { name: "Board", owner_uid: owner.uid, created_at: 1, runner: { parallel: 4 } });
   await store.putOne("projects", "other", { name: "Other", owner_uid: owner.uid, created_at: 2 });
   await store.putOne("memberships", `${board}:${member.uid}`, { uid: member.uid, project_id: board });
+  await store.putOne("machine_readiness", machine.machineId, { items: [{ key: DUTY_LINKS_ITEM, state: "ok" }] });
+  await store.putOne("machine_readiness", olderMachine.machineId, { items: [{ key: "sandbox", state: "ok" }] });
   const row = (id) => table("duties").get(id);
   const thread = (id) => [...table("threads").values()].filter((entry) => entry.duty_id === id);
   const file = async (body = {}) => (await enqueueDuty(ctx(owner), { project_id: board, title: "Change the site", brief: "Build and verify.", ...body })).duty_id;
@@ -124,6 +129,61 @@ for (const [finish, blockerState] of [[completeDuty, "queued"], [failDuty, "acti
   await f.link(unasked, other, { caller: machine, agent_id: "m1/2" });
   assert.equal(f.row(unasked).affinity ?? null, null, "only when the machine asks");
   await refuse(403, () => f.link(other, mine, { caller: machine, agent_id: "m2/1" }), /agent ids/);
+}
+
+// --- A machine whose daemon does not guard the tool is refused it, whatever lane it names -------
+{
+  const f = await fixture();
+  const listed = async (caller) => (await mcp(f.ctx(caller), "tools/list", {})).result.tools.map((tool) => tool.name);
+  assert.ok((await listed(machine)).includes("duty_set_blocker"));
+  assert.ok(!(await listed(olderMachine)).includes("duty_set_blocker"), "not offered through a daemon that would pass it on unguarded");
+  const mine = await f.held("m2/1", olderMachine);
+  const neighbour = await f.held("m2/2", olderMachine);
+  const other = await f.file();
+  const before = f.saved(mine, neighbour, other);
+  const agents = () => structuredClone([...f.table("agents").values()]);
+  const holders = agents();
+  for (const agent_id of ["m2/1", "m2/2", "m2"]) {
+    for (const [duty_id, blocked_by] of [[mine, other], [other, mine], [mine, neighbour], [neighbour, other]]) {
+      await refuse(409, () => f.link(duty_id, blocked_by, { caller: olderMachine, agent_id }), /cannot link duties yet/);
+      const viaMcp = await mcp(f.ctx(olderMachine), "tools/call", { name: "duty_set_blocker", arguments: { duty_id, blocked_by, agent_id } });
+      assert.equal(viaMcp.result.isError, true);
+    }
+  }
+  // Saying it is not ready is not saying it guards the tool.
+  await f.store.putOne("machine_readiness", olderMachine.machineId, { items: [{ key: DUTY_LINKS_ITEM, state: "todo" }] });
+  await refuse(409, () => f.link(mine, other, { caller: olderMachine, agent_id: "m2/1" }), /cannot link duties yet/);
+  await f.store.delete("machine_readiness", [olderMachine.machineId]);
+  await refuse(409, () => f.link(mine, other, { caller: olderMachine, agent_id: "m2/1" }), /cannot link duties yet/);
+  assert.deepEqual(f.saved(mine, neighbour, other), before);
+  assert.deepEqual(agents(), holders);
+  // Updated, the same machine links: each lane only the duty it holds.
+  await f.store.putOne("machine_readiness", olderMachine.machineId, { items: [{ key: DUTY_LINKS_ITEM, state: "ok" }] });
+  await refuse(409, () => f.link(other, mine, { caller: olderMachine, agent_id: "m2/3" }), /holding neither/);
+  await refuse(409, () => f.link(mine, other, { caller: olderMachine, agent_id: "m2/2" }), /holding neither/);
+  await refuse(409, () => f.link(mine, neighbour, { caller: olderMachine, agent_id: "m2/2" }), /only the agent holding it/);
+  assert.deepEqual(f.saved(mine, neighbour, other), before);
+  assert.equal((await f.link(mine, other, { caller: olderMachine, agent_id: "m2/1" })).changed, true);
+}
+
+// --- A session reviewing notes, or setting a machine up, links nothing --------------------------
+for (const kind of ["note_review", "setup", "rules"]) {
+  for (const caller of [token, machine]) {
+    const f = await fixture();
+    const agent_id = caller === machine ? "m1/1" : "alpha";
+    const held = await f.held(agent_id, caller);
+    await f.patch(held, { kind });
+    const work = await f.file();
+    const before = f.saved(held, work);
+    await refuse(409, () => f.link(work, held, { caller, agent_id }), /only a work duty/);
+    await refuse(409, () => f.link(held, work, { caller, agent_id }), /only a work duty/);
+    for (const [duty_id, blocked_by] of [[work, held], [held, work]]) {
+      const viaMcp = await mcp(f.ctx(caller), "tools/call", { name: "duty_set_blocker", arguments: { duty_id, blocked_by, agent_id } });
+      assert.equal(viaMcp.result.isError, true);
+    }
+    assert.deepEqual(f.saved(held, work), before);
+    assert.equal(f.table("agents").get(`${board}:${agent_id}`).active_duty_id, held);
+  }
 }
 
 // --- Through the MCP tool, and closed to everything not allowed it ------------------------------
@@ -244,11 +304,59 @@ for (const [finish, blockerState] of [[completeDuty, "queued"], [failDuty, "acti
   const longer = await f.link(c, a, human).catch((err) => err);
   assert.equal(longer.status, 409);
   assert.deepEqual(longer.details.cycle, [a, b, c]);
-  // A person moved the middle duty out of blocked: its link is stale, and live again if it goes back.
+  assert.deepEqual(f.saved(a, b, c), before);
+  // A person moved the middle duty out of blocked: that ends its link, so the reverse is a valid one.
   await updateDuty(f.ctx(owner), { duty_id: b, status: "queued" });
-  await refuse(409, () => f.link(c, b, human), /each would wait for the other/);
-  await updateDuty(f.ctx(owner), { duty_id: b, status: "blocked" });
-  assert.deepEqual(f.saved(a, c), before.filter((_, i) => i !== 1));
+  assert.equal(f.row(b).blocked_by, null);
+  assert.equal((await f.link(c, b, human)).changed, true);
+  // Moved back by hand it is parked, not linked again: nothing waits in a ring.
+  await updateDuty(f.ctx(owner), { duty_id: c, status: "queued" });
+  await updateDuty(f.ctx(owner), { duty_id: c, status: "blocked" });
+  assert.deepEqual([f.row(c).status, f.row(c).blocked_by], ["blocked", null]);
+}
+{
+  // Links ended one at a time by hand cannot be put back together into a loop (→ is "waits for").
+  const f = await fixture();
+  const [a, b, c] = [await f.file(), await f.file(), await f.file()];
+  const human = { caller: owner };
+  const move = (duty_id, status) => updateDuty(f.ctx(owner), { duty_id, status });
+  await f.link(a, b, human);
+  await move(a, "queued");
+  await f.link(c, a, human);
+  await move(c, "queued");
+  await move(a, "needs_decision");
+  await f.link(b, c, human);
+  await move(a, "blocked");
+  await move(c, "blocked");
+  assert.deepEqual([a, b, c].map((id) => [f.row(id).status, f.row(id).blocked_by]), [["blocked", null], ["blocked", c], ["blocked", null]]);
+
+  // A row from before links were ended this way still carries one, on a duty that is not blocked.
+  const g = await fixture();
+  const [x, y] = [await g.file(), await g.file()];
+  await g.patch(x, { blocked_by: y });
+  assert.equal((await g.link(y, x, human)).changed, true, "an obsolete link does not veto the reverse");
+  await updateDuty(g.ctx(owner), { duty_id: x, status: "blocked" });
+  assert.deepEqual([g.row(x).status, g.row(x).blocked_by, g.row(y).blocked_by], ["blocked", null, x]);
+  // The same through each way a duty's status changes: none keeps the old link.
+  for (const leave of [
+    (id) => updateDuty(g.ctx(owner), { duty_id: id, status: "needs_decision" }),
+    (id) => updateDuty(g.ctx(owner), { duty_id: id, status: "active" }),
+    async (id) => { await updateDuty(g.ctx(owner), { duty_id: id, status: "queued" }); await g.patch(id, { blocked_by: y }); await claimDuty(g.ctx(), { duty_id: id, agent_id: "alpha" }); },
+    async (id) => {
+      await updateDuty(g.ctx(owner), { duty_id: id, status: "queued" });
+      await claimDuty(g.ctx(), { duty_id: id, agent_id: "beta" });
+      await g.patch(id, { blocked_by: y });
+      await checkpointDuty(g.ctx(), { duty_id: id, agent_id: "beta", set_status: "blocked", message: "Later." });
+    },
+  ]) {
+    const [waiting, blocker] = [await g.file(), await g.file()];
+    await g.link(waiting, blocker, human);
+    await leave(waiting);
+    assert.equal(g.row(waiting).blocked_by, null);
+  }
+}
+{
+  const human = { caller: owner };
 
   // A chain ends at a blocker that is gone, on another board or finished, and none of them is written.
   for (const end of ["gone", "foreign", "finished"]) {
@@ -336,4 +444,74 @@ const writes = (id) => (ops) => ops.some((op) => op.collection === "duties" && o
   assert.equal(f.row(waiting).blocked_by, null);
 }
 
-console.log("Duty blocker: park own duty, hold another back, release on done, failed and deleted, refusals, loops, chain limit and races passed.");
+// --- Every link a blocker accepts is one its finish releases -------------------------------------
+const waitingBehind = (f, ids) => ids.filter((id) => f.row(id).status === "blocked").length;
+for (const end of [
+  (f, id) => claimDuty(f.ctx(), { duty_id: id, agent_id: "beta" }).then(() => completeDuty(f.ctx(), { duty_id: id, agent_id: "beta", outcome_summary: "Done." })),
+  (f, id) => claimDuty(f.ctx(), { duty_id: id, agent_id: "beta" }).then(() => failDuty(f.ctx(), { duty_id: id, agent_id: "beta", reason: "Cannot be done." })),
+  (f, id) => updateDuty(f.ctx(owner), { duty_id: id, status: "done" }),
+  (f, id) => deleteDuty(f.ctx(owner), { duty_id: id }),
+]) {
+  const f = await fixture();
+  const human = { caller: owner };
+  const blocker = await f.file();
+  const waiting = [];
+  for (let i = 0; i < MAX_BLOCKED_BEHIND; i++) waiting.push(await f.file());
+  for (const id of waiting.slice(0, -1)) await f.link(id, blocker, human);
+  // The last place, asked for twice at once: one takes it, and the other finds the blocker full.
+  const [last, late] = [waiting.at(-1), await f.file()];
+  const second = await interleaveStoreCall(f.store, "transaction", writes(late), () => f.link(late, blocker, human), () => f.link(last, blocker, human));
+  assert.equal(second.error?.status, 409);
+  assert.equal(second.error.details.concurrent_write, true);
+  const before = f.saved(late, blocker);
+  const full = await f.link(late, blocker, human).catch((err) => err);
+  assert.equal(full.status, 409);
+  assert.match(full.message, new RegExp(`already has ${MAX_BLOCKED_BEHIND} duties waiting`));
+  assert.deepEqual(f.saved(late, blocker), before);
+  assert.equal((await f.link(last, blocker, human)).changed, false, "a duty already waiting is answered as before");
+  assert.equal(waitingBehind(f, waiting), MAX_BLOCKED_BEHIND);
+  await end(f, blocker);
+  assert.equal(waitingBehind(f, waiting), 0, "none is left behind a blocker that is over");
+  assert.ok(waiting.every((id) => f.row(id).status === "queued" && f.row(id).blocked_by === null));
+}
+
+// --- A deploy report waiting for whoever claims the duty outlives the link ----------------------
+{
+  const f = await fixture();
+  const mine = await f.held();
+  const landed = await f.file();
+  await f.patch(landed, { pending_outcome: "Landed the export.", deploy_report: "Deployed: run 42 passed." });
+  await f.link(landed, mine);
+  assert.equal(f.row(landed).deploy_report, "Deployed: run 42 passed.");
+  await completeDuty(f.ctx(), { duty_id: mine, agent_id: "alpha", outcome_summary: "Done." });
+  await claimDuty(f.ctx(), { duty_id: landed, agent_id: "beta" });
+  const claimed = f.row(landed);
+  assert.deepEqual([claimed.status, claimed.pending_outcome, claimed.deploy_report], ["active", "Landed the export.", "Deployed: run 42 passed."]);
+  // The session it woke gives the report up by parking, as it does with any other park.
+  const other = await f.file();
+  await f.link(landed, other, { agent_id: "beta" });
+  assert.deepEqual([f.row(landed).pending_outcome, f.row(landed).deploy_report], ["Landed the export.", null]);
+}
+
+// --- A full thread takes no link, and a repeat of one already made still writes nothing ---------
+{
+  const f = await fixture();
+  const [mine, room, other] = [await f.held(), await f.file(), await f.file()];
+  const fill = async (id, entries) => {
+    for (let i = 0; i < entries; i++) await f.store.putOne("threads", `${id}-${i}`, { duty_id: id, project_id: board, kind: "note", message: "Earlier.", created_at: i });
+  };
+  await fill(mine, 200);
+  await fill(room, 199);
+  const before = f.saved(mine, other);
+  const holder = structuredClone(f.table("agents").get(`${board}:alpha`));
+  await refuse(400, () => f.link(mine, other, { reason: "One more." }), /already has 200 thread entries/);
+  assert.deepEqual(f.saved(mine, other), before);
+  assert.deepEqual(f.table("agents").get(`${board}:alpha`), holder);
+  assert.equal((await f.link(room, mine)).changed, true);
+  assert.equal(f.thread(room).length, 200);
+  const full = f.saved(room, mine);
+  assert.equal((await f.link(room, mine)).changed, false);
+  assert.deepEqual(f.saved(room, mine), full);
+}
+
+console.log("Duty blocker: park own duty, hold another back, release on done, failed and deleted, older daemons, reviews, ended links, the waiting limit, deploy reports, full threads, loops and races passed.");

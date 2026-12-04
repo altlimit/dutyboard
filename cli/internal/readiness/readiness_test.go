@@ -108,3 +108,11 @@ func TestAgentAlternativesAreNotRequirements(t *testing.T) {
 		}
 	}
 }
+
+// The board lets a machine's sessions link duties only when its report has this item, and ready.
+func TestDutyLinksItemSaysThisDaemonGuardsTheTool(t *testing.T) {
+	it := dutyLinksItem()
+	if it.Key != "duty_links" || it.State != OK || it.Needed || it.Label == "" {
+		t.Fatalf("duty links item = %+v", it)
+	}
+}

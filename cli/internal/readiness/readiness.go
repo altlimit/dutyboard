@@ -166,6 +166,7 @@ func Check(ctx context.Context, linked []board.BoardView, enabled []board.AgentO
 	if it, ok := sandboxItem(); ok {
 		items = append(items, it)
 	}
+	items = append(items, dutyLinksItem())
 
 	// What a board is waiting on first, then the rest, each in the order above.
 	sort.SliceStable(items, func(i, j int) bool { return rank(items[i]) < rank(items[j]) })
@@ -377,6 +378,17 @@ func sandboxItem() (Item, bool) {
 	it.State = OK
 	it.Detail = fmt.Sprintf("sessions write only in their own folders, the tools, caches and temporary folders (Landlock ABI %d)", s.ABI)
 	return it, true
+}
+
+// DutyLinksKey is the item by which this dutyboard tells a board that it guards duty_set_blocker for
+// its sessions: it signs the call with the session's own agent id, lets a session link only the duty
+// it holds, and keeps the tool from note reviews. A board refuses the tool to a machine that does not
+// say so, because a dutyboard from before it passes the call through as the session wrote it.
+const DutyLinksKey = "duty_links"
+
+func dutyLinksItem() Item {
+	return Item{Key: DutyLinksKey, Label: "Duty links", State: OK,
+		Detail: "a session can make its own duty wait for another on the board, or another wait for its own"}
 }
 
 // boardSecretsItem is present when a board this machine works names a secret of its own. Its presence

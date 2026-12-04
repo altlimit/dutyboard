@@ -1651,6 +1651,24 @@ async function main() {
     const waits = await file("Waits its turn", "backlog");
     const bystander = lanes.find(lane => lane !== winner);
     await call("/duty/claim", { duty_id: plain, agent_id: winner }, mkey, onBoard);
+    // A daemon from before the tool passes it to its sessions unsigned, so its machine is refused it.
+    const machineMcp = async (method, params) => (await fetch(`${API}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${mkey}`, "x-dutyboard-board": project_id },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    })).json();
+    const toolOffered = async () => (await machineMcp("tools/list", {})).result.tools.some(t => t.name === "duty_set_blocker");
+    const unguarded = [
+      await link({ duty_id: plain, blocked_by: filed, agent_id: winner }),
+      await link({ duty_id: waits, blocked_by: plain, agent_id: winner }),
+      await link({ duty_id: plain, blocked_by: filed, agent_id: bystander }),
+    ];
+    const unguardedMcp = await machineMcp("tools/call", { name: "duty_set_blocker", arguments: { duty_id: plain, blocked_by: filed, agent_id: winner } });
+    check("a machine whose dutyboard does not guard the tool is neither offered it nor let through, on any of its lanes",
+      unguarded.every(r => r.status === 409 && /cannot link duties yet/.test(r.json.error?.message || "")) && unguardedMcp.result?.isError === true &&
+      !(await toolOffered()) && await status(plain) === "active" && await status(waits) === "queued" && !(await duty(plain)).blocked_by, { unguarded, unguardedMcp });
+    await call("/machine/readiness", { items: [{ key: "duty_links", label: "Duty links", state: "ok" }] }, mkey);
+    check("once its daemon says it guards the tool, it is offered", await toolOffered());
     const refusals = [
       await link({ duty_id: plain, blocked_by: filed, agent_id: bystander }),
       await link({ duty_id: plain, blocked_by: plain, agent_id: winner }),
@@ -1672,11 +1690,7 @@ async function main() {
       (await call("/duty/thread", { duty_id: plain, limit: 100 }, human)).entries.at(-1).id === linkNote.id, repeated);
     const freedClaim = await call("/duty/claim", { duty_id: filed, agent_id: winner }, mkey, { ...onBoard, expectStatus: true });
     check("parking freed the agent, which takes the blocker", freedClaim.status === 200, freedClaim);
-    const viaMcp = await (await fetch(`${API}/mcp`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${mkey}`, "x-dutyboard-board": project_id },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "duty_set_blocker", arguments: { duty_id: waits, blocked_by: filed, agent_id: winner } } }),
-    })).json();
+    const viaMcp = await machineMcp("tools/call", { name: "duty_set_blocker", arguments: { duty_id: waits, blocked_by: filed, agent_id: winner } });
     const held = await duty(filed);
     check("through MCP, a duty nobody started waits for the one being worked, which carries on",
       viaMcp.result?.structuredContent?.changed === true && await status(waits) === "blocked" && held.status === "active" && held.assigned_agent_id === winner, viaMcp);
@@ -1689,6 +1703,61 @@ async function main() {
     const [released, releasedToo] = [await duty(plain), await duty(waits)];
     check("finishing the blocker returns both to the queue", [released, releasedToo].every(d => d.status === "queued" && !d.blocked_by), { released, releasedToo });
     await call("/duty/update", { duty_id: waits, status: "done" }, human);
+
+    // A link ends when its duty leaves the wait, so links ended by hand cannot be rebuilt into a ring.
+    const move = (duty_id, to) => call("/duty/update", { duty_id, status: to }, human);
+    const [ringA, ringB, ringC] = [await file("Ring A", "next"), await file("Ring B", "next"), await file("Ring C", "next")];
+    await link({ duty_id: ringA, blocked_by: ringB }, human);
+    await move(ringA, "queued");
+    const reversed = await link({ duty_id: ringB, blocked_by: ringA }, human);
+    check("queueing a waiting duty ends its link, and the reverse link is then valid",
+      reversed.status === 200 && !(await duty(ringA)).blocked_by && (await duty(ringB)).blocked_by === ringA, reversed);
+    await move(ringB, "queued");
+    await link({ duty_id: ringA, blocked_by: ringB }, human);
+    await move(ringA, "queued");
+    await link({ duty_id: ringC, blocked_by: ringA }, human);
+    await move(ringC, "queued");
+    await move(ringA, "needs_decision");
+    await link({ duty_id: ringB, blocked_by: ringC }, human);
+    await move(ringA, "blocked");
+    await move(ringC, "blocked");
+    const ring = await Promise.all([ringA, ringB, ringC].map(duty));
+    check("blocking them again by hand brings no old link back",
+      ring.every(d => d.status === "blocked") && !ring[0].blocked_by && ring[1].blocked_by === ringC && !ring[2].blocked_by, ring.map(d => [d.status, d.blocked_by]));
+    for (const id of [ringA, ringB, ringC]) await move(id, "done");
+
+    // A blocker holds back only as many as its finish releases: 20, and every one of them comes back.
+    const crowd = [];
+    for (let i = 0; i < 21; i++) crowd.push(await file(`Dependent ${i}`, "backlog"));
+    for (const [how, end] of [
+      ["deleted", id => call("/duty/delete", { duty_id: id }, human)],
+      ["done", id => move(id, "done")],
+      ["failed", id => move(id, "failed")],
+    ]) {
+      const shared = await file(`Shared blocker, to be ${how}`, "next");
+      const admitted = [];
+      for (const id of crowd) admitted.push((await link({ duty_id: id, blocked_by: shared }, human)).status);
+      const overflow = await duty(crowd[20]);
+      check(`a blocker takes 20 waiting duties and refuses the 21st untouched (${how})`,
+        admitted.slice(0, 20).every(code => code === 200) && admitted[20] === 409 && overflow.status === "queued" && !overflow.blocked_by, admitted);
+      await end(shared);
+      const after = await Promise.all(crowd.map(duty));
+      check(`and all 20 return to the queue when it is ${how}`, after.every(d => d.status === "queued" && !d.blocked_by), after.filter(d => d.status !== "queued").map(d => d.id));
+    }
+    for (const id of crowd) await move(id, "done");
+
+    // The note a link leaves counts against the thread's limit like any other entry.
+    const fullThread = await file("Full thread", "next");
+    const beside = await file("Beside it", "next");
+    for (let i = 0; i < 200; i++) await call("/duty/checkpoint", { duty_id: fullThread, kind: "note", message: `Note ${i}` }, human);
+    const atCap = await call("/duty/checkpoint", { duty_id: fullThread, kind: "note", message: "Note 200" }, human, { expectStatus: true });
+    const uncapped = await duty(fullThread);
+    const overCap = await link({ duty_id: fullThread, blocked_by: beside, reason: "One more entry." }, human);
+    const capped = await duty(fullThread);
+    check("a duty whose thread is full takes no link, and is left as it was",
+      atCap.status === 400 && overCap.status === 400 && capped.status === "queued" && !capped.blocked_by && isDeepStrictEqual(capped, uncapped), { overCap, capped });
+    await move(fullThread, "done");
+    await move(beside, "done");
     if (LOCAL) {
       await call("/duty/update", { duty_id: plain, status: "done" }, human);
       // Two open duties already exist. Seed the remaining 498 as old rows, with
@@ -2681,6 +2750,16 @@ async function main() {
     const endedView = { id: landedWait, machine_id: paired.machine_id, waiting: false, by: "report", report_id: landedReport, status: "queued" };
     const wokenPoll = (await call("/duty/poll", { agent_id: lane1 }, mkey, onDeploys)).runnable_duties.find((d) => d.id === landed.duty_id);
     const heldAfterWake = await call("/duty/deploy-wait", holdLanded, mkey, { ...onDeploys, expectStatus: true });
+    // Another agent makes the woken duty wait for its own: the report still waits for whoever claims it.
+    const ahead = await call("/duty/enqueue", { project_id: deployPid, title: "Goes first", brief: "Holds the woken duty back." }, human);
+    await call("/duty/claim", { duty_id: ahead.duty_id }, deployAgent);
+    const heldBack = await call("/duty/blocker", { duty_id: landed.duty_id, blocked_by: ahead.duty_id }, deployAgent, { expectStatus: true });
+    const waitingRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
+    await call("/duty/update", { duty_id: ahead.duty_id, status: "done" }, human);
+    const releasedRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
+    check("a woken duty made to wait for another keeps its deploy report through the link and its release",
+      heldBack.status === 200 && waitingRow.status === "blocked" && waitingRow.blocked_by === ahead.duty_id && waitingRow.deploy_report === report &&
+      releasedRow.status === "queued" && releasedRow.deploy_report === report && releasedRow.pending_outcome === "New hero.", { heldBack, waitingRow, releasedRow });
     const resumed = await call("/duty/claim", { duty_id: landed.duty_id, agent_id: lane1 }, mkey, onDeploys);
     check(
       "and the session it wakes is handed the report, and what it said it did",
@@ -2910,6 +2989,22 @@ async function main() {
   );
   if (reviewed) {
     await call("/duty/claim", { duty_id: clockReview.id }, notesAgent);
+    // A session reviewing notes links nothing, by REST or by MCP, though it holds the review.
+    const besideReview = await call("/duty/enqueue", { project_id: notesPid, title: "Work beside the review", brief: "Not the review's to order." }, human);
+    const reviewLinks = [];
+    for (const [duty_id, blocked_by] of [[besideReview.duty_id, clockReview.id], [clockReview.id, besideReview.duty_id]]) {
+      reviewLinks.push((await call("/duty/blocker", { duty_id, blocked_by }, notesAgent, { expectStatus: true })).status);
+      const viaTool = await (await fetch(`${API}/mcp`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${notesAgent}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "duty_set_blocker", arguments: { duty_id, blocked_by } } }),
+      })).json();
+      reviewLinks.push(viaTool.result?.isError === true ? 409 : 200);
+    }
+    const [besideRow, reviewRow] = [(await call("/duty/get", { duty_id: besideReview.duty_id }, human)).duty, (await call("/duty/get", { duty_id: clockReview.id }, human)).duty];
+    check("a note review links no duties, and both are left as they were",
+      reviewLinks.join() === "409,409,409,409" && besideRow.status === "queued" && !besideRow.blocked_by && reviewRow.status === "active" && !reviewRow.blocked_by, { reviewLinks, besideRow, reviewRow });
+    await call("/duty/update", { duty_id: besideReview.duty_id, status: "done" }, human);
     const fromClock = await call("/duty/suggest", { title: "Report on the menu card", brief: "Summarize the readability of the one-page card.", source_note_ids: [clockNote.duty_id], report: true }, notesAgent);
     check("what it suggests still waits for a person", fromClock.status === "needs_decision", fromClock);
     await call("/duty/complete", { duty_id: clockReview.id, outcome_summary: `Suggested ${fromClock.duty_id}.` }, notesAgent);

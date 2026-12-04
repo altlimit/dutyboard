@@ -20,7 +20,7 @@
 // other refusal stays the text alone, as clients have always had it.
 
 import { HttpError, badRequest, json, readBoundedText } from "./http.js";
-import { listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, setDutyBlocker, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
+import { listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, setDutyBlocker, linksDuties, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
 import { getRoster, submitRoster, LEVELS, RISKS, MAX_CHARTER_CHARS, MAX_ROLES } from "./roster.js";
 import { getMemory, writeMemory, MAX_MEMORY_CHARS } from "./memory.js";
 import { deleteAttachment, attachToDuty, listAttachments, MAX_BYTES, MAX_INLINE_BYTES } from "./attachments.js";
@@ -379,7 +379,7 @@ const TOOLS = [
     name: "duty_set_blocker",
     title: "Make a duty wait for another",
     description:
-      "Link two duties already on the board: duty_id moves to blocked and waits for blocked_by, then returns to the front of the queue when that one is done or failed. To say that A blocks B, pass duty_id B and blocked_by A. You must be holding one of the two. When duty_id is the duty you hold, it parks and you are released: stop working it. Any other duty can be made to wait only while nobody is working it. Use this when the work you depend on is already filed; file it with duty_enqueue as 'immediate_blocker' when it is not. Refused for a blocker that is already finished, a link that would make duties wait for each other, a duty on another board, and delivery group members.",
+      "Link two duties already on the board: duty_id moves to blocked and waits for blocked_by, then returns to the front of the queue when that one is done or failed. To say that A blocks B, pass duty_id B and blocked_by A. You must be holding one of the two. When duty_id is the duty you hold, it parks and you are released: stop working it. Any other duty can be made to wait only while nobody is working it. Use this when the work you depend on is already filed; file it with duty_enqueue as 'immediate_blocker' when it is not. Both must be work duties: a note review links nothing. Refused for a blocker that is already finished or already has 20 duties waiting for it, a link that would make duties wait for each other, a duty on another board, and delivery group members. A person moving the waiting duty to another status ends the link.",
     inputSchema: {
       type: "object",
       properties: {
@@ -735,9 +735,11 @@ const SUBMIT_HIDDEN_FIELDS = new Set(["agent_id", "spawned_by", "delivery_parent
 
 const allowedTool = (ctx, name) => ctx.caller.scope !== "submit" || SUBMIT_TOOLS.has(name);
 
-function listing(ctx) {
+async function listing(ctx) {
   const submit = ctx.caller.scope === "submit";
-  return TOOLS.filter((t) => allowedTool(ctx, t.name)).map(({ name, title, description, inputSchema }) => {
+  // Not offered through a daemon that would pass it to its sessions unguarded (see `linksDuties`).
+  const links = submit || await linksDuties(ctx);
+  return TOOLS.filter((t) => allowedTool(ctx, t.name) && (links || t.name !== "duty_set_blocker")).map(({ name, title, description, inputSchema }) => {
     if (!submit || !inputSchema.properties) return { name, title, description, inputSchema };
     const properties = Object.fromEntries(Object.entries(inputSchema.properties).filter(([k]) => !SUBMIT_HIDDEN_FIELDS.has(k)));
     return { name, title, description, inputSchema: { ...inputSchema, properties } };
@@ -769,7 +771,7 @@ async function dispatch(ctx, msg) {
     case "ping":
       return isNotification ? null : rpcOk(id, {});
     case "tools/list":
-      return rpcOk(id, { tools: listing(ctx) });
+      return rpcOk(id, { tools: await listing(ctx) });
     case "tools/call": {
       const name = params && params.name;
       const tool = allowedTool(ctx, name) ? BY_NAME.get(name) : null;

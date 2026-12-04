@@ -314,7 +314,8 @@ are doing.
   with `duty_id` the duty you hold and `blocked_by` the other: yours moves to `blocked`, you are
   freed, and it returns to the front of the queue when the other is done or failed. The other way
   round (`blocked_by` the duty you hold) makes a duty nobody is working wait for yours. You must
-  hold one of the two, and a link that would make duties wait for each other is refused.
+  hold one of the two, both must be work duties, and a link that would make duties wait for each
+  other is refused. One duty holds back at most 20 others.
 - **It does not:** leave a note with `note_add` (see *Leaving a note for later*). It costs nothing
   until a person decides it is worth doing.
 - `duty_enqueue` with `next` or `backlog` only when your duty asks you to file work, or a person

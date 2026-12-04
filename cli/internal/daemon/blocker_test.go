@@ -86,3 +86,13 @@ func TestSetBlockerIsNotForNoteReviews(t *testing.T) {
 		t.Fatalf("a work session was not told how to link its own duty: %s, %v", out, err)
 	}
 }
+
+// A board from before the tool does not list it, so a session there is not offered it.
+func TestSetBlockerIsOnlyOfferedWhenTheBoardOffersIt(t *testing.T) {
+	d, run, _ := blockerCalls(t)
+	raw := json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"duty_poll"},{"name":"duty_enqueue"}]}}`)
+	out, err := d.filterTools(raw, &session{board: run.Board, run: run})
+	if err != nil || strings.Contains(string(out), "duty_set_blocker") {
+		t.Fatalf("offered a tool the board does not have: %s, %v", out, err)
+	}
+}

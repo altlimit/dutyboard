@@ -220,8 +220,13 @@ const FREES_AGENT = new Set(["needs_decision", "blocked", "done", "failed", "que
  * ends the wait, so a report that comes after a person has moved it changes nothing.
  */
 const NOT_WAITING = Object.freeze({ waiting_on: null, waiting_for: null, wake_at: null, waiting_rev: null, parked_at: null });
-/** And a duty its session stops working: the report a wake left (`deploy_report`) was for that session. */
-export const PARKED = Object.freeze({ ...NOT_WAITING, deploy_report: null });
+/**
+ * And a duty its session stops working: the report a wake left (`deploy_report`) was for that session.
+ * It waits for no other duty either, unless the write says which (`blocked_by`, after this): a link is
+ * live only on a `blocked` duty, and every write that changes a status ends or names it, so moving a
+ * duty back to `blocked` later cannot bring an old link back.
+ */
+export const PARKED = Object.freeze({ ...NOT_WAITING, deploy_report: null, blocked_by: null });
 const hasRecordedWait = duty => !!(duty.waiting_on || duty.waiting_for);
 const waitingForDeploy = (duty) => duty.status === "blocked" && duty.waiting_on === "deploy";
 
@@ -412,7 +417,7 @@ export async function pollQueue(ctx, project, agentId, limit, now, deliveryReady
       }
       if (!canAfford(ctx, 14)) return []; // guarded write, conflict reads and webhook publication
       const ops = blocker ? releaseBlocker(duty, now) : putDuty(duty, {
-        ...NOT_WAITING, status: "queued", holder: null, lane: null, updated_at: now,
+        ...NOT_WAITING, status: "queued", blocked_by: null, holder: null, lane: null, updated_at: now,
       });
       if (blocker) ops.push(...putDuty(blocker, {}));
       if (root && root.key !== blocker?.key) ops.push(...putDuty(root, {}));
@@ -518,16 +523,35 @@ async function unblockWaiting(ctx, duty, now, ops, except = null) {
 
 /** The longest chain of blockers a new link is checked along. A longer one is refused, not trusted. */
 export const MAX_BLOCKER_CHAIN = 20;
+/**
+ * The most duties one blocker is given to hold back. Its finish releases them in its own transaction
+ * (`unblockWaiting`, which reads `MAX_ACTIVE_READ`), so one more than it can release would stay blocked.
+ */
+export const MAX_BLOCKED_BEHIND = 20;
+/** The readiness item by which a daemon says it scopes and signs `duty_set_blocker` for its sessions. */
+export const DUTY_LINKS_ITEM = "duty_links";
 const isFinished = (duty) => duty.status === "done" || duty.status === "failed";
 
 /**
+ * Whether this caller's sessions may link duties. A machine's reach the board through its daemon, and
+ * one from before this tool passes it through as it would any other: unsigned, so a session could
+ * name another lane's duty as its own, and offered to a note review. Only a daemon that says it
+ * guards the tool is let through. Anyone else is not a machine, and answers for its own agent id.
+ */
+export async function linksDuties(ctx) {
+  if (!ctx.caller.machineId) return true;
+  const report = await ctx.store.get("machine_readiness", ctx.caller.machineId);
+  return (report?.items || []).some((item) => item.key === DUTY_LINKS_ITEM && item.state === "ok");
+}
+
+/**
  * The blocker and everything it waits behind in turn, refusing a link that would make `duty` wait
- * for itself. A stale `blocked_by` on a duty a person moved out of `blocked` is followed too: moving
- * it back makes the link live again.
+ * for itself. Only a `blocked` duty waits: a `blocked_by` left on any other is not a link, and no
+ * write that moves a duty to `blocked` keeps one (see `PARKED`).
  */
 async function blockerChain(ctx, duty, blocker) {
   const chain = [blocker];
-  for (let row = blocker; row.blocked_by;) {
+  for (let row = blocker; row.status === "blocked" && row.blocked_by;) {
     if (row.blocked_by === duty.key) {
       throw conflict(`duty '${blocker.key}' already waits for '${duty.key}', so each would wait for the other`, { cycle: [...chain.map((r) => r.key), duty.key] });
     }
@@ -551,7 +575,8 @@ async function blockerChain(ctx, duty, blocker) {
  * An agent must be holding one of the two. Its own active duty parks and frees it; any other duty
  * can only be made to wait while nobody is working it. The link is written against the revision of
  * every duty in the blocker's chain, so two links that would close a loop between them cannot both
- * commit, and a blocker finishing meanwhile refuses the link instead of stranding the duty.
+ * commit, and a blocker finishing meanwhile refuses the link instead of stranding the duty. A blocker
+ * holds back at most `MAX_BLOCKED_BEHIND`, which is no more than its finish releases at once.
  */
 export async function setDutyBlocker(ctx, body) {
   const duty = await loadDuty(ctx, body.duty_id);
@@ -560,6 +585,9 @@ export async function setDutyBlocker(ctx, body) {
   const reason = str(body.reason, "reason", { max: 500 });
   const agentId = agentIdFrom(ctx, body, { required: ctx.caller.kind === "agent" });
   const now = Date.now();
+  if (!(await linksDuties(ctx))) {
+    throw conflict("this machine runs a dutyboard that cannot link duties yet — update it: on it, run `alt update altlimit/dutyboard && dutyboard --service`");
+  }
 
   if (blockerId === duty.key) throw badRequest("a duty cannot be blocked by itself");
   const blocker = await ctx.store.get("duties", blockerId);
@@ -567,7 +595,11 @@ export async function setDutyBlocker(ctx, body) {
   if (!blocker || blocker.project_id !== project.key) throw notFound(`duty '${blockerId}' not found on this board`);
   if (blocker.kind === "note" || blocker.approval_required) throw conflict(`'${blocker.key}' is a note or an unapproved suggestion: nobody will work it, so nothing can wait for it`);
   if (isFinished(blocker)) throw conflict(`duty '${blocker.key}' is already ${blocker.status}, so there is nothing left to wait for`, { status: blocker.status });
-  if ((duty.kind || "work") !== "work" || duty.approval_required) throw conflict("only a work duty can be made to wait for another");
+  // Work waits for work. A review of notes, a setup or a rules duty is neither end of a link, so a
+  // session holding one has nothing it may link.
+  if ((duty.kind || "work") !== "work" || duty.approval_required || (blocker.kind || "work") !== "work") {
+    throw conflict("only a work duty can be made to wait, and only for another work duty");
+  }
   if (deliveryMember(duty) || deliveryMember(blocker)) {
     throw conflict("a delivery group orders its own duties: file the work as its child, or wait with duty_wait_children");
   }
@@ -593,11 +625,26 @@ export async function setDutyBlocker(ctx, body) {
     }
   }
   const chain = await blockerChain(ctx, duty, blocker);
+  // Counted against the blocker's revision, which this write claims: two links cannot both be the last.
+  const behind = await ctx.store.countAtMost("duties", [
+    { field: "project_id", op: "=", value: project.key },
+    { field: "status", op: "=", value: "blocked" },
+    { field: "blocked_by", op: "=", value: blocker.key },
+  ], MAX_BLOCKED_BEHIND);
+  if (behind >= MAX_BLOCKED_BEHIND) {
+    throw conflict(`duty '${blocker.key}' already has ${MAX_BLOCKED_BEHIND} duties waiting for it, which is the limit`, { waiting: behind });
+  }
+  const entries = await ctx.store.countAtMost("threads", [{ field: "duty_id", op: "=", value: duty.key }], MAX_THREAD_ENTRIES);
+  if (entries >= MAX_THREAD_ENTRIES) {
+    throw badRequest(`duty '${duty.key}' already has ${MAX_THREAD_ENTRIES} thread entries, which is the limit, so the link cannot be recorded on it`);
+  }
 
   const parking = duty.status === "active";
   const ops = [
     ...putDuty(duty, {
-      ...PARKED, status: "blocked", blocked_by: blocker.key, holder: null, lane: null, updated_at: now,
+      // Its own session parking it gives up the deploy report it was woken with. A duty nobody has
+      // taken yet keeps the one waiting for whoever claims it.
+      ...(parking ? PARKED : NOT_WAITING), status: "blocked", blocked_by: blocker.key, holder: null, lane: null, updated_at: now,
       // A daemon parking its own duty keeps it for the machine that has the worktree (see claimBlocker).
       ...(parking && body.affinity === true && ctx.caller.machineId ? { affinity: machineAffinity(ctx, now) } : {}),
     }),
@@ -1320,6 +1367,7 @@ export async function claimDuty(ctx, body) {
   const claimed = {
     ...stripMeta(duty),
     ...NOT_WAITING,
+    blocked_by: null,
     status: "active",
     assigned_agent_id: agentId,
     holder: holderKey(project.key, agentId),
@@ -2679,7 +2727,7 @@ export async function checkpointDuty(ctx, body) {
   if (setStatus && setStatus !== duty.status) {
     state = setStatus;
     // Leaving `active` releases the holder slot, in the same write that changes the status.
-    const next = { ...stripMeta(duty), ...(setStatus === "active" ? NOT_WAITING : PARKED), status: setStatus, updated_at: now };
+    const next = { ...stripMeta(duty), ...(setStatus === "active" ? { ...NOT_WAITING, blocked_by: null } : PARKED), status: setStatus, updated_at: now };
     if (setStatus === "blocked") next.parked_at = now;
     if (setStatus !== "active") {
       next.holder = null;
@@ -4131,6 +4179,7 @@ export async function reopenDuty(ctx, body) {
     ...putDuty(duty, {
       status: "queued",
       ...NOT_WAITING,
+      blocked_by: null,
       delivery_started: false,
       ...(contribution ? { delivery_contribution: contribution } : {}),
       ...(duty.delivery_group ? { delivery_reopened: true } : {}),
@@ -4291,7 +4340,7 @@ export async function updateDuty(ctx, body) {
       next.lane = null;
     }
     if (next.status !== duty.status) {
-      Object.assign(next, next.status === "active" ? NOT_WAITING : PARKED);
+      Object.assign(next, next.status === "active" ? { ...NOT_WAITING, blocked_by: null } : PARKED);
       if (next.status === "blocked") next.parked_at = now;
     }
     if (next.status === "done" || next.status === "failed") Object.assign(next, { affinity: null, pending_outcome: null, deploy_report: null });
