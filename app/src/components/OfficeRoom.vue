@@ -1,4 +1,6 @@
 <script setup>
+// One room of the office beside the building: a short list of duties, each opening in the page's
+// panel, with an empty line when there are none.
 import { computed, nextTick, ref, useId, watch } from "vue";
 import DutyLink from "./DutyLink.vue";
 
@@ -18,6 +20,7 @@ const showAll = ref(false);
 const visible = computed(() => (showAll.value ? props.rows : props.rows.slice(0, props.shown)));
 const list = ref(null);
 const actions = ref(null);
+const emptyLine = ref(null);
 
 // Keep keyboard focus in the room when its reveal button gives way to new links.
 watch(() => visible.value.length, async (count, previous) => {
@@ -27,19 +30,49 @@ watch(() => visible.value.length, async (count, previous) => {
     list.value?.children[previous]?.querySelector("a")?.focus();
   }
 });
+
+// A row can leave while focus is on it: an In tray report read in the panel, say. Focus then goes to
+// the row that took its place, or the one before it, or the empty line — never back to the top of the
+// page. Run before the list redraws, to see where focus was.
+watch(visible, async () => {
+  const focused = document.activeElement;
+  if (!list.value?.contains(focused)) return;
+  const index = [...list.value.children].indexOf(focused.closest("li"));
+  await nextTick();
+  if (document.activeElement === document.body) focusAt(index);
+}, { flush: "pre" });
+
+function focusAt(index) {
+  const links = list.value ? list.value.querySelectorAll(":scope > li > a") : [];
+  const next = links[Math.min(index, links.length - 1)];
+  if (next) next.focus();
+  else emptyLine.value?.focus();
+}
+
+/** Which row was last opened in the page's panel. Opening a report reads it and takes it out of the
+ *  In tray, so when the panel closes the link that opened it may be gone. */
+let opened = null;
+/** For the page, when its panel closed and focus found nowhere to go: does nothing unless a row of
+ *  this room opened it. */
+function focusOpened() {
+  if (opened === null) return;
+  focusAt(opened);
+  opened = null;
+}
+defineExpose({ focusOpened });
 </script>
 
 <template>
   <section class="room" :class="tone && `room--${tone}`" :aria-labelledby="heading">
     <h2 :id="heading" class="room__h">{{ title }} <span v-if="sub" class="room__sub">{{ sub }}</span></h2>
     <ul v-if="visible.length" ref="list" class="room__list">
-      <li v-for="row in visible" :key="row.key">
-        <DutyLink :project-id="row.projectId" :duty-id="row.dutyId">{{ row.title }}</DutyLink>
+      <li v-for="(row, index) in visible" :key="row.key">
+        <DutyLink :project-id="row.projectId" :duty-id="row.dutyId" @click="opened = index">{{ row.title }}</DutyLink>
         <span v-if="row.board" class="room__board" :style="{ '--board-color': row.board.color }">{{ row.board.name }}</span>
         <span v-if="row.note" class="room__note" :class="row.noteTone && `room__note--${row.noteTone}`">{{ row.note }}</span>
       </li>
     </ul>
-    <p v-else-if="empty" class="room__empty">{{ empty }}</p>
+    <p v-else-if="empty" ref="emptyLine" class="room__empty" tabindex="-1">{{ empty }}</p>
     <div v-if="(!showAll && rows.length > shown) || more || loading" ref="actions" class="room__actions">
       <button v-if="!showAll && rows.length > shown" type="button" class="link small" @click="showAll = true">Show all {{ rows.length }}</button>
       <button v-if="more || loading" type="button" class="link small" :aria-disabled="loading" @click="emit('more')">

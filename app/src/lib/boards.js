@@ -45,6 +45,19 @@ export function countsByBoard(groups) {
 }
 
 /**
+ * One board's row on the Boards page: its counts, with its unread reports beside them as `reports`.
+ * A copy, because the counts are shared by every row. `reports` is null until the unread reports have
+ * been counted, so the cell stays blank rather than saying there are none.
+ * The order of the rows does not look at it: a report waits to be read, it does not hold up work.
+ */
+export function rowCounts(counts, unread, projectId) {
+  if (!counts) return null;
+  const c = { ...(counts[projectId] || { open: 0, last: 0 }) };
+  c.reports = unread ? unread[projectId]?.n || 0 : null;
+  return c;
+}
+
+/**
  * Boards in the order worth reading them: what is waiting on you, then what failed, then
  * whatever moved most recently. A board nobody has worked yet falls back to when it was made,
  * so a new one still sits above last year's.

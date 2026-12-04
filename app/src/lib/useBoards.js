@@ -2,8 +2,8 @@
 // a count of each board's duties by status, the reports on each you have not read, the machines on
 // each, and what their schedules file next.
 //
-// The Dashboard and the Boards page both read this; each adds what only it shows through `onStatus`,
-// which runs alongside the counts whenever they are read again.
+// The Dashboard, the Boards page and the all-boards Office read this; each adds what only it shows
+// through `onStatus`, which runs alongside the counts whenever they are read again.
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { aggregate, api, refresh } from "./altengine.js";
 import { COUNTS_REQUEST, countsByBoard } from "./boards.js";
@@ -37,20 +37,22 @@ export function useBoards({ onStatus = async () => {}, onRefresh = () => {} } = 
   const unread = computed(() => unreadGroups.value && unreadByBoard(unreadGroups.value, all.value));
 
   async function loadStatus() {
-    const read = ++unreadRead;
-    const [agg, reports] = await Promise.allSettled([
-      aggregate("duties", COUNTS_REQUEST),
-      aggregate("unread_reports", { ...UNREAD_COUNTS_REQUEST, where: mine() }),
-      onStatus(),
-    ]);
+    const [agg] = await Promise.allSettled([aggregate("duties", COUNTS_REQUEST), loadUnread(), onStatus()]);
     if (agg.status === "fulfilled") counts.value = countsByBoard(agg.value.groups);
-    // A count asked for before a report was read must not bring it back after a newer one landed.
-    if (read !== unreadRead) return;
-    if (reports.status === "fulfilled") {
-      unreadGroups.value = reports.value.groups || [];
+  }
+
+  /** The unread reports alone, for a page that hears of a read or a finished duty and has no reason
+   *  to count every board's duties again (the all-boards Office). */
+  async function loadUnread() {
+    const read = ++unreadRead;
+    try {
+      const res = await aggregate("unread_reports", { ...UNREAD_COUNTS_REQUEST, where: mine() });
+      // A count asked for before a report was read must not bring it back after a newer one landed.
+      if (read !== unreadRead) return;
+      unreadGroups.value = res.groups || [];
       unreadError.value = "";
-    } else {
-      unreadError.value = reports.reason.message;
+    } catch (err) {
+      if (read === unreadRead) unreadError.value = err.message;
     }
   }
 
@@ -115,5 +117,5 @@ export function useBoards({ onStatus = async () => {}, onRefresh = () => {} } = 
     document.removeEventListener("visibilitychange", refreshIfVisible);
   });
 
-  return { boards, shared, all, nameOf, loading, error, counts, unread, unreadError, runners, upcoming, load, loadStatus, loadRunners };
+  return { boards, shared, all, nameOf, loading, error, counts, unread, unreadError, runners, upcoming, load, loadStatus, loadUnread, loadRunners };
 }

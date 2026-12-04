@@ -53,7 +53,7 @@ be changed by writing on this duty or on the piece that builds it.
 | A report sent back and finished again? | Unread again for everyone, including people who read the first one. Each finish is a report of its own (`report_id`). | The outcome they read is not the outcome that is there now. |
 | Someone removed from a board, then added again? | What they had not read when they left is unread again, if it is still a done report and under 90 days old. Nothing is deleted when they leave. | It is still true that they have not read it. Deleting on the way out is the one cleanup that can hit a later membership. |
 | "Boards column" | A **Reports** column on the Boards page table (unread count per board). On a board's own page each report's card gets a `report` badge. | The Boards page is a table of per-board counts. A board page's columns are statuses, and a report is a `done` duty. |
-| Office | An **In tray** room on a board's office, beside the Out tray, and an Unread reports list under the building on the all-boards Office. | It mirrors the Out tray and the Waiting on you list that are already there. |
+| Office | An **In tray** room on a board's office, above the Out tray, and an Unread reports list under the building on the all-boards Office. | It mirrors the Out tray and the Waiting on you list that are already there. |
 
 ## What exists, and is reused
 
@@ -307,13 +307,18 @@ person has left, or of a deleted board, are never read or counted.
   queries each: `project_id` and `board_at` equal to the board's, `finished_at` descending, `limit`
   rows. It merges them newest first, takes the first `limit + 4`, reads their duties with one
   `getDocs("duties", keys)`, and keeps a row only when its duty came back `done`, `report`, and with
-  the row's `report_id`. With one board (the Office's In tray) it is one query and one `getDocs`.
+  the row's `report_id`. With one board (the Office's In tray) it is one query and one `getDocs`:
+  `unreadOn(board, limit)` asks the board it is given with no count first, since the page has no
+  count of its own to ask by and reading the rows costs what counting them would.
 - A row whose duty came back and is not that report any more is one a failed delete left behind:
   `unreadReports` passes those to `markRead`, best-effort, so the count stops including them. A row
   whose duty did not come back is only hidden.
 - `markRead(reportIds)` and `markAllRead(projectId?)`.
 - `useReportsRead({ changed })`, shaped like `useDutyWrites`. A read anywhere in the tab (the
   drawer, a button) re-reads every list showing unread reports.
+- `useBoards().loadUnread()` counts the unread reports alone. `loadStatus` calls it beside the duty
+  counts; the all-boards Office calls it by itself when a read or a live duty event has changed what
+  is unread and nothing else needs counting.
 
 | Surface | Piece | What |
 | --- | --- | --- |
@@ -322,9 +327,9 @@ person has left, or of a deleted board, are never read or counted.
 | `DutyCard.vue`, `Duty.vue` | 1 | A `report` badge. `Duty.vue`'s edit fields turn it on or off through `/duty/update`. |
 | `Dashboard.vue` | 3 | An "Unread reports" panel in `overview__main`, between "Needs you" and "Recently finished". Up to 8 items, newest first: title, board badge, "finished …", the outcome's first lines (`plain`), the file count, and a "Mark read" button outside the link. The head shows the count badge (from `unread`) and "Mark all read". Empty: "No unread reports. A duty marked as a report lands here when it is done." |
 | `Duty.vue` | 3 | After loading a `done` report that has a `report_id`, `getDocs("unread_reports", ["<uid>:<report_id>"])`. When that row exists, `markRead([report_id])`. Best-effort. |
-| `BoardTable.vue`, `Boards.vue` | 5 | A "Reports" column after "Needs you", from `unread` (`n`). `rowInfo` merges it into `c` as `c.reports`. Sorting is unchanged. |
-| `Office.vue` | 5 | An "In tray" room above the Out tray: this board's unread reports (6). Each opens in the panel. It is re-read with the duties and on `useReportsRead`. |
-| `OfficeAll.vue` | 5 | Under `WaitingOnYou`: the Dashboard's list component with board names, up to 8. |
+| `BoardTable.vue`, `Boards.vue` | 5 | A "Reports" column after "Needs you", from `unread` (`n`). `rowInfo` merges it into `c` as `c.reports` (`rowCounts` in `lib/boards.js`): null until the unread reports are counted, so the cell stays blank rather than saying "none". Sorting is unchanged. |
+| `Office.vue` | 5 | An "In tray" room (`OfficeRoom.vue`) above the Out tray: this board's unread reports (6, `unreadOn`), newest first, each with when it finished and its outcome. Each opens in the panel. It is re-read with the duties (so live, when one is finished) and on `useReportsRead`. A report read in the panel leaves the tray; when the panel closes, focus goes to the report that took its place, or the one before it, or the empty line. |
+| `OfficeAll.vue` | 5 | Under `WaitingOnYou`: an "Unread reports" heading with the count, and the Dashboard's list component (`UnreadReports.vue`) with board names, up to 8, and its "Mark read" and focus handling. "Mark all read" stays on the Dashboard. Re-read with the office's duties and on `useReportsRead`. |
 
 ## The agent's side (piece 6)
 
@@ -516,7 +521,7 @@ emulator seeded, at desktop width and at 390 px.
 | 2 | `scripts/reports-check.mjs` and `budget-check.mjs`: see [Piece 2's tests](#piece-2-tests) below. | `smoke.mjs`: the full flow on the emulator through REST: finish, read by id, reopen, finish again (a new `report_id`, unread again for someone who read the first), unflag, remove; the browser rule (owner and member each read only their own rows by query, by key and by aggregate, an outsider reads none); the two reads piece 3 will make, answered under that rule (the aggregate grouped by `project_id` and `board_at`, and one board's rows newest first); 201 rows cleared by `all` in two pages with another reader's rows left; the 400s; and the outsider case for `/reports/read`. |
 | 3 | `dashboard-check.mjs`: `unreadByBoard` keeps only the group with the board's `created_at`; `unreadReports` asks only boards with unread reports, newest first, drops rows whose duty is missing, not a done report or on another `report_id`, and hands the ones whose duty came back to `markRead` | `scripts/reports-browser.mjs`: the Dashboard lists two unread reports; opening one in the panel takes it off the list; "Mark read" and "Mark all read" empty it; forty rows of a board the person has left do not hide an older unread report on another board; keyboard focus moves to the next item after a "Mark read"; dark theme; 390 px. `demo.mjs` seeds report duties. |
 | 4 | `webpush-check.mjs` or a new check: settings validation and its default; `notifyReport` tells only opted-in people, skips past the budget, and never throws | `smoke.mjs`: `/notify/settings` round trip, and its outsider case. Browser: tick the box; a report finished on the emulator shows a tab notification (Playwright with notification permission granted). |
-| 5 | `dashboard-check.mjs`: the Reports count merges into a board's row | Browser: the Boards page column on desktop and at 390 px (the row folds with its label); the Office's In tray opens a report in the panel and loses it. |
+| 5 | `dashboard-check.mjs`: the Reports count merges into a board's row, blank until counted, and leaves the order alone; the In tray is one query and one `getDocs` | `scripts/reports-browser.mjs`, at 1280 and 390 px in both themes: the Boards page column (the row folds with its label, a board with none says "none" and folds it away); the Office's In tray opens a report in the panel and loses it, by keyboard and by pointer, with focus on the report that took its place, and gains one finished while it is open; the all-boards Office lists them with board names under Waiting on you, and loses them by panel and by "Mark read" with focus kept; text contrast of each in the theme. |
 | 6 | `cli/internal/prompt/prompt_test.go`: the block appears only for a report duty | `go test ./...` in `cli/`. |
 
 <a id="piece-2-tests"></a>**Piece 2's tests.** `scripts/reports-check.mjs` runs the real handlers against `testStore`, with a

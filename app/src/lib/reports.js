@@ -67,6 +67,19 @@ export async function unreadReports({ limit, boards, unread }) {
     .filter((b) => unread[b.project_id]?.n > 0)
     .sort((a, b) => unread[b.project_id].last - unread[a.project_id].last)
     .slice(0, limit);
+  return readUnread(asked, limit);
+}
+
+/**
+ * One board's newest `limit` unread reports, for its Office's In tray: `board` is `{ project_id,
+ * created_at }`, as `/board/open` answers it. One query and one read of their duties, with no count
+ * first: the page shows one board, and asking it costs what counting it would.
+ */
+export const unreadOn = (board, limit) => readUnread([board], limit);
+
+/** The rows of the boards `asked`, newest first, each joined to its duty (see unreadReports). */
+async function readUnread(asked, limit) {
+  if (!asked.length) return [];
   const pages = await Promise.all(
     asked.map((b) =>
       query("unread_reports", {

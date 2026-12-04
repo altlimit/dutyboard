@@ -1,7 +1,7 @@
 <script setup>
 // One board as an office: its room of cubicles, one per role, and the breakroom its idle roles wait
 // in — the same building the Boards page draws for every board, here with what is beside it: who is
-// waiting on you, the latest handoffs, and what has just been finished.
+// waiting on you, the latest handoffs, the reports you have not read, and what has just been finished.
 //
 // It shows nothing the Duties page does not. It is the same rows, drawn so that someone can watch
 // work move — who has it, who it went to, where it is stuck — without reading a column of cards.
@@ -27,6 +27,7 @@ import { ago } from "../lib/duties.js";
 import { officeRoomRow, outcomeNote } from "../lib/officeRooms.js";
 import { activityByDuty } from "../lib/runners.js";
 import { officeFeed, roleNames, waitingBehind } from "../lib/team.js";
+import { unreadOn, useReportsRead } from "../lib/reports.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
 const projectId = computed(() => props.projectId);
@@ -35,6 +36,8 @@ const projectId = computed(() => props.projectId);
 const WORKING_SET = 200;
 const DONE_PAGE = 6;
 const DONE_MAX = 60;
+/** Unread reports the In tray lists. */
+const IN_TRAY = 6;
 const DUTY_READ_TIMEOUT = 10000;
 const LIVE_STATUSES = ["queued", "active", "needs_decision", "blocked", "failed"];
 
@@ -89,6 +92,11 @@ const feed = computed(() => officeFeed([...duties.value, ...recent.value], names
   key: e.key, projectId: props.projectId, dutyId: e.duty_id, title: e.title,
   note: `${e.text} · ${ago(e.at)}`, noteTone: e.sent_back ? "back" : "", board: null,
 })));
+/** This board's reports you have not read, newest first; null until first read. */
+const inTray = ref(null);
+const inTrayError = ref("");
+const inTrayRoom = ref(null);
+const inTrayRows = computed(() => (inTray.value || []).map((d) => officeRoomRow(d, { note: outcomeNote(d) })));
 const machinesOnline = computed(() => runners.value.filter((r) => r.online !== false).length);
 const moreDone = computed(() => !!doneCursor.value && done.value.length < DONE_MAX);
 
@@ -105,6 +113,26 @@ const readDone = (projectId, limit, signal, cursor) => query("duties", {
 
 let dutyRead = 0;
 let pendingAppend = null;
+let trayRead = 0;
+
+/** The In tray, read with the duties and after any read in this tab. Never throws: a failed read
+ *  keeps what was shown, and says why only when nothing was. */
+async function loadInTray() {
+  const b = board.value;
+  if (!b || b.project_id !== props.projectId) return;
+  const read = ++trayRead;
+  try {
+    const rows = await unreadOn({ project_id: b.project_id, created_at: b.created_at }, IN_TRAY);
+    // A list asked for before a report was read must not bring it back after a newer one landed.
+    if (read !== trayRead) return;
+    inTray.value = rows;
+    inTrayError.value = "";
+  } catch (err) {
+    if (read === trayRead) inTrayError.value = err.message;
+  }
+}
+// A report read here — opened in the panel — or anywhere else in the tab leaves the tray.
+useReportsRead({ changed: loadInTray });
 
 async function loadDuties() {
   const projectId = props.projectId;
@@ -116,6 +144,8 @@ async function loadDuties() {
     if (read !== dutyRead) return;
     const limit = Math.min(DONE_MAX, Math.max(DONE_PAGE, done.value.length));
     const signal = AbortSignal.timeout(DUTY_READ_TIMEOUT);
+    // A report finished, reopened or removed moves the duties, so the tray is read with them.
+    const tray = loadInTray();
     const [live, finished] = await Promise.all([
       query("duties", {
         where: [
@@ -134,6 +164,7 @@ async function loadDuties() {
     doneCursor.value = done.value.length === limit ? finished.cursor : null;
     doneLoaded.value = true;
     dutyError.value = "";
+    await tray;
   } catch (err) {
     if (read === dutyRead) dutyError.value = err.message;
   } finally {
@@ -263,6 +294,9 @@ watch(
     done.value = [];
     doneCursor.value = null;
     doneLoaded.value = false;
+    trayRead++;
+    inTray.value = null;
+    inTrayError.value = "";
     loadingMore.value = false;
     dutyError.value = "";
     searchable.value = false;
@@ -273,6 +307,7 @@ watch(
 );
 onUnmounted(() => {
   dutyRead++;
+  trayRead++;
   pendingAppend = null;
   clearInterval(nextTimer);
   if (socket) socket.close();
@@ -287,6 +322,13 @@ const quick = ref(null);
 const { readingDesk, openDesk, closeDesk, reading, readingSchedule, openDuty, openSchedule, closeDuty, closeSchedule } =
   useDutyPanel({ projectId });
 const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
+
+// A report opened from the In tray is read, so the link that opened it can be gone by the time the
+// panel closes, and focus falls to the page. It goes to the report that took the link's place instead.
+watch(reading, async () => {
+  await nextTick();
+  if (document.activeElement === document.body) inTrayRoom.value?.focusOpened();
+});
 </script>
 
 <template>
@@ -332,6 +374,14 @@ const openHere = (dutyId) => openDuty({ projectId: props.projectId, dutyId });
       <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
       <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
       <OfficeRoom title="Across the floor" sub="latest handoffs" :rows="feed" :empty="teamed ? 'No duty has been handed on yet.' : 'Handoffs appear here once the board has a team.'" />
+      <OfficeRoom
+        v-if="inTray || inTrayError"
+        ref="inTrayRoom"
+        title="In tray"
+        sub="reports you have not read"
+        :rows="inTrayRows"
+        :empty="inTray ? 'Nothing to read. A duty marked as a report lands here when it is done.' : `Unread reports could not be read: ${inTrayError}`"
+      />
       <OfficeRoom v-if="doneLoaded" title="Out tray" sub="recently updated" :rows="finished" empty="Nothing finished yet." tone="done" :more="moreDone" :loading="loadingMore || (moreDone && refreshingDuties)" @more="loadMoreDone" />
     </template>
     <template #panels>

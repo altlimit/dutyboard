@@ -1001,8 +1001,10 @@ typing, with whatever waits for it stacked in its tray; a role with nothing in h
 breakroom, wearing its board's colour. When a role is handed work it walks to its desk, and the duty
 crosses the room from one cubicle to the next as it is handed on — live, over one channel for every
 board on the page. Point at or focus a cubicle for what it is working on; select it to open the duty.
-A board's own **Office** tab is the same building with just its room, beside who is waiting on you,
-the latest handoffs and what has just been finished. The **Dashboard**'s **Top roles** ranks roles
+Under the building, what is waiting on you and the reports you have not read. A board's own
+**Office** tab is the same building with just its room, beside who is waiting on you, the latest
+handoffs, its **In tray** of reports you have not read, and what has just been finished. The
+**Boards** page counts each board's unread reports in its **Reports** column. The **Dashboard**'s **Top roles** ranks roles
 across your boards by how their work held up — the share of a builder's duties that passed review
 first time and were not reopened, the share of a reviewer's that stayed done — never by how much of
 it there was.

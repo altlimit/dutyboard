@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// Emulator E2E for the Dashboard's unread reports: npm run setup, npm run demo, npm run dev; use an
-// installed Playwright. It reads as the demo account, and marks every report of that account read.
+// Emulator E2E for unread reports: the Dashboard's list, the Boards page's Reports column, a board's
+// In tray in its Office, and the list under the all-boards Office. npm run setup, npm run demo,
+// npm run dev; use an installed Playwright. It reads as the demo account, and marks every report of
+// that account read. Each width runs in both themes.
 import assert from "node:assert/strict";
 
 const { chromium } = await import(process.env.DUTYBOARD_PLAYWRIGHT_MODULE || "playwright");
@@ -54,10 +56,11 @@ async function board(id, name, token = auth.id_token) {
 
 const browser = await chromium.launch({ headless: true });
 try {
-  for (const [width, theme] of [[1280, "light"], [390, "dark"]]) {
-    const stamp = `${width}-${Date.now()}`;
+  for (const [width, theme] of [[1280, "light"], [390, "dark"], [1280, "dark"], [390, "light"]]) {
+    const stamp = `${width}-${theme}-${Date.now()}`;
     const mine = `reports-${stamp}`;
     const theirs = `reports-left-${stamp}`;
+    const other = `reports-other-${stamp}`;
     // Someone else's board the demo account was on, and has left: forty newer reports there must not
     // hide the older ones on the account's own board.
     const someone = await post(`${base}/v1/auth/dutyboard-auth/signup`, { email: `reports-${stamp}@dutyboard.test`, name: "Someone", password: "correct-horse-battery-staple" });
@@ -279,8 +282,156 @@ try {
       assert.equal(await unreadOn(theirs), 0);
       assert.deepEqual(errors, []);
       console.log(`Unread reports: list, failed and held reads, panel read, mark read with focus, late answers, mark all read passed at ${width}px (${theme}).`);
+
+      // --- the Boards page's Reports column ---------------------------------------------------------
+      const phone = width <= 700;
+      /** How far a text's colour stands out from what is behind it, as WCAG measures it. */
+      const contrast = (locator) => locator.evaluate((el) => {
+        const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        const rgba = (color) => {
+          paint.clearRect(0, 0, 1, 1);
+          paint.fillStyle = color;
+          paint.fillRect(0, 0, 1, 1);
+          return [...paint.getImageData(0, 0, 1, 1).data];
+        };
+        const lum = ([r, g, b]) => {
+          const f = (c) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+          return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+        };
+        let bg = [255, 255, 255, 255];
+        for (let n = el; n; n = n.parentElement) {
+          const c = rgba(getComputedStyle(n).backgroundColor);
+          if (c[3] > 0) {
+            bg = c;
+            break;
+          }
+        }
+        const [hi, lo] = [lum(rgba(getComputedStyle(el).color)), lum(bg)].sort((a, b) => b - a);
+        return (hi + 0.05) / (lo + 0.05);
+      });
+      const readable = async (locator, what) => {
+        const ratio = await contrast(locator);
+        assert.ok(ratio >= 4.5, `${what} is readable in the ${theme} theme (contrast ${ratio.toFixed(2)})`);
+      };
+      const fitsWidth = (locator) => locator.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().right <= innerWidth + 1);
+      const open = async (path) => {
+        await page.goto("about:blank");
+        await page.goto(`${site}/#${path}`);
+      };
+
+      await board(other, "Other readings");
+      await finishReports(mine, auth.id_token, ["Gauge 1", "Gauge 2", "Gauge 3"]);
+      await open("/boards");
+      const row = (id) => page.locator("tr.btable__row").filter({ hasText: id });
+      const reportsCell = (id) => row(id).locator('td[data-label="Reports"]');
+      await reportsCell(mine).locator(".badge").filter({ hasText: "3" }).waitFor();
+      assert.equal(await reportsCell(mine).textContent(), "3");
+      // A board with none says so in words, as the other counts do, and drops the cell on a phone.
+      await row(other).waitFor();
+      assert.equal((await reportsCell(other).textContent()).trim(), "–none");
+      assert.equal(await reportsCell(other).locator(".sr-only").textContent(), "none");
+      assert.equal(await reportsCell(other).isVisible(), !phone);
+      if (phone) {
+        // The row folds into a block: the count with its label in front of it, inside the screen.
+        assert.equal(await page.locator("table.btable thead").first().isVisible(), false);
+        assert.equal(await reportsCell(mine).evaluate((td) => getComputedStyle(td, "::before").content), '"Reports "');
+        assert.ok(await reportsCell(mine).isVisible());
+        assert.ok(await row(mine).evaluate((tr) => tr.getBoundingClientRect().right <= innerWidth + 1), `the row fits ${width}px`);
+      } else {
+        const heads = (await page.locator("table.btable").first().locator("thead th").allTextContents()).map((t) => t.trim());
+        assert.deepEqual(heads.slice(0, 4), ["Board", "Needs you", "Reports", "Running"]);
+        assert.equal(await reportsCell(mine).evaluate((td) => getComputedStyle(td, "::before").content), "none");
+      }
+      assert.ok(await fitsWidth(page.locator(".btable-wrap").first()), `the table fits ${width}px`);
+      await readable(reportsCell(mine).locator(".badge"), "the Reports count");
+      if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/boards-${width}-${theme}.png`, fullPage: true });
+
+      // --- one board's In tray ----------------------------------------------------------------------
+      await open(`/b/${mine}/office`);
+      const room = (name) => page.locator("section.room").filter({ has: page.getByRole("heading", { name }) });
+      const tray = room(/^In tray/);
+      const trayTitles = () => tray.locator("li > a").allTextContents();
+      const trayShows = (want) => until(async () => JSON.stringify(await trayTitles()) === JSON.stringify(want), `the In tray shows ${JSON.stringify(want)}`);
+      await trayShows(["Gauge 3", "Gauge 2", "Gauge 1"]);
+      assert.match(await tray.locator("li").last().locator(".room__note").textContent(), /^(just now|.* ago) · Gauge 1: steady\. · Nothing to do\.$/);
+      // Above the Out tray, which lists the same duties as finished work.
+      const outTray = room(/^Out tray/);
+      await outTray.waitFor();
+      assert.ok(await tray.evaluate((a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING), await outTray.elementHandle()), "the In tray is above the Out tray");
+      await readable(tray.locator("li > a").first(), "an In tray report");
+      await readable(tray.locator(".room__note").first(), "an In tray report's outcome");
+      assert.ok(await fitsWidth(tray), `the In tray fits ${width}px`);
+
+      // By keyboard: a report opens in the panel and leaves the tray; closing the panel puts focus on the
+      // report that took its place, not the top of the page.
+      await tray.getByRole("link", { name: "Gauge 2", exact: true }).focus();
+      await page.keyboard.press("Enter");
+      await drawer.getByRole("heading", { name: "Gauge 2" }).waitFor();
+      await trayShows(["Gauge 3", "Gauge 1"]);
+      assert.equal(await unreadOn(mine), 2);
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "detached" });
+      await until(async () => (await focusedText()) === "Gauge 1", "focus on the report after the one read");
+
+      // A report finished while the office is open lands in the tray, newest first.
+      await finishReports(mine, auth.id_token, ["Gauge 4"]);
+      await trayShows(["Gauge 4", "Gauge 3", "Gauge 1"]);
+      // The last one read, with the pointer: focus goes to the one before it once the panel closes.
+      await tray.getByRole("link", { name: "Gauge 1", exact: true }).click();
+      await drawer.getByRole("heading", { name: "Gauge 1" }).waitFor();
+      await trayShows(["Gauge 4", "Gauge 3"]);
+      await drawer.getByRole("button", { name: "Close", exact: true }).click();
+      await drawer.waitFor({ state: "detached" });
+      await until(async () => (await focusedText()) === "Gauge 3", "focus on the report before the one read");
+      assert.equal(await unreadOn(mine), 2);
+      if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/office-${width}-${theme}.png`, fullPage: true });
+
+      // --- the all-boards Office ---------------------------------------------------------------------
+      await finishReports(other, auth.id_token, ["Other gauge"]);
+      await open("/office");
+      await showing(["Other gauge", "Gauge 4", "Gauge 3"]);
+      assert.equal(await badge.textContent(), "3");
+      await item("Other gauge").getByText("Other readings", { exact: true }).waitFor();
+      await item("Gauge 4").getByText("Water readings", { exact: true }).waitFor();
+      const waitingSection = page.locator('section[aria-labelledby="waiting-h"]');
+      assert.ok(await waitingSection.evaluate((a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING), await panel.elementHandle()), "under Waiting on you");
+      await readable(item("Gauge 4").locator(".duty__title"), "an unread report's title");
+      await readable(item("Gauge 4").locator(".badge"), "an unread report's board");
+      assert.ok(await fitsWidth(panel), `the list fits ${width}px`);
+
+      // By keyboard: opened in the panel it leaves the list, and focus comes back to the next one.
+      await link("Gauge 4").focus();
+      await page.keyboard.press("Enter");
+      await drawer.getByRole("heading", { name: "Gauge 4" }).waitFor();
+      await showing(["Other gauge", "Gauge 3"]);
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "detached" });
+      await until(async () => (await focusedText()).startsWith("Gauge 3"), "focus on the report after the one read");
+      await until(async () => (await badge.textContent()) === "2", "the count follows");
+      // "Mark read" by keyboard: focus moves to what is left, then to the empty list.
+      await markRead("Gauge 3").focus();
+      await page.keyboard.press("Enter");
+      await showing(["Other gauge"]);
+      await until(async () => (await focusedText()).startsWith("Other gauge"), "focus on the report left");
+      await markRead("Other gauge").focus();
+      await page.keyboard.press("Enter");
+      await empty.waitFor();
+      await badge.waitFor({ state: "detached" });
+      await until(onEmpty, "focus on the empty list");
+      assert.equal(await unreadOn(mine), 0);
+      assert.equal(await unreadOn(other), 0);
+      if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/offices-${width}-${theme}.png`, fullPage: true });
+
+      // Read everywhere, so the Boards page has none left to count.
+      await open("/boards");
+      await row(mine).waitFor();
+      await until(async () => (await reportsCell(mine).locator(".sr-only").count()) === 1, "the Reports column empties");
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), theme);
+      assert.deepEqual(errors, []);
+      console.log(`Unread reports: the Boards column, the In tray and the Office list, by keyboard and live, passed at ${width}px (${theme}).`);
     } finally {
       await context.close();
+      await api("/projects/delete", { project_id: other, confirm: other }).catch(() => {});
       await api("/projects/delete", { project_id: mine, confirm: mine });
       await call("/projects/delete", { project_id: theirs, confirm: theirs }, someone.id_token);
     }

@@ -1,9 +1,10 @@
 <script setup>
 // Every board at once, as one office building: a room of cubicles per board — a desk per role on its
 // team — and a breakroom they share. Whoever has nothing in hand is in the breakroom; a duty crosses
-// the floor as it is handed on. What waits on you is answered under the building, and any duty, or
-// the recurring duty a desk is on call for, opens in a panel over it.
-import { computed, onUnmounted, ref, watch } from "vue";
+// the floor as it is handed on. What waits on you is answered under the building, the reports you have
+// not read are listed below it, and any duty, or the recurring duty a desk is on call for, opens in a
+// panel over it.
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { api, getDocs, query, subscribeLive } from "../lib/altengine.js";
 import { isQuiet, runsByDuty } from "../lib/boards.js";
 import { officeRoomRow, outcomeNote } from "../lib/officeRooms.js";
@@ -11,16 +12,20 @@ import { boardColor, waitingBehind } from "../lib/team.js";
 import { provideOfficeQuestions } from "../lib/officeQuestions.js";
 import { useBoards } from "../lib/useBoards.js";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
+import { unreadReports, unreadTotal, useReportsRead } from "../lib/reports.js";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
 import OfficeDisplay from "../components/OfficeDisplay.vue";
 import OfficeRoom from "../components/OfficeRoom.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
+import UnreadReports from "../components/UnreadReports.vue";
 import QuickDuty from "../components/QuickDuty.vue";
 import DeskDrawer from "../components/DeskDrawer.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 
-const { all, loading, error, counts, runners, upcoming, loadRunners, loadStatus } = useBoards({ onRefresh: () => loadOffice() });
+const { all, nameOf, loading, error, counts, unread, unreadError, runners, upcoming, loadRunners, loadStatus, loadUnread } = useBoards({
+  onRefresh: () => loadOffice(),
+});
 
 /** Rooms the building draws. Past this a person has a campus, and the busiest boards get the rooms. */
 const MAX_ROOMS = 24;
@@ -123,6 +128,40 @@ async function readRosters() {
   }
 }
 
+/** Reports finished on your boards that you have not opened, newest first; null until first read. */
+const reports = ref(null);
+const reportsError = ref("");
+const REPORTS_SHOWN = 8;
+let reportsRead = 0;
+const unreadCount = computed(() => unreadTotal(unread.value));
+const unreadList = ref(null);
+
+/** The list, read again each time the counts are, as on the Dashboard: it asks only the boards they
+ *  say have any. */
+async function loadReports() {
+  if (loading.value || !unread.value) return;
+  const read = ++reportsRead;
+  try {
+    const rows = await unreadReports({ limit: REPORTS_SHOWN, boards: all.value, unread: unread.value });
+    if (read !== reportsRead) return;
+    reports.value = rows;
+    reportsError.value = "";
+  } catch (err) {
+    if (read === reportsRead) reportsError.value = err.message;
+  }
+}
+watch([unread, loading], loadReports);
+// A report read anywhere in this tab, in the panel or with a button, is counted again, and the list
+// follows the count.
+useReportsRead({ changed: loadUnread });
+
+// A report opened in the panel is read, so the link that opened it can be gone by the time the panel
+// closes, and focus falls to the page. It goes to the report that took the link's place instead.
+watch(reading, async () => {
+  await nextTick();
+  if (document.activeElement === document.body) unreadList.value?.focusOpened();
+});
+
 let officeRead = 0;
 async function loadOffice() {
   const read = ++officeRead;
@@ -158,7 +197,9 @@ function onEvent(frame) {
     return;
   }
   if (ev.t === "notes") return;
-  if (!dutyTimer) dutyTimer = setTimeout(() => ((dutyTimer = null), loadOffice()), 500);
+  // A duty finished as a report, reopened or removed changes what is unread, so the unread reports are
+  // counted again with the duties. Everything else that reads the duties again counts them already.
+  if (!dutyTimer) dutyTimer = setTimeout(() => ((dutyTimer = null), loadOffice(), loadUnread()), 500);
 }
 /** A duty deleted or changed in the panel. Its live event is this tab's echo and never arrives, so read again here. */
 function rereadDuties() {
@@ -226,6 +267,12 @@ onUnmounted(() => {
     </template>
     <template #questions>
       <WaitingOnYou :duties="asking" :boards="boardsById" @answered="rereadDuties" @open="openDuty" />
+      <section v-if="reports || reportsError || unreadError" aria-labelledby="reports-h" class="office-reports">
+        <h2 id="reports-h" class="office-reports__h">
+          Unread reports <span v-if="unreadCount" class="badge badge--done">{{ unreadCount }}</span>
+        </h2>
+        <UnreadReports ref="unreadList" :reports="reports" :name-of="nameOf" :error="reportsError || unreadError" />
+      </section>
     </template>
     <template #details>
       <div class="office-rooms">
@@ -257,5 +304,6 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.office-reports__h { margin: 0 0 0.25rem; font-size: 1.05rem; }
 .office-rooms { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr)); align-items: start; gap: 0.75rem; }
 </style>

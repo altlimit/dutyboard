@@ -5,7 +5,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api } from "../lib/altengine.js";
 import { ago } from "../lib/duties.js";
-import { isQuiet, sortBoards } from "../lib/boards.js";
+import { isQuiet, rowCounts, sortBoards } from "../lib/boards.js";
 import { newRepoDraft, noRepo, profileDraft, profilePayload, requestNewRepo, runnerSummary } from "../lib/runners.js";
 import { useBoards } from "../lib/useBoards.js";
 import ProfileForm from "../components/ProfileForm.vue";
@@ -16,7 +16,7 @@ import SidePanel from "../components/SidePanel.vue";
 const router = useRouter();
 const route = useRoute();
 
-const { boards, shared, all, loading, error, counts, runners, upcoming } = useBoards();
+const { boards, shared, all, loading, error, counts, unread, runners, upcoming } = useBoards();
 
 // --- the table ---------------------------------------------------------------------------------
 
@@ -29,9 +29,10 @@ const foldQuiet = computed(() => quietOwn.value.length > 0 && quietOwn.value.len
 const busyOwn = computed(() => (foldQuiet.value ? sortedOwn.value.filter((b) => !quietOwn.value.includes(b)) : sortedOwn.value));
 const sortedShared = computed(() => (counts.value ? sortBoards(shared.value, counts.value) : shared.value));
 
-/** One board's row: its counts, its machines in a line, its next scheduled run, when it last moved. */
+/** One board's row: its counts and unread reports, its machines in a line, its next scheduled run,
+ *  when it last moved. */
 function rowInfo(b) {
-  const c = counts.value && (counts.value[b.project_id] || { open: 0, last: 0 });
+  const c = rowCounts(counts.value, unread.value, b.project_id);
   const linked = runners.value[b.project_id] || [];
   let runner = linked.length ? runnerSummary(linked) : null;
   // A machine that is down is only news when something is waiting for it.

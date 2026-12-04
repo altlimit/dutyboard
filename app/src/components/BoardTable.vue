@@ -11,7 +11,8 @@ import { localWhen, until } from "../lib/duties.js";
 
 const props = defineProps({
   boards: { type: Array, required: true },
-  /** `{ [project_id]: { c, runner, next, when, idle } }`, as Boards.vue works it out. */
+  /** `{ [project_id]: { c, runner, next, when, idle } }`, as Boards.vue works it out. A count in `c`
+   *  that is null is not known yet, and its cell is left blank. */
   info: { type: Object, required: true },
   /** Shared boards name their owner under the name, where your own show their id. */
   shared: { type: Boolean, default: false },
@@ -29,6 +30,8 @@ function open(event, b) {
 
 const COLUMNS = [
   { key: "needs_decision", label: "Needs you", tone: "needs_decision" },
+  // Reports finished on the board that you have not opened yet; yours, not the board's.
+  { key: "reports", label: "Reports", tone: "done" },
   { key: "active", label: "Running", tone: "active" },
   { key: "queued", label: "Queued", tone: "" },
   { key: "failed", label: "Failed", tone: "failed" },
@@ -68,7 +71,7 @@ const COLUMNS = [
             :class="{ 'btable__n--none': !props.info[b.project_id].c || !props.info[b.project_id].c[col.key] }"
             :data-label="col.label"
           >
-            <template v-if="props.info[b.project_id].c">
+            <template v-if="props.info[b.project_id].c && props.info[b.project_id].c[col.key] !== null">
               <span v-if="props.info[b.project_id].c[col.key]" class="badge" :class="col.tone && `badge--${col.tone}`">{{ props.info[b.project_id].c[col.key] }}</span>
               <template v-else><span aria-hidden="true" class="btable__dash">–</span><span class="sr-only">none</span></template>
             </template>

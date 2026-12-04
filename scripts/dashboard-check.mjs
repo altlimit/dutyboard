@@ -13,7 +13,7 @@ import { enqueueDuty, claimDuty, completeDuty, failDuty, cancelDuty, reopenDuty,
 import { createSchedule, updateSchedule, upcomingSchedules } from "../functions/src/schedules.js";
 import { listUpcoming } from "../functions/src/projects.js";
 import { reportState } from "../functions/src/machines.js";
-import { finishesByDay, finishesRequest, lastDays, machinesOnline, runNote, runsByDuty, totals, TREND_DAYS } from "../app/src/lib/boards.js";
+import { countsByBoard, finishesByDay, finishesRequest, lastDays, machinesOnline, rowCounts, runNote, runsByDuty, sortBoards, totals, TREND_DAYS } from "../app/src/lib/boards.js";
 import { activityByDuty } from "../app/src/lib/runners.js";
 import { until } from "../app/src/lib/duties.js";
 import { testStore } from "./test-store.mjs";
@@ -220,7 +220,7 @@ const { outputFiles: [bundle] } = await build({
   write: false,
 });
 const reportsCode = bundle.text.replaceAll('from "vue"', `from ${JSON.stringify(import.meta.resolve("vue"))}`);
-const { UNREAD_COUNTS_REQUEST, mine, markAllRead, markRead, removedIn, unreadByBoard, unreadReports, unreadTotal } = await import(
+const { UNREAD_COUNTS_REQUEST, mine, markAllRead, markRead, removedIn, unreadByBoard, unreadOn, unreadReports, unreadTotal } = await import(
   "data:text/javascript;base64," + Buffer.from(reportsCode).toString("base64")
 );
 
@@ -254,6 +254,57 @@ await check("each board counts only the group made under its own created_at", ()
   assert.deepEqual(unread, { a: { n: 2, last: 500 } });
   assert.equal(unreadTotal(unread), 2);
   assert.equal(unreadTotal(null), 0);
+});
+
+await check("a board's row on the Boards page carries its unread reports beside its counts, and keeps its place", () => {
+  const counts = countsByBoard([
+    { group: { project_id: "a", status: "queued" }, metrics: { n: 2, last: 50 } },
+    { group: { project_id: "b", status: "needs_decision" }, metrics: { n: 1, last: 10 } },
+  ]);
+  const boards = [{ project_id: "a", created_at: 1 }, { project_id: "b", created_at: 2 }, { project_id: "new", created_at: 3 }];
+  const unread = unreadByBoard(
+    [
+      { group: { project_id: "a", board_at: 1 }, metrics: { n: 3, last: 40 } },
+      { group: { project_id: "b", board_at: 9 }, metrics: { n: 5, last: 90 } },
+      { group: { project_id: "new", board_at: 3 }, metrics: { n: 1, last: 30 } },
+    ],
+    boards,
+  );
+  assert.deepEqual(rowCounts(counts, unread, "a"), { queued: 2, open: 2, last: 50, reports: 3 });
+  // A group under another `created_at` is an older board of the same id: none of this one's.
+  assert.equal(rowCounts(counts, unread, "b").reports, 0);
+  assert.equal(rowCounts(counts, unread, "b").needs_decision, 1);
+  // A board with no duties counted still says how many reports wait on it.
+  assert.deepEqual(rowCounts(counts, unread, "new"), { open: 0, last: 0, reports: 1 });
+  // The counts are shared by every row: the merge copies them.
+  assert.equal("reports" in counts.a, false);
+  // Not counted yet: null, a blank cell, not "none".
+  assert.equal(rowCounts(counts, null, "a").reports, null);
+  assert.equal(rowCounts(null, unread, "a"), null);
+  // The order of the rows does not look at reports: a report does not hold up work.
+  assert.deepEqual(sortBoards(boards, counts).map((b) => b.project_id), ["b", "a", "new"]);
+});
+
+await check("one board's In tray is one query of its rows, with no count first", async () => {
+  sent = [];
+  answer.rows = () => ({ documents: [doc("ann:r-2", unreadRow("board", 7, 2, 200)), doc("ann:r-1", unreadRow("board", 7, 1, 100))] });
+  answer.duties = (req) => {
+    assert.deepEqual(req.keys, ["d-2", "d-1"]);
+    return { documents: [doc("d-2", reportDuty(2)), doc("d-1", reportDuty(1))] };
+  };
+  const shown = await unreadOn({ project_id: "board", created_at: 7 }, 6);
+  assert.deepEqual(shown.map((d) => [d.key, d.report_id, d.finished_at]), [["d-2", "r-2", 200], ["d-1", "r-1", 100]]);
+  assert.deepEqual(sent.map((r) => r.path.replace(/.*\/col\//, "")), ["unread_reports/query", "duties/documents/get"]);
+  assert.deepEqual(sent[0].body, {
+    where: [{ field: "uid", op: "=", value: "ann" }, { field: "project_id", op: "=", value: "board" }, { field: "board_at", op: "=", value: 7 }],
+    order: [{ field: "finished_at", dir: "desc" }],
+    limit: 6,
+  });
+
+  sent = [];
+  answer.rows = () => ({ documents: [] });
+  assert.deepEqual(await unreadOn({ project_id: "board", created_at: 7 }, 6), []);
+  assert.equal(sent.length, 1, "no duties to read when the board has no rows");
 });
 
 await check("only boards with unread reports are asked, newest first, by their id and when they were made", async () => {
