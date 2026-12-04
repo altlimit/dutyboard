@@ -211,7 +211,9 @@ Two REST-only routes, used by the daemon and not offered over MCP, as `/duty/qui
 the `identify` allowlist in `index.js` and through `projectOfDuty`. Each body is read with `readJson`,
 `str` and `intIn`.
 
-- `POST /duty/deploying` — `{ duty_id, agent_id, outcome_summary (required, ≤ 4000), waiting_for
+- `POST /duty/deploy-wait` (first built as `/duty/deploying`; the name, the required `wait_id`, the
+  answer and what asking again does are in [post-deploy-wait.md](post-deploy-wait.md)) —
+  `{ duty_id, agent_id, wait_id, outcome_summary (required, ≤ 4000), waiting_for
   (≤ 500, e.g. "deploy-site.yml, release.yml for 3f2a9c1b7d4e"), wait_minutes (15..180, default 90) }`.
   The caller is an agent on a machine (`ctx.caller.machineId`). The duty must be `active`, kind
   `work`, and held by `agent_id`, which must belong to that machine. Effect, in one transaction:
@@ -221,7 +223,10 @@ the `identify` allowlist in `index.js` and through `projectOfDuty`. Each body is
   holding a complete cannot bypass them. A thread entry
   says *"Landed; waiting for its deploy (<waiting_for>) before it is done. What it did: <summary>"*.
   It publishes the usual `duty` event. It answers `{ ok, status, wake_at }`.
-- `POST /duty/deployed` — `{ duty_id, agent_id, report (required, ≤ 4000), complete (boolean) }`.
+- `POST /duty/deploy-report` (first built as `/duty/deployed`; the name, the required `wait_id` and
+  `report_id`, the answer, and a report for a wait that has ended answering 200 rather than 409, are in
+  [post-deploy-wait.md](post-deploy-wait.md)) —
+  `{ duty_id, agent_id, wait_id, report_id, report (required, ≤ 4000), complete (boolean) }`.
   The caller's machine must be the duty's `affinity.machine_id`. The duty must be `blocked` with
   `waiting_on: "deploy"`, or the answer is 409. `complete: false` sets `queued`, `immediate_blocker`,
   `deploy_report: report`, a fresh affinity, and `waiting_on`/`wake_at` cleared, and adds a thread

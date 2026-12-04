@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import {
-  cancelDuty, checkpointDuty, claimDuty, completeDuty, deleteDuty, deployedDuty, deployingDuty, deliveryOperation,
+  cancelDuty, checkpointDuty, claimDuty, completeDuty, deleteDuty, deployReportDuty, deployWaitDuty, deliveryOperation,
   enqueueDuty, excludeDeliveryChild, failDuty, getDuty, handoffDuty, listDeliveryChildren, listThread, newNotes, pollDuties,
   reopenDuty, reportUsage, resolveDuty, updateDuty, waitDeliveryChildren,
 } from "../functions/src/duties.js";
@@ -34,6 +34,11 @@ const waitBody = (root) => ({ ...request(root), message: "Review the combined wo
 const reply = (duty_id, parent_id, generation, operation_id, phase = "open") =>
   ({ ok: true, duty_id, parent_id, delivery_protocol: 1, generation, operation_id, phase });
 const outcome = "Reviewed and tested.";
+// A deploy wait and its report, as the machine names them.
+const waitName = "a".repeat(32);
+const reportName = "b".repeat(32);
+const deployingDuty = (ctx, body) => deployWaitDuty(ctx, { wait_id: waitName, ...body });
+const deployedDuty = (ctx, body) => deployReportDuty(ctx, { wait_id: waitName, report_id: reportName, ...body });
 const refuse = (status, fn, pattern = /./) => assert.rejects(fn, (err) => {
   assert.equal(err.status, status, err.message);
   assert.match(err.message, pattern);
@@ -256,9 +261,20 @@ const race = (f, match, first, second) => interleaveStoreCall(f.store, "transact
   assert.deepEqual(await f.op("result", resultBody), result);
   await refuse(409, () => f.op("unseal", { ...secondSeal, unpublished: true }), /operation_id/);
 
-  await deployingDuty(f.ctx(), { ...request(root), outcome_summary: outcome });
-  const finished = await deployedDuty(f.ctx(), { ...request(root), report: "Finished.", complete: true });
-  assert.equal(finished.status, "done");
+  const held = { ...request(root), outcome_summary: outcome };
+  await deployingDuty(f.ctx(), held);
+  // The same wait named again is answered by the machine the group is bound to, and held once.
+  assert.equal((await deployingDuty(f.ctx(), held)).repeated, true);
+  await refuse(409, () => deployingDuty(f.ctx(desktop), { ...held, agent_id: "m2/1" }), /another machine/);
+  // The root's session cannot finish past the deploy it waits for; the report is what ends the wait.
+  await refuse(409, () => f.finish(root, "m1/1"), /waiting for its deploy/);
+  assert.equal(f.row(root).waiting_on, "deploy");
+  const report = { ...request(root), report: "Finished.", complete: true };
+  const finished = await deployedDuty(f.ctx(), report);
+  assert.deepEqual([finished.status, finished.applied, f.row(root).deploy_wait.by, f.row(root).deploy_wait.status], ["done", true, "report", "done"]);
+  const again = await deployedDuty(f.ctx(), report);
+  assert.deepEqual([again.status, again.applied, again.deploy_wait.by, again.deploy_wait.report_id], ["done", false, "report", reportName]);
+  await refuse(409, () => deployingDuty(f.ctx(), held), /has ended/);
   assert.equal(f.row(child).delivery_retained, false);
   assert.ok(f.row(child).expires_at > Date.now());
   await refuse(409, () => reopen(f, child), /frozen/);

@@ -436,7 +436,7 @@ session is refused before integration or deploy, as `byBoard` does today.
   DutyBoard-managed delivery, not a new sandbox against arbitrary shell commands
   from a person or an agent independently holding production credentials. Do not
   weaken existing sandbox or secret controls, or invent a blanket credential grant.
-- `deployingDuty` and `deployedDuty` reject delivery children. A root is eligible only
+- `deployWaitDuty` and `deployReportDuty` reject delivery children. A root is eligible only
   after its combined generation landed. The daemon never intercepts a child's complete
   into a deploy wait, even if its record has stale `Landed` data. A private contribution
   is not “nothing deployed” to be followed for a grace period: do not watch it at all.

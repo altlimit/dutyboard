@@ -1,12 +1,13 @@
 #!/usr/bin/env node
-// A duty that waits for its deploy before it is done (docs/design/post-deploy.md, piece 1), against the
-// real handlers and an in-memory datastore: the profile's three settings, a machine holding a duty for its
-// deploy and then waking or finishing it, every other change of status ending the wait, and the clock
-// waking a duty whose machine never reported.
+// A duty that waits for its deploy before it is done (docs/design/post-deploy.md, piece 1, and
+// docs/design/post-deploy-wait.md for how a machine and the board agree on a wait), against the real
+// handlers and an in-memory datastore: the profile's three settings, a machine holding a duty for its
+// deploy under a name it chose and then waking or finishing it, both safe to ask again, every other change
+// of status ending the wait, and the clock waking a duty whose machine never reported.
 import assert from "node:assert/strict";
 import {
-  enqueueDuty, claimDuty, checkpointDuty, completeDuty, resolveDuty, updateDuty, cancelDuty, handoffDuty, getDuty, deleteDuty, pollDuties,
-  deployingDuty, deployedDuty, wakeStalledDeploys, WAKE_CALLS,
+  enqueueDuty, claimDuty, checkpointDuty, completeDuty, failDuty, resolveDuty, updateDuty, cancelDuty, handoffDuty, getDuty, deleteDuty, pollDuties,
+  deployWaitDuty, deployReportDuty, wakeStalledDeploys, WAKE_CALLS,
 } from "../functions/src/duties.js";
 import { updateProfile, proposeProfile, mergeProfile, MAX_DEPLOY_SECRETS } from "../functions/src/profile.js";
 import { setRoster } from "../functions/src/roster.js";
@@ -32,6 +33,14 @@ const desktop = machine("m2", "Desktop");
 const elsewhere = machine("m3", "Elsewhere", "other");
 const token = { kind: "agent", projectId: "board", tokenKey: "tok", tokenName: "token", defaultAgentId: "tok-agent" };
 
+/** Names as a machine makes them: 32 hex characters. Each hold here is a new wait unless it names one. */
+let named = 0;
+const newId = (kind) => `${kind}${String(++named).padStart(31, "0")}`;
+const deployingDuty = (ctx, body) => deployWaitDuty(ctx, { wait_id: newId("a"), ...body });
+/** A report for the duty's latest wait, as the machine that holds it would name it. */
+const deployedDuty = async (ctx, body) =>
+  deployReportDuty(ctx, { wait_id: (await ctx.store.get("duties", body.duty_id))?.deploy_wait?.id || newId("a"), report_id: newId("b"), ...body });
+
 async function fixture() {
   const { store, table } = testStore();
   const events = [];
@@ -55,16 +64,40 @@ async function fixture() {
   return { store, table, events, ctx, row, thread, held, waiting };
 }
 
+const saved = (f) => structuredClone([[...f.table("duties")], [...f.table("agents")], [...f.table("threads")], [...f.table("finishes")]]);
+
 /** A refusal with `status` that wrote nothing: the duty, the agents and the thread as they were. */
-async function refused(f, status, fn, re = /./) {
-  const before = structuredClone([[...f.table("duties")], [...f.table("agents")], [...f.table("threads")]]);
+async function refused(f, status, fn, re = /./, reason) {
+  const before = saved(f);
+  let details;
   await assert.rejects(fn, (err) => {
     assert.equal(err.status, status, `${err.status} ${err.message}`);
     assert.match(err.message, re);
+    if (reason) assert.equal(err.details?.reason, reason);
+    details = err.details;
     return true;
   });
-  assert.deepEqual(structuredClone([[...f.table("duties")], [...f.table("agents")], [...f.table("threads")]]), before, "a refusal writes nothing");
+  assert.deepEqual(saved(f), before, "a refusal writes nothing");
+  return details;
 }
+
+/** An answer that wrote nothing: a hold or a report asked again. */
+async function unchanged(f, fn) {
+  const before = saved(f);
+  const answer = await fn();
+  assert.deepEqual(saved(f), before, "asking again writes nothing");
+  return answer;
+}
+
+/** How a wait that ended `by` is answered to a report that came after: 200, not applied. */
+const notApplied = (answer, by, status, reportId = null) => {
+  const { id, machine_id, ...wait } = answer.deploy_wait;
+  assert.deepEqual(
+    [answer.ok, answer.applied, answer.status, wait],
+    [true, false, status, { waiting: false, by, report_id: reportId, status }],
+  );
+  return answer;
+};
 
 const interleave = (f, collection, id, matches, start, commitFirst) =>
   interleaveStoreCall(f.store, "transaction",
@@ -88,7 +121,8 @@ for (const mode of ["report", "sweep", "finish", "park"]) {
   const pendingStatus = { report: "queued", sweep: "queued", finish: "done", park: "blocked" }[mode];
   const loser = await interleave(f, "duties", id, (row) => row?.status === pendingStatus, start, () => stopWork(f, id));
   if (mode === "sweep") assert.equal(loser.value, 0, "a conflicted sweep wakes nothing");
-  else assert.equal(loser.error?.status, 409, mode);
+  else if (mode === "park") assert.equal(loser.error?.status, 409, mode);
+  else notApplied(loser.value, "moved", "failed");
   assert.deepEqual([f.row(id).status, f.row(id).holder, f.row(id).lane], ["failed", null, null], mode);
   assert.equal(f.table("agents").get("board:m1/1").active_duty_id, null, mode);
   assert.deepEqual(f.thread(id).map((entry) => entry.metadata?.terminal), mode === "park" ? ["failed"] : [undefined, "failed"], mode);
@@ -98,23 +132,28 @@ for (const move of [
   (f, id) => updateDuty(f.ctx(), { duty_id: id, status: "needs_decision" }),
   (f, id) => resolveDuty(f.ctx(), { duty_id: id, resolution_text: "I checked it." }),
   (f, id) => checkpointDuty(f.ctx(), { duty_id: id, set_status: "needs_decision", message: "Hold on." }),
-  (f, id) => completeDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Checked." }),
+  (f, id) => updateDuty(f.ctx(), { duty_id: id, status: "done" }),
   (f, id) => deleteDuty(f.ctx(), { duty_id: id }),
 ]) {
   const f = await fixture();
   const id = await f.waiting();
   const lost = await interleave(f, "duties", id, (row) => row?.status === "queued", () => reportDeploy(f, id), () => move(f, id));
-  assert.equal(lost.error?.status, 409);
+  // Paused after its last read: the report is answered from the row the move left, and a removed duty is gone.
+  if (f.row(id)) notApplied(lost.value, "moved", f.row(id).status);
+  else assert.equal(lost.error?.status, 409);
   assert.ok(!f.row(id)?.deploy_report, "the move or removal stands without the late report");
+  assert.ok(!f.thread(id).some((entry) => entry.metadata?.deploy_report), "and nothing is said of the report on the thread");
 }
 {
   const f = await fixture();
   const id = await f.waiting();
+  const first = newId("b");
   const late = await interleave(f, "duties", id, (row) => row?.status === "queued", () => reportDeploy(f, id, "Late duplicate."), async () => {
-    await reportDeploy(f, id, "First report.");
+    await deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "First report.", report_id: first });
     await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
   });
-  assert.equal(late.error?.status, 409);
+  // The wait ended by the first report, and the duty has moved on since: the late one is told both.
+  assert.deepEqual([late.value.applied, late.value.status, late.value.deploy_wait.by, late.value.deploy_wait.report_id, late.value.deploy_wait.status], [false, "active", "report", first, "queued"]);
   assert.deepEqual([f.row(id).status, f.row(id).holder, f.row(id).lane, f.row(id).deploy_report], ["active", "board:m1/1", "board#1", "First report."]);
   assert.equal(f.table("agents").get("board:m1/1").active_duty_id, id);
   assert.equal(f.thread(id).filter((entry) => entry.metadata?.deploy_report).length, 1);
@@ -137,8 +176,9 @@ for (const move of [
     await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
     await deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Landed again." });
   });
-  assert.equal(late.error?.status, 409, "an in-flight report never crosses into a new wait");
-  assert.deepEqual([f.row(id).status, f.row(id).pending_outcome], ["blocked", "Landed again."]);
+  assert.deepEqual([late.error?.status, late.error?.details?.reason], [409, "other_wait"], "an in-flight report never crosses into a new wait");
+  assert.deepEqual([late.error.details.status, late.error.details.deploy_wait.id, late.error.details.deploy_wait.waiting], ["blocked", f.row(id).deploy_wait.id, true]);
+  assert.deepEqual([f.row(id).status, f.row(id).pending_outcome, f.row(id).deploy_wait.by], ["blocked", "Landed again.", null]);
 }
 for (const sweepFirst of [false, true]) {
   const f = await fixture();
@@ -146,8 +186,9 @@ for (const sweepFirst of [false, true]) {
   const sweep = () => wakeStalledDeploys(f.ctx(), now + 90 * MINUTE);
   const report = () => reportDeploy(f, id);
   const loser = await interleave(f, "duties", id, (row) => row?.status === "queued", sweepFirst ? report : sweep, sweepFirst ? sweep : report);
-  if (sweepFirst) assert.equal(loser.error?.status, 409);
+  if (sweepFirst) notApplied(loser.value, "clock", "queued");
   else assert.equal(loser.value, 0);
+  assert.deepEqual([f.row(id).deploy_wait.by, f.row(id).deploy_wait.status], [sweepFirst ? "clock" : "report", "queued"]);
   assert.equal(f.thread(id).filter((entry) => entry.metadata?.deploy_report).length, 1);
   assert.match(f.row(id).deploy_report, sweepFirst ? /did not report back/ : /^Deployed\.$/);
 }
@@ -235,7 +276,8 @@ for (const sweepFirst of [false, true]) {
 }
 
 // --- the routes: REST for the machine, never a session's tool --------------------------------------
-assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty/deployed"));
+assert.ok(ROUTE_PATHS.includes("/duty/deploy-wait") && ROUTE_PATHS.includes("/duty/deploy-report"));
+assert.ok(!ROUTE_PATHS.includes("/duty/deploying") && !ROUTE_PATHS.includes("/duty/deployed"), "the names they replaced are gone");
 {
   const f = await fixture();
   const listed = await (await handleMcp(f.ctx(laptop), new Request("http://x/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }), 1 << 20)).json();
@@ -250,9 +292,12 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   const id = await f.held();
   assert.equal(f.table("agents").get("board:m1/1").active_duty_id, id);
   f.events.length = 0;
-  const parked = await deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Changed the page.", waiting_for: "deploy-site.yml for 3f2a9c1b7d4e" });
-  assert.deepEqual(parked, { ok: true, duty_id: id, status: "blocked", wake_at: now + 90 * MINUTE });
+  const wait = newId("a");
+  const parked = await deployingDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id: wait, outcome_summary: "Changed the page.", waiting_for: "deploy-site.yml for 3f2a9c1b7d4e" });
+  const waitView = { id: wait, machine_id: "m1", waiting: true, by: null, report_id: null, status: null };
+  assert.deepEqual(parked, { ok: true, duty_id: id, status: "blocked", wake_at: now + 90 * MINUTE, repeated: false, deploy_wait: waitView });
   const r = f.row(id);
+  assert.deepEqual(r.deploy_wait, { id: wait, machine_id: "m1", by: null, report_id: null, status: null, at: now });
   assert.equal(r.status, "blocked");
   assert.equal(r.waiting_on, "deploy");
   assert.equal(r.waiting_for, "deploy-site.yml for 3f2a9c1b7d4e");
@@ -277,7 +322,10 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
     [got.status, got.waiting_on, got.waiting_for, got.wake_at, got.pending_outcome, got.deploy_report],
     ["blocked", "deploy", "deploy-site.yml for 3f2a9c1b7d4e", now + 90 * MINUTE, "Changed the page.", null],
   );
+  assert.deepEqual(got.deploy_wait, waitView);
+  assert.ok(!("waiting_rev" in got), "what the function keeps to itself is not answered");
   const plain = (await getDuty(f.ctx(), { duty_id: next })).duty;
+  assert.ok(!("deploy_wait" in plain), "a duty that never waited has none");
   assert.deepEqual([plain.waiting_on, plain.waiting_for, plain.wake_at, plain.pending_outcome, plain.deploy_report], [null, null, null, null, null], "every duty answers the fields");
 
   // How long it waits: what the machine asks for, within 15 minutes and 3 hours.
@@ -309,13 +357,18 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   await refused(f, 400, () => deployingDuty(f.ctx(laptop), { ...valid, waiting_for: "w".repeat(501) }), /500/);
   await refused(f, 400, () => deployingDuty(f.ctx(laptop), { ...valid, wait_minutes: "soon" }), /wait_minutes/);
   await refused(f, 400, () => deployingDuty(f.ctx(laptop), { ...valid, agent_id: "" }), /agent_id/);
+  // The wait's name: required, 16 to 64 of a-z and 0-9, exactly as sent.
+  for (const bad of [undefined, null, "", 7, "a".repeat(15), "a".repeat(65), "A".repeat(16), `${"a".repeat(16)} `, "a".repeat(15) + "-", ["a".repeat(16)]]) {
+    await refused(f, 400, () => deployWaitDuty(f.ctx(laptop), { ...valid, wait_id: bad }), /wait_id/);
+  }
   // Not a work duty: a setup or a rules duty is the board's own, and nothing it lands deploys.
   await f.store.putOne("duties", id, { ...f.row(id), kind: "rules" });
   await refused(f, 409, () => deployingDuty(f.ctx(laptop), valid), /not an active work duty/);
   await f.store.putOne("duties", id, { ...f.row(id), kind: "work" });
   // Not active: a person moved it.
   await checkpointDuty(f.ctx(), { duty_id: id, message: "Wait.", set_status: "needs_decision" });
-  await refused(f, 409, () => deployingDuty(f.ctx(laptop), valid), /not an active work duty/);
+  const moved = await refused(f, 409, () => deployingDuty(f.ctx(laptop), valid), /not an active work duty/);
+  assert.deepEqual([moved.status, moved.deploy_wait], ["needs_decision", null], "a refused hold says where the duty is");
   // And a person's note the session has not been shown, as on duty_complete: refused once, with the note.
   await resolveDuty(f.ctx(), { duty_id: id, resolution_text: "Go on." });
   await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
@@ -324,6 +377,14 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   await assert.rejects(() => deployingDuty(f.ctx(laptop), valid), (err) => err.status === 409 && /Also fix the footer/.test(err.message));
   assert.equal(f.row(id).status, "active", "still the session's");
   assert.equal((await deployingDuty(f.ctx(laptop), valid)).status, "blocked", "and the next try, having been shown it, goes through");
+  for (const length of [16, 64]) {
+    const edge = await f.held();
+    const name = "9".repeat(length);
+    assert.equal((await deployWaitDuty(f.ctx(laptop), { ...valid, duty_id: edge, wait_id: name })).deploy_wait.id, name);
+    await reportDeploy(f, edge);
+    await claimDuty(f.ctx(laptop), { duty_id: edge, agent_id: "m1/1" });
+    await completeDuty(f.ctx(laptop), { duty_id: edge, agent_id: "m1/1", outcome_summary: "Checked." });
+  }
 }
 {
   // On a board with a team, a builder whose work is verified first cannot have its complete held either:
@@ -346,9 +407,13 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   const report = `deploy-site.yml deployed 3f2a9c1b7d4e: https://github.com/example/site/actions/runs/1. ${"r".repeat(300)}`;
   now += 5 * MINUTE;
   f.events.length = 0;
-  const woke = await deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report });
-  assert.deepEqual(woke, { ok: true, duty_id: id, status: "queued" });
+  const wait = f.row(id).deploy_wait.id;
+  const reportId = newId("b");
+  const woke = await deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report, report_id: reportId });
+  const ended = { id: wait, machine_id: "m1", waiting: false, by: "report", report_id: reportId, status: "queued" };
+  assert.deepEqual(woke, { ok: true, duty_id: id, status: "queued", applied: true, deploy_wait: ended });
   const r = f.row(id);
+  assert.deepEqual(r.deploy_wait, { id: wait, machine_id: "m1", by: "report", report_id: reportId, status: "queued", at: now });
   assert.deepEqual([r.status, r.priority, r.prio_rank], ["queued", "immediate_blocker", 0], "at the front of the queue");
   assert.equal(r.deploy_report, report);
   assert.deepEqual([r.waiting_on, r.waiting_for, r.wake_at], [null, null, null], "no longer waiting");
@@ -361,17 +426,27 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   // Offered to that machine, and not to another while it is there.
   const mine = (await pollDuties(f.ctx(laptop), { agent_id: "m1/1", limit: 5 })).runnable_duties.find((d) => d.id === id);
   assert.ok(mine && mine.deploy_report.length <= 220 && mine.pending_outcome === "Changed the page.", "the queue's brief carries it, clipped");
+  assert.deepEqual(mine.deploy_wait, ended, "and how its wait ended");
   assert.ok(!(await pollDuties(f.ctx(desktop), { agent_id: "m2/1", limit: 5 })).runnable_duties.some((d) => d.id === id));
   // The claim's brief carries it whole.
   const claim = await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
   assert.equal(claim.duty.deploy_report, report);
   assert.equal(claim.duty.pending_outcome, "Changed the page.");
-  assert.equal((await pollDuties(f.ctx(laptop), { agent_id: "m1/1" })).active_duty.deploy_report, report, "and so does the poll of the duty in hand");
-  // A second report of the same deploy finds it woken.
-  await refused(f, 409, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report }), /not waiting/);
-  // The session checks, and completes: the finish clears what the wait left.
+  assert.deepEqual(claim.duty.deploy_wait, ended, "the claim says how its wait ended, so the machine needs no other call");
+  const inHand = (await pollDuties(f.ctx(laptop), { agent_id: "m1/1" })).active_duty;
+  assert.equal(inHand.deploy_report, report, "and so does the poll of the duty in hand");
+  assert.deepEqual(inHand.deploy_wait, ended);
+  assert.deepEqual((await getDuty(f.ctx(laptop), { duty_id: id })).duty.deploy_wait, ended);
+  // The same report again, and another one, find it woken: both are told which report woke it.
+  for (const again of [reportId, newId("b")]) {
+    const repeat = await unchanged(f, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report, report_id: again, complete: again !== reportId }));
+    assert.deepEqual(repeat, { ok: true, duty_id: id, status: "active", applied: false, deploy_wait: ended });
+  }
+  // The session checks, and completes: the finish clears what the wait left, and not how the wait ended.
   await completeDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", outcome_summary: "Changed the page; checked it live." });
   assert.deepEqual([f.row(id).status, f.row(id).deploy_report, f.row(id).pending_outcome], ["done", null, null]);
+  assert.deepEqual((await getDuty(f.ctx(), { duty_id: id })).duty.deploy_wait, ended);
+  assert.deepEqual(await unchanged(f, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report, report_id: reportId })), { ok: true, duty_id: id, status: "done", applied: false, deploy_wait: ended });
 }
 
 // --- refused: another machine, a project token, someone else's board, a bad body -------------------
@@ -379,7 +454,7 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   const f = await fixture();
   const id = await f.waiting();
   const valid = { duty_id: id, agent_id: "m1/1", report: "deployed" };
-  await refused(f, 409, () => deployedDuty(f.ctx(desktop), { ...valid, agent_id: "m2/1" }), /not waiting for a deploy this machine follows/);
+  await refused(f, 403, () => deployedDuty(f.ctx(desktop), { ...valid, agent_id: "m2/1" }), /another machine follows/);
   await refused(f, 403, () => deployedDuty(f.ctx(desktop), valid), /agent ids are 'm2'/);
   await refused(f, 403, () => deployedDuty(f.ctx(token), valid), /only the machine/);
   await refused(f, 403, () => deployedDuty(f.ctx(owner), valid), /only the machine/);
@@ -388,12 +463,22 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   await refused(f, 400, () => deployedDuty(f.ctx(laptop), { ...valid, report: "r".repeat(4001) }), /4000/);
   await refused(f, 400, () => deployedDuty(f.ctx(laptop), { ...valid, complete: "yes" }), /complete/);
   await refused(f, 400, () => deployedDuty(f.ctx(laptop), { duty_id: id, report: "deployed", agent_id: "" }), /agent_id/);
+  // Both names are required, in the same form as a wait's.
+  for (const field of ["wait_id", "report_id"]) {
+    for (const bad of [undefined, "", "a".repeat(15), "a".repeat(65), "A".repeat(16), 12345678901234567890]) {
+      await refused(f, 400, () => deployReportDuty(f.ctx(laptop), { ...valid, wait_id: f.row(id).deploy_wait.id, report_id: newId("b"), [field]: bad }), new RegExp(field));
+    }
+  }
+  // Another wait than the duty's: refused, with the one it has.
+  const other = await refused(f, 409, () => deployedDuty(f.ctx(laptop), { ...valid, wait_id: newId("a") }), /not in the deploy wait/, "other_wait");
+  assert.deepEqual([other.status, other.deploy_wait.id, other.deploy_wait.waiting], ["blocked", f.row(id).deploy_wait.id, true]);
   // A duty that never waited.
   const active = await f.held({ caller: desktop });
-  await refused(f, 409, () => deployedDuty(f.ctx(desktop), { duty_id: active, agent_id: "m2/1", report: "deployed" }), /not waiting/);
+  const never = await refused(f, 409, () => deployedDuty(f.ctx(desktop), { duty_id: active, agent_id: "m2/1", report: "deployed" }), /not in the deploy wait/, "other_wait");
+  assert.deepEqual([never.status, never.deploy_wait], ["active", null]);
   // A duty blocked for another reason, on the same machine.
   await checkpointDuty(f.ctx(desktop), { duty_id: active, agent_id: "m2/1", message: "Blocked.", set_status: "blocked", affinity: true });
-  await refused(f, 409, () => deployedDuty(f.ctx(desktop), { duty_id: active, agent_id: "m2/1", report: "deployed" }), /not waiting/);
+  await refused(f, 409, () => deployedDuty(f.ctx(desktop), { duty_id: active, agent_id: "m2/1", report: "deployed" }), /not in the deploy wait/, "other_wait");
   // The report of exactly 4000 characters wakes it.
   assert.equal((await deployedDuty(f.ctx(laptop), { ...valid, report: "r".repeat(4000) })).status, "queued");
   assert.equal(f.row(id).deploy_report.length, 4000);
@@ -404,9 +489,13 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   const f = await fixture();
   const id = await f.waiting();
   f.events.length = 0;
-  const done = await deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report: "Nothing deployed for 3f2a9c1b7d4e: no workflow started.", complete: true });
-  assert.deepEqual([done.ok, done.status, done.duty_id], [true, "done", id]);
+  const wait = f.row(id).deploy_wait.id;
+  const reportId = newId("b");
+  const done = await deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report: "Nothing deployed for 3f2a9c1b7d4e: no workflow started.", report_id: reportId, complete: true });
+  const ended = { id: wait, machine_id: "m1", waiting: false, by: "report", report_id: reportId, status: "done" };
+  assert.deepEqual(done, { ok: true, duty_id: id, status: "done", applied: true, deploy_wait: ended });
   const r = f.row(id);
+  assert.deepEqual(r.deploy_wait, { id: wait, machine_id: "m1", by: "report", report_id: reportId, status: "done", at: now }, "written by the finish itself");
   assert.equal(r.status, "done");
   assert.equal(r.outcome_summary, "Changed the page.\n\nNothing deployed for 3f2a9c1b7d4e: no workflow started.");
   assert.deepEqual([r.waiting_on, r.wake_at, r.pending_outcome, r.deploy_report, r.affinity, r.holder], [null, null, null, null, null, null]);
@@ -415,7 +504,14 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   const entry = f.thread(id).at(-1);
   assert.deepEqual([entry.author_id, entry.kind, entry.metadata], ["m1/1", "checkpoint", { terminal: "done" }], "as the session that held it");
   assert.ok(f.events.some((e) => e.id === id && e.status === "done"));
-  await refused(f, 409, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report: "again", complete: true }), /not waiting/);
+  // Its answer lost, the machine sends it again; and a different report after it. Both learn it finished, by which report.
+  for (const again of [reportId, newId("b")]) {
+    assert.deepEqual(
+      await unchanged(f, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/2", report: "again", report_id: again, complete: true })),
+      { ok: true, duty_id: id, status: "done", applied: false, deploy_wait: ended },
+    );
+  }
+  assert.deepEqual((await getDuty(f.ctx(), { duty_id: id })).duty.deploy_wait, ended, "a finished duty still answers its wait");
   // An outcome and a report that are long together are kept within an outcome's 4000 characters.
   const long = await f.waiting({ outcome_summary: "o".repeat(3990) });
   await deployedDuty(f.ctx(laptop), { duty_id: long, agent_id: "m1/1", report: "Nothing deployed.", complete: true });
@@ -449,7 +545,7 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   const writes = f.table("schedules").writes;
   const report = () => reportDeploy(f, id, "Nothing deployed for abc.", true);
   const stale = await interleave(f, "duties", id, (row) => row?.status === "done", report, report);
-  assert.equal(stale.error?.status, 409);
+  notApplied(stale.value, "report", "done", f.row(id).deploy_wait.report_id);
   assert.equal(f.table("schedules").writes - writes, 1, "one report updates the schedule");
   assert.equal(f.table("finishes").writes, 1, "one report counts as a finish");
   assert.equal(f.thread(id).filter((entry) => entry.metadata?.terminal === "done").length, 1);
@@ -475,9 +571,178 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   assert.equal(wholeOf().length, 0, "not while the last piece waits for its deploy");
   const report = () => reportDeploy(f, piece, "Nothing deployed.", true);
   const stale = await interleave(f, "duties", piece, (row) => row?.status === "done", report, report);
-  assert.equal(stale.error?.status, 409);
+  notApplied(stale.value, "report", "done", f.row(piece).deploy_wait.report_id);
   assert.equal(wholeOf().length, 1, "the check of the whole is filed when it is done");
   assert.equal(wholeOf()[0].role, "qa");
+}
+
+// --- the same hold again: answered, never taken twice -----------------------------------------------
+{
+  const f = await fixture();
+  const id = await f.held();
+  const wait = newId("a");
+  const ask = { duty_id: id, agent_id: "m1/1", wait_id: wait, outcome_summary: "Changed the page.", waiting_for: "deploy-site.yml for 3f2a9c1b7d4e" };
+  const first = await deployWaitDuty(f.ctx(laptop), ask);
+  now += MINUTE;
+  f.events.length = 0;
+  const view = { id: wait, machine_id: "m1", waiting: true, by: null, report_id: null, status: null };
+  // Its answer lost, the machine asks again, as any of its sessions, and whatever else the request says:
+  // the summary is not looked at, the deadline is not moved, nothing is written or announced.
+  for (const extra of [{}, { outcome_summary: "o".repeat(4001) }, { outcome_summary: "" }, { agent_id: "m1/2", wait_minutes: "soon", waiting_for: "w".repeat(501) }]) {
+    const again = await unchanged(f, () => deployWaitDuty(f.ctx(laptop), { ...ask, ...extra }));
+    assert.deepEqual(again, { ok: true, duty_id: id, status: "blocked", wake_at: first.wake_at, repeated: true, deploy_wait: view });
+  }
+  assert.deepEqual(f.events, []);
+  assert.equal(f.thread(id).filter((entry) => entry.metadata?.waiting_on === "deploy").length, 1, "one thread entry for one wait");
+  // Not this machine's wait: another machine, a board token and a person learn nothing by naming it.
+  const elsewhereHeld = await refused(f, 409, () => deployWaitDuty(f.ctx(desktop), { ...ask, agent_id: "m2/1" }), /by another machine/, "wait_ended");
+  assert.deepEqual([elsewhereHeld.status, elsewhereHeld.assigned_agent_id, elsewhereHeld.deploy_wait], ["blocked", "m1/1", view]);
+  await refused(f, 403, () => deployWaitDuty(f.ctx(token), ask), /only the machine/);
+  await refused(f, 403, () => deployWaitDuty(f.ctx(owner), ask), /only the machine/);
+  await refused(f, 404, () => deployWaitDuty(f.ctx(elsewhere), { ...ask, agent_id: "m3/1" }), /not found/);
+  // Another name while it waits: not a repeat, and refused as any hold of a duty that is not active, with the wait it has.
+  const other = await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), { ...ask, wait_id: newId("a") }), /not an active work duty/);
+  assert.deepEqual([other.reason, other.status, other.deploy_wait], [undefined, "blocked", view]);
+
+  // Ended by its report, the wait is never held again: not while the duty is queued, nor once the session
+  // that was woken holds it, which is when a machine whose first answer was lost would ask.
+  const reportId = newId("b");
+  await deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "Deployed.", report_id: reportId });
+  const ended = { id: wait, machine_id: "m1", waiting: false, by: "report", report_id: reportId, status: "queued" };
+  const queued = await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), ask), /has ended/, "wait_ended");
+  assert.deepEqual([queued.status, queued.assigned_agent_id, queued.deploy_wait], ["queued", "m1/1", ended]);
+  await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
+  const active = await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), ask), /has ended/, "wait_ended");
+  assert.deepEqual([active.status, active.assigned_agent_id, active.deploy_wait], ["active", "m1/1", ended], "active and this agent's: the machine may pass the complete on");
+  // What the session lands next is a new wait under a new name; the earlier name stays refused, and a
+  // report for it is for another wait.
+  const second = newId("a");
+  const held = await deployWaitDuty(f.ctx(laptop), { ...ask, wait_id: second, outcome_summary: "Fixed the page." });
+  assert.deepEqual([held.repeated, held.deploy_wait.id, f.row(id).deploy_wait.id, f.row(id).deploy_wait.by, f.row(id).deploy_wait.report_id], [false, second, second, null, null]);
+  const replaced = await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), ask), /not an active work duty/);
+  assert.equal(replaced.deploy_wait.id, second);
+  const stale = await refused(f, 409, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "Deployed.", wait_id: wait, report_id: reportId }), /not in the deploy wait/, "other_wait");
+  assert.deepEqual([stale.status, stale.deploy_wait.id, stale.deploy_wait.waiting], ["blocked", second, true]);
+  // Finished by its report: the same.
+  const done = newId("b");
+  await deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "Nothing deployed.", report_id: done, complete: true });
+  const finished = await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), { ...ask, wait_id: second }), /has ended/, "wait_ended");
+  assert.deepEqual([finished.status, finished.deploy_wait.by, finished.deploy_wait.report_id, finished.deploy_wait.status], ["done", "report", done, "done"]);
+}
+{
+  // Five at once, as retries that overtake each other arrive: five are answered held, one of them took it.
+  const f = await fixture();
+  const id = await f.held();
+  const ask = { duty_id: id, agent_id: "m1/1", wait_id: newId("a"), outcome_summary: "Changed the page." };
+  const answers = await Promise.all(Array.from({ length: 5 }, () => deployWaitDuty(f.ctx(laptop), ask)));
+  assert.deepEqual(answers.map((a) => [a.status, a.deploy_wait.id, a.deploy_wait.waiting]), Array(5).fill(["blocked", ask.wait_id, true]));
+  assert.equal(new Set(answers.map((a) => a.wake_at)).size, 1);
+  assert.equal(answers.filter((a) => !a.repeated).length, 1, "one of them took it");
+  assert.equal(f.thread(id).length, 1, "one thread entry");
+  assert.equal(f.table("agents").get("board:m1/1").active_duty_id, null);
+}
+{
+  // Forced: a hold paused after its last read, while the same hold is taken. It is read again and answered as a repeat.
+  const f = await fixture();
+  const id = await f.held();
+  const ask = { duty_id: id, agent_id: "m1/1", wait_id: newId("a"), outcome_summary: "Changed the page." };
+  const hold = () => deployWaitDuty(f.ctx(laptop), ask);
+  const lost = await interleave(f, "duties", id, (row) => row?.status === "blocked", hold, hold);
+  assert.deepEqual([lost.value?.repeated, lost.value?.deploy_wait.waiting, lost.value?.wake_at], [true, true, f.row(id).wake_at]);
+  assert.equal(f.thread(id).length, 1);
+  // The same, but the hold that won was reported before the loser read again: it is told the wait ended.
+  const g = await fixture();
+  const other = await g.held();
+  const asked = { ...ask, duty_id: other };
+  const late = await interleave(g, "duties", other, (row) => row?.status === "blocked", () => deployWaitDuty(g.ctx(laptop), asked), async () => {
+    await deployWaitDuty(g.ctx(laptop), asked);
+    await reportDeploy(g, other);
+  });
+  assert.deepEqual([late.error?.status, late.error?.details?.reason, late.error?.details?.deploy_wait.by], [409, "wait_ended", "report"]);
+  assert.deepEqual([g.row(other).status, g.row(other).deploy_report], ["queued", "Deployed."], "the wake stands");
+  // And a hold that loses to a hold under another name is not answered as held: its own name was not taken.
+  const h = await fixture();
+  const third = await h.held();
+  const mine = { ...ask, duty_id: third };
+  const crossed = await interleave(h, "duties", third, (row) => row?.status === "blocked", () => deployWaitDuty(h.ctx(laptop), mine), () =>
+    deployWaitDuty(h.ctx(laptop), { ...mine, wait_id: newId("a") }));
+  assert.equal(crossed.error?.status, 409);
+  assert.notEqual(h.row(third).deploy_wait.id, mine.wait_id);
+  assert.equal(h.thread(third).length, 1);
+}
+{
+  // Five identical reports at once: one is applied, four are told how the wait ended, the same to each.
+  for (const complete of [false, true]) {
+    const f = await fixture();
+    const id = await f.waiting();
+    const send = { duty_id: id, agent_id: "m1/1", report: "Deployed.", report_id: newId("b"), complete };
+    const answers = await Promise.all(Array.from({ length: 5 }, () => deployedDuty(f.ctx(laptop), send)));
+    const status = complete ? "done" : "queued";
+    assert.equal(answers.filter((a) => a.applied).length, 1, "one applied");
+    for (const a of answers) {
+      assert.deepEqual([a.status, a.deploy_wait], [status, { id: f.row(id).deploy_wait.id, machine_id: "m1", waiting: false, by: "report", report_id: send.report_id, status }]);
+    }
+    assert.equal(f.thread(id).filter((entry) => entry.metadata?.deploy_report || entry.metadata?.terminal).length, 1, "said once on the thread");
+    assert.equal(f.table("finishes").size, complete ? 1 : 0);
+  }
+}
+
+{
+  // A row that waits although its record says the wait ended (a write that did not come through these
+  // routes) is not treated as held: nothing is applied to it, and the clock is what wakes it.
+  const f = await fixture();
+  const id = await f.waiting();
+  const wait = f.row(id).deploy_wait;
+  await f.store.putOne("duties", id, { ...f.row(id), deploy_wait: { ...wait, by: "report", report_id: "b".repeat(32), status: "queued" } });
+  assert.equal((await getDuty(f.ctx(), { duty_id: id })).duty.deploy_wait.waiting, false);
+  const answer = await unchanged(f, () => reportDeploy(f, id));
+  assert.deepEqual([answer.applied, answer.status, answer.deploy_wait.waiting, answer.deploy_wait.by], [false, "blocked", false, "report"]);
+  await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id: wait.id, outcome_summary: "Again." }), /has ended/, "wait_ended");
+  assert.equal(await wakeStalledDeploys(f.ctx(), now + 90 * MINUTE), 1);
+  assert.equal(f.row(id).status, "queued");
+}
+
+// --- an agent cannot finish a duty that waits for its deploy ----------------------------------------
+{
+  const f = await fixture();
+  const id = await f.waiting();
+  const view = (await getDuty(f.ctx(), { duty_id: id })).duty.deploy_wait;
+  const tool = async (caller, name, args) =>
+    (await (await handleMcp(f.ctx(caller), new Request("http://x/mcp", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) }), 1 << 20)).json()).result;
+  // The session that held it, another of its machine's, and a board token: REST and the MCP tools.
+  for (const [caller, agent] of [[laptop, "m1/1"], [laptop, undefined], [token, "m1/1"], [token, undefined]]) {
+    const who = agent ? { agent_id: agent } : {};
+    const complete = await refused(f, 409, () => completeDuty(f.ctx(caller), { duty_id: id, ...who, outcome_summary: "Checked." }), /waiting for its deploy/, "waiting_for_deploy");
+    assert.deepEqual(complete.deploy_wait, view);
+    await refused(f, 409, () => failDuty(f.ctx(caller), { duty_id: id, ...who, reason: "Gave up." }), /waiting for its deploy/, "waiting_for_deploy");
+    const before = saved(f);
+    for (const [name, said] of [["duty_complete", { outcome_summary: "Checked." }], ["duty_fail", { reason: "Gave up." }]]) {
+      const result = await tool(caller, name, { duty_id: id, ...who, ...said });
+      assert.ok(result.isError && /waiting for its deploy/.test(JSON.stringify(result)), JSON.stringify(result));
+    }
+    assert.deepEqual(saved(f), before, "the tools change nothing either");
+  }
+  assert.deepEqual([f.row(id).status, f.row(id).waiting_on, f.row(id).pending_outcome], ["blocked", "deploy", "Changed the page."], "it still waits");
+  assert.equal(f.table("finishes").size, 0);
+  // The report's own finish is not refused: it is how the wait ends.
+  assert.equal((await reportDeploy(f, id, "Nothing deployed.", true)).status, "done");
+  // Nor is a person: a cancel, or marking it complete themselves.
+  const cancelled = await f.waiting();
+  assert.equal((await cancelDuty(f.ctx(), { duty_id: cancelled, reason: "Not needed." })).status, "failed");
+  const byHand = await f.waiting();
+  assert.equal((await completeDuty(f.ctx(), { duty_id: byHand, outcome_summary: "I checked it myself." })).status, "done");
+  assert.equal((await getDuty(f.ctx(), { duty_id: byHand })).duty.deploy_wait.by, "moved");
+  // Nor the token that filed a duty, taking it back while it waits.
+  const filer = { ...token, defaultAgentId: "" };
+  const { duty_id: filed } = await enqueueDuty(f.ctx(filer), { title: "Filed by a token", brief: "Change it." });
+  await claimDuty(f.ctx(laptop), { duty_id: filed, agent_id: "m1/1" });
+  await deployingDuty(f.ctx(laptop), { duty_id: filed, agent_id: "m1/1", outcome_summary: "Changed it." });
+  assert.equal((await cancelDuty(f.ctx(filer), { duty_id: filed })).status, "failed");
+  // And once woken, the session's complete is what it always was.
+  const woken = await f.waiting();
+  await reportDeploy(f, woken);
+  await claimDuty(f.ctx(laptop), { duty_id: woken, agent_id: "m1/1" });
+  assert.equal((await completeDuty(f.ctx(laptop), { duty_id: woken, agent_id: "m1/1", outcome_summary: "Checked it live." })).status, "done");
 }
 
 // --- every other change of status ends the wait ----------------------------------------------------
@@ -486,7 +751,13 @@ assert.ok(ROUTE_PATHS.includes("/duty/deploying") && ROUTE_PATHS.includes("/duty
   const ended = async (label, id) => {
     const r = f.row(id);
     assert.deepEqual([r.waiting_on, r.waiting_for, r.wake_at], [null, null, null], `${label} ends the wait`);
-    await refused(f, 409, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "deployed" }), /not waiting/);
+    // Nothing but the hold, a report and the clock writes the record: a reader derives that it was moved.
+    assert.deepEqual([r.deploy_wait.by, r.deploy_wait.status], [null, null], `${label} leaves the record alone`);
+    notApplied(await unchanged(f, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "deployed" })), "moved", r.status);
+    assert.equal((await getDuty(f.ctx(), { duty_id: id })).duty.deploy_wait.by, "moved", label);
+    // And the wait that ended is never held again, whoever asks and whatever the duty is now.
+    const again = await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id: r.deploy_wait.id, outcome_summary: "Again." }), /has ended/, "wait_ended");
+    assert.deepEqual([again.status, again.deploy_wait.by, again.deploy_wait.status], [r.status, "moved", r.status], label);
   };
   const resolved = await f.waiting();
   await resolveDuty(f.ctx(), { duty_id: resolved, resolution_text: "I checked it myself; finish it." });
@@ -579,8 +850,15 @@ for (const move of [
   assert.deepEqual([entry.author_type, entry.author_id, entry.kind, entry.message], ["agent", "DutyBoard", "note", r.deploy_report]);
   assert.deepEqual(f.events, [{ t: "duty", id, status: "queued" }]);
   // The machine's report, come late, changes nothing; any machine may take it.
-  await refused(f, 409, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "deployed" }), /not waiting/);
-  assert.equal((await claimDuty(f.ctx(desktop), { duty_id: id, agent_id: "m2/1" })).duty.deploy_report, r.deploy_report);
+  assert.deepEqual(r.deploy_wait, { id: r.deploy_wait.id, machine_id: "m1", by: "clock", report_id: null, status: "queued", at: now });
+  notApplied(await unchanged(f, () => deployedDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", report: "deployed" })), "clock", "queued");
+  await refused(f, 409, () => deployWaitDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id: r.deploy_wait.id, outcome_summary: "Again." }), /has ended/, "wait_ended");
+  const taken = (await claimDuty(f.ctx(desktop), { duty_id: id, agent_id: "m2/1" })).duty;
+  assert.equal(taken.deploy_report, r.deploy_report);
+  assert.deepEqual([taken.deploy_wait.by, taken.deploy_wait.status, taken.deploy_wait.waiting], ["clock", "queued", false]);
+  // The machine that takes it lands a fix: a new wait, under a new name, replaces the one that ended.
+  const next = await deployingDuty(f.ctx(desktop), { duty_id: id, agent_id: "m2/1", outcome_summary: "Fixed." });
+  assert.deepEqual([next.repeated, next.deploy_wait.machine_id, next.deploy_wait.waiting, f.row(id).deploy_wait.by], [false, "m2", true, null]);
   assert.equal(await wakeStalledDeploys(f.ctx(), now), 0, "and the next run finds nothing");
 }
 {
@@ -635,6 +913,7 @@ for (const move of [
   assert.equal(await wakeStalledDeploys(f.ctx(), now), 1, "the real wait is woken");
   assert.equal(f.row(fresh).status, "queued");
   assert.deepEqual(f.row(stale), { ...before, waiting_on: null, waiting_for: null, wake_at: null, waiting_rev: null, rev: before.rev + 1 }, "the stale one changes only by losing its wait and advancing its revision");
+  assert.equal(f.row(stale).deploy_wait.by, null, "and is not said to have been woken by the clock");
   assert.deepEqual([f.row(stale).waiting_on, f.row(stale).wake_at], [null, null]);
   assert.equal(await wakeStalledDeploys(f.ctx(), now), 0);
 }
@@ -768,7 +1047,8 @@ for (const move of [
 }
 
 console.log(
-  "Deploy waits passed: the profile's check_after, check_note and secrets; /duty/deploying parks for the machine and frees its lane; " +
-    "/duty/deployed wakes it with the report or finishes it as /duty/complete does; every other change of status ends the wait; " +
+  "Deploy waits passed: the profile's check_after, check_note and secrets; /duty/deploy-wait parks for the machine under the name it chose " +
+    "and answers the same name again without holding twice; /duty/deploy-report wakes it with the report or finishes it as /duty/complete does, " +
+    "and answers again with how the wait ended; an agent cannot finish a duty that waits; every other change of status ends the wait; " +
     `the clock wakes what was not reported, at most 20 a run, at most ${WAKE_CALLS} calls each.`,
 );

@@ -1,0 +1,386 @@
+# The deploy wait: how a machine and the board agree on it
+
+Design for the rebuild of piece 3 of [post-deploy.md](post-deploy.md)
+(`duty_01M8VP1G844GJVQ3DQ1PJ4ZK30`). **Status: chosen by the Architect after three QA returns.**
+It replaces how the daemon and the board talk about a held duty. What the owner sees, and what a
+session is told, do not change. Where this file and post-deploy.md disagree about the two routes,
+the record or the daemon's steps, this file is right. Change it in the same commit when what is
+built differs.
+
+## Why the first build did not converge
+
+The ordinary flow worked from the first hand-off. Every one of QA's 23 findings after that was one
+shape: **the daemon guessed what the board had done from an answer that was lost, late or
+ambiguous**, and each fix closed one ordering and opened the next.
+
+- A hold had no name the daemon knew beforehand. After a lost reply it could not tell "my hold was
+  taken" from anything else, and a new session or a restart could not name the earlier attempt.
+- A report was not idempotent. A retry of a report that had been taken answered 409, the same as
+  "a person moved it", so the daemon could not learn what the woken session had been told or
+  whether the duty had finished.
+- `/duty/complete` finishes a duty that waits, so every path that passed a complete on was a way to
+  skip the check.
+- Four places (`holdForDeploy`, `execute`, `resumeDeployWaits`, `reportWait`) each reconciled on
+  their own.
+
+So the fix is not a fourth round of patches. Three rules:
+
+1. **The machine names the wait before it asks**, and the name is a function of what landed. Any
+   retry, by any session, after any restart, names the same wait.
+2. **The board remembers the duty's last wait and how it ended**, and every answer about a wait says
+   so. Asking twice is safe, and the second answer is as good as the first.
+3. **One worker per waiting duty drives it from its record**, and one function ends it. A session
+   only asks for the hold.
+
+## Goal and scope
+
+- In: the two routes' contract, `deploy_wait` on a duty, the refusal of an agent's complete on a
+  waiting duty (`functions/`); the daemon's record, hold, worker and end (`cli/`); tests.
+- Out, unchanged: when a completion is held (the five conditions), what a session is answered, the
+  report's wording and fitting (`renderReport`), `Follow`'s outcomes, the prompts, the readiness item,
+  the console, the function's clock and its budget.
+- Out, not built: following a finished duty across a restart (deploy-watch's gap).
+
+## The contract (`functions/`)
+
+Nothing released calls `/duty/deploying` or `/duty/deployed`: only this unreleased daemon would. They
+are **replaced** by two routes with new names, so that a daemon built on this contract gets a 404
+from a function that only has the old ones, and holds nothing there. A function from piece 1 would
+otherwise take a hold it cannot be asked about.
+
+### `deploy_wait` on a duty
+
+```
+duties.deploy_wait        the duty's latest deploy wait; kept when the wait ends, replaced by the next hold
+  id          string      the machine's name for the wait: /^[a-z0-9]{16,64}$/
+  machine_id  string      the machine that holds it
+  by          null | "report" | "clock"     what ended it, written by the write that ended it
+  report_id   string | null                 the report that ended it, when by is "report"
+  status      string | null                 what the duty became then: "queued" or "done"
+  at          number                        when it was held, then when it ended
+```
+
+Only three writes touch it: the hold, an applied report, and the clock's wake. Every other write that
+takes a duty out of its wait leaves it alone, and a reader derives the rest (`deployWaitOf(duty)`, one
+helper, used by every answer below):
+
+```
+{ id, machine_id, waiting, by, report_id, status }
+  waiting   waitingForDeploy(duty) && deploy_wait.by == null
+  by        the stored one; or "moved" when it is not waiting and none was stored (a person, a checkpoint, a cancel)
+  status    the stored one; or the duty's status now, when moved
+```
+
+`/duty/get`, the poll and the claim (`briefOf`) answer it as `deploy_wait` whenever the row has one;
+a duty that never waited has no such field. While it waits, `by`, `report_id` and `status` are null.
+
+`waiting_rev`, which named a wait inside the report's own retry on `main`, is no longer written: the
+retry names the wait by `deploy_wait.id`, which the board never takes twice. It was never answered or
+taken, and writes that end a wait still clear it on rows that have one.
+
+### `POST /duty/deploy-wait`
+
+`{ duty_id, agent_id, wait_id, outcome_summary, waiting_for?, wait_minutes?, delivery_protocol? }`.
+REST only, agent on a machine, through `identify`'s allowlist and `projectOfDuty`, as
+`/duty/deploying` was. Who is asking comes first, as on every route: a caller that is not a machine
+gets 403 and a duty on another board 404, whatever the wait. Then, in this order:
+
+1. `wait_id` is required and matches the pattern (400), exactly as sent: it is not trimmed.
+2. **The same wait again.** `duty.deploy_wait.id === wait_id`:
+   - it waits, on the caller's machine: `200 { ok, duty_id, status: "blocked", wake_at, repeated: true, deploy_wait }`.
+     Nothing is written, no thread entry, the summary is not looked at.
+   - otherwise: `409`, `details: { reason: "wait_ended", status, assigned_agent_id, deploy_wait }`. A
+     wait that ended is never held again. `status` and `assigned_agent_id` are the duty's now. Another
+     machine naming a wait that still waits gets the same refusal, with `deploy_wait.waiting: true`.
+3. Everything `/duty/deploying` checked, unchanged: active, `work`, held by `agent_id` on this
+   machine, the delivery rules, the reviewed-role refusal, a person's unread note. A 409 carries
+   `details.deploy_wait` (the duty's other wait, or null) and `details.status`.
+4. The hold, as now, plus `deploy_wait: { id, machine_id, by: null, report_id: null, status: null, at }`.
+   Answer `{ ok, duty_id, status: "blocked", wake_at, repeated: false, deploy_wait }`.
+5. A write that loses to a concurrent one is read again: if the duty's wait is now `wait_id`, answer
+   as 2 (held, or `wait_ended` when it was reported in between). Five holds at once answer five times
+   `200`, one of them `repeated: false`, with one thread entry. A hold that lost to anything else (a
+   person's move, a hold under another name) gets the plain `409` with `details.concurrent_write`,
+   and nothing of it is written.
+
+### `POST /duty/deploy-report`
+
+`{ duty_id, agent_id, wait_id, report_id, report (≤ 4000), complete?, delivery_protocol? }`. Both ids
+required, same pattern. The body is checked first, as `/duty/deployed` checked it: the ids, `report`
+and `complete` (400), a caller that is not a machine (403), and the delivery rules for a grouped duty
+(a child never deploys: 409). Then, in this order:
+
+1. `duty.deploy_wait?.id !== wait_id`: `409`, `details: { reason: "other_wait", status, deploy_wait }`.
+2. It no longer waits in that wait: **`200 { ok, duty_id, status, applied: false, deploy_wait }`**,
+   whoever ended it. `status` is the duty's now; `deploy_wait` says how the wait ended and by which
+   report. Nothing is written.
+3. It waits, and the caller is not `deploy_wait.machine_id`: 403.
+4. Applied as `/duty/deployed` applied it (`recordDeployReport`: wake, or finish when `complete` and no
+   person wrote meanwhile), and the same write sets `deploy_wait.by: "report"`, `report_id`,
+   `status` (`"queued"` or `"done"`), `at`. Answer `{ ok, duty_id, status, applied: true, deploy_wait }`.
+5. In the existing retry after a concurrent write the duty is read again and steps 1 to 4 run on what
+   it says now: a duty that left the wait meanwhile is answered as 2, not 409, and one held again
+   under another name as 1. Five identical reports at once: one `applied: true`, four `applied: false`
+   with the same `deploy_wait`. A wait that is still there after three tries, because the duty keeps
+   being edited, answers 503 and nothing is written; a duty removed meanwhile answers the 409 of the
+   lost write.
+
+The clock (`wakeStalled`) sets `deploy_wait.by: "clock"`, `status: "queued"`, `at` in its wake.
+
+### An agent cannot finish a duty that waits for its deploy
+
+`/duty/complete` and `/duty/fail` (REST and MCP) from an agent, for a duty that `waitingForDeploy`:
+`409`, `details: { reason: "waiting_for_deploy", deploy_wait }`, for any agent: the session that held
+it, another on its machine, a board token. Not refused: the finish inside
+`/duty/deploy-report`, a cancel (a person, or the token that filed it), anything a person does. Put
+the check where only those two routes reach it (they are the callers of `finishDuty` that pass no
+duty). This settles note `duty_01M8ZQ72CPRZDV8R73JY60QQ3D`.
+
+### Compatibility
+
+| Mix | What happens |
+| --- | --- |
+| This function, a released daemon | Never calls either route. Unchanged. |
+| This daemon, a function with only `/duty/deploying` | 404 on `/duty/deploy-wait`: nothing is held, said once per board (below). |
+| A row from before `deploy_wait` | No machine holds one: nothing released ever called the old routes. A row that waits without it is woken by the clock. |
+
+No index, no grant, no budget change: one small object on a row the console already reads.
+
+## The daemon (`cli/`)
+
+### Names
+
+- **Wait id**: the first 32 hex characters of SHA-256 over the duty id and, for each followed
+  landing sorted by repository name, `name NUL commit`. The same landings always give the same id.
+- **Report id**: the first 32 hex characters of SHA-256 over `complete` and the report's text. The
+  report is rendered from lines sorted by landing, then workflow, so the same outcomes give the same
+  text and id, also after a restart.
+
+### The record
+
+`RunRecord.Deploy` (`cli/internal/state/workspaces.go`) becomes:
+
+```go
+type DeployWait struct {
+    ID         string          // the wait id
+    Since      int64           // first asked, Unix ms: Follow's deadlines count from here
+    Held       bool            // the board has said it holds the duty in this wait
+    Landings   []DeployLanding // as first asked: repository, clone, base, commit, method, workflows
+    Dispatched []string        // "repository NUL workflow" a dispatch was begun for
+    Sent       []DeployReport  // each distinct report sent: its id, and the failed run ids it told
+}
+```
+
+- Written **before** the board is asked (`Held: false`). Confirming it writes the whole record again
+  with `Held: true` and adds its commits to `Followed`: an upsert, so a record removed meanwhile is
+  put back. **`Followed` gets a commit at no other time.**
+- Every change names the wait id and is refused for another: forgetting applies only to a record
+  that is not `Held`; ending only to that id. `SaveRunRecord` keeps `Deploy` and `Followed`, as now.
+- `Rev`, `Commits` and the `since`-as-identity are gone. A record of the old shape (no `ID`: only a
+  machine that ran this branch has one) is cleared at start; the clock wakes its duty.
+
+### Asking for the hold: `holdForDeploy`
+
+Called from `callTool` as now. One `duty_complete` at a time per run (`holdMu`). It asks; it never
+follows and never reports.
+
+1. The record is `Held`: answer the held text, built from the record. No setting is read.
+2. The record is asked, not held:
+   - its commits are still what the run has landed: ask again for exactly that record (step 4),
+     whatever the profile says now;
+   - they are not (the session landed more since): read the duty first. It waits here in that id:
+     confirm the record, answer held. It does not: forget the record and go on. The read failed:
+     answer "call `duty_complete` again".
+3. No record: the five conditions as today (`checksDeploys`, `followable(landings)`). Nothing to
+   follow: pass the complete on. Otherwise write the record.
+4. `POST /duty/deploy-wait`, and by its answer:
+
+| Answer | Means | Then |
+| --- | --- | --- |
+| 200 | held, now or already | Confirm the record. Answer the held text. |
+| 409 `wait_ended` | this landing's wait was held and has ended | Add its commits to `Followed`, clear the record. If `details` says the duty is active and this agent's: pass the complete on. Otherwise answer the board's words as an error. |
+| any other 400, 403, 409 | refused | Answer the board's words as an error. The record stays asked. Never passed on. |
+| 404 | no such route, or no such duty | Read the duty. Gone: the board's words. Active and this agent's: forget the record, say once per board that its DutyBoard is too old to hold, pass the complete on. It waits here in this id (a function rolled back since an earlier try): confirm, answer held. Anything else: an error, in words. The read failed: "call `duty_complete` again". |
+| 408, 425, 429, 5xx, no answer | not known | "The runner could not learn whether the board holds this duty; call `duty_complete` again." The record stays asked. |
+
+A complete is passed on in exactly three cases: nothing to follow, `wait_ended` on an active duty,
+and a 404 confirmed by a read that shows the duty active. The function now refuses an agent's
+complete on a waiting duty, so a complete passed on by mistake is refused too.
+
+### The worker: `driveWait`, one per duty
+
+Started by `startWait(duty)`, which does nothing when a worker already runs for the duty
+(`d.waits`) or a session of the duty is running in this daemon. It is called from two places:
+
+- `execute`, on every path that **returns** after a session ran (parked, finished, unreadable, daemon
+  stopping is the next start's), when the record has `Deploy`; never where it loops to start another
+  session;
+- `Daemon.Run` at start, for every record with `Deploy` (this replaces `resumeDeployWaits`).
+
+`heldAtExit`, `followHeld`'s callers in `execute`, `stillWaits`, `reportWait`, `reportUnknown` and the
+`Run.held`/`attempt`/`heldReply` fields go. The worker reads only the record and the board:
+
+1. **Learn where the board is.** `Get`, again with growing pauses until it answers (a 404: the duty
+   is gone, clear the record, stop).
+   - It waits on this machine in the record's id: confirm the record if it was only asked.
+   - It waits on this machine in an id the record does not have: see [a wait nobody
+     follows](#a-wait-nobody-follows). Then forget or end this record, as below.
+   - Anything else, record only asked: forget it. Record held: `endWait` with the duty's
+     `deploy_wait` when it names this id, else as unknown.
+2. **Follow** each recorded landing with `Options.Since`, through `followDeploy`. For `ci-dispatch`,
+   each workflow not in `Dispatched`, one at a time: read the duty; it still waits here in this id,
+   or nothing is dispatched and the wait ends by what the read says; write the workflow to
+   `Dispatched`; dispatch. A read that fails is tried again, until `Within` says `missing`. A
+   workflow already in `Dispatched` is followed, never dispatched again. (At most once: a stop
+   between the write and the dispatch reports `missing`.)
+3. **Report** when every landing has settled. `deployWait.snapshot()` answers, under one lock, whether
+   every landing is settled and, if so, the report, `complete`, and the failed run ids it tells:
+   never two looks. Write the report to `Sent` if its id is new, then `POST /duty/deploy-report`.
+   A landing unsettled again (`started`) before the answer: wait for it, then the next report is a
+   new text and a new id.
+
+| Answer | Means | Then |
+| --- | --- | --- |
+| 200 | applied, or the wait had ended already | `endWait` with the answer's `deploy_wait` |
+| 409 `other_wait`, 401, 403, or 404 with the duty gone (a read says) | not this machine's wait any more | `endWait` as unknown |
+| 400, 413 | the report itself is refused | Once: send a fixed short report (`gh run list --commit …`, not complete). Refused again: `endWait` as unknown, logged; the clock wakes it. |
+| 404 with the duty there, 408, 425, 429, 5xx, no answer | not known | Again, with pauses growing to ten times `retryDelay()`, for as long as it takes. What is seen meanwhile is in the next report. |
+
+4. The worker stops at `endWait`, or when the daemon stops: the record is the next start's.
+
+### Ending a wait: `endWait(duty, how)`
+
+The only code that closes a wait, files what it put off, and clears its record. `how` is the
+board's `deploy_wait` for this id, or unknown. It is called by the worker (above) and by `execute`
+when a session starts on the duty, with the claimed duty's own `deploy_wait` (no extra call). It
+runs once per wait; a second call does nothing.
+
+| How the board says it ended | Told to the duty | Failed runs gathered and not told |
+| --- | --- | --- |
+| `by: "report"`, a `report_id` in `Sent` | what that report said | filed as any late failure is |
+| `by: "report"`, an id not in `Sent` (record lost) | not known | nothing filed, logged |
+| `by: "clock"` or `"moved"` | nothing | every one filed, as deploy-watch files a failed deploy |
+| unknown (another wait replaced it, the duty is gone, refused) | not known | nothing filed, logged: a later wait or a person has it |
+
+Then, in this order: close the in-memory wait (outcomes after this take deploy-watch's ordinary
+path: a note, and a fix duty for a failure); file what the table says; end the record for this id;
+when `status` is `"done"` and `by` is `"report"`, note each landing no wait could follow
+(`watchDeploy`) and set `sweepDue`; `d.wake()`.
+
+A session and a worker of one duty never run together in a daemon: a session starting calls
+`endWait` first, and `startWait` refuses while one runs. A record that was only asked is forgotten
+when a session starts: that session asks again, under the same name, and the board's answer
+(`repeated`, or `wait_ended`) says what became of the earlier try. Every record write the worker makes is
+conditional on its id (above), so a worker that lost that race changes nothing.
+
+### A wait nobody follows
+
+The board has the duty waiting on this machine in an id this machine has no record of: the record
+was forgotten after a read said "not held" and the request arrived later, or the state file was
+lost. Wherever a read shows it (`execute`'s read after a session, the worker's first step), the
+duty is woken at once: `/duty/deploy-report` with the board's id, not complete, saying the runner
+does not know which workflows that wait was following and to look with `gh run list --commit`.
+Without this it waits for the clock.
+
+## What the findings become
+
+| QA's last return | Under this design |
+| --- | --- |
+| 1. A hold never taken left its commit `Followed`; the retry completed unchecked | `Followed` is written only on confirmation. The retry names the same wait. |
+| 2. Lost reply, lost read, then 404: the complete was passed on. Lost reply and both reads: no one recovered | A 404 passes on only after a read shows the duty active. The worker reads until the board answers. |
+| 3. One check before several dispatches | A read before each, recorded before it is sent |
+| 4. Settled check and report under two locks | `snapshot()`, one lock |
+| 5. A 429 ended the wait | Only the answers in the table end it |
+| 6. Duplicate fix duty when the wake outran its reply, or a second report's reply was lost | The board says which report ended the wait; `Sent` says what that report told |
+| 7. Auto-finish whose reply was lost: unfollowed landings never noted | The retry is answered `200` with `status: "done"`, the same path |
+| The `first` predicate in `watch.go` no test needs | After `settled`, every pending workflow has no run: it is always true. Remove it. |
+
+## What stays possible, and is accepted
+
+- A person moves the duty between the read and a dispatch: the workflow runs. A dispatch cannot be
+  taken back; its outcome is noted as any landing's.
+- A run GitHub first lists after the board has taken the report is a late run: a note, and a fix duty
+  if it failed, as deploy-watch does for any duty.
+- After a restart the outcomes already noted on the thread are noted again (the notes are at least
+  once; fix duties are deduplicated by `external_ref`).
+- A machine that stays down: the clock wakes the duty at `wake_at`, for any machine.
+
+## Rejected
+
+- **Patch the seven findings where they are.** A fourth round of the same shape.
+- **The board names the wait (`waiting_rev`).** The name is unknown to the daemon exactly when the
+  reply is lost.
+- **A random attempt id.** A new session or a restart cannot name the earlier attempt, and a late
+  request makes a wait nobody knows.
+- **One frozen report per wait.** It would finish as "nothing deployed" a duty the machine has since
+  seen deploying, when the first try was not taken.
+- **Wake always, never finish without a session.** A session for every landing that deploys nothing
+  (on this board, every `docs/` change); the owner chose otherwise. With an idempotent report the
+  finish is the same path as the wake, so it costs no edge case of its own.
+- **The board's clock retries the report.** The board cannot reach a machine. The machine retries;
+  the clock stays the backstop it is.
+- **Keep the route names.** See the contract.
+
+## Tests
+
+### Function (piece 3a): `scripts/deploy-wait-check.mjs`, `scripts/smoke.mjs`
+
+- hold: taken once; the same `wait_id` again answers `repeated: true` with no second thread entry,
+  also with a summary of 4001 characters; five at once; from another machine; after the wait ended
+  by report, by clock and by a person (`wait_ended`, never held again); a different `wait_id` while it
+  waits (409, with the other wait in `details`); every refusal `/duty/deploying` had;
+- report: applied once; the same again answers `applied: false` with the same `deploy_wait`, after a
+  wake, after a finish, after the clock, after a person moved it (`by: "moved"`); a second report with
+  another `report_id` after the first was applied answers the first's id; `other_wait` after the duty
+  was held again; five at once; a concurrent note during the write;
+- `deploy_wait` in `/duty/get`, the poll and the claim, waiting and ended;
+- an agent's `/duty/complete` and `/duty/fail` on a waiting duty: 409, the duty still waits, over REST
+  and MCP; a person's cancel and the report's own finish still work;
+- the old route names answer 404; both new routes in the outsider matrix;
+- everything piece 1's tests already check about parking, waking, finishing and the clock, on the new
+  routes.
+
+### Daemon (piece 3b): Go
+
+The tests' fake board implements the contract above as written (the stored object, the derived
+view, both idempotent answers, the refused complete), with three hooks on every call: drop the
+reply after applying, hold the request until released, answer a given status.
+
+- **One table drives the whole protocol under faults**: for each step (hold, the worker's read, each
+  dispatch read, the report, the retry) and each fault (reply lost after it applied, request never
+  arrived, 404, 409, 429, 503, the request arriving after the daemon gave up), alone and in pairs,
+  with and without a restart after the step. After each run it checks, from the fake board and the
+  state file, not from the daemon's reply:
+  1. the duty is `done` only by a `complete: true` report or by a session's complete passed on in one
+     of the three allowed cases;
+  2. no failed run has two fix duties, and none that the applied report told;
+  3. every wait the board holds on this machine has a worker, or was woken as unknown;
+  4. each `ci-dispatch` workflow was dispatched at most once, and only after a read that showed the
+     wait;
+  5. the record has no `Deploy` once the board says the wait ended; `Followed` has a commit only if
+     its hold was confirmed.
+- QA's reproducers, committed: every `TestThirdQA*` in `dist/verification/qa3/qa.go` and
+  `pause.go`, and the eight of the second return (`TestReturnQA*`), rewritten for the new contract.
+- The existing cases that still describe behaviour stay (the five conditions, `none`, failure with
+  its log, `running` at `Within`, two repositories, the report's fitting, masking, the late run).
+  Those that pinned the old reconciliation (`waiting_rev`, `heldAtExit`, three tries) go.
+- `go test -race` on `daemon`, `deploy`, `state`.
+
+### End to end, on the emulator
+
+`npm run smoke`, `npm run smoke:runner`, `npm run smoke:team` as the brief says. The runner smoke
+keeps its cases (held, woken in the same conversation, `none`, a failure whose fix is held again, a
+repeated complete, the restart with the profile changed) and adds: a restart while a hold's answer
+is not known (the request held by a stand-in in front of the board, as QA's `restart.py` did).
+
+## The pieces, and rollout
+
+1. **3a, the function** (`post-deploy-3a-function`, Senior Engineer): the contract above and its
+   tests. `functions/`, `scripts/`. Lands first, publishes a site release. Safe alone: nothing calls
+   the routes yet.
+2. **3b, the daemon** (this duty, Senior Engineer): on this branch, rebased onto 3a. `cli/`,
+   `scripts/`. Publishes a CLI release.
+
+Nothing is held on a board until its owner ticks the box, its function has 3a, and its machines run
+3b. Rollback is a revert of either: a 3b daemon against a function without 3a holds nothing; a
+function with 3a and no 3b daemon is never called.

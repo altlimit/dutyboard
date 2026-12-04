@@ -2119,7 +2119,7 @@ async function main() {
       const ack = await machineCall(route + "ack", ackBody);
       check("delivery acknowledgments replay without advancing the generation again", ack.generation === index + 1 &&
         isDeepStrictEqual(await machineCall(route + "ack", ackBody), ack), ack);
-      check("delivery children cannot wait for deployment", (await machineCall("/duty/deploying", { ...begin, outcome_summary: "No child deploy." }, true)).status === 409);
+      check("delivery children cannot wait for deployment", (await machineCall("/duty/deploy-wait", { ...begin, wait_id: "c".repeat(32), outcome_summary: "No child deploy." }, true)).status === 409);
       await machineCall("/duty/complete", { duty_id: child, agent_id: lane2, ...protocol, outcome_summary: "No change needed." });
       if (index === 0) {
         const usage = await machineCall("/duty/usage", { duty_id: child, ms: 60_000, ...protocol });
@@ -2183,9 +2183,10 @@ async function main() {
 
   // --- a duty that waits for its deploy before it is done ---------------------------------------
   //
-  // The machine holds a session's complete while what it landed deploys (/duty/deploying), then wakes it
-  // with the deploy's report or finishes it when nothing deployed (/duty/deployed). Both are REST routes
-  // for the machine alone. On a board of its own, with a team, so the finish's work for a split duty shows.
+  // The machine holds a session's complete while what it landed deploys (/duty/deploy-wait), then wakes it
+  // with the deploy's report or finishes it when nothing deployed (/duty/deploy-report). Both are REST routes
+  // for the machine alone, both name the wait, and both can be asked again (docs/design/post-deploy-wait.md).
+  // On a board of its own, with a team, so the finish's work for a split duty shows.
   {
     const deployPid = `smoke-deploys-${Date.now().toString(36)}`;
     const { rules_duty_id } = await call("/projects/create", { name: "Deploys", project_id: deployPid, profile: { type: "webapp", repo_url: "https://github.com/example/deploys.git" }, runner: { parallel: 1 }, roster: "auto" }, human);
@@ -2210,9 +2211,24 @@ async function main() {
 
     const landed = await call("/duty/enqueue", { project_id: deployPid, title: "Change the landing page", brief: "New hero." }, human);
     await call("/duty/claim", { duty_id: landed.duty_id, agent_id: lane1 }, mkey, onDeploys);
-    const notTheMachine = await call("/duty/deploying", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "New hero." }, deployAgent, { expectStatus: true });
+    // Names as a machine makes them: 32 hex characters, the same for the same landing or report.
+    let deployNames = 0;
+    const deployName = () => (Date.now().toString(16) + String(++deployNames)).padStart(32, "0");
+    const threadOf = async (id) => (await call("/duty/thread", { duty_id: id, limit: 100 }, human)).entries;
+    for (const old of ["/duty/deploying", "/duty/deployed"]) {
+      const gone = await call(old, { duty_id: landed.duty_id, agent_id: lane1, wait_id: deployName(), report_id: deployName(), outcome_summary: "New hero.", report: "deployed" }, mkey, { ...onDeploys, expectStatus: true });
+      check(`${old} is gone: a machine asking an older function for the new routes can tell by the 404`, gone.status === 404, gone);
+    }
+    const landedWait = deployName();
+    const holdLanded = { duty_id: landed.duty_id, agent_id: lane1, wait_id: landedWait, outcome_summary: "New hero.", waiting_for: "deploy.yml for 3f2a9c1b7d4e" };
+    const notTheMachine = await call("/duty/deploy-wait", holdLanded, deployAgent, { expectStatus: true });
     check("only a machine holds a duty for its deploy", notTheMachine.status === 403, notTheMachine);
-    const holding = await call("/duty/deploying", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "New hero.", waiting_for: "deploy.yml for 3f2a9c1b7d4e" }, mkey, onDeploys);
+    const unnamed = await Promise.all([undefined, "a".repeat(15), "a".repeat(65), "A".repeat(32)].map((wait_id) =>
+      call("/duty/deploy-wait", { ...holdLanded, wait_id }, mkey, { ...onDeploys, expectStatus: true })));
+    check("and only under a name of 16 to 64 of a-z and 0-9", unnamed.every((r) => r.status === 400), unnamed);
+    // Five at once, as retries that overtake each other: all are answered held, and it is held once.
+    const holds = await Promise.all(Array.from({ length: 5 }, () => call("/duty/deploy-wait", holdLanded, mkey, { ...onDeploys, expectStatus: true })));
+    const holding = holds[0].json;
     const deployPoll = await call("/duty/poll", { agent_id: lane1 }, mkey, onDeploys);
     const heldRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
     check(
@@ -2221,28 +2237,138 @@ async function main() {
         heldRow.wake_at === holding.wake_at && heldRow.affinity?.machine_id === paired.machine_id && !heldRow.outcome_summary,
       heldRow,
     );
+    const waitView = { id: landedWait, machine_id: paired.machine_id, waiting: true, by: null, report_id: null, status: null };
+    const heldEntries = (await threadOf(landed.duty_id)).filter((e) => e.metadata?.waiting_on === "deploy");
+    check(
+      "five holds of one wait at once are five answers and one hold, with one entry on the thread",
+      holds.every((r) => r.status === 200 && r.json.wake_at === holding.wake_at && isDeepStrictEqual(r.json.deploy_wait, waitView)) &&
+        holds.filter((r) => r.json.repeated === false).length === 1 && heldEntries.length === 1 &&
+        isDeepStrictEqual(heldRow.deploy_wait, waitView) && !("waiting_rev" in heldRow),
+      { holds, heldEntries, heldRow },
+    );
+    const entriesHeld = (await threadOf(landed.duty_id)).length;
+    const heldAgain = await call("/duty/deploy-wait", { ...holdLanded, outcome_summary: "o".repeat(4001) }, mkey, { ...onDeploys, expectStatus: true });
+    const afterAgain = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
+    check(
+      "the same wait named again is answered held before its summary is looked at, and nothing is written",
+      heldAgain.status === 200 && heldAgain.json.repeated === true && afterAgain.updated_at === heldRow.updated_at && afterAgain.pending_outcome === "New hero." &&
+        (await threadOf(landed.duty_id)).length === entriesHeld,
+      { heldAgain, afterAgain },
+    );
+    const otherName = await call("/duty/deploy-wait", { ...holdLanded, wait_id: deployName() }, mkey, { ...onDeploys, expectStatus: true });
+    check("another name while it waits is refused, with the wait it has", otherName.status === 409 && isDeepStrictEqual(otherName.json.error?.details?.deploy_wait, waitView), otherName);
+    // A session, or any agent, cannot finish past the deploy: over REST and as an MCP tool.
+    const skips = [
+      await call("/duty/complete", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "Skip the check." }, mkey, { ...onDeploys, expectStatus: true }),
+      await call("/duty/fail", { duty_id: landed.duty_id, agent_id: lane1, reason: "Skip the check." }, mkey, { ...onDeploys, expectStatus: true }),
+      await call("/duty/complete", { duty_id: landed.duty_id, outcome_summary: "Skip the check." }, deployAgent, { expectStatus: true }),
+    ];
+    const skipTools = [
+      (await rpc("tools/call", { name: "duty_complete", arguments: { duty_id: landed.duty_id, outcome_summary: "Skip the check." } }, 1, deployAgent)).result,
+      (await rpc("tools/call", { name: "duty_fail", arguments: { duty_id: landed.duty_id, reason: "Skip the check." } }, 1, deployAgent)).result,
+      await machineTool(mkey, deployPid, "duty_complete", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "Skip the check." }),
+      await machineTool(mkey, deployPid, "duty_fail", { duty_id: landed.duty_id, agent_id: lane1, reason: "Skip the check." }),
+    ];
+    const stillHeld = (await call("/duty/get", { duty_id: landed.duty_id }, mkey, onDeploys)).duty;
+    check(
+      "an agent cannot complete or fail a duty that waits for its deploy, over REST or MCP, and it still waits",
+      skips.every((r) => r.status === 409 && r.json.error?.details?.reason === "waiting_for_deploy" && isDeepStrictEqual(r.json.error.details.deploy_wait, waitView)) &&
+        skipTools.every((r) => r?.isError && /waiting for its deploy/.test(JSON.stringify(r))) &&
+        stillHeld.status === "blocked" && stillHeld.waiting_on === "deploy" && isDeepStrictEqual(stillHeld.deploy_wait, waitView) && stillHeld.updated_at === heldRow.updated_at,
+      { skips, skipTools, stillHeld },
+    );
     // The board runs one duty at a time, so this claim needs both the lane and the agent the hold let go.
     const meanwhile = await call("/duty/enqueue", { project_id: deployPid, title: "Meanwhile", brief: "Something else." }, human);
     const meanwhileClaim = await call("/duty/claim", { duty_id: meanwhile.duty_id, agent_id: lane1 }, mkey, { ...onDeploys, expectStatus: true });
     check("and its agent and lane are free for other work meanwhile", meanwhileClaim.status === 200, meanwhileClaim);
     await call("/duty/complete", { duty_id: meanwhile.duty_id, agent_id: lane1, outcome_summary: "Done meanwhile." }, mkey, onDeploys);
     const report = "deploy.yml deployed 3f2a9c1b7d4e: https://github.com/example/deploys/actions/runs/1";
-    const reportRace = (duty_id, report, complete = false) => Promise.all(
-      Array.from({ length: 5 }, () => call("/duty/deployed", { duty_id, agent_id: lane1, report, complete }, mkey, { ...onDeploys, expectStatus: true })),
+    const reportRace = (duty_id, wait_id, report_id, report, complete = false) => Promise.all(
+      Array.from({ length: 5 }, () => call("/duty/deploy-report", { duty_id, agent_id: lane1, wait_id, report_id, report, complete }, mkey, { ...onDeploys, expectStatus: true })),
     );
-    const onlyOne = (responses, state) =>
-      responses.filter((r) => r.status === 200 && r.json.status === state).length === 1 && responses.filter((r) => r.status === 409).length === 4;
-    const wakes = await reportRace(landed.duty_id, report);
-    check("exactly one of five concurrent reports wakes the duty", onlyOne(wakes, "queued"), wakes);
+    // One is applied; the others are told the same: how the wait ended, and by which report.
+    const onlyOne = (responses, state, wait_id, report_id) =>
+      responses.filter((r) => r.json.applied === true).length === 1 && responses.filter((r) => r.json.applied === false).length === 4 &&
+      responses.every((r) => r.status === 200 && r.json.status === state &&
+        isDeepStrictEqual(r.json.deploy_wait, { id: wait_id, machine_id: paired.machine_id, waiting: false, by: "report", report_id, status: state }));
+    const unnamedReports = await Promise.all([{ wait_id: undefined }, { report_id: undefined }, { report_id: "short" }, { wait_id: "A".repeat(32) }].map((bad) =>
+      call("/duty/deploy-report", { duty_id: landed.duty_id, agent_id: lane1, wait_id: landedWait, report_id: deployName(), report, ...bad }, mkey, { ...onDeploys, expectStatus: true })));
+    const otherWait = await call("/duty/deploy-report", { duty_id: landed.duty_id, agent_id: lane1, wait_id: deployName(), report_id: deployName(), report }, mkey, { ...onDeploys, expectStatus: true });
+    const notItsMachine = await call("/duty/deploy-report", { duty_id: landed.duty_id, agent_id: "tok", wait_id: landedWait, report_id: deployName(), report }, deployAgent, { expectStatus: true });
+    check(
+      "a report names its wait and itself; one for another wait, or from anything but the machine, is refused and wakes nothing",
+      unnamedReports.every((r) => r.status === 400) && otherWait.status === 409 && otherWait.json.error?.details?.reason === "other_wait" &&
+        isDeepStrictEqual(otherWait.json.error.details.deploy_wait, waitView) && notItsMachine.status === 403 &&
+        (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty.updated_at === heldRow.updated_at,
+      { unnamedReports, otherWait, notItsMachine },
+    );
+    const landedReport = deployName();
+    const wakes = await reportRace(landed.duty_id, landedWait, landedReport, report);
+    const wokenEntries = (await threadOf(landed.duty_id)).filter((e) => e.metadata?.deploy_report);
+    check("exactly one of five concurrent reports wakes the duty, and all five are told so", onlyOne(wakes, "queued", landedWait, landedReport) && wokenEntries.length === 1, { wakes, wokenEntries });
+    const endedView = { id: landedWait, machine_id: paired.machine_id, waiting: false, by: "report", report_id: landedReport, status: "queued" };
+    const wokenPoll = (await call("/duty/poll", { agent_id: lane1 }, mkey, onDeploys)).runnable_duties.find((d) => d.id === landed.duty_id);
+    const heldAfterWake = await call("/duty/deploy-wait", holdLanded, mkey, { ...onDeploys, expectStatus: true });
     const resumed = await call("/duty/claim", { duty_id: landed.duty_id, agent_id: lane1 }, mkey, onDeploys);
     check(
       "and the session it wakes is handed the report, and what it said it did",
       resumed.duty.deploy_report === report && resumed.duty.pending_outcome === "New hero.",
       resumed.duty,
     );
+    check(
+      "the poll, the claim and the duty itself say how its wait ended",
+      isDeepStrictEqual(wokenPoll?.deploy_wait, endedView) && isDeepStrictEqual(resumed.duty.deploy_wait, endedView) &&
+        isDeepStrictEqual((await call("/duty/get", { duty_id: landed.duty_id }, mkey, onDeploys)).duty.deploy_wait, endedView),
+      { wokenPoll, resumed },
+    );
+    // The first report's answer lost, or a different report sent after it: answered, not applied, with the first's id.
+    const secondReport = await call("/duty/deploy-report", { duty_id: landed.duty_id, agent_id: lane1, wait_id: landedWait, report_id: deployName(), report: "A later look.", complete: true }, mkey, { ...onDeploys, expectStatus: true });
+    const heldWhenActive = await call("/duty/deploy-wait", holdLanded, mkey, { ...onDeploys, expectStatus: true });
+    const activeRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
+    check(
+      "a later report for a wait that ended changes nothing and is told which report ended it",
+      secondReport.status === 200 && secondReport.json.applied === false && secondReport.json.status === "active" && isDeepStrictEqual(secondReport.json.deploy_wait, endedView) &&
+        activeRow.status === "active" && activeRow.deploy_report === report,
+      { secondReport, activeRow },
+    );
+    check(
+      "and a wait that ended is never held again, queued or back with its session",
+      [heldAfterWake, heldWhenActive].every((r) => r.status === 409 && r.json.error?.details?.reason === "wait_ended" && isDeepStrictEqual(r.json.error.details.deploy_wait, endedView)) &&
+        heldAfterWake.json.error.details.status === "queued" && heldWhenActive.json.error.details.status === "active" &&
+        heldWhenActive.json.error.details.assigned_agent_id === lane1 && activeRow.status === "active",
+      { heldAfterWake, heldWhenActive },
+    );
+    // The session lands a fix: a new wait under a new name. A report for the first is for another wait.
+    const fixWait = deployName();
+    const heldFix = await call("/duty/deploy-wait", { ...holdLanded, wait_id: fixWait, outcome_summary: "New hero, fixed." }, mkey, onDeploys);
+    const staleReport = await call("/duty/deploy-report", { duty_id: landed.duty_id, agent_id: lane1, wait_id: landedWait, report_id: landedReport, report }, mkey, { ...onDeploys, expectStatus: true });
+    check(
+      "held again under a new name, a report for the earlier wait is refused as another wait's",
+      heldFix.repeated === false && heldFix.deploy_wait.id === fixWait && staleReport.status === 409 && staleReport.json.error?.details?.reason === "other_wait" &&
+        staleReport.json.error.details.deploy_wait?.id === fixWait && staleReport.json.error.details.deploy_wait.waiting === true,
+      { heldFix, staleReport },
+    );
+    // A person moves it while it waits: the machine's report learns that, and writes nothing.
+    await call("/duty/update", { duty_id: landed.duty_id, status: "queued" }, human);
+    const movedReport = await call("/duty/deploy-report", { duty_id: landed.duty_id, agent_id: lane1, wait_id: fixWait, report_id: deployName(), report }, mkey, { ...onDeploys, expectStatus: true });
+    const movedRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
+    check(
+      "a report after a person moved the duty is answered as moved, with where it is now",
+      movedReport.status === 200 && movedReport.json.applied === false && movedReport.json.status === "queued" &&
+        isDeepStrictEqual(movedReport.json.deploy_wait, { id: fixWait, machine_id: paired.machine_id, waiting: false, by: "moved", report_id: null, status: "queued" }) &&
+        !movedRow.deploy_report && movedRow.deploy_wait.by === "moved",
+      { movedReport, movedRow },
+    );
+    await call("/duty/claim", { duty_id: landed.duty_id, agent_id: lane1 }, mkey, onDeploys);
     const checkedLive = await call("/duty/complete", { duty_id: landed.duty_id, agent_id: lane1, outcome_summary: "New hero; checked it on the deployed page." }, mkey, onDeploys);
     const finishedRow = (await call("/duty/get", { duty_id: landed.duty_id }, human)).duty;
     check("then completes it, and nothing of the wait is left", checkedLive.status === "done" && !finishedRow.deploy_report && !finishedRow.pending_outcome && !finishedRow.waiting_on, finishedRow);
+    // A person may still call a waiting duty off.
+    const calledOff = await call("/duty/enqueue", { project_id: deployPid, title: "Called off", brief: "Not needed after all." }, human);
+    await call("/duty/claim", { duty_id: calledOff.duty_id, agent_id: lane1 }, mkey, onDeploys);
+    await call("/duty/deploy-wait", { duty_id: calledOff.duty_id, agent_id: lane1, wait_id: deployName(), outcome_summary: "Landed." }, mkey, onDeploys);
+    const cancelled = await call("/duty/cancel", { duty_id: calledOff.duty_id, reason: "Not needed." }, human);
+    check("a person can still cancel a duty that waits for its deploy", cancelled.status === "failed" && (await call("/duty/get", { duty_id: calledOff.duty_id }, human)).duty.deploy_wait.by === "moved", cancelled);
 
     // Nothing deployed: finished with no session, as /duty/complete finishes — here the last piece of a split
     // duty, so the pieces are checked together.
@@ -2257,14 +2383,26 @@ async function main() {
     await call("/duty/complete", { duty_id: billing.duty_id, agent_id: lane1, outcome_summary: "Split into one piece." }, mkey, onDeploys);
     await roleTurn(invoices.duty_id, "qa");
     await call("/duty/claim", { duty_id: invoices.duty_id, agent_id: lane1 }, mkey, onDeploys);
-    await call("/duty/deploying", { duty_id: invoices.duty_id, agent_id: lane1, outcome_summary: "Verified and landed." }, mkey, onDeploys);
-    const noDeploy = await reportRace(invoices.duty_id, "Nothing deployed for 9e8d7c6b: no workflow started.", true);
+    const invoicesWait = deployName();
+    const invoicesReport = deployName();
+    await call("/duty/deploy-wait", { duty_id: invoices.duty_id, agent_id: lane1, wait_id: invoicesWait, outcome_summary: "Verified and landed." }, mkey, onDeploys);
+    const noDeploy = await reportRace(invoices.duty_id, invoicesWait, invoicesReport, "Nothing deployed for 9e8d7c6b: no workflow started.", true);
     const invoicesRow = (await call("/duty/get", { duty_id: invoices.duty_id }, human)).duty;
     const billingRow = (await call("/duty/get", { duty_id: billing.duty_id }, human)).duty;
     check(
       "a deploy with nothing to deploy finishes the duty with no session, with what it did and the report",
-      onlyOne(noDeploy, "done") && invoicesRow.status === "done" && /Verified and landed\.[\s\S]*Nothing deployed for 9e8d7c6b/.test(invoicesRow.outcome_summary || ""),
+      onlyOne(noDeploy, "done", invoicesWait, invoicesReport) && invoicesRow.status === "done" && /Verified and landed\.[\s\S]*Nothing deployed for 9e8d7c6b/.test(invoicesRow.outcome_summary || "") &&
+        (await threadOf(invoices.duty_id)).filter((e) => e.metadata?.terminal === "done").length === 1,
       { noDeploy, invoicesRow },
+    );
+    const finishedAgain = await call("/duty/deploy-report", { duty_id: invoices.duty_id, agent_id: lane1, wait_id: invoicesWait, report_id: deployName(), report: "Something else." }, mkey, { ...onDeploys, expectStatus: true });
+    const heldFinished = await call("/duty/deploy-wait", { duty_id: invoices.duty_id, agent_id: lane1, wait_id: invoicesWait, outcome_summary: "Verified and landed." }, mkey, { ...onDeploys, expectStatus: true });
+    check(
+      "a finished duty still says which report finished it, and its wait is not held again",
+      finishedAgain.status === 200 && finishedAgain.json.applied === false && finishedAgain.json.status === "done" && finishedAgain.json.deploy_wait.report_id === invoicesReport &&
+        heldFinished.status === 409 && heldFinished.json.error?.details?.reason === "wait_ended" && heldFinished.json.error.details.status === "done" &&
+        isDeepStrictEqual((await call("/duty/get", { duty_id: invoices.duty_id }, human)).duty.deploy_wait, finishedAgain.json.deploy_wait),
+      { finishedAgain, heldFinished },
     );
     check("and, as any finish, files the check of a split duty's pieces together", !!billingRow.acceptance_duty_id, billingRow);
 
@@ -2275,8 +2413,9 @@ async function main() {
     await call("/machine/poll", {}, mkey);
     const nightlyRun = (await call("/duty/list", { project_id: deployPid, status: "queued" }, human)).duties.find((d) => d.title === "Nightly release");
     await call("/duty/claim", { duty_id: nightlyRun.id, agent_id: lane1 }, mkey, onDeploys);
-    await call("/duty/deploying", { duty_id: nightlyRun.id, agent_id: lane1, outcome_summary: "Released 1.4." }, mkey, onDeploys);
-    await call("/duty/deployed", { duty_id: nightlyRun.id, agent_id: lane1, report: "Nothing deployed for 1a2b3c.", complete: true }, mkey, onDeploys);
+    const nightlyWait = deployName();
+    await call("/duty/deploy-wait", { duty_id: nightlyRun.id, agent_id: lane1, wait_id: nightlyWait, outcome_summary: "Released 1.4." }, mkey, onDeploys);
+    await call("/duty/deploy-report", { duty_id: nightlyRun.id, agent_id: lane1, wait_id: nightlyWait, report_id: deployName(), report: "Nothing deployed for 1a2b3c.", complete: true }, mkey, onDeploys);
     await dueNightly();
     await call("/machine/poll", {}, mkey);
     const nextNightly = (await call("/duty/list", { project_id: deployPid, status: "queued" }, human)).duties.find((d) => d.title === "Nightly release" && d.id !== nightlyRun.id);
@@ -2289,7 +2428,8 @@ async function main() {
     if (LOCAL) {
       const stranded = await call("/duty/enqueue", { project_id: deployPid, title: "Stranded deploy", brief: "Deploying." }, human);
       await call("/duty/claim", { duty_id: stranded.duty_id, agent_id: lane1 }, mkey, onDeploys);
-      await call("/duty/deploying", { duty_id: stranded.duty_id, agent_id: lane1, outcome_summary: "Landed.", waiting_for: "deploy.yml for 5d4c3b2a" }, mkey, onDeploys);
+      const strandedWait = deployName();
+      await call("/duty/deploy-wait", { duty_id: stranded.duty_id, agent_id: lane1, wait_id: strandedWait, outcome_summary: "Landed.", waiting_for: "deploy.yml for 5d4c3b2a" }, mkey, onDeploys);
       const { key: _strandedKey, ...strandedData } = await dsGet("duties", stranded.duty_id, human);
       await fetch(`${BASE}/v1/datastore/${encodeURIComponent(DS)}/ns/_default/col/duties/documents`, {
         method: "POST",
@@ -2303,8 +2443,17 @@ async function main() {
         strandedWoken && /did not report back; it was following deploy\.yml for 5d4c3b2a/.test(strandedRow.deploy_report || "") && strandedRow.affinity === null && !strandedRow.waiting_on,
         strandedRow,
       );
-      const lateReport = await call("/duty/deployed", { duty_id: stranded.duty_id, agent_id: lane1, report: "deployed" }, mkey, { ...onDeploys, expectStatus: true });
-      check("and the machine's late report changes nothing", lateReport.status === 409, lateReport);
+      const lateReport = await call("/duty/deploy-report", { duty_id: stranded.duty_id, agent_id: lane1, wait_id: strandedWait, report_id: deployName(), report: "deployed" }, mkey, { ...onDeploys, expectStatus: true });
+      const lateHold = await call("/duty/deploy-wait", { duty_id: stranded.duty_id, agent_id: lane1, wait_id: strandedWait, outcome_summary: "Landed." }, mkey, { ...onDeploys, expectStatus: true });
+      const afterLate = (await call("/duty/get", { duty_id: stranded.duty_id }, human)).duty;
+      check(
+        "and the machine's late report changes nothing: it is told the clock woke the duty, and that wait is not held again",
+        lateReport.status === 200 && lateReport.json.applied === false &&
+          isDeepStrictEqual(lateReport.json.deploy_wait, { id: strandedWait, machine_id: paired.machine_id, waiting: false, by: "clock", report_id: null, status: "queued" }) &&
+          lateHold.status === 409 && lateHold.json.error?.details?.reason === "wait_ended" &&
+          afterLate.status === "queued" && afterLate.deploy_report === strandedRow.deploy_report && afterLate.updated_at === strandedRow.updated_at,
+        { lateReport, lateHold, afterLate },
+      );
     }
     await call("/machine/unlink", { project_id: deployPid }, mkey);
     await call("/projects/delete", { project_id: deployPid, confirm: deployPid }, human);
@@ -2903,8 +3052,8 @@ async function main() {
     "/duty/changes": () => ({ project_id: projectId }),
     "/duty/cancel": (d) => ({ duty_id: d }),
     "/duty/quiet": (d) => ({ duty_id: d, agent_id: "x" }),
-    "/duty/deploying": (d) => ({ duty_id: d, agent_id: "x", outcome_summary: "no" }),
-    "/duty/deployed": (d) => ({ duty_id: d, agent_id: "x", report: "no", complete: true }),
+    "/duty/deploy-wait": (d) => ({ duty_id: d, agent_id: "x", wait_id: "0".repeat(32), outcome_summary: "no" }),
+    "/duty/deploy-report": (d) => ({ duty_id: d, agent_id: "x", wait_id: "0".repeat(32), report_id: "1".repeat(32), report: "no", complete: true }),
     "/duty/children": (d) => ({ duty_id: d }),
     "/duty/wait-children": (d) => ({ duty_id: d, agent_id: "x", message: "wait", delivery_protocol: 1 }),
     "/duty/child-exclude": (d) => ({ duty_id: d, reason: "exclude" }),

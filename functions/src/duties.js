@@ -215,14 +215,39 @@ const FREES_AGENT = new Set(["needs_decision", "blocked", "done", "failed", "que
 /**
  * A duty whose work has landed may wait for its deploy before it is done (docs/design/post-deploy.md):
  * `blocked`, with `waiting_on: "deploy"`, until the machine following the deploy reports it
- * (`/duty/deployed`) or the function's clock wakes it at `wake_at`. Every other change of its status
- * ends the wait, so a report that comes after a person has moved it is refused.
+ * (`/duty/deploy-report`) or the function's clock wakes it at `wake_at`. Every other change of its status
+ * ends the wait, so a report that comes after a person has moved it changes nothing.
  */
 const NOT_WAITING = Object.freeze({ waiting_on: null, waiting_for: null, wake_at: null, waiting_rev: null, parked_at: null });
 /** And a duty its session stops working: the report a wake left (`deploy_report`) was for that session. */
 export const PARKED = Object.freeze({ ...NOT_WAITING, deploy_report: null });
 const hasRecordedWait = duty => !!(duty.waiting_on || duty.waiting_for);
 const waitingForDeploy = (duty) => duty.status === "blocked" && duty.waiting_on === "deploy";
+
+/**
+ * A duty's latest deploy wait as every answer gives it (docs/design/post-deploy-wait.md), or null when it
+ * never had one. `deploy_wait` on the row is written only by the hold, an applied report and the clock's
+ * wake; any other write that takes the duty out of its wait leaves it alone, and is read here as
+ * `by: "moved"` with the status the duty has now.
+ */
+function deployWaitOf(duty) {
+  const wait = duty.deploy_wait;
+  if (!wait) return null;
+  const waiting = waitingForDeploy(duty) && wait.by == null;
+  const moved = !waiting && wait.by == null;
+  return {
+    id: wait.id,
+    machine_id: wait.machine_id,
+    waiting,
+    by: moved ? "moved" : wait.by,
+    report_id: wait.report_id || null,
+    status: moved ? duty.status : wait.status,
+  };
+}
+
+/** The row's `deploy_wait` once `by` ended it; a wait from before the record has none to end. */
+const endedWait = (duty, by, status, at, reportId = null) =>
+  duty.deploy_wait ? { ...duty.deploy_wait, by, report_id: reportId, status, at } : null;
 
 /** Kept for the calling machine, which has the duty's worktree and its conversation (see claimBlocker). */
 const machineAffinity = (ctx, now) => ({
@@ -994,7 +1019,7 @@ export async function getDuty(ctx, body) {
       expire_after_days: duty.expire_after_days || 0,
       expires_at: duty.expires_at || null,
       affinity: duty.affinity || null,
-      // Waiting for its deploy, or woken with how it went (`/duty/deploying`, `/duty/deployed`).
+      // Waiting for its deploy, or woken with how it went (`/duty/deploy-wait`, `/duty/deploy-report`).
       waiting_on: duty.waiting_on || null,
       waiting_for: duty.waiting_for || null,
       wake_at: duty.wake_at || null,
@@ -3017,9 +3042,16 @@ async function closeDeliveryGroup(ctx, root, summary, finished, ops, now) {
   return events;
 }
 
-async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false } = {}) {
+async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false, deployWait = null } = {}) {
   const duty = held || (await loadDuty(ctx, body.duty_id));
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
+  // Only `/duty/complete` and `/duty/fail` come without a duty. The machine following the deploy ends
+  // the wait with its report, so a session's finish cannot skip the check; a person still can.
+  if (!held && ctx.caller.kind === "agent" && waitingForDeploy(duty)) {
+    throw conflict(`duty '${duty.key}' is waiting for its deploy: it is finished or woken when the deploy is reported`, {
+      reason: "waiting_for_deploy", deploy_wait: deployWaitOf(duty),
+    });
+  }
   const agentId = agentIdFrom(ctx, body, { required: false });
   const now = Date.now();
   const report = terminal === "done" && reportFlag(body.report, duty.kind);
@@ -3051,6 +3083,7 @@ ${clip(summary, 3960)}`;
   const finished = {
     ...PARKED,
     pending_outcome: null,
+    ...(deployWait ? { deploy_wait: deployWait } : {}),
     status: terminal,
     outcome_summary: summary,
     ...(report ? { report: true } : {}),
@@ -3495,17 +3528,13 @@ const DEPLOY_WAIT_MINUTES = { min: 15, max: 180, fallback: 90 };
 const MAX_DEPLOY_REPORT = 4000;
 const MAX_OUTCOME = 4000;
 
-/**
- * `POST /duty/deploying` — `{ duty_id, agent_id, outcome_summary, waiting_for?, wait_minutes? }`. The
- * machine running a work duty's session holds the session's `duty_complete`, on a board that checks each
- * deploy before a duty is done, because the work it landed is deploying.
- *
- * Not done yet: no outcome, no finish counted, nothing a finish starts. The duty parks as `blocked` for
- * this machine, freeing its agent and lane in the same write, with what the session said it did kept as
- * `pending_outcome`, until this machine reports the deploy (`deployedDuty`) or the clock wakes it at
- * `wake_at` (`wakeStalledDeploys`). Refused as a finish would be: to a role whose work is verified first,
- * and while a person's note is unread. REST only: a session must not park its own duty past its deploy.
- */
+/** A machine's name for a deploy wait, or for one report of it. */
+const DEPLOY_ID = /^[a-z0-9]{16,64}$/;
+function deployId(value, field) {
+  if (typeof value !== "string" || !DEPLOY_ID.test(value)) throw badRequest(`'${field}' is required: 16 to 64 characters of a-z and 0-9`);
+  return value;
+}
+
 async function checkDeliveryDeploy(ctx, body, duty) {
   if (duty.delivery_parent_id) throw conflict("delivery children never deploy separately");
   if (!deliveryGroup(duty)) return;
@@ -3516,31 +3545,71 @@ async function checkDeliveryDeploy(ctx, body, duty) {
   }
 }
 
-export async function deployingDuty(ctx, body) {
+/**
+ * The answer to a hold that names the duty's latest wait again: held already, when it still waits in it
+ * on the caller's machine, and otherwise refused, because a wait that ended is never held again.
+ */
+function sameDeployWait(ctx, duty) {
+  const wait = deployWaitOf(duty);
+  if (wait.waiting && wait.machine_id === ctx.caller.machineId) {
+    return { ok: true, duty_id: duty.key, status: "blocked", wake_at: duty.wake_at, repeated: true, deploy_wait: wait };
+  }
+  throw conflict(
+    wait.waiting
+      ? `duty '${duty.key}' is held in this deploy wait by another machine`
+      : `duty '${duty.key}' was held in this deploy wait, which has ended; it is not held in it again`,
+    { reason: "wait_ended", status: duty.status, assigned_agent_id: duty.assigned_agent_id || null, deploy_wait: wait },
+  );
+}
+
+/**
+ * `POST /duty/deploy-wait` — `{ duty_id, agent_id, wait_id, outcome_summary, waiting_for?, wait_minutes? }`.
+ * The machine running a work duty's session holds the session's `duty_complete`, on a board that checks
+ * each deploy before a duty is done, because the work it landed is deploying.
+ *
+ * Not done yet: no outcome, no finish counted, nothing a finish starts. The duty parks as `blocked` for
+ * this machine, freeing its agent and lane in the same write, with what the session said it did kept as
+ * `pending_outcome`, until this machine reports the deploy (`deployReportDuty`) or the clock wakes it at
+ * `wake_at` (`wakeStalledDeploys`). Refused as a finish would be: to a role whose work is verified first,
+ * and while a person's note is unread. REST only: a session must not park its own duty past its deploy.
+ *
+ * The machine names the wait (`wait_id`) from what landed, so asking again after a lost answer names the
+ * same wait and is told what became of it (`sameDeployWait`) before anything else is looked at.
+ */
+export async function deployWaitDuty(ctx, body) {
   const agentId = agentIdFrom(ctx, body, { required: true });
+  const waitId = deployId(body.wait_id, "wait_id");
   const duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   if (!ctx.caller.machineId) throw forbidden("only the machine running a duty's session holds it for its deploy");
+  if (duty.deploy_wait?.id === waitId) return sameDeployWait(ctx, duty);
   const summary = str(body.outcome_summary, "outcome_summary", { required: true, max: MAX_OUTCOME });
   const waitingFor = str(body.waiting_for, "waiting_for", { max: 500 });
   const minutes = intIn(body.wait_minutes, "wait_minutes", DEPLOY_WAIT_MINUTES.min, DEPLOY_WAIT_MINUTES.max, DEPLOY_WAIT_MINUTES.fallback);
-  if ((duty.kind || "work") !== "work" || duty.status !== "active" || duty.assigned_agent_id !== agentId) {
-    throw conflict(`duty '${duty.key}' is not an active work duty that '${agentId}' holds`, { status: duty.status, kind: duty.kind || "work" });
+  try {
+    if ((duty.kind || "work") !== "work" || duty.status !== "active" || duty.assigned_agent_id !== agentId) {
+      throw conflict(`duty '${duty.key}' is not an active work duty that '${agentId}' holds`, { status: duty.status, kind: duty.kind || "work" });
+    }
+    await checkDeliveryDeploy(ctx, body, duty);
+    const roster = duty.role ? await rosterInForce(ctx, project.key) : null;
+    refuseUnreviewed(roster, roleFor(roster, duty));
+    await unreadNotes(ctx, duty, "done");
+  } catch (err) {
+    // A refused hold says where the duty is and which wait it has, so the machine need not read it to know.
+    if (err.status === 409) err.details = { ...err.details, status: duty.status, deploy_wait: deployWaitOf(duty) };
+    throw err;
   }
-  await checkDeliveryDeploy(ctx, body, duty);
-  const roster = duty.role ? await rosterInForce(ctx, project.key) : null;
-  refuseUnreviewed(roster, roleFor(roster, duty));
-  await unreadNotes(ctx, duty, "done");
 
   const now = Date.now();
   const wakeAt = now + minutes * 60_000;
+  const held = { id: waitId, machine_id: ctx.caller.machineId, by: null, report_id: null, status: null, at: now };
   const ops = [
     ...putDuty(duty, {
       ...PARKED,
       status: "blocked",
       waiting_on: "deploy",
       delivery_started: true,
-      waiting_rev: rowRev(duty) + 1,
+      deploy_wait: held,
       waiting_for: waitingFor || null,
       wake_at: wakeAt,
       pending_outcome: summary,
@@ -3565,50 +3634,67 @@ export async function deployingDuty(ctx, body) {
   const agent = await ctx.store.get("agents", aKey);
   if (agent && agent.active_duty_id === duty.key) ops.push(...putAgent(aKey, agent, { active_duty_id: null, last_seen_at: now }));
 
-  await writeDutyOps(ctx, ops);
+  try {
+    await writeDutyOps(ctx, ops);
+  } catch (err) {
+    if (!err.details?.concurrent_write) throw err;
+    // The same hold, asked twice at once: the one that lost is answered as a repeat of the one that won.
+    const latest = await ctx.store.get("duties", duty.key);
+    if (latest?.deploy_wait?.id !== waitId) throw err;
+    return sameDeployWait(ctx, latest);
+  }
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "blocked", ag: agentEvent(agentId, null, now) });
-  return { ok: true, duty_id: duty.key, status: "blocked", wake_at: wakeAt };
+  return { ok: true, duty_id: duty.key, status: "blocked", wake_at: wakeAt, repeated: false, deploy_wait: deployWaitOf({ status: "blocked", waiting_on: "deploy", deploy_wait: held }) };
 }
 
 /**
- * `POST /duty/deployed` — `{ duty_id, agent_id, report, complete? }`. The machine a duty waits on says how
- * its deploy went, once every workflow it followed has settled.
+ * `POST /duty/deploy-report` — `{ duty_id, agent_id, wait_id, report_id, report, complete? }`. The machine
+ * a duty waits on says how its deploy went, once every workflow it followed has settled.
  *
  * The duty is woken: back at the front of the queue for this machine, with `report` as its
  * `deploy_report`, so the session it resumes checks the deployed work before completing. With
  * `complete: true`, because nothing deployed, it is finished as any duty is (`finishDuty`), with what its
  * session said it did and the report as its outcome, and no session — unless a person wrote on it while
- * it waited: then it is woken for them. A 409 unless it is still waiting on the caller's machine, so a
- * report after a person moved it, after the clock woke it, or sent twice changes nothing.
+ * it waited: then it is woken for them. The write records how the wait ended (`deploy_wait`).
+ *
+ * Safe to send again. A report for the duty's latest wait that has already ended, by this report, another,
+ * the clock or a person, changes nothing and is answered `applied: false` with how it ended. Only a report
+ * that names another wait than the duty's latest is refused.
  */
-export async function deployedDuty(ctx, body) {
+export async function deployReportDuty(ctx, body) {
   const agentId = agentIdFrom(ctx, body, { required: true });
+  const waitId = deployId(body.wait_id, "wait_id");
+  const reportId = deployId(body.report_id, "report_id");
   let duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   if (!ctx.caller.machineId) throw forbidden("only the machine following a duty's deploy reports it");
   await checkDeliveryDeploy(ctx, body, duty);
   const report = str(body.report, "report", { required: true, max: MAX_DEPLOY_REPORT });
   if (body.complete != null && typeof body.complete !== "boolean") throw badRequest("'complete' must be true or false");
-  if (!waitingForDeploy(duty) || !duty.affinity || duty.affinity.machine_id !== ctx.caller.machineId) {
-    throw conflict(`duty '${duty.key}' is not waiting for a deploy this machine follows`, { status: duty.status, waiting_on: duty.waiting_on || null });
-  }
-  const waitRev = duty.waiting_rev;
   for (let attempt = 1; ; attempt++) {
+    const wait = deployWaitOf(duty);
+    if (wait?.id !== waitId) {
+      throw conflict(`duty '${duty.key}' is not in the deploy wait this report is for`, { reason: "other_wait", status: duty.status, deploy_wait: wait });
+    }
+    if (!wait.waiting) return { ok: true, duty_id: duty.key, status: duty.status, applied: false, deploy_wait: wait };
+    if (wait.machine_id !== ctx.caller.machineId) throw forbidden(`another machine follows the deploy duty '${duty.key}' waits for`);
+    if (attempt > 3) throw unavailable("this deploy is still waiting, but its duty is being changed — try reporting again");
     try {
-      return await recordDeployReport(ctx, project, duty, agentId, report, body.complete === true, body.delivery_protocol);
+      return await recordDeployReport(ctx, project, duty, agentId, { report, reportId, complete: body.complete === true, protocol: body.delivery_protocol });
     } catch (err) {
-      if (!err.details?.concurrent_write || waitRev == null) throw err;
-      // An edit or note can win without consuming this wait. Read it again, but never
-      // pass on a report to a later wait, even if it happens to be on the same machine.
+      if (!err.details?.concurrent_write) throw err;
+      // An edit or a note can win without ending this wait, and anything else that won ended it: read
+      // the duty again and answer from what it says now.
       const latest = await ctx.store.get("duties", duty.key);
-      if (!latest || !waitingForDeploy(latest) || latest.waiting_rev !== waitRev || latest.affinity?.machine_id !== ctx.caller.machineId) throw err;
-      if (attempt >= 3) throw unavailable("this deploy is still waiting, but its duty is being changed — try reporting again");
+      if (!latest) throw err;
       duty = latest;
     }
   }
 }
 
-async function recordDeployReport(ctx, project, duty, agentId, report, complete, protocol) {
+async function recordDeployReport(ctx, project, duty, agentId, { report, reportId, complete, protocol }) {
+  const now = Date.now();
+  const applied = (status, ended) => ({ ok: true, duty_id: duty.key, status, applied: true, deploy_wait: deployWaitOf({ status, deploy_wait: ended }) });
   if (complete && !(await notesSince(ctx, duty)).length) {
     // As the agent that held it, which is one of this machine's: the finish is that session's, held until now.
     // Keep both parts when their combined size exceeds an outcome's limit. The original summary is
@@ -3618,23 +3704,28 @@ async function recordDeployReport(ctx, project, duty, agentId, report, complete,
     const earlier = clip(summary, summaryLimit);
     const outcome = earlier ? `${earlier}\n\n${clip(report, MAX_OUTCOME - earlier.length - 2)}` : report;
     const finish = { duty_id: duty.key, agent_id: duty.assigned_agent_id || agentId, outcome_summary: outcome, delivery_protocol: protocol };
-    return finishDuty(ctx, finish, "done", { duty });
+    const ended = endedWait(duty, "report", "done", now, reportId);
+    await finishDuty(ctx, finish, "done", { duty, deployWait: ended });
+    return applied("done", ended);
   }
-  const now = Date.now();
-  return wakeDuty(ctx, project, duty, {
+  const ended = endedWait(duty, "report", "queued", now, reportId);
+  await wakeDuty(ctx, project, duty, {
     message: complete ? `Nothing deployed, but a person wrote on it while it waited, so it is woken for them. ${report}` : `Its deploy has settled; woken to check it. ${report}`,
     report,
     author: authorOf(ctx.caller, agentId),
     affinity: machineAffinity(ctx, now),
+    ended,
     now,
   });
+  return applied("queued", ended);
 }
 
 /**
  * A duty waiting for its deploy, back at the front of the queue with `report` for the session that takes
- * it, kept for the machine `affinity` names (null: any machine), and `message` on its thread.
+ * it, kept for the machine `affinity` names (null: any machine), and `message` on its thread. `ended` is
+ * its `deploy_wait` with how this wake ended it.
  */
-async function wakeDuty(ctx, project, duty, { message, report, author, affinity, now }) {
+async function wakeDuty(ctx, project, duty, { message, report, author, affinity, ended, now }) {
   const woken = {
     ...stripMeta(duty),
     ...NOT_WAITING,
@@ -3642,6 +3733,7 @@ async function wakeDuty(ctx, project, duty, { message, report, author, affinity,
     priority: "immediate_blocker",
     prio_rank: RANK.immediate_blocker,
     deploy_report: report,
+    ...(ended ? { deploy_wait: ended } : {}),
     affinity,
     holder: null,
     lane: null,
@@ -3662,7 +3754,6 @@ async function wakeDuty(ctx, project, duty, { message, report, author, affinity,
   ]);
   // With the row it wrote, so a webhook for the event does not read it again (see WAKE_CALLS).
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: "queued" }, { ...woken, key: duty.key });
-  return { ok: true, duty_id: duty.key, status: "queued" };
 }
 
 /** Deploy waits the clock wakes per run; the rest on the next, a minute later. */
@@ -3723,6 +3814,7 @@ async function wakeStalled(ctx, key, now) {
     report: clip(report, MAX_DEPLOY_REPORT),
     author: { author_type: "agent", author_id: "DutyBoard" },
     affinity: null,
+    ended: endedWait(duty, "clock", "queued", now),
     now,
   });
   return true;
@@ -4516,6 +4608,8 @@ function briefOf(duty, { full = false } = {}) {
     out.waiting_for = duty.waiting_for || null;
     out.wake_at = duty.wake_at || null;
   }
+  // Its latest deploy wait, also once that has ended: the machine that named it asks how.
+  if (duty.deploy_wait) out.deploy_wait = deployWaitOf(duty);
   if (duty.pending_outcome) out.pending_outcome = full ? duty.pending_outcome : clip(duty.pending_outcome, BRIEF_IN_POLL);
   if (duty.deploy_report) out.deploy_report = full ? duty.deploy_report : clip(duty.deploy_report, BRIEF_IN_POLL);
   // A scheduled duty with a check: the machine that claims it runs the check before any session.

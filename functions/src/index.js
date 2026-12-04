@@ -37,8 +37,8 @@ import {
   completeDuty,
   failDuty,
   quietDuty,
-  deployingDuty,
-  deployedDuty,
+  deployWaitDuty,
+  deployReportDuty,
   listDeliveryChildren,
   waitDeliveryChildren,
   excludeDeliveryChild,
@@ -162,9 +162,11 @@ const ROUTES = {
   "/duty/fail": failDuty,
   "/duty/quiet": quietDuty,
   // The machine a duty waits on for its deploy, holding and waking it. REST only, never MCP tools: a
-  // session must not be able to park its own duty past its deploy.
-  "/duty/deploying": deployingDuty,
-  "/duty/deployed": deployedDuty,
+  // session must not be able to park its own duty past its deploy. Named apart from the routes they
+  // replaced (`/duty/deploying`, `/duty/deployed`, never released to a machine), so a machine that asks
+  // an older function gets a 404 and holds nothing there (docs/design/post-deploy-wait.md).
+  "/duty/deploy-wait": deployWaitDuty,
+  "/duty/deploy-report": deployReportDuty,
   "/duty/children": listDeliveryChildren,
   "/duty/wait-children": waitDeliveryChildren,
   "/duty/child-exclude": excludeDeliveryChild,

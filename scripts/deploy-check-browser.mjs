@@ -30,7 +30,7 @@ async function api(path, body) {
   return res.json();
 }
 
-/** A duty as the function's `/duty/deploying` leaves it: Blocked, waiting on its deploy, no agent. */
+/** A duty as the function's `/duty/deploy-wait` leaves it: Blocked, waiting on its deploy, no agent. */
 async function holdForDeploy(dutyId, fields) {
   const read = await fetch(`${datastore}/duties/documents/get`, { method: "POST", headers: { "content-type": "application/json", authorization: "Bearer dev" }, body: JSON.stringify({ keys: [dutyId] }) }).then(r => r.json());
   const row = read.documents[0].data;
