@@ -418,6 +418,23 @@ if (role) {
     await handOn(title.includes("[design]") ? planner() : builder(), "Goal: do what the title says. Done when the file for it is on the main branch.");
   }
 
+  if (instructions.includes("**You do not land or complete this duty.**") && title.includes("[group]") && !seen.sentBack) {
+    // A builder holding a delivery parent: files the pieces for builders, each checked by a reviewer,
+    // and waits; back with their combined work, it hands the whole to the reviewer to land once.
+    if (!prompt.includes("Every delivery child of this duty has finished")) {
+      const pieces = (prompt.match(/^Pieces: (.+)$/m) || [])[1].split(" | ");
+      const filed = [];
+      for (const [i, piece] of pieces.entries()) {
+        filed.push(await tool("duty_enqueue", { title: `[child] ${piece}`, brief: `Piece ${i + 1} of ${dutyId}.`, priority: "next", role: builder(), delivery_parent_id: dutyId, external_ref: `${dutyId}-piece-${i}` }));
+      }
+      const waited = await tool("duty_wait_children", { duty_id: dutyId, message: "Filed the pieces; waiting for them." });
+      record({ ...seen, event: "team-group-filed", filed: filed.map((f) => f.data?.duty_id || f.text), filedErrors: filed.filter((f) => f.isError).map((f) => f.text), waited: waited.data || waited.text });
+      finish("waiting for the pieces");
+    }
+    record({ ...seen, event: "team-group-back", files: readdirSync(".").filter((f) => !f.startsWith(".")) });
+    await handOn(reviewer(), "Both pieces are merged in here. Check the whole and land it once.");
+  }
+
   if (instructions.includes("**You do not land or complete this duty.**")) {
     if (title.includes("[report]")) {
       record({ ...seen, event: "team-report", seesRedSuite: instructions.includes("baseline-suite-is-red"), ahead: git("log", "--format=%s", "origin/main..HEAD"), dirty: git("status", "--porcelain") });
@@ -683,6 +700,112 @@ if (title.includes("[deploy-finish-race]") && !deployReport) {
     integrateError: integrated.isError ? integrated.text : null, tools: toolsCommit(integrated),
   });
   finish("raced a landing against the finish");
+}
+
+// Grouped delivery (docs/design/parent-child-delivery.md). A [group] duty files two delivery children,
+// whose titles carry what each writes ({file=content}, {tools:file=content} for the board's other
+// repository), waits for them, and — back with their combined work — reviews, lands it once and
+// completes; a [child] duty writes its piece, tries to deploy (which must be refused), integrates into
+// its parent and completes, or, as [child-fail], fails. [group-conflict] children write the same file,
+// and the second resolves the conflict; [group-restart] stops after landing, once, until the test
+// restarts the daemon; [group-fail] asks a person about the failed child before landing.
+const scratch = process.env.FAKE_CLAUDE_LOG ? process.env.FAKE_CLAUDE_LOG + ".d" : ".";
+mkdirSync(scratch, { recursive: true });
+if (title.includes("[child]")) {
+  const deliveryGuidance = "Delivery children never deploy. Their verified changes accumulate in their parent's private work; only the parent delivers the combined result.";
+  const seen = {
+    dutyId, session, resumed,
+    told: instructions.includes(deliveryGuidance) && instructions.includes("# This duty is a delivery child"),
+    deployLines: /Deploy only if|After that deploy succeeds|the daemon watches CI after your work lands|`duty_complete` answers that the duty waits/.test(instructions),
+    offered: tools.filter((t) => t.startsWith("altengine_deploy_") || t === "duty_wait_children"),
+    enqueueSays: listedTools.find((t) => t.name === "duty_enqueue")?.description?.includes("joins the same delivery parent"),
+  };
+  if (title.includes("[child-fail]")) {
+    const failed = await tool("duty_fail", { duty_id: dutyId, reason: "This piece cannot be built as asked." });
+    record({ ...seen, event: "child-failed", failError: failed.isError ? failed.text : null });
+    finish("failed");
+  }
+  const direct = [];
+  for (const name of ["altengine_deploy_static", "altengine_deploy_function"]) direct.push(await tool(name, { instance: "runner-fns", path: ".", file: "x.js", name: "x" }));
+  for (const [, where, file, content] of title.matchAll(/\{(?:(tools):)?([^=}]+)=([^}]*)\}/g)) {
+    let dir = process.cwd();
+    if (where) dir = (await tool("duty_repo_open", { name: where })).data?.path;
+    writeFileSync(join(dir, file), content + "\n");
+    execFileSync("git", ["add", "-A"], { cwd: dir });
+    execFileSync("git", ["commit", "--quiet", "-m", `${file} for ${dutyId}`], { cwd: dir });
+  }
+  if (title.includes("[together]")) {
+    // Pieces worked side by side: neither integrates until every one has its worktree and commit, so
+    // the later contribution meets the earlier one in the parent's private work.
+    const parent = (prompt.match(/Piece \d+ of (duty_[0-9A-Z]+)/) || [])[1];
+    writeFileSync(join(scratch, `${parent}.together.${dutyId}`), "");
+    for (let i = 0; i < 600 && readdirSync(scratch).filter((f) => f.startsWith(`${parent}.together.`)).length < 2; i++) await new Promise((r) => setTimeout(r, 100));
+  }
+  const early = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "too early" });
+  let integrated = await tool("duty_integrate");
+  let resolved = null;
+  if (integrated.isError && /stopped on conflicts in (\S+?):/.test(integrated.text)) {
+    // Keep both pieces, in order: the resolution the parent must deliver unchanged.
+    const file = integrated.text.match(/stopped on conflicts in (\S+?):/)[1];
+    const sides = readFileSync(file, "utf8").split("\n").filter((l) => l && !/^(<<<<<<<|=======|>>>>>>>)/.test(l)).sort();
+    writeFileSync(file, sides.join("\n") + "\n");
+    git("add", file);
+    git("commit", "--quiet", "--no-edit");
+    resolved = sides;
+    integrated = await tool("duty_integrate");
+  }
+  const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: `Built ${title.replace(/\[[^\]]*\]\s*/g, "")}` });
+  record({
+    ...seen, event: "child-done", directRefused: direct.every((r) => r.isError && /delivery child/.test(r.text)), earlyRefused: early.isError,
+    integrate: integrated.data, integrateError: integrated.isError ? integrated.text : null, resolved, reply: completed.text, completeError: completed.isError ? completed.text : null,
+  });
+  finish("integrated into the parent");
+}
+if (title.includes("[group]")) {
+  const back = prompt.includes("Every delivery child of this duty has finished");
+  if (!back && !deployReport) {
+    const pieces = (prompt.match(/^Pieces: (.+)$/m) || [])[1].split(" | ");
+    const filed = [];
+    for (const [i, piece] of pieces.entries()) {
+      filed.push(await tool("duty_enqueue", { title: `[child] ${piece}`, brief: `Piece ${i + 1} of ${dutyId}.`, priority: "next", delivery_parent_id: dutyId, external_ref: `${dutyId}-piece-${i}` }));
+    }
+    const waited = await tool("duty_wait_children", { duty_id: dutyId, message: "Filed the pieces; waiting for them." });
+    record({ event: "group-filed", dutyId, session, told: instructions.includes("# Delivering in pieces"), filed: filed.map((f) => f.data?.duty_id || f.text), filedErrors: filed.filter((f) => f.isError).map((f) => f.text), waited: waited.data || waited.text });
+    finish("waiting for the children");
+  }
+  if (deployReport) {
+    const integrated = await tool("duty_integrate");
+    const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Checked the combined deploy." });
+    record({ event: "group-deploy-woken", dutyId, session, resumed, deployReport, integrate: integrated.data, reply: completed.text, completeError: completed.isError ? completed.text : null });
+    finish("checked the deploy");
+  }
+  const children = [...prompt.matchAll(/^- `(duty_[0-9A-Z]+)` .* — (\w+), contribution (\w+)/gm)].map((m) => ({ id: m[1], status: m[2], state: m[3] }));
+  const files = readdirSync(".").filter((f) => !f.startsWith("."));
+  const merge = (prompt.match(/^(Their combined work is merged.*|Merging their combined work.*)$/m) || [])[1] || null;
+  const answered = prompt.includes("The question you parked on has been answered");
+  if (title.includes("[group-fail]") && !answered && children.some((c) => c.status === "failed")) {
+    const asked = await tool("duty_checkpoint", { duty_id: dutyId, kind: "question", message: "A piece failed. Exclude it, so the rest is delivered?", set_status: "needs_decision", suggested_options: ["Exclude it"] });
+    record({ event: "group-asked", dutyId, children, askError: asked.isError ? asked.text : null });
+    finish("asked about the failed piece");
+  }
+  const attempts = [];
+  let integrated;
+  for (let i = 0; i < 3; i++) {
+    integrated = await tool("duty_integrate");
+    attempts.push(integrated.isError ? { error: integrated.text } : integrated.data);
+    if (!integrated.isError) break;
+  }
+  const marker = join(scratch, `${dutyId}.landed-once`);
+  if (title.includes("[group-restart]") && !existsSync(marker)) {
+    writeFileSync(marker, "");
+    record({ event: "group-landed-first", dutyId, session, cwd: process.cwd(), merge, children, files, attempts });
+    // Stop here, uncompleted, until the daemon is restarted under it.
+    await new Promise((r) => setTimeout(r, 120_000));
+    finish("stopped", 1);
+  }
+  const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: `Delivered the combined work of ${children.length} pieces.` });
+  record({ event: "group-landed", dutyId, session, resumed, cwd: process.cwd(), merge, children, files, attempts, prompted: prompt.includes("lands it once for every child"), reply: completed.text, completeError: completed.isError ? completed.text : null });
+  finish("delivered");
 }
 
 if (title.includes("[deploy-check]")) {

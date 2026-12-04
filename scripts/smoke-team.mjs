@@ -413,6 +413,51 @@ async function main() {
       !!shippedDone && wokenReview?.integrate?.no_op === true && !wokenReview.completeError && teamEvents(shipped.duty_id).filter((e) => e.event === "team" || e.event.startsWith("team-")).every((e) => e.role !== "QA" || e.session === landing?.session),
       { status: shippedDone?.status, wokenReview },
     );
+
+    // --- grouped delivery on a team: builders' pieces, each checked by QA, land once with the parent --
+    {
+      writeFileSync(join(remote, "hooks", "post-receive"), `#!/bin/sh\nwhile read old new ref; do echo "$ref $new" >> ${JSON.stringify(remote + ".pushes")}; done\n`);
+      chmodSync(join(remote, "hooks", "post-receive"), 0o755);
+      const pushes = () => (existsSync(remote + ".pushes") ? readFileSync(remote + ".pushes", "utf8").trim().split("\n").filter((l) => l.startsWith("refs/heads/main ")) : []);
+      const headOf = () => execFileSync("git", ["--git-dir", remote, "rev-parse", "main"], { encoding: "utf8" }).trim();
+      const before = headOf(), pushed = pushes().length;
+      scriptGH({ auth: true, runs: [{ id: 82, path: ".github/workflows/deploy.yml", status: "in_progress" }] });
+      const root = await call("/duty/enqueue", { project_id: boardId, title: "[group] Build it in two pieces", brief: "Pieces: Piece one | Piece two" }, human);
+      const filed = await until("the pieces filed", () => teamEvents(root.duty_id).find((e) => e.event === "team-group-filed"), 120_000);
+      check("the builder holding the parent files its pieces for builders and waits for them",
+        filed?.role === "Engineer" && filed.filedErrors.length === 0 && filed.filed.length === 2 && filed.waited?.ready === false, filed);
+      const children = filed?.filed || [];
+      const childDone = await Promise.all(children.map((id) => until("a piece done", async () => {
+        const d = await get(id);
+        return d.status === "done" && d;
+      }, 180_000)));
+      const childReviews = children.map((id) => teamEvents(id).find((e) => e.event === "team-review"));
+      check("each piece is built, checked by QA, and integrated only into the parent",
+        childDone.every((d) => d && /^Integrated into parent; not deployed\./.test(d.outcome_summary)) &&
+          childReviews.every((r) => r?.role === "QA" && r.integrate?.destination === "parent" && !r.completeError && !/Not done yet/.test(r.completeText || "")) && headOf() === before && pushes().length === pushed,
+        { childDone, childReviews });
+      const back = await until("the parent back with the pieces", () => teamEvents(root.duty_id).find((e) => e.event === "team-group-back"), 120_000);
+      check("the parent comes back to its builder with both pieces merged in", children.every((id) => back?.files.includes(`built-${id}.txt`)), back);
+      const held = await until("the parent held for its deploy", async () => {
+        const d = await get(root.duty_id);
+        return d.status === "blocked" && d.waiting_on === "deploy" && d;
+      }, 120_000);
+      const rootReviews = () => teamEvents(root.duty_id).filter((e) => e.event === "team-review");
+      const landing = rootReviews()[0];
+      check("QA lands the combined work once, and its complete waits for the one combined deploy",
+        held?.role === "qa" && landing?.integrate?.destination === "base" && children.every((id) => landing.integrate.children?.includes(id)) &&
+          /^Not done yet/.test(landing.completeText || "") && pushes().length === pushed + 1 && headOf() === landing.integrate.commit, { held, landing });
+      scriptGH({ auth: true, runs: [{ id: 82, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+      const woken = await until("QA woken for the combined deploy", () => rootReviews()[1], 60_000);
+      const rootDone = await until("the parent done", async () => {
+        const d = await get(root.duty_id);
+        return d.status === "done" && d;
+      }, 30_000);
+      check("QA is woken once, for the parent's combined deploy, and finishes it; no piece was woken",
+        woken?.role === "QA" && woken.session === landing?.session && /^Deployed: deploy\.yml passed for /.test(woken.deployReport || "") && !!rootDone &&
+          children.every((id) => teamEvents(id).filter((e) => e.deployReport).length === 0) && pushes().length === pushed + 1, { woken, rootDone });
+    }
+
     await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "none", check_after: false } } }, human);
     scriptGH({ auth: false });
     await sleep(3000);

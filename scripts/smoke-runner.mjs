@@ -1410,6 +1410,160 @@ async function main() {
       { unknownLanded, unknownWoken },
     );
     check("and the duty is done only after its deploy was checked", unknownDone?.outcome_summary === "Checked the deployed work: it is live.", unknownDone);
+
+    // --- grouped delivery: children never deploy, the parent delivers once ---------
+    // docs/design/parent-child-delivery.md. Every push to either repository is counted by a hook on
+    // the bare remote; every CI look the daemon makes is in the fake GitHub's log.
+    {
+      const hook = (repo, name, body) => {
+        writeFileSync(join(repo, "hooks", name), `#!/bin/sh\n${body}\n`);
+        chmodSync(join(repo, "hooks", name), 0o755);
+      };
+      for (const repo of [remote, toolsRemote]) hook(repo, "post-receive", `while read old new ref; do echo "$ref $new" >> ${JSON.stringify(repo + ".pushes")}; done`);
+      const pushes = (repo, ref = "refs/heads/main") => (existsSync(repo + ".pushes") ? readFileSync(repo + ".pushes", "utf8").trim().split("\n").filter((l) => l.startsWith(ref + " ")) : []);
+      const anyPushes = (repo) => (existsSync(repo + ".pushes") ? readFileSync(repo + ".pushes", "utf8").trim().split("\n").filter(Boolean) : []);
+      const headOf = (repo) => sh("git", ["--git-dir", repo, "rev-parse", "main"]);
+      const thread = async (id) => (await call("/duty/thread", { duty_id: id, limit: 100 }, human)).entries.map((e) => e.message);
+      const doneDuty = (label, id, ms = 90_000) => until(label, async () => {
+        const d = await get(id);
+        return (d.status === "done" || d.status === "failed") && d;
+      }, ms);
+      const childEvents = (ids) => events(log).filter((e) => (e.event === "child-done" || e.event === "child-failed") && ids.includes(e.dutyId));
+      const ghLooks = (commits) => events(ghLog).filter((e) => commits.includes(e.commit));
+      const deliveryItem = (await call("/machines/list", {}, human)).machines.find((x) => x.machine_id === paired.machine_id)?.readiness?.items?.find((it) => it.key === "parent_child_delivery_v1");
+      check("the machine says it speaks grouped delivery", deliveryItem?.state === "ok" && deliveryItem.needed === false, deliveryItem);
+
+      // 1. Two children, CI that deploys, and the board checking each deploy.
+      await call("/projects/profile", { project_id: boardId, runner: { parallel: 1 }, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: true } } }, human);
+      scriptGH({ auth: true, runs: [{ id: 101, path: ".github/workflows/deploy.yml", status: "in_progress" }] });
+      await sleep(3000);
+      const mainBefore = headOf(remote), toolsBefore = headOf(toolsRemote), mainPushes = pushes(remote).length, allPushes = anyPushes(remote).length + anyPushes(toolsRemote).length;
+      const root = await call("/duty/enqueue", { project_id: boardId, title: "[group] [group-restart] Deliver two pieces", brief: "Change nothing yourself.\nPieces: Piece A {piece-a.txt=alpha} | Piece B {piece-b.txt=beta}" }, human);
+      const filed = await until("children filed", () => events(log).find((e) => e.event === "group-filed" && e.dutyId === root.duty_id), 90_000);
+      const [childA, childB] = filed?.filed || [];
+      check("a parent files its pieces as delivery children, after its group is prepared, and parks waiting for them",
+        filed?.told === true && filed.filedErrors.length === 0 && /^duty_/.test(childA) && /^duty_/.test(childB) && filed.waited?.ready === false && filed.waited?.status === "blocked", filed);
+      const waitingRoot = await get(root.duty_id);
+      check("the parent waits for its children, its group open and bound to this machine",
+        waitingRoot.status === "blocked" && waitingRoot.waiting_on === "children" && waitingRoot.delivery_group?.phase === "open" && waitingRoot.delivery_group.machine_id === paired.machine_id && waitingRoot.delivery_group.counts.total === 2, waitingRoot);
+
+      // An old daemon on the same machine, whose readiness still says ok, sends no protocol: it is
+      // offered no child and cannot claim one.
+      await until("child A started", () => events(log).find((e) => e.event === "start" && e.dutyId === childA), 60_000);
+      const oldPoll = (await call("/machine/poll", {}, paired.machine_key)).boards.find((b) => b.project_id === boardId);
+      const oldClaim = await call("/duty/claim", { duty_id: childB, agent_id: `${paired.agent_prefix}/9` }, paired.machine_key, { board: boardId }).catch((e) => e);
+      check("without the protocol, an old daemon is not offered a child even with stale readiness, and its claim is refused",
+        (await get(childB)).status === "queued" && !(oldPoll?.runnable || []).some((r) => r.duty_id === childB) &&
+          !(oldPoll?.active || []).some((a) => a.duty_id === childA && a.mine) && /protocol/.test(String(oldClaim?.message || oldClaim)), { oldPoll, oldClaim: String(oldClaim?.message || oldClaim) });
+
+      const doneA = await doneDuty("child A done", childA), doneB = await doneDuty("child B done", childB);
+      const [eventA, eventB] = [childA, childB].map((id) => childEvents([id])[0]);
+      check("both children are done, recorded as integrated into their parent and not deployed",
+        doneA?.status === "done" && doneB?.status === "done" && /^Integrated into parent; not deployed\./.test(doneA.outcome_summary) && /^Integrated into parent; not deployed\./.test(doneB.outcome_summary), { doneA, doneB });
+      check("a child is told it never deploys, given no deploy instructions, and not offered a deploy or a wait",
+        [eventA, eventB].every((e) => e?.told === true && e.deployLines === false && e.offered.length === 0 && e.enqueueSays === true), [eventA, eventB]);
+      check("a child's direct deploy is refused, and its integration goes to the parent with a receipt",
+        [eventA, eventB].every((e) => e?.directRefused === true && e.earlyRefused === true && e.integrate?.destination === "parent" && e.integrate.parent_id === root.duty_id && /^c-/.test(e.integrate.contribution_id) && !e.completeError), [eventA, eventB]);
+      const receiptA = (await get(childA)).delivery_contribution, receiptB = (await get(childB)).delivery_contribution;
+      check("each child's acknowledged receipt is on the board", receiptA?.state === "integrated" && receiptA.repos?.[0]?.name === "_main" && receiptB?.state === "integrated" && receiptB.generation > receiptA.generation, { receiptA, receiptB });
+      const childCommits = [receiptA, receiptB].flatMap((r) => (r?.repos || []).map((x) => x.head));
+      check("no child reached a remote: main unchanged, no push, no branch, no deploy look, no deploy wait",
+        headOf(remote) === mainBefore && headOf(toolsRemote) === toolsBefore && anyPushes(remote).length + anyPushes(toolsRemote).length === allPushes &&
+          !sh("git", ["--git-dir", remote, "for-each-ref", "--format=%(refname)"]).includes(childA) && ghLooks(childCommits).length === 0 &&
+          !doneA.deploy_wait && !doneB.deploy_wait && !doneA.waiting_on && !doneB.waiting_on, { pushes: anyPushes(remote), looks: ghLooks(childCommits) });
+
+      // The parent comes back with both pieces merged in, lands once, and is stopped before completing.
+      const first = await until("the parent landed", () => events(log).find((e) => e.event === "group-landed-first" && e.dutyId === root.duty_id), 90_000);
+      const landed = first?.attempts?.at(-1);
+      // A fast-forward landing can publish a child's own commit; only the parent's follow of it,
+      // after it landed, is allowed.
+      const childLooks = () => events(ghLog).filter((e) => childCommits.includes(e.commit) && (e.commit !== landed?.commit || e.at < first.at));
+      check("the parent comes back with both children's work in its worktree, and lands it once, to main",
+        first?.files.includes("piece-a.txt") && first.files.includes("piece-b.txt") && first.children.length === 2 && first.children.every((c) => c.state === "integrated") &&
+          landed?.ok === true && landed.destination === "base" && landed.mode === "push" && /^[0-9a-f]{40}$/.test(landed.commit) &&
+          [childA, childB].every((id) => landed.children?.includes(id)) && pushes(remote).length === mainPushes + 1, first);
+      check("main has both pieces, from the parent's landing", sh("git", ["--git-dir", remote, "show", "main:piece-a.txt"]) === "alpha" && sh("git", ["--git-dir", remote, "show", "main:piece-b.txt"]) === "beta" && headOf(remote) === landed?.commit);
+      // Restarted under it: the retried integration publishes nothing again.
+      const stoppedHere = new Promise((resolve) => daemon.once("exit", resolve));
+      daemon.kill("SIGTERM");
+      await stoppedHere;
+      daemon = startDaemon();
+      const retried = await until("the parent completed after the restart", () => events(log).find((e) => e.event === "group-landed" && e.dutyId === root.duty_id), 90_000);
+      check("across a daemon restart, the parent's retried integration answers the same landing and pushes nothing more",
+        retried?.attempts?.at(-1)?.ok === true && retried.attempts.at(-1).commit === landed?.commit && pushes(remote).length === mainPushes + 1, retried);
+      check("and its completion waits for the combined deploy", /^Not done yet/.test(retried?.reply || "") && (await get(root.duty_id)).waiting_on === "deploy", retried);
+      // The held landing is followed in the background, a moment after the reply.
+      const followed = await until("the parent's commit followed", () => ghLooks([landed?.commit]).length > 0, 30_000);
+      check("only the parent's commit is followed", followed && childLooks().length === 0, events(ghLog).slice(-3));
+      scriptGH({ auth: true, runs: [{ id: 101, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+      const rootWoken = await until("the parent woken by its deploy", () => events(log).find((e) => e.event === "group-deploy-woken" && e.dutyId === root.duty_id), 90_000);
+      const rootDone = await doneDuty("the parent done", root.duty_id, 30_000);
+      check("one combined post-deploy wake, for the parent alone, and then it is done",
+        /^Deployed: deploy\.yml passed for /.test(rootWoken?.deployReport || "") && rootDone?.status === "done" && rootDone.outcome_summary === "Checked the combined deploy." &&
+          events(log).filter((e) => e.event === "group-deploy-woken").length === 1 && !(await thread(childA)).some((m) => /^Deployed|deploy\.yml/.test(m)), { rootWoken, rootDone });
+      check("in all, one push to main and none to tools for the whole group", pushes(remote).length === mainPushes + 1 && anyPushes(toolsRemote).length + anyPushes(remote).length === allPushes + 1);
+
+      // A standalone duty still lands and deploys as before.
+      scriptGH({ auth: true, runs: [{ id: 102, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+      const alone = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] Ship on its own after a group", brief: "Anything." }, human);
+      const aloneWoken = await until("standalone woken", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === alone.duty_id), 90_000);
+      const aloneDone = await doneDuty("standalone done", alone.duty_id, 30_000);
+      check("a standalone duty after a group still lands, is held for its deploy and checked", aloneWoken && aloneDone?.status === "done" && pushes(remote).length === mainPushes + 2 && !aloneDone.delivery_parent_id, aloneDone);
+
+      // 2. Conflicting children, the base moving under them, and no deploy checks.
+      // Both clashing children run at once: the board and the machine allow it.
+      await call("/machines/update", { machine_id: paired.machine_id, max_sessions: 3 }, human);
+      await call("/projects/profile", { project_id: boardId, runner: { parallel: 3 }, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: false } } }, human);
+      scriptGH({ auth: true, runs: [{ id: 103, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "success" }] });
+      await sleep(3000);
+      const conflictPushes = pushes(remote).length;
+      const conflicted = await call("/duty/enqueue", { project_id: boardId, title: "[group] Deliver two pieces that clash", brief: "Pieces: [together] Clash one {clash.txt=alpha} | [together] Clash two {clash.txt=beta}" }, human);
+      const clashFiled = await until("clashing children filed", () => events(log).find((e) => e.event === "group-filed" && e.dutyId === conflicted.duty_id), 90_000);
+      // Someone lands unrelated work on main meanwhile.
+      sh("git", ["pull", "--quiet", "--ff-only", "origin", "main"], linked);
+      writeFileSync(join(linked, "unrelated.txt"), "meanwhile\n");
+      sh("git", ["add", "unrelated.txt"], linked);
+      sh("git", ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "--quiet", "-m", "unrelated"], linked);
+      sh("git", ["push", "--quiet", "origin", "HEAD:main"], linked);
+      const clashIds = clashFiled?.filed || [];
+      for (const id of clashIds) await doneDuty("clashing child done", id);
+      const clashEvents = childEvents(clashIds);
+      check("the second clashing child resolves the conflict in its own worktree and still integrates only into the parent",
+        clashEvents.length === 2 && clashEvents.some((e) => e.resolved?.join(",") === "alpha,beta") && clashEvents.every((e) => e.integrate?.destination === "parent") &&
+          pushes(remote).length === conflictPushes + 1, clashEvents);
+      const clashLanded = await until("the clashing group landed", () => events(log).find((e) => e.event === "group-landed" && e.dutyId === conflicted.duty_id), 90_000);
+      const clashDone = await doneDuty("the clashing parent done", conflicted.duty_id, 30_000);
+      check("with no deploy check the parent completes at once, its single push keeping the child's resolution and the moved base",
+        clashLanded?.attempts?.at(-1)?.ok === true && clashDone?.status === "done" && pushes(remote).length === conflictPushes + 2 &&
+          sh("git", ["--git-dir", remote, "show", "main:clash.txt"]) === "alpha\nbeta" && sh("git", ["--git-dir", remote, "show", "main:unrelated.txt"]) === "meanwhile", clashLanded);
+
+      // 3. A failed child, excluded by the owner; a piece in the other repository whose first pushes
+      // are refused, so the parent's landing is partial and its retry pushes only what is left.
+      await call("/machines/update", { machine_id: paired.machine_id, max_sessions: 1 }, human);
+      await call("/projects/profile", { project_id: boardId, runner: { parallel: 1 } }, human);
+      const failPushes = pushes(remote).length, toolsPushes = pushes(toolsRemote).length;
+      writeFileSync(toolsRemote + ".reject", "3");
+      hook(toolsRemote, "pre-receive", `f=${JSON.stringify(toolsRemote + ".reject")}; n=$(cat "$f" 2>/dev/null || echo 0); if [ "$n" -gt 0 ]; then echo $((n-1)) > "$f"; echo "refused by the smoke test" >&2; exit 1; fi`);
+      const failing = await call("/duty/enqueue", { project_id: boardId, title: "[group] [group-fail] Deliver what can be delivered", brief: "Pieces: [child-fail] Piece that fails | Piece in both {main-piece.txt=delta} {tools:tool-piece.txt=gamma}" }, human);
+      const failFiled = await until("failing children filed", () => events(log).find((e) => e.event === "group-filed" && e.dutyId === failing.duty_id), 90_000);
+      const [failedChild, toolsChild] = failFiled?.filed || [];
+      const failedDone = await doneDuty("the failing child", failedChild), toolsDone = await doneDuty("the tools child", toolsChild);
+      const asked = await until("the parent asks about the failed child", async () => {
+        const d = await get(failing.duty_id);
+        return d.status === "needs_decision" && d;
+      }, 90_000);
+      check("a failed child wakes the parent to decide, not to deliver; nothing reached a remote",
+        failedDone?.status === "failed" && toolsDone?.status === "done" && !!asked && pushes(remote).length === failPushes && pushes(toolsRemote).length === toolsPushes, { failedDone, toolsDone, asked });
+      await call("/duty/child-exclude", { duty_id: failedChild, reason: "Not needed for this delivery." }, human);
+      await call("/duty/resolve", { duty_id: failing.duty_id, resolution_text: "Excluded it; deliver the rest." }, human);
+      const failLanded = await until("the parent delivered without the failed child", () => events(log).find((e) => e.event === "group-landed" && e.dutyId === failing.duty_id), 90_000);
+      const failDone = await doneDuty("the parent done", failing.duty_id, 30_000);
+      check("the parent's first landing was partial: main pushed, tools refused; its retry pushed only tools",
+        failLanded?.attempts?.length === 2 && !!failLanded.attempts[0].error && failLanded.attempts[1].ok === true && pushes(remote).length === failPushes + 1 && pushes(toolsRemote).length === toolsPushes + 1, failLanded);
+      check("and the group was delivered, with the excluded child left out", failDone?.status === "done" && sh("git", ["--git-dir", toolsRemote, "show", "main:tool-piece.txt"]) === "gamma" && sh("git", ["--git-dir", remote, "show", "main:main-piece.txt"]) === "delta" &&
+        (await get(failedChild)).delivery_contribution?.state === "excluded" && failLanded.attempts[1].children?.length === 1, failDone);
+      check("no child of any group was ever held for a deploy or followed", events(log).filter((e) => e.event === "child-done").every((e) => !/Not done yet/.test(e.reply || "")) && childLooks().length === 0);
+    }
   } finally {
     daemon.kill("SIGTERM");
     await sleep(500);
