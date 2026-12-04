@@ -509,13 +509,13 @@ if (title.includes("[idle-retry]") && !resumed) {
   const parked = await tool("duty_checkpoint", { duty_id: dutyId, set_status: "blocked", message: "Try once the queue drains." });
   finish("blocked", parked.isError ? 1 : 0);
 }
-const waitFor = (title.match(/\[wait-for (duty_[0-9A-Z]+)\]/) || [])[1];
-if (waitFor && !resumed) {
+const waitForDuty = (title.match(/\[wait-for (duty_[0-9A-Z]+)\]/) || [])[1];
+if (waitForDuty && !resumed) {
   // The work this duty needs is already on the board: park behind it, after trying to link two
   // duties that are not this session's, which the bridge must refuse.
-  const others = await tool("duty_set_blocker", { duty_id: waitFor, blocked_by: "duty_SOMEONEELSES" });
+  const others = await tool("duty_set_blocker", { duty_id: waitForDuty, blocked_by: "duty_SOMEONEELSES" });
   writeFileSync("waiting-draft.txt", "started, waiting for the other duty\n");
-  const linked = await tool("duty_set_blocker", { duty_id: dutyId, blocked_by: waitFor, agent_id: "someone/else", reason: "It lands the schema this reads." });
+  const linked = await tool("duty_set_blocker", { duty_id: dutyId, blocked_by: waitForDuty, agent_id: "someone/else", reason: "It lands the schema this reads." });
   record({ event: "waiting", dutyId, listed: tools.includes("duty_set_blocker"), others: others.isError ? others.text : null, error: linked.isError ? linked.text : null, reply: linked.data });
   finish("blocked", linked.isError ? 1 : 0);
 }
