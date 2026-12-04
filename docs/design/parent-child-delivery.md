@@ -150,7 +150,7 @@ generation. Repeated identical operations return the same result; mismatched reu
 returns 409. A seal is durable until delivery or an explicit pre-publication abort.
 
 Use the `/duty/delivery/` route namespace: `prepare`, `begin`, `ack`, `abort`, `seal`,
-`unseal`, and `result`. `abort` only clears an operation proven to have moved no refs;
+`unseal`, `result`, and `abandon`. `abort` only clears an operation proven to have moved no refs;
 `unseal` requires proof that no repository was published. The public wait/read routes
 are `/duty/wait-children` and `/duty/children`. Implement MCP and REST through the same
 handlers. Document precise body/reply schemas in the contract slice's tests before
@@ -182,7 +182,7 @@ if more than 50 slots are needed, ask for a new deliverable instead of bypassing
 
 ### Protocol 1 wire contract
 
-All seven `/duty/delivery/` machine routes take `{duty_id, agent_id, delivery_protocol: 1,
+All eight `/duty/delivery/` machine routes take `{duty_id, agent_id, delivery_protocol: 1,
 generation, operation_id}`. Use a board-scoped machine key and the active holder's agent ID.
 `generation` is a non-negative safe integer, initially zero. `operation_id` is 1–64 ASCII
 letters, digits, underscores or hyphens. A stable ID belongs to one logical operation within
@@ -200,11 +200,16 @@ commands have no wire fields.
 | `seal` | Parent | `repos: [{name, head}]` for every non-null accumulator HEAD at the current generation. Keep the seal's operation ID and generation for `unseal` or `result`. |
 | `unseal` | Parent | `unpublished: true` attests that no repository was published and there is no unresolved publication intent. |
 | `result` | Parent | `repos: [{name, head, mode, number?}]` has one outcome for each sealed repository. Modes are `push`, `squash`, `pr`, `branch`, and `no_changes`. A PR requires its positive `number`. Use the actual outcome commit for delivery and the sealed HEAD for `no_changes`. Only an acknowledged `push` or `squash` can enter the parent's deploy wait. |
+| `abandon` | Parent | No extra fields. Gives up an open group that no child ever joined: no members, no pending contribution, no seal. The parent's `delivery_group` is cleared and its retention released, so it integrates, completes and deploys as an ordinary duty. The group's replay history is replaced by this operation alone, so a later group starts afresh (its deterministic prepare ID is not mistaken for the abandoned group's). Replies with phase `abandoned`. A child filed first wins the race on the parent's revision, and the abandon is refused. |
 
 Each success replies with `{ok: true, duty_id, parent_id, delivery_protocol: 1,
 generation, operation_id, phase}`. For a parent operation, `parent_id` equals `duty_id`.
 `begin` also returns `reserved_generation` while `generation` still names the current
-generation. An identical retry returns the original reply, including after settlement.
+generation. An identical retry returns the original reply, including after settlement, with
+two exceptions that keep a replay from claiming what the group no longer holds. A start step
+(`begin` or `seal`) whose settlement gave it back (`abort` or `unseal`) is refused with 409 and
+`details: {reason: "rolled_back", settled_by}`; it writes nothing. A `seal` replayed after its
+`result` answers the group's true phase, `delivered`, which a machine reads as "not sealed".
 A different step payload using the same ID returns 409. A valid settlement uses its start's
 ID and endpoint. The current holder can recover an operation after a lane change.
 The replay history is bounded to 64 preparations, 256 contribution reservations and 64
@@ -595,12 +600,26 @@ on `origin/main`, not inferred from queue order. Builders hand their work to QA.
      parent's `delivery_pending`. A conflict or failed test before any ref moved aborts the
      reservation, so siblings continue; the conflict stays in the child's worktree.
    - The seal operation ID is written to the parent's run record before it is sent, and reused
-     until it is known to have been taken. Seal inputs are the accumulator heads. The parent's own
+     until it is known to have been taken, unless it is spent. A seal is spent (never asked for
+     again under its ID) once an unseal of it was sent (written before sending, as its answer may
+     be lost after the board applied it), once the board refused it, or once the board was found
+     not to hold it. Before anything is published, the parent reads the duty again and goes on
+     only if the board holds exactly this seal: phase `sealed`, the same operation ID, generation
+     and heads. Otherwise nothing is published and the next integration seals afresh. Seal inputs
+     are the accumulator heads. The parent's own
      reviewed commits since its import are published on top of them; each sealed head must be in
      the published history. A repository the parent opened after filing is refused at seal.
    - Publication intents and per-repository outcomes are kept in `RunRecord.Delivery` until the
      duty's record ends. A failure before any intent was recorded unseals the group at once; after
      one, the group stays sealed and a retry integrates only the repositories without an outcome.
+     A record replaced for a new seal carries forward what the earlier one pushed or meant to push
+     (its intents and its `push`/`squash` outcomes). A carried commit the base already has, and
+     which holds everything the worktree now holds (in its history, or, for a squash, merging the
+     worktree into it changes nothing), is recorded as that push, never as `no_changes`; work it
+     does not hold is pushed.
+   - A parent that prepared a group but never filed a child (every filing refused, say) is not
+     stuck: its `duty_integrate` abandons the empty group and integrates as an ordinary duty. If a
+     child joined in the meantime, the abandon is refused and nothing is integrated.
    - A claim's brief carries only the group summary, so a parent resumed after its children reads
      the duty for the announced heads before importing. Resumed while sealed or delivered (a restart
      under its landing), it is told so and nothing is imported again.

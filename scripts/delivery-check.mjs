@@ -47,6 +47,16 @@ const refuse = (status, fn, pattern = /./) => assert.rejects(fn, (err) => {
   assert.match(err.message, pattern);
   return true;
 });
+/** A start step replayed after its settlement gave it back: refused, with nothing written. */
+const rolledBack = async (f, root, fn, settledBy) => {
+  const before = savedDuty(f, root);
+  await assert.rejects(fn, (err) => {
+    assert.equal(err.status, 409, err.message);
+    assert.deepEqual(err.details, { reason: "rolled_back", settled_by: settledBy });
+    return true;
+  });
+  assert.deepEqual(savedDuty(f, root), before, "a rolled-back operation replayed writes nothing");
+};
 
 async function fixture() {
   const { store, table } = testStore();
@@ -210,6 +220,9 @@ const race = (f, match, first, second) => interleaveStoreCall(f.store, "transact
   await f.claim(child);
   await refuse(400, () => f.op("abort", { ...begin, refs_unchanged: false }), /refs_unchanged/);
   assert.deepEqual(await f.op("abort", { ...begin, refs_unchanged: true }), reply(child, root, 0, "contrib1"));
+  // The released reservation is not the child's again: replaying its begin claims nothing.
+  await rolledBack(f, root, () => f.op("begin", begin), "abort");
+  assert.deepEqual(await f.op("abort", { ...begin, refs_unchanged: true }), reply(child, root, 0, "contrib1"));
   await refuse(409, () => f.op("ack", { ...begin, no_changes: true, repos: [] }), /operation_id/);
   const next = { ...begin, operation_id: "contrib2" };
   assert.deepEqual(await f.op("begin", next), { ...reply(child, root, 0, "contrib2"), reserved_generation: 1 });
@@ -259,6 +272,11 @@ const race = (f, match, first, second) => interleaveStoreCall(f.store, "transact
   await refuse(400, () => f.op("unseal", { ...seal, unpublished: false }), /unpublished/);
   assert.deepEqual(await f.op("unseal", { ...seal, unpublished: true }), reply(root, root, 1, "seal1"));
   assert.deepEqual(await f.op("unseal", { ...seal, unpublished: true }), reply(root, root, 1, "seal1"));
+  // A machine that lost the unseal's answer and asks for its seal again is not told the group is sealed:
+  // the group is open, and nothing may be published under that seal.
+  await rolledBack(f, root, () => f.op("seal", seal), "unseal");
+  assert.equal(f.row(root).delivery_group.phase, "open");
+  assert.equal(f.row(root).delivery_group.seal, null);
   const secondSeal = { ...seal, operation_id: "seal2" };
   assert.deepEqual(await f.op("seal", secondSeal), reply(root, root, 1, "seal2", "sealed"));
   await refuse(409, () => f.op("result", { ...secondSeal, repos: [] }), /every repository/);
@@ -266,6 +284,8 @@ const race = (f, match, first, second) => interleaveStoreCall(f.store, "transact
   const result = reply(root, root, 1, "seal2", "delivered");
   assert.deepEqual(await f.op("result", resultBody), result);
   assert.deepEqual(await f.op("result", resultBody), result);
+  // Its seal asked for again answers what the group is now: delivered, not sealed.
+  assert.deepEqual(await f.op("seal", secondSeal), result);
   await refuse(409, () => f.op("unseal", { ...secondSeal, unpublished: true }), /operation_id/);
 
   const held = { ...request(root), outcome_summary: outcome };
@@ -805,6 +825,44 @@ for (const action of ["begin", "seal"]) {
   assert.equal(f.row(child).brief, "Revised requirements.");
   assert.equal(f.row(root).delivery_group.phase, "open");
   assert.equal(f.row(root).delivery_group.seal, null);
+}
+// A parent that prepared a group but filed no child abandons it, and delivers as any other duty.
+{
+  const f = await fixture();
+  const root = await f.root();
+  const abandon = wire(root, "m1/1", 0, "abandon1");
+  const abandoned = reply(root, root, 0, "abandon1", "abandoned");
+  await refuse(403, () => f.op("abandon", abandon, desktop), /another machine/);
+  await refuse(409, () => f.op("abandon", { ...abandon, agent_id: "m1/2" }), /held/);
+  await refuse(409, () => f.op("abandon", { ...abandon, generation: 1 }), /generation/);
+  // A child filed first wins: the group is no longer empty.
+  const raced = await race(f, (op) => op.key === root && op.data?.delivery_group === null,
+    () => f.op("abandon", abandon), () => f.child(root, { external_ref: "late" }));
+  assert.equal(raced.error?.status, 409);
+  assert.equal(f.row(root).delivery_group.counts.total, 1);
+  await refuse(409, () => f.op("abandon", { ...abandon, operation_id: "abandon2" }), /no child has joined/);
+}
+{
+  const f = await fixture();
+  const lone = await f.root();
+  const body = wire(lone, "m1/1", 0, "abandon1");
+  assert.deepEqual(await f.op("abandon", body), reply(lone, lone, 0, "abandon1", "abandoned"));
+  assert.equal(f.row(lone).delivery_group, null);
+  assert.equal(f.row(lone).delivery_retained, false);
+  const after = savedDuty(f, lone);
+  assert.deepEqual(await f.op("abandon", body), reply(lone, lone, 0, "abandon1", "abandoned"), "a lost answer is asked again");
+  assert.deepEqual(savedDuty(f, lone), after, "the replay writes nothing");
+  await refuse(409, () => f.op("abandon", { ...body, operation_id: "abandon4" }), /prepare a delivery group first/);
+  await refuse(409, () => f.op("seal", { ...wire(lone, "m1/1", 0, "seal1"), repos: [seed] }), /prepare a delivery group first/);
+  // The same deterministic prepare again starts a fresh group, never a replay of the abandoned one.
+  assert.deepEqual(await f.op("prepare", seedBody(lone)), reply(lone, lone, 0, "prepare1"));
+  assert.equal(f.row(lone).delivery_group.phase, "open");
+  assert.equal(f.row(lone).delivery_retained, true);
+  assert.deepEqual(await f.op("abandon", { ...body, operation_id: "abandon5" }), reply(lone, lone, 0, "abandon5", "abandoned"));
+  // With no group, the parent completes as an ordinary duty.
+  await f.finish(lone, "m1/1");
+  assert.equal(f.row(lone).status, "done");
+  assert.notEqual(f.row(lone).expires_at, null);
 }
 // Finished search says which side of a group a hit was, so a done child never reads as delivered work.
 {

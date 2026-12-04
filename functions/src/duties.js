@@ -930,7 +930,7 @@ const sameRepoHeads = (left, right) => left.length === right.length &&
 
 // One bounded replay record per logical operation. Reserve settlement in the same record;
 // an accepted begin or seal can always be acknowledged or rolled back even at the cap.
-const DELIVERY_OPERATION_LIMITS = { prepare: 64, begin: 256, seal: 64 };
+const DELIVERY_OPERATION_LIMITS = { prepare: 64, begin: 256, seal: 64, abandon: 64 };
 const DELIVERY_SETTLEMENT_OF = { ack: "begin", abort: "begin", unseal: "seal", result: "seal" };
 const deliveryOperationReceipt = (action, body) => {
   if (action === "prepare") return { unpublished: deliveryProof(body, "unpublished"), repos: deliveryRepositories(body.repos, action) };
@@ -984,6 +984,12 @@ export async function deliveryOperation(ctx, body, action) {
     board = await prepareDelivery(ctx, root, project, next, receipt.repos);
     set.delivery_parent_id = null;
     set.delivery_retained = true;
+  } else if (action === "abandon") {
+    // A group no child ever joined is given up, and its parent delivers as any other duty.
+    if (next.phase !== "open" || next.pending || next.seal || next.counts.total || next.members.length) {
+      throw conflict("only an open delivery group no child has joined can be abandoned");
+    }
+    set.delivery_retained = false;
   } else if (childAction) {
     if (action === "begin") await reviewDelivery(ctx, project, duty);
     const child = changeContribution(root, duty, next, id, action, receipt, now);
@@ -997,7 +1003,9 @@ export async function deliveryOperation(ctx, body, action) {
   const step = { action, digest, generation: next.generation };
   set.delivery_ops = previous ? ledger.map((entry) => entry.id === id ? { ...entry, end: step } : entry)
     : [...ledger, { id, start: step }];
-  const writes = [...ops, ...putDuty(root, { ...set, delivery_group: next, updated_at: now })];
+  // An abandoned group leaves only its abandonment to replay: a later group starts its history afresh.
+  if (action === "abandon") set.delivery_ops = [{ id, start: step }];
+  const writes = [...ops, ...putDuty(root, { ...set, delivery_group: action === "abandon" ? null : next, updated_at: now })];
   try {
     if (board) {
       const written = await writeDutyOps(ctx, writes, () => writeBoard(ctx, project.key, (current) => {
@@ -1022,15 +1030,26 @@ export async function deliveryOperation(ctx, body, action) {
   return deliveryReply(action, duty.key, root.key, id, next.generation);
 }
 
+// Settlements that undo their start: replaying that start must not claim what was given back.
+const DELIVERY_ROLLBACKS = new Set(["abort", "unseal"]);
+
 function replayDeliveryOperation(entry, action, digest, dutyId, rootId) {
   const step = entry.start.action === action ? entry.start : entry.end;
   if (!step) return null;
   if (step.digest !== digest) throw conflict("operation_id already used for a different delivery request");
+  if (step === entry.start && entry.end) {
+    if (DELIVERY_ROLLBACKS.has(entry.end.action)) {
+      throw conflict(`this delivery ${action} was rolled back by ${entry.end.action}; start a new operation`,
+        { reason: "rolled_back", settled_by: entry.end.action });
+    }
+    // A seal replayed after its result answers what the group is now: delivered.
+    if (entry.end.action === "result") return deliveryReply("result", dutyId, rootId, entry.id, entry.end.generation);
+  }
   return deliveryReply(action, dutyId, rootId, entry.id, step.generation);
 }
 
 function deliveryReply(action, dutyId, rootId, operationId, generation) {
-  const phase = action === "seal" ? "sealed" : action === "result" ? "delivered" : "open";
+  const phase = { seal: "sealed", result: "delivered", abandon: "abandoned" }[action] || "open";
   return {
     ok: true, duty_id: dutyId, parent_id: rootId, delivery_protocol: 1, generation, operation_id: operationId, phase,
     ...(action === "begin" ? { reserved_generation: generation + 1 } : {}),

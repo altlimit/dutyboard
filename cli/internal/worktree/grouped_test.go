@@ -37,6 +37,7 @@ func TestGroupedIntegrationMergesTheBaseAndPushesOnce(t *testing.T) {
 			write(t, filepath.Join(path, "app.txt"), "one\ntwo-AB\nthree\n")
 			must(t, ctx, path, "add", "app.txt")
 			must(t, ctx, path, "commit", "--quiet", "--no-edit")
+			combined := must(t, ctx, path, "rev-parse", "HEAD")
 			// The base moves before the parent lands.
 			other := filepath.Join(t.TempDir(), "other")
 			must(t, ctx, filepath.Dir(other), "clone", "--quiet", remote, other)
@@ -70,6 +71,22 @@ func TestGroupedIntegrationMergesTheBaseAndPushesOnce(t *testing.T) {
 			if err != nil || !again.OK || again.NoOp || again.Commit != res.Commit || len(intents) != 0 {
 				t.Fatalf("retry = %+v, %v, intents %v; want the earlier push as the result and nothing pushed", again, err, intents)
 			}
+			// A worktree back at the combined work it had before landing (a squash carries the work but
+			// not its history) still finds that push its own: never "no changes".
+			must(t, ctx, path, "reset", "--quiet", "--hard", combined)
+			again, err = m.Integrate(ctx, s, &Lock{}, IntegrateOptions{Mode: mode, Grouped: &Grouped{Pushed: res.Commit, Intent: grouped.Intent}})
+			if err != nil || !again.OK || again.NoOp || again.Commit != res.Commit || len(intents) != 0 {
+				t.Fatalf("retry from the combined work = %+v, %v, intents %v; want the earlier push as the result", again, err, intents)
+			}
+			// Work the earlier push does not have is not taken for it: it is pushed.
+			commitIn(t, path, "d.txt", "d", "later work")
+			later, err := m.Integrate(ctx, s, &Lock{}, IntegrateOptions{Mode: mode, Grouped: &Grouped{Pushed: res.Commit, Intent: grouped.Intent}})
+			if err != nil || !later.OK || later.NoOp || later.Commit == res.Commit || len(intents) != 1 || intents[0] != later.Commit {
+				t.Fatalf("integration with later work = %+v, %v, intents %v; want that work pushed", later, err, intents)
+			}
+			if got := must(t, ctx, linked, "ls-remote", remote, "refs/heads/main"); !strings.HasPrefix(got, later.Commit) {
+				t.Fatalf("main is at %s; want the later work %s", got, later.Commit)
+			}
 		})
 	}
 }
@@ -100,5 +117,29 @@ func TestGroupedIntegrationTestsEveryMode(t *testing.T) {
 				t.Fatalf("a grouped %s result = %+v, %v; want the failing combined tests to stop it", mode, res, err)
 			}
 		})
+	}
+}
+
+// A failing test command says what was done before it ran: a grouped parent merged the base in, and
+// an ordinary duty was rebased onto it.
+func TestAFailedTestSaysHowTheBaseCameIn(t *testing.T) {
+	ctx := context.Background()
+	for _, grouped := range []bool{false, true} {
+		linked, _ := repoWithRemote(t)
+		m := &Manager{Root: t.TempDir()}
+		s := Spec{Repo: linked, Board: "web", DutyID: "duty_ROOT", Base: "main"}
+		path, _, err := m.Ensure(ctx, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitIn(t, path, "a.txt", "a", "work")
+		o := IntegrateOptions{Mode: ModePush, TestCommand: "test -f never.txt"}
+		want := "failed after rebasing onto origin/main"
+		if grouped {
+			o.Grouped, want = &Grouped{}, "failed after merging origin/main"
+		}
+		if res, err := m.Integrate(ctx, s, &Lock{}, o); err != nil || res.OK || !strings.Contains(res.Message, want) {
+			t.Fatalf("grouped %t: result %+v, %v; want a message that says %q", grouped, res, err, want)
+		}
 	}
 }

@@ -202,7 +202,9 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 	}
 	target := remote + "/" + base
 	if g := o.Grouped; g != nil && g.Pushed != "" && (mode == ModePush || mode == ModeSquash) {
-		if _, err := git(ctx, path, "merge-base", "--is-ancestor", g.Pushed, target); err == nil {
+		// Pushed before, and the target has it, with everything the worktree now holds: that push was
+		// this delivery's, and nothing more is pushed.
+		if _, err := git(ctx, path, "merge-base", "--is-ancestor", g.Pushed, target); err == nil && holdsWork(ctx, path, g.Pushed) {
 			return &Result{OK: true, Mode: mode, Commit: g.Pushed, Message: fmt.Sprintf("pushed %.12s to %s", g.Pushed, base)}, nil
 		}
 	}
@@ -257,7 +259,7 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 			out, err := Shell(ctx, path, o.TestCommand, m.environ())
 			if err != nil {
 				return &Result{Mode: mode, TestOutput: tail(s.maskOutput(out), 4000),
-					Message: fmt.Sprintf("the test command (%s) failed after rebasing onto %s: fix it, commit, and integrate again", o.TestCommand, target)}, nil
+					Message: fmt.Sprintf("the test command (%s) failed after %s %s: fix it, commit, and integrate again", o.TestCommand, map[bool]string{true: "merging", false: "rebasing onto"}[o.Grouped != nil], target)}, nil
 			}
 		}
 		if mode == ModeSquash {
@@ -299,6 +301,20 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		}
 	}
 	return &Result{OK: true, Mode: mode, Commit: head, Message: fmt.Sprintf("pushed %.12s to %s", head, base)}, nil
+}
+
+// holdsWork reports whether commit has everything HEAD holds: HEAD is in its history, or (a squash
+// carries the work without the history) merging HEAD into it changes nothing.
+func holdsWork(ctx context.Context, path, commit string) bool {
+	if _, err := git(ctx, path, "merge-base", "--is-ancestor", "HEAD", commit); err == nil {
+		return true
+	}
+	merged, err := git(ctx, path, "merge-tree", "--write-tree", commit, "HEAD")
+	if err != nil {
+		return false
+	}
+	tree, err := git(ctx, path, "rev-parse", commit+"^{tree}")
+	return err == nil && strings.SplitN(merged, "\n", 2)[0] == tree
 }
 
 func (m *Manager) openPR(ctx context.Context, s Spec, path, remote, base, head string, o IntegrateOptions) (*Result, error) {

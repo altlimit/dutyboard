@@ -28,7 +28,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { connect } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, chmodSync, renameSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, chmodSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -168,11 +168,15 @@ async function main() {
   //              when the test releases it (between.release(), which answers what the board did);
   //   refuse   — the next request to the path is answered 409 at once, and never sent on;
   //   delay    — the next MCP call of a duty's duty_complete is held for a while, marker written,
-  //              and then sent on, its answer returned.
+  //              and then sent on, its answer returned;
+  //   lose     — the next request to the path is sent on, and the board's answer is lost: the
+  //              daemon's connection is dropped once the board has acted.
+  // While order names a file, every delivery operation is written to it as it is answered:
+  // "<action> <operation_id> <status>", with " lost" when its answer was lost.
   // late and delay name a path, or { duty } for the next MCP call of that duty's duty_complete;
   // refuseTool names a duty whose next duty_complete is answered as the board answers a refusal (an
   // unread note, say): the tool's error, and never sent on.
-  const between = { hold: null, held: [], late: null, parked: [], refuse: null, delay: null, refuseTool: null };
+  const between = { hold: null, held: [], late: null, parked: [], refuse: null, delay: null, refuseTool: null, lose: null, order: null };
   between.release = async () => {
     const parked = between.parked.splice(0);
     const answers = [];
@@ -196,6 +200,19 @@ async function main() {
     delete headers.host;
     delete headers["content-length"];
     const send = () => fetch(API + req.url, { method: req.method, headers, body: req.method === "GET" || req.method === "HEAD" ? undefined : body });
+    const note = (status, lost = false) => {
+      if (!between.order || !req.url.includes("/duty/delivery/")) return;
+      let op = null;
+      try { op = JSON.parse(body.toString()).operation_id; } catch {}
+      appendFileSync(between.order, `${req.url.split("/").pop()} ${op} ${status}${lost ? " lost" : ""}\n`);
+    };
+    if (between.lose && req.url.endsWith(between.lose)) {
+      between.lose = null;
+      const answer = await send();
+      await answer.arrayBuffer();
+      note(answer.status, true);
+      return req.socket.destroy();
+    }
     if (between.late && (typeof between.late === "string" ? req.url.endsWith(between.late) : completeOf(between.late.duty, req.url, body))) {
       between.late = null;
       between.parked.push(() => send().then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) })));
@@ -219,6 +236,7 @@ async function main() {
     }
     try {
       const answer = await send();
+      note(answer.status);
       res.writeHead(answer.status, { "content-type": answer.headers.get("content-type") || "application/json" });
       res.end(Buffer.from(await answer.arrayBuffer()));
     } catch (err) {
@@ -1563,6 +1581,51 @@ async function main() {
       check("and the group was delivered, with the excluded child left out", failDone?.status === "done" && sh("git", ["--git-dir", toolsRemote, "show", "main:tool-piece.txt"]) === "gamma" && sh("git", ["--git-dir", remote, "show", "main:main-piece.txt"]) === "delta" &&
         (await get(failedChild)).delivery_contribution?.state === "excluded" && failLanded.attempts[1].children?.length === 1, failDone);
       check("no child of any group was ever held for a deploy or followed", events(log).filter((e) => e.event === "child-done").every((e) => !/Not done yet/.test(e.reply || "")) && childLooks().length === 0);
+
+      // 4. The combined tests fail once, so the parent unseals its group for the fix, and the unseal's
+      // answer is lost after the board applied it. The retry seals afresh under a new ID: nothing is
+      // published while the group is open, the work is pushed once, and the board records that push.
+      {
+        const marker = join(work, "fail-combined-tests-once");
+        const order = join(work, "delivery-order");
+        await call("/projects/profile", { project_id: boardId, profile: { test_command: `test -f README.md && { test ! -e ${marker} || { rm -f ${marker}; exit 1; }; }` } }, human);
+        await sleep(3000);
+        const lostPushes = pushes(remote).length;
+        hook(remote, "pre-receive", `f=${JSON.stringify(order)}; while read old new ref; do if [ -e "$f" ]; then echo "push $ref" >> "$f"; fi; done; exit 0`);
+        const lost = await call("/duty/enqueue", { project_id: boardId, title: "[group] [group-fail] Deliver after a lost answer", brief: "Pieces: [child-fail] Piece that fails | Piece after a lost answer {lost-piece.txt=kept}" }, human);
+        const lostFiled = await until("the lost-answer children filed", () => events(log).find((e) => e.event === "group-filed" && e.dutyId === lost.duty_id), 90_000);
+        const [lostFailed, lostChild] = lostFiled?.filed || [];
+        await doneDuty("the lost-answer failing child", lostFailed);
+        await doneDuty("the lost-answer child", lostChild);
+        await until("the lost-answer parent asks about its failed child", async () => (await get(lost.duty_id)).status === "needs_decision", 90_000);
+        await call("/duty/child-exclude", { duty_id: lostFailed, reason: "Not needed for this delivery." }, human);
+        writeFileSync(marker, "");
+        writeFileSync(order, "");
+        between.order = order;
+        between.lose = "/duty/delivery/unseal";
+        await call("/duty/resolve", { duty_id: lost.duty_id, resolution_text: "Excluded it; deliver the rest." }, human);
+        const lostLanded = await until("the parent delivered after the lost answer", () => events(log).find((e) => e.event === "group-landed" && e.dutyId === lost.duty_id), 120_000);
+        const lostDone = await doneDuty("the parent done after the lost answer", lost.duty_id, 60_000);
+        between.order = null;
+        const steps = readFileSync(order, "utf8").trim().split("\n").map((l) => l.split(" "));
+        rmSync(order, { force: true });
+        const at = (match) => steps.findIndex(match);
+        const unsealed = at(([a, , , lostAnswer]) => a === "unseal" && lostAnswer === "lost");
+        const seals = steps.filter(([a]) => a === "seal").map(([, op, status]) => ({ op, status }));
+        const toMain = ([a, ref]) => a === "push" && ref === "refs/heads/main"; // a session's wip ref is pushed too
+        const pushAt = at(toMain);
+        const row = await get(lost.duty_id);
+        const main = row.delivery_result?.repos?.find((r) => r.name === "_main");
+        check("a lost unseal answer: the retry seals under a new ID, and nothing is published while the group is open",
+          unsealed >= 0 && seals.length === 2 && seals.every((x) => x.status === "200") && steps[unsealed][1] === seals[0].op && seals[1].op !== seals[0].op &&
+          steps.filter(toMain).length === 1 && pushAt > unsealed && pushAt > at(([a, op]) => a === "seal" && op === seals[1].op) &&
+          pushAt < at(([a, op]) => a === "result" && op === seals[1].op), steps);
+        check("and the work is pushed once, and recorded as that push",
+          !!lostLanded && lostLanded.attempts?.at(-1)?.ok === true && lostDone?.status === "done" && pushes(remote).length === lostPushes + 1 &&
+          row.delivery_result?.operation_id === seals[1]?.op && main?.mode === "push" && main.head === headOf(remote) &&
+          sh("git", ["--git-dir", remote, "show", "main:lost-piece.txt"]) === "kept", { result: row.delivery_result, lostLanded, steps });
+        await call("/projects/profile", { project_id: boardId, profile: { test_command: "test -f README.md" } }, human);
+      }
     }
   } finally {
     daemon.kill("SIGTERM");

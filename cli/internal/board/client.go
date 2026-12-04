@@ -806,9 +806,9 @@ type DeliveryReply struct {
 	ReservedGeneration *int64 `json:"reserved_generation"`
 }
 
-// Delivery sends one machine delivery operation — prepare, begin, ack, abort, seal, unseal or result —
-// for dutyID held by agentID. The answer is checked against what was asked: a board that does not
-// speak protocol 1 (an older one answers 404) is an error, never leave to carry on without it.
+// Delivery sends one machine delivery operation — prepare, begin, ack, abort, seal, unseal, result or
+// abandon — for dutyID held by agentID. The answer is checked against what was asked: a board that
+// does not speak protocol 1 (an older one answers 404) is an error, never leave to carry on without it.
 func (c *Client) Delivery(ctx context.Context, board, action, dutyID, agentID string, generation int64, operationID string, fields map[string]any) (*DeliveryReply, error) {
 	body := map[string]any{"duty_id": dutyID, "agent_id": agentID, "delivery_protocol": DeliveryProtocol, "generation": generation, "operation_id": operationID}
 	for k, v := range fields {
@@ -821,7 +821,7 @@ func (c *Client) Delivery(ctx context.Context, board, action, dutyID, agentID st
 	if !out.OK || out.Protocol != DeliveryProtocol || out.DutyID != dutyID || out.OperationID != operationID || out.ParentID == "" {
 		return nil, fmt.Errorf("the board's answer to delivery %s does not match the request", action)
 	}
-	if want := map[string]string{"seal": "sealed", "result": "delivered"}[action]; want != "" && out.Phase != want || want == "" && out.Phase != "open" {
+	if want := map[string]string{"seal": "sealed", "result": "delivered", "abandon": "abandoned"}[action]; want != "" && out.Phase != want || want == "" && out.Phase != "open" {
 		return nil, fmt.Errorf("the board's answer to delivery %s has phase %q", action, out.Phase)
 	}
 	if action == "begin" && (out.ReservedGeneration == nil || *out.ReservedGeneration != out.Generation+1) {

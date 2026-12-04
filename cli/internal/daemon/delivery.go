@@ -550,7 +550,8 @@ func (d *Daemon) integrateGroup(ctx context.Context, run *Run, v board.BoardView
 		return d.delivered(ctx, run, fresh), false, ""
 	case "open":
 		if g.Counts.Total == 0 {
-			return nil, false, "this duty's delivery group has no children yet: file them with duty_enqueue and delivery_parent_id, then duty_wait_children"
+			// Prepared, but no child ever joined: the group is given up, and the duty integrates as any other.
+			return nil, false, d.abandonGroup(ctx, run, g.Generation)
 		}
 		if g.Counts.Terminal < g.Counts.Total || g.Pending {
 			return nil, false, "this duty's delivery children have not all finished: call duty_wait_children and stop"
@@ -567,6 +568,21 @@ func (d *Daemon) integrateGroup(ctx context.Context, run *Run, v board.BoardView
 		return nil, false, "this duty's delivery group is " + g.Phase + ", so nothing was integrated"
 	}
 	return d.publishGroup(ctx, run, v, group, seal)
+}
+
+// abandonGroup gives up a group no child joined, so its parent integrates as an ordinary duty. A
+// lost answer is no harm: the next integration reads the board again.
+func (d *Daemon) abandonGroup(ctx context.Context, run *Run, generation int64) string {
+	if _, err := d.api.Delivery(ctx, run.Board, "abandon", run.DutyID, run.Agent, generation, "x-"+randomHex(12), nil); err != nil {
+		if board.IsStatus(err, http.StatusNotFound) {
+			return "this duty's delivery group has no children, and this board cannot give an empty group up yet: file them with duty_enqueue and delivery_parent_id, then duty_wait_children"
+		}
+		return "this duty's delivery group has no children, and giving it up failed, so nothing was integrated: " + err.Error() + ". Call duty_integrate again."
+	}
+	d.log.Printf("%s: gave up its delivery group, which no child joined", run.DutyID)
+	run.grouped.Store(false)
+	_ = state.ChangeRunDelivery(run.DutyID, func(*state.DeliveryPublication) *state.DeliveryPublication { return nil })
+	return ""
 }
 
 // sealGroup imports the finished children's work, then seals the accumulator's heads on the board.
@@ -596,21 +612,59 @@ func (d *Daemon) sealGroup(ctx context.Context, run *Run, group worktree.Deliver
 	}
 	generation := duty.DeliveryGroup.Generation
 	op := ""
-	if rec := runDelivery(run.DutyID); rec != nil && rec.Generation == generation && rec.Seal != "" && !rec.Published() {
-		op = rec.Seal // asked before, and not known to have been taken
+	prev := runDelivery(run.DutyID)
+	if prev != nil && prev.Generation == generation && prev.Seal != "" && !prev.Published() && !prev.Spent {
+		// Asked before and not known to have been taken: the board, which reads open, never took it.
+		// A spent one may have been taken and settled since, and is never asked again.
+		op = prev.Seal
 	}
 	if op == "" {
 		op = "s-" + randomHex(12)
 		if err := state.ChangeRunDelivery(run.DutyID, func(*state.DeliveryPublication) *state.DeliveryPublication {
-			return &state.DeliveryPublication{Seal: op, Generation: generation}
+			// What an earlier seal of this duty pushed is carried forward: found on the remote again,
+			// it is that push, never "no changes".
+			return &state.DeliveryPublication{Seal: op, Generation: generation, Intents: prev.Pushes()}
 		}); err != nil {
 			return nil, "could not record the seal before asking for it: " + err.Error()
 		}
 	}
 	if _, err := d.api.Delivery(ctx, run.Board, "seal", run.DutyID, run.Agent, generation, op, map[string]any{"repos": deliveryHeadsOf(heads)}); err != nil {
+		if e := (*board.Error)(nil); errors.As(err, &e) && e.Status < 500 {
+			spendSeal(run.DutyID, op) // refused: the next seal is asked for afresh
+		}
 		return nil, deliveryFailure("the board did not seal the combined work, so nothing was published", err)
 	}
 	return &board.DeliverySeal{OperationID: op, Generation: generation, Repos: deliveryHeadsOf(heads)}, ""
+}
+
+// holdsSeal reads the duty and refuses publication unless the board holds exactly seal: sealed, under
+// its operation and generation, with its heads.
+func (d *Daemon) holdsSeal(ctx context.Context, run *Run, seal *board.DeliverySeal) string {
+	fresh, err := d.api.Get(ctx, run.Board, run.DutyID)
+	if err != nil {
+		return "could not confirm the board holds this delivery's seal, so nothing was published: " + run.mask(err.Error()) + ". Call duty_integrate again."
+	}
+	held := fresh.DeliverySeal
+	if g := fresh.DeliveryGroup; g == nil || g.Phase != "sealed" || held == nil || held.OperationID != seal.OperationID || held.Generation != seal.Generation ||
+		!slices.EqualFunc(sealable(held.Repos), sealable(seal.Repos), func(a, b worktree.DeliveryHead) bool { return a.Name == b.Name && *a.Head == *b.Head }) {
+		phase := "gone"
+		if g != nil {
+			phase = g.Phase
+		}
+		spendSeal(run.DutyID, seal.OperationID)
+		return "the board does not hold this delivery's seal (its group is " + phase + "), so nothing was published. Call duty_integrate again: it is sealed afresh."
+	}
+	return ""
+}
+
+// spendSeal records that op is never asked for again, unless something was published under it.
+func spendSeal(duty, op string) {
+	_ = state.ChangeRunDelivery(duty, func(r *state.DeliveryPublication) *state.DeliveryPublication {
+		if r != nil && r.Seal == op && !r.Published() {
+			r.Spent = true
+		}
+		return r
+	})
 }
 
 func runDelivery(duty string) *state.DeliveryPublication {
@@ -622,10 +676,16 @@ func runDelivery(duty string) *state.DeliveryPublication {
 // records the result. Before anything is published a failure unseals the group; after, it stays
 // sealed and a retry carries on with the repositories left.
 func (d *Daemon) publishGroup(ctx context.Context, run *Run, v board.BoardView, group worktree.DeliveryGroup, seal *board.DeliverySeal) (map[string]any, bool, string) {
+	// Nothing is published unless the board holds exactly this seal now: a reply can be a replay, and
+	// an unseal whose answer was lost can have opened the group again.
+	if refusal := d.holdsSeal(ctx, run, seal); refusal != "" {
+		return nil, false, refusal
+	}
 	rec := runDelivery(run.DutyID)
 	if rec == nil || rec.Seal != seal.OperationID {
-		// Sealed by a session whose record is gone: what it published is learned again from the remote.
-		rec = &state.DeliveryPublication{Seal: seal.OperationID, Generation: seal.Generation}
+		// Sealed by a session whose record is gone: what it published is learned again from the remote,
+		// and what an earlier record says was pushed is carried forward.
+		rec = &state.DeliveryPublication{Seal: seal.OperationID, Generation: seal.Generation, Intents: rec.Pushes()}
 		if err := state.ChangeRunDelivery(run.DutyID, func(*state.DeliveryPublication) *state.DeliveryPublication { return rec }); err != nil {
 			return nil, false, "could not record the seal: " + err.Error()
 		}
@@ -665,7 +725,9 @@ func (d *Daemon) publishGroup(ctx context.Context, run *Run, v board.BoardView, 
 			words += ": " + err.Error()
 		}
 		if !rec.Published() && ctx.Err() == nil {
-			// Nothing reached a remote: the group opens again for the fix.
+			// Nothing reached a remote: the group opens again for the fix. The unseal is on record before
+			// it is sent, so a lost answer never lets this seal be asked for again (sealGroup).
+			spendSeal(run.DutyID, seal.OperationID)
 			if _, uerr := d.api.Delivery(ctx, run.Board, "unseal", run.DutyID, run.Agent, seal.Generation, seal.OperationID, map[string]any{"unpublished": true}); uerr == nil {
 				_ = state.ChangeRunDelivery(run.DutyID, func(*state.DeliveryPublication) *state.DeliveryPublication { return nil })
 			} else {

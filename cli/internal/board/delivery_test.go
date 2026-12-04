@@ -58,6 +58,9 @@ func TestDeliveryProtocolOnTheWire(t *testing.T) {
 		{"seal", nil, false},
 		{"seal", map[string]any{"phase": "sealed"}, true},
 		{"result", map[string]any{"phase": "delivered"}, true},
+		{"abandon", nil, false},
+		{"abandon", map[string]any{"phase": "abandoned"}, true},
+		{"seal", map[string]any{"phase": "delivered"}, false},
 		{"prepare", map[string]any{"ok": false}, false},
 	} {
 		reply = map[string]any{}

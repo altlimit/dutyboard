@@ -111,11 +111,36 @@ type RunRecord struct {
 // DeliveryPublication is a delivery parent's publication of one seal. Intents is the exact commit
 // about to be pushed for each repository, written before the push; Outcomes is how each repository
 // was delivered once it settled. Only the functions below change it (ChangeRunDelivery).
+//
+// Spent is a seal never to be asked for again under its ID: an unseal of it was sent, whose answer may
+// have been lost, or the board refused it or did not hold it when it was to be published.
 type DeliveryPublication struct {
 	Seal       string                     `json:"seal"`
 	Generation int64                      `json:"generation"`
 	Intents    map[string]string          `json:"intents,omitempty"`
 	Outcomes   map[string]DeliveryOutcome `json:"outcomes,omitempty"`
+	Spent      bool                       `json:"spent,omitempty"`
+}
+
+// Pushes are the commits this publication pushed or was about to push, by repository: what a later
+// seal of the same duty carries forward, so a commit it pushed is never taken for no change.
+func (p *DeliveryPublication) Pushes() map[string]string {
+	if p == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for k, c := range p.Intents {
+		out[k] = c
+	}
+	for k, o := range p.Outcomes {
+		if o.Mode == "push" || o.Mode == "squash" {
+			out[k] = o.Head
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // DeliveryOutcome is how one sealed repository was delivered: push, squash, pr, branch or no_changes.

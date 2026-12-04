@@ -3630,6 +3630,7 @@ async function main() {
     "/duty/delivery/seal": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", repos: [] }),
     "/duty/delivery/unseal": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", unpublished: true }),
     "/duty/delivery/result": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try", repos: [] }),
+    "/duty/delivery/abandon": (d) => ({ duty_id: d, agent_id: "x", delivery_protocol: 1, generation: 0, operation_id: "try" }),
     "/duty/notes": (d) => ({ duty_id: d, agent_id: "x" }),
     "/duty/search": () => ({ project_id: projectId, query: "anything" }),
     "/duty/attach": (d) => ({ duty_id: d, name: "x.png", size: 10, content_type: "image/png" }),

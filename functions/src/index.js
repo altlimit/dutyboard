@@ -184,6 +184,7 @@ const ROUTES = {
   "/duty/delivery/seal": (ctx, body) => deliveryOperation(ctx, body, "seal"),
   "/duty/delivery/unseal": (ctx, body) => deliveryOperation(ctx, body, "unseal"),
   "/duty/delivery/result": (ctx, body) => deliveryOperation(ctx, body, "result"),
+  "/duty/delivery/abandon": (ctx, body) => deliveryOperation(ctx, body, "abandon"),
   "/duty/notes": newNotes,
   "/duty/resolve": resolveDuty,
   "/duty/reopen": reopenDuty,
