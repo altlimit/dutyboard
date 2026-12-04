@@ -3,6 +3,7 @@ import { nextTick, ref, watch } from "vue";
 import DutyLink from "./DutyLink.vue";
 import { ago } from "../lib/duties.js";
 import { plain } from "../lib/markdown.js";
+import { CHILD_COPY } from "../lib/delivery.js";
 
 const props = defineProps({
   projectId: { type: String, required: true },
@@ -55,6 +56,8 @@ watch(() => props.hits, async () => {
           <strong>{{ h.title }}</strong>
           <span class="chips">
             <span class="badge" :class="h.status === 'failed' ? 'badge--immediate_blocker' : ''">{{ h.status }}</span>
+            <span v-if="h.delivery === 'child'" class="badge" :title="CHILD_COPY">delivery child · never deployed alone</span>
+            <span v-else-if="h.delivery === 'parent'" class="badge" title="Delivered its children's combined work once">delivery parent</span>
             <span v-if="h.agent_id" :class="inPanel ? 'hit-agent' : 'nowrap'">{{ h.agent_id }}</span>
             <span v-if="h.finished_at" class="nowrap">{{ ago(h.finished_at) }}</span>
           </span>

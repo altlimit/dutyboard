@@ -2584,6 +2584,11 @@ async function main() {
         check("the bound machine can report usage after finishing a grouped child", usage.sessions === 1 && usage.ms === 60_000, usage);
       }
     }
+    if (health.search) {
+      const hit = async () => (await call("/duty/search", { project_id, query: "\"Deliver the first piece\"" }, human)).hits?.find((h) => h.duty_id === children[0]);
+      check("finished search marks a done delivery child, so its hit never reads as deployed work",
+        await eventually(async () => (await hit())?.delivery === "child", 10_000));
+    }
     await machineCall("/duty/claim", { duty_id: root, agent_id: lane1, ...protocol });
     const seal = { ...prepare, generation: 2, operation_id: "seal" };
     await call("/board/roster/set", { project_id, preset: "software" }, human);

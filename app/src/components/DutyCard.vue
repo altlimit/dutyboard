@@ -8,6 +8,7 @@ import { activityLine } from "../lib/runners.js";
 import { plain } from "../lib/markdown.js";
 import { user } from "../lib/session.js";
 import { useOpenDuty } from "../lib/useDutyPanel.js";
+import { deliveryBadges } from "../lib/delivery.js";
 
 defineEmits(["change-priority"]);
 const props = defineProps({
@@ -25,6 +26,8 @@ const d = computed(() => props.duty);
 // Normal priorities need no extra badge; delays explain why a queued duty waits.
 const showPriority = computed(() => ["immediate_blocker", "delayed"].includes(d.value.priority));
 const priorityAction = computed(() => `Move to ${priorityLabel(props.priorityTarget)}`);
+// A delivery parent's progress and a child's contribution, from the row in hand: never a read per card.
+const delivery = computed(() => deliveryBadges(d.value));
 
 // On a board with a team: which role has this duty. The board page provides the team; a card shown
 // anywhere else simply has no role to name.
@@ -46,6 +49,7 @@ const role = computed(() => {
 
       <span class="duty__meta">
         <span v-if="isDeploying(d)" class="badge badge--active" title="Its work landed; it is done once its deploy has been checked">{{ dutyStatusLabel(d) }}</span>
+        <span v-for="b in delivery" :key="b.text" class="badge" :class="b.tone && `badge--${b.tone}`" :title="b.title">{{ b.text }}</span>
         <span v-if="showPriority" class="badge" :class="`badge--${d.priority}`">{{ priorityLabel(d.priority) }}</span>
         <span v-if="d.kind === 'setup' || d.kind === 'rules'" class="badge badge--active">{{ d.kind }}</span>
         <span v-if="d.kind === 'roster'" class="badge badge--active" title="Drafts the board's team for its owner to accept">team</span>

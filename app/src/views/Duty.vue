@@ -15,6 +15,8 @@ import NoteActions from "../components/NoteActions.vue";
 import QuotaRetry from "../components/QuotaRetry.vue";
 import Attachments from "../components/Attachments.vue";
 import SaveFeedback from "../components/SaveFeedback.vue";
+import DutyDelivery from "../components/DutyDelivery.vue";
+import { BLOCKER_COPY, CHILD_LIMIT, CHILD_PAGE, deliveryGuards, deliveryRole } from "../lib/delivery.js";
 import { markdown, plain } from "../lib/markdown.js";
 import { user } from "../lib/session.js";
 import { markRead } from "../lib/reports.js";
@@ -75,10 +77,79 @@ let originalReport = false;
 
 let socket = null;
 let refreshTimer = null;
+let relationsTouched = false;
+let relationsFor = null;
 let dutyRead = 0;
 let displayedRead = 0;
 
 const flat = (doc) => ({ ...doc.data, key: String(doc.key) });
+
+/**
+ * The duty's delivery group, when it is in one (docs/design/parent-child-delivery.md). A child reads its
+ * parent's row, which the board's read rules already cover; a parent pages its children through the
+ * function, which returns them clipped, oldest first. Neither is read for a duty outside a group.
+ */
+const deliveryParent = ref(null); // a child's parent: { checked, row, error }; a null row is a parent that is gone
+const deliveryChildren = ref(null); // a parent's children: { rows, cursor, loading, error, loaded }
+let relationsRead = 0;
+const role = computed(() => deliveryRole(duty.value));
+/** What the group allows a person to do here, once a child knows its parent. Null when that is not known yet. */
+const guards = computed(() => {
+  if (!duty.value) return null;
+  if (role.value === "child" && !deliveryParent.value?.checked) return null;
+  return deliveryGuards(duty.value, { owner: canDelete.value, parent: deliveryParent.value?.row || null });
+});
+/** Actions a group might refuse wait until it is known whether it does. */
+const guardsKnown = computed(() => role.value !== "child" || !!guards.value);
+
+async function loadParent(d, read) {
+  try {
+    const res = await getDocs("duties", [d.delivery_parent_id]);
+    if (read !== relationsRead) return;
+    const row = (res.documents || []).map(flat)[0] || null;
+    // The same test the function makes for `delivery_parent_available`: on this board, and still a group.
+    deliveryParent.value = { checked: true, row: row && row.project_id === d.project_id && row.delivery_group ? row : null, error: "" };
+  } catch (err) {
+    if (read !== relationsRead) return;
+    deliveryParent.value = { checked: true, row: deliveryParent.value?.row || null, error: err.message };
+  }
+}
+
+/** A page of children. A refresh re-reads as deep as the list already goes, so a live event never
+ *  collapses a list someone expanded; a group holds at most fifty, which is one request. */
+async function loadChildren({ more = false } = {}) {
+  const read = ++relationsRead;
+  const current = deliveryChildren.value || { rows: [], cursor: null, loaded: false };
+  deliveryChildren.value = { ...current, loading: true, error: "" };
+  const limit = more ? CHILD_PAGE : Math.min(Math.max(CHILD_PAGE, current.rows.length), CHILD_LIMIT);
+  try {
+    const res = await api("/duty/children", { duty_id: props.dutyId, limit, ...(more && current.cursor ? { cursor: current.cursor } : {}) });
+    if (read !== relationsRead) return;
+    deliveryChildren.value = { rows: more ? [...current.rows, ...res.children] : res.children || [], cursor: res.cursor || null, loading: false, error: "", loaded: true };
+  } catch (err) {
+    if (read !== relationsRead) return;
+    deliveryChildren.value = { ...current, loading: false, error: err.message };
+  }
+}
+
+/** Re-read the duty's relationships, or forget them when it is in no group. */
+async function loadRelations(d) {
+  const kind = deliveryRole(d);
+  if (kind !== "child") deliveryParent.value = null;
+  if (kind !== "parent") deliveryChildren.value = null;
+  if (kind === "child") await loadParent(d, ++relationsRead);
+  else if (kind === "parent") await loadChildren();
+  else relationsRead++;
+}
+
+/** Whether a live event can have changed what the relationship panel shows: this duty, its parent, a
+ *  child on the list, or an event this page cannot read. Every count change publishes the parent's id. */
+function touchesRelations(ev) {
+  if (!ev || !ev.id) return true;
+  const d = duty.value;
+  if (!d || !deliveryRole(d)) return false;
+  return ev.id === d.key || ev.id === d.delivery_parent_id || !!deliveryChildren.value?.rows.some((c) => c.id === ev.id);
+}
 
 const needsAnswer = computed(() => duty.value && duty.value.status === "needs_decision");
 
@@ -112,7 +183,7 @@ function applyDutyRead(read, apply) {
   apply();
 }
 
-async function load() {
+async function load({ relations = true } = {}) {
   const read = ++dutyRead;
   error.value = "";
   try {
@@ -136,6 +207,11 @@ async function load() {
       duty.value = nextDuty;
     });
     readReport(nextDuty);
+    // Read when asked, and whenever the duty's place in a group changed under the page.
+    if (read === displayedRead && (relations || deliveryRole(nextDuty) !== relationsFor)) {
+      relationsFor = deliveryRole(nextDuty);
+      loadRelations(nextDuty);
+    }
     const ids = nextDuty?.source_note_ids || (nextDuty?.source_note_id ? [nextDuty.source_note_id] : []);
     const sources = [];
     for (let i = 0; i < ids.length; i += 100) {
@@ -250,17 +326,22 @@ function cancelEdit() {
   editing.value = false;
 }
 
-function scheduleRefresh() {
+function scheduleRefresh({ relations = true } = {}) {
+  relationsTouched = relationsTouched || relations;
   if (refreshTimer) return;
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
-    load();
+    const touched = relationsTouched;
+    relationsTouched = false;
+    load({ relations: touched });
   }, 400);
 }
 
 /** What a machine says it is doing on this duty, re-read when a runner event says it changed. The
  *  duty itself is not re-read for those — nothing about it moved. */
 const activity = ref(null);
+/** Null until the board's runners have been read once: a group's machine is not called unlinked before then. */
+const runners = ref(null);
 let activityTimer = null;
 function refreshActivity() {
   if (activityTimer) return;
@@ -269,6 +350,7 @@ function refreshActivity() {
     try {
       const res = await api("/board/runners", { project_id: props.projectId });
       machines.value = res.runners || [];
+      runners.value = machines.value;
       activity.value = activityByDuty(res.runners)[props.dutyId] || null;
     } catch {
       /* keeps what it had */
@@ -279,8 +361,10 @@ function refreshActivity() {
 function connect() {
   if (socket) socket.close();
   refreshActivity();
+  // The board's channel carries every duty's id and status, which is all the relationship panel needs:
+  // the list is re-read only when an event names this duty, its parent or one of the children shown.
   socket = subscribeLive({ projectId: props.projectId, dutyIds: [props.dutyId] }, (frame) =>
-    frame && frame.data && frame.data.t === "runner" ? refreshActivity() : scheduleRefresh(),
+    frame && frame.data && frame.data.t === "runner" ? refreshActivity() : scheduleRefresh({ relations: touchesRelations(frame && frame.data) }),
   );
 }
 
@@ -336,6 +420,22 @@ const reopen = () =>
     sendBack.value = "";
   }, "Back in the queue, at the front, with your note attached.");
 
+/** The owner leaves a failed child out of its parent's delivery. Only through the function's own route,
+ *  which checks again that it never contributed; its link, reason and history stay. Like every write here
+ *  it announces the re-read row, so a reply that lands after the panel was closed still updates the page
+ *  behind it — and the same duty opened again — without touching anything typed there. */
+const excludeReason = ref("");
+const statusNote = ref(null);
+async function excludeChild() {
+  await act(async () => {
+    await api("/duty/child-exclude", { duty_id: props.dutyId, reason: excludeReason.value.trim() });
+    excludeReason.value = "";
+  }, "Excluded from the delivery. Its parent can deliver without it; the link, the reason and its history are kept.");
+  await nextTick();
+  // The form is gone once it worked; its confirmation is where focus belongs, not the page's top.
+  if (document.activeElement === document.body) statusNote.value?.focus();
+}
+
 /** A person's own entry on the record. Not an answer to anything — a note goes on a duty
  *  in any state, and does not move it.
  *
@@ -356,7 +456,9 @@ const addNote = () =>
 async function saveEdits() {
   await act(async () => {
     if (edit.value.agent_options?.length === 0) throw new Error("Add a model combination, or use board defaults.");
-    const { brief, priority, report, ...fields } = edit.value;
+    const { brief, priority, report, status, ...fields } = edit.value;
+    // A delivery member's status follows its lifecycle; the function refuses any other move.
+    if (!guards.value?.status) fields.status = status;
     if (brief !== originalBrief) {
       if (brief.trim().length > MAX_BRIEF) throw new Error(`Shorten the brief to ${MAX_BRIEF.toLocaleString("en-US")} characters or fewer before saving.`);
       fields.brief = brief;
@@ -375,7 +477,8 @@ async function saveEdits() {
 /** Calling it off ends it as failed, keeping the record. Anything working on it stops. */
 async function cancelDuty() {
   const working = duty.value.status === "active" ? " The session working on it is stopped straight away." : "";
-  if (!confirm(`Cancel "${duty.value.title}"? It moves to Failed.${working} Work not yet handed in is removed from the machine.`)) return;
+  const group = role.value === "parent" ? " Its unfinished delivery children stop and fail with it. Nothing already published is undone." : "";
+  if (!confirm(`Cancel "${duty.value.title}"? It moves to Failed.${working}${group} Work not yet handed in is removed from the machine.`)) return;
   await act(
     () => api("/duty/cancel", { duty_id: props.dutyId }),
     "Cancelled. If a machine had work on it, it stops that and clears its folder, and says so in the log below.",
@@ -403,7 +506,9 @@ watch(
   () => {
     loading.value = true;
     editing.value = false;
-    notice.value = answer.value = note.value = sendBack.value = "";
+    notice.value = answer.value = note.value = sendBack.value = excludeReason.value = "";
+    deliveryParent.value = deliveryChildren.value = null;
+    relationsFor = null;
     saveError.value = saveNotice.value = "";
     olderCursor.value = null;
     load();
@@ -427,7 +532,7 @@ onUnmounted(() => {
     </p>
 
     <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
-    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <p v-if="notice" ref="statusNote" class="notice" role="status" tabindex="-1">{{ notice }}</p>
 
     <p v-if="loading" class="muted" role="status">Loading…</p>
     <p v-else-if="!duty" class="empty">That duty does not exist, or is not on a board you own.</p>
@@ -470,6 +575,17 @@ onUnmounted(() => {
         <QuotaRetry v-if="duty.status === 'active'" :activity="activity" :project-id="projectId" :owner-uid="duty.owner_uid" />
       </div>
 
+      <DutyDelivery
+        v-if="role"
+        :project-id="projectId"
+        :duty="duty"
+        :parent="deliveryParent"
+        :children="deliveryChildren"
+        :runners="runners"
+        @more="loadChildren({ more: true })"
+        @retry="loadRelations(duty)"
+      />
+
       <div v-if="sourceNotes.length" class="notice">
         <p style="margin-top: 0">{{ duty.kind === "note_review" ? "Reviewing" : "Created from" }} {{ sourceNotes.length }} {{ sourceNotes.length === 1 ? 'note' : 'notes' }}:</p>
         <ul><li v-for="source in sourceNotes" :key="source.id"><DutyLink v-if="source.exists" :project-id="projectId" :duty-id="source.id">{{ source.title }}</DutyLink><span v-else>{{ source.title }}</span></li></ul>
@@ -485,10 +601,14 @@ onUnmounted(() => {
         <div class="panel__head">
           <h2>{{ duty.kind === "note" ? "Note" : "Brief" }}</h2>
           <span v-if="!editing" class="row">
-            <button v-if="canCancel" type="button" class="btn danger" :disabled="posting" @click="cancelDuty">Cancel duty</button>
-            <button ref="editButton" type="button" class="btn" @click="startEdit">Edit</button>
+            <button v-if="canCancel && guardsKnown && !guards?.cancel" type="button" class="btn danger" :disabled="posting" @click="cancelDuty">Cancel duty</button>
+            <button ref="editButton" type="button" class="btn" :disabled="!guardsKnown || !!guards?.edit" :aria-describedby="guards?.edit ? 'edit-guard' : undefined" @click="startEdit">Edit</button>
           </span>
         </div>
+        <!-- What the delivery group stands in the way of, and what to do instead. The function refuses
+             the same things; saying why here saves a person the refused request. -->
+        <p v-if="!editing && guards?.edit" id="edit-guard" class="hint">Editing: {{ guards.edit }}</p>
+        <p v-if="!editing && canCancel && guards?.cancel" class="hint">Cancelling: {{ guards.cancel }}</p>
 
         <form v-if="editing" class="stack" @submit.prevent="saveEdits">
           <div class="field">
@@ -508,7 +628,8 @@ onUnmounted(() => {
               <option v-for="p in PRIORITIES.filter(p => p.key !== 'delayed' || duty.priority === 'delayed')" :key="p.key" :value="p.key">{{ p.label }}</option>
             </select>
           </div>
-          <div v-if="duty.kind !== 'note' && !duty.approval_required" class="field">
+          <p v-if="duty.kind !== 'note' && guards?.status" class="hint">Status: {{ guards.status }}</p>
+          <div v-else-if="duty.kind !== 'note' && !duty.approval_required" class="field">
             <label for="e-status">Status</label>
             <select id="e-status" v-model="edit.status">
               <option v-for="s in ALL_STATUSES" :key="s" :value="s">{{ statusLabel(s) }}</option>
@@ -532,8 +653,9 @@ onUnmounted(() => {
             <button ref="saveButton" class="primary" type="submit" :disabled="posting">Save</button>
             <button type="button" :disabled="posting" @click="cancelEdit">Cancel</button>
             <span class="spacer"></span>
-            <button v-if="canDelete" class="danger" type="button" :disabled="posting" @click="remove">Delete</button>
+            <button v-if="canDelete && !guards?.remove" class="danger" type="button" :disabled="posting" @click="remove">Delete</button>
           </div>
+          <p v-if="canDelete && guards?.remove" class="hint">Deleting: {{ guards.remove }}</p>
         </form>
         <SaveFeedback :error="saveError" :message="saveNotice" />
         <div v-if="!editing" class="md" v-html="markdown(duty.brief)"></div>
@@ -573,7 +695,11 @@ onUnmounted(() => {
       </div>
 
       <!-- Done is an agent's claim, not a fact. This is how you disagree with it. -->
-      <form v-if="finished && !duty.approval_required" class="panel stack" @submit.prevent="reopen">
+      <div v-if="finished && !duty.approval_required && guards?.reopen" class="panel stack">
+        <h2 class="section-h">Did not work?</h2>
+        <p class="muted small" style="margin: 0">{{ guards.reopen }}</p>
+      </div>
+      <form v-else-if="finished && !duty.approval_required && guardsKnown" class="panel stack" @submit.prevent="reopen">
         <h2 class="section-h">Did not work?</h2>
         <p class="muted small" style="margin: 0">
           Send it back to the front of the queue with a note saying what is wrong. The note
@@ -598,6 +724,23 @@ onUnmounted(() => {
         </div>
       </form>
 
+      <!-- A failed child that never contributed can be left out, so the parent can deliver without it. -->
+      <form v-if="guards?.canExclude" class="panel stack" @submit.prevent="excludeChild">
+        <h2 class="section-h">Leave it out of the delivery?</h2>
+        <p class="muted small" style="margin: 0">
+          It ended without contributing, so its parent cannot deliver until it is redone or excluded. Excluding
+          it keeps its link, this reason and its history; nothing it did is removed, because nothing it did was integrated.
+        </p>
+        <div class="field">
+          <label for="exclude-reason">Why it is not needed</label>
+          <textarea id="exclude-reason" v-model="excludeReason" maxlength="1000" required rows="2" placeholder="Covered by the other children; the parent can ship without it."></textarea>
+        </div>
+        <div>
+          <button class="primary" type="submit" :disabled="posting || !excludeReason.trim()">{{ posting ? "Excluding…" : "Exclude from delivery" }}</button>
+        </div>
+      </form>
+      <p v-else-if="guards?.exclude" class="hint">Excluding it from the delivery: {{ guards.exclude }}</p>
+
       <p v-if="duty.from_duty_id" class="small muted rel">
         A note {{ duty.created_by_name || "an agent" }} left while working
         <DutyLink :project-id="projectId" :duty-id="duty.from_duty_id">another duty</DutyLink>. It runs nothing until duties are suggested from the notes and you approve one.
@@ -621,13 +764,15 @@ onUnmounted(() => {
         Filed by a recurring duty on this board — it comes round again on its own.
         <router-link :to="{ name: 'settings', params: { projectId } }">See what repeats here</router-link>.
       </p>
+      <!-- A legacy parent link is a dependency, never membership in a delivery group. -->
       <p v-if="duty.parent_id" class="small muted rel">
-        Spawned from
-        <DutyLink :project-id="projectId" :duty-id="duty.parent_id">the parent duty</DutyLink>.
+        Blocking dependency for
+        <DutyLink :project-id="projectId" :duty-id="duty.parent_id">the duty that filed it</DutyLink>.
+        {{ duty.delivery_parent_id ? "If that duty is blocked behind this one, finishing this puts it back in the queue." : BLOCKER_COPY }}
       </p>
       <p v-if="duty.blocked_by" class="small muted rel">
         Blocked behind
-        <DutyLink :project-id="projectId" :duty-id="duty.blocked_by">a child duty</DutyLink>.
+        <DutyLink :project-id="projectId" :duty-id="duty.blocked_by">a blocking dependency</DutyLink>.
         Finishing that one puts this back in the queue automatically.
       </p>
 

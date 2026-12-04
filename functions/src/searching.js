@@ -39,6 +39,9 @@ const target = (ctx) => ({ instance: ctx.cfg.searchInstance });
 const atom = (name, value) => ({ name, type: "atom", value: String(value) });
 const text = (name, value) => ({ name, type: "text", value: String(value || "") });
 
+/** "child", "parent", or "" for a duty outside a delivery group. A reopened parent's group is history. */
+const deliveryKind = (duty) => (duty.delivery_parent_id ? "child" : duty.delivery_group && !duty.delivery_reopened ? "parent" : "");
+
 /**
  * Record a duty that has just finished, so it can be found later.
  *
@@ -56,6 +59,9 @@ function document(duty, project, terminal, summary) {
       atom("project_id", project.key),
       atom("status", terminal),
       atom("agent", duty.assigned_agent_id || ""),
+      // A finished child and a finished parent read alike otherwise: a child's Done never deployed
+      // anything, and the console says so on the hit without reading the duty.
+      atom("delivery", deliveryKind(duty)),
       text("title", duty.title),
       text("brief", duty.brief),
       text("outcome", summary),
@@ -177,6 +183,7 @@ export async function searchDuties(ctx, body) {
       status: f.status ?? null,
       agent_id: f.agent || null,
       finished_at: f.finished_at ?? null,
+      delivery: f.delivery || null,
     };
   });
 

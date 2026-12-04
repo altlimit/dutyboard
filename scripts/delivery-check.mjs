@@ -10,6 +10,7 @@ import { setBoardAccess } from "../functions/src/board-access.js";
 import { pollMachine } from "../functions/src/machines.js";
 import { deleteProject } from "../functions/src/projects.js";
 import { setRoster } from "../functions/src/roster.js";
+import { indexFinished, searchDuties } from "../functions/src/searching.js";
 import { interleaveStoreCall, testStore } from "./test-store.mjs";
 
 const board = "board";
@@ -804,5 +805,22 @@ for (const action of ["begin", "seal"]) {
   assert.equal(f.row(child).brief, "Revised requirements.");
   assert.equal(f.row(root).delivery_group.phase, "open");
   assert.equal(f.row(root).delivery_group.seal, null);
+}
+// Finished search says which side of a group a hit was, so a done child never reads as delivered work.
+{
+  const indexed = new Map();
+  const search = {
+    index: async (_, __, docs) => docs.forEach((doc) => indexed.set(doc.id, doc)),
+    search: async () => ({ results: [...indexed.values()].map((document) => ({ id: document.id, document })) }),
+  };
+  const ctx = { caller: owner, store: testStore().store, cfg: { searchInstance: "search" }, env: { search } };
+  await ctx.store.putOne("projects", board, { name: "Board", owner_uid: owner.uid, created_at: 1 });
+  const project = { key: board };
+  await indexFinished(ctx, { key: "child", delivery_parent_id: "parent", title: "Child" }, project, "done", "Integrated into parent; not deployed.");
+  await indexFinished(ctx, { key: "parent", delivery_group: { phase: "delivered" }, title: "Parent" }, project, "done", "Delivered.");
+  await indexFinished(ctx, { key: "history", delivery_group: { phase: "delivered" }, delivery_reopened: true, title: "Again" }, project, "done", "Fixed.");
+  await indexFinished(ctx, { key: "plain", parent_id: "parent", title: "Blocker" }, project, "done", "Unblocked.");
+  const { hits } = await searchDuties(ctx, { project_id: board, query: "x" });
+  assert.deepEqual(Object.fromEntries(hits.map((hit) => [hit.duty_id, hit.delivery])), { child: "child", parent: "parent", history: null, plain: null });
 }
 console.log("Delivery protocol 1 passed: machine, role and board gates, exact receipts and replay, bounded membership and paging, terminal/reopen behavior and guarded races.");

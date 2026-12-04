@@ -49,7 +49,7 @@ export const STATUS_COLUMNS = [
   },
   { key: "queued", label: "Queued", hint: "Ordered by priority and age. Agents skip duties whose delay or other claim requirements are still pending." },
   { key: "active", label: "In progress", hint: "Claimed by an agent right now." },
-  { key: "blocked", label: "Blocked", hint: "Waiting on a child duty an agent spawned, or on its deploy." },
+  { key: "blocked", label: "Blocked", hint: "Waiting on a blocking dependency an agent filed, on its delivery children, or on its deploy." },
   { key: "done", label: "Done", hint: "Finished, with a permanent outcome summary. Open one to send it back if it did not work." },
   // `whenUsed`: rendered only while it has something in it. Failure is a real state an
   // agent can reach and it must be visible when it happens — but on most boards it never
@@ -121,8 +121,12 @@ export const statusLabel = (s) => LABELS[s] || s;
 /** Whether a duty's work has landed and it is held, not done, until its deploy is checked (docs/design/post-deploy.md). */
 export const isDeploying = (duty) => duty.status === "blocked" && duty.waiting_on === "deploy";
 
-/** A duty's status as a person reads it: a Blocked duty waiting for its deploy says so. */
-export const dutyStatusLabel = (duty) => (isDeploying(duty) ? "Deploying" : statusLabel(duty.status));
+/** Whether a delivery parent is parked until its children finish (docs/design/parent-child-delivery.md). */
+export const isWaitingForChildren = (duty) => duty.status === "blocked" && duty.waiting_on === "children";
+
+/** A duty's status as a person reads it: a Blocked duty waiting for its deploy or its children says so. */
+export const dutyStatusLabel = (duty) =>
+  isDeploying(duty) ? "Deploying" : isWaitingForChildren(duty) ? "Waiting for children" : statusLabel(duty.status);
 
 /** What a waiting duty's page says about the wait, with `wake_at` on the reader's own clock. */
 export const deployingNote = (duty) =>

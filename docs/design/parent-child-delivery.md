@@ -477,6 +477,32 @@ Update `functions/src/mcp.js`, daemon tool overrides, prompt templates, `agent/O
 and relevant public documentation together; the legacy team “finish the plan” text
 must explicitly distinguish grouped delivery's “wait, then review the combined work”.
 
+As built in slice 4: `app/src/lib/delivery.js` holds the pure wording and rules, and
+`components/DutyDelivery.vue` draws the panel inside `Duty.vue`. A child reads its parent
+row with the board's own read rules and applies the `delivery_parent_available` test
+(same board, still a group). A parent pages its children through `/duty/children`, 20 at
+a time, and a refresh re-reads as deep as the list goes (at most 50, one request).
+“N of M integrated” counts `integrated + no_changes` against `total − excluded`; no-change,
+excluded, failed and unfinished children are listed beside it. A full list shorter than
+`total` reports the missing children honestly. Phase labels are Group open, Waiting for
+children, Reviewing combined work, Delivering combined work, Combined work delivered,
+Closed without delivery and Earlier delivery (a reopened parent). Only push and squash
+results read as delivered to a branch; PR and branch results say they await merge or
+manual delivery. The bound machine is named while the group can run, with an offline
+or unlinked warning from `/board/runners`.
+The page re-reads relationships only on a live event naming the duty, its parent or a
+listed child. Every count change already publishes the parent's id, so no new event type
+was needed. Exclusion goes through `/duty/child-exclude` and the usual `announceDutyWrite`
+path. Forbidden reopen, delete, cancel, edit and status changes are replaced by the reason
+the function would give. The function still refuses them. Cards draw from the row alone.
+Finished search documents carry a `delivery` atom (`child`, `parent` or empty), so a hit
+labels a done child without reading it. Documents indexed before this have no atom and
+show no label until a reindex.
+`scripts/delivery-ui-check.mjs` checks the wording against the function's count helper.
+`scripts/delivery-browser.mjs` drives seeded groups on the emulator through the machine
+routes. Real worktrees, private refs and landings arrive with slice 3, and only then can
+the full end-to-end UI run be exercised.
+
 ## Verification and risks
 
 Every implementation slice runs the full `board_profile` command. Runtime suites use
