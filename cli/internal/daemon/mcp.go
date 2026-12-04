@@ -264,8 +264,14 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 	if s.run != nil && s.run.byBoard.Load() {
 		return toolText(msg.ID, "this duty was moved on the board and this session is being stopped: stop now", true), nil
 	}
-	// Only the daemon says it speaks the delivery protocol, and only for the sessions it runs.
-	delete(p.Arguments, "delivery_protocol")
+	// Only the daemon says it speaks the delivery protocol, and only for the sessions it runs. This is
+	// the message readRPC decoded and checked, and is what is forwarded: no spelling of the field a
+	// session wrote goes on, however the board would read it.
+	for k := range p.Arguments {
+		if strings.EqualFold(k, "delivery_protocol") {
+			delete(p.Arguments, k)
+		}
+	}
 	if refusal := guard(s, p.Name, p.Arguments); refusal != "" {
 		return toolText(msg.ID, refusal, true), nil
 	}

@@ -277,13 +277,37 @@ func TestOnlyTheDaemonSpeaksTheDeliveryProtocol(t *testing.T) {
 	if _, err := d.MCP(context.Background(), "", d.workspaces[run.Board], raw); err != nil {
 		t.Fatal(err)
 	}
+	// Spelled otherwise, or named twice in the bytes the session wrote: the bridge forwards only what
+	// it decoded, and none of it is the protocol.
+	for _, args := range []string{`{"title":"y","Delivery_Protocol":1,"DELIVERY_PROTOCOL":1}`, `{"title":"z","delivery_protocol":1,"delivery_protocol":1}`} {
+		raw := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"duty_enqueue","arguments":` + args + `}}`)
+		if _, err := d.MCP(context.Background(), "", d.workspaces[run.Board], raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// And a run's is the daemon's alone, however the session spelled its own.
+	raw = []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"duty_enqueue","arguments":{"title":"w","Delivery_Protocol":9}}}`)
+	if _, err := d.MCP(context.Background(), run.Token, "", raw); err != nil {
+		t.Fatal(err)
+	}
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
-	if len(fake.mcp) != 3 || fake.mcp[0]["delivery_protocol"] != float64(1) || fake.mcp[1]["delivery_protocol"] != float64(1) {
-		t.Fatalf("calls passed on = %v; want the daemon's protocol on each of the run's", fake.mcp)
+	protocols := func(args map[string]any) (n int) {
+		for k := range args {
+			if strings.EqualFold(k, "delivery_protocol") {
+				n++
+			}
+		}
+		return n
 	}
-	if _, said := fake.mcp[2]["delivery_protocol"]; said {
-		t.Fatalf("an interactive session's protocol was passed on: %v", fake.mcp[2])
+	if len(fake.mcp) != 6 || fake.mcp[0]["delivery_protocol"] != float64(1) || fake.mcp[1]["delivery_protocol"] != float64(1) ||
+		fake.mcp[5]["delivery_protocol"] != float64(1) || protocols(fake.mcp[5]) != 1 {
+		t.Fatalf("calls passed on = %v; want the daemon's protocol, alone, on each of the run's", fake.mcp)
+	}
+	for _, args := range fake.mcp[2:5] {
+		if protocols(args) != 0 {
+			t.Fatalf("an interactive session's protocol was passed on: %v", args)
+		}
 	}
 }
 

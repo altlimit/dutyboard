@@ -585,6 +585,16 @@ on `origin/main`, not inferred from queue order. Builders hand their work to QA.
      never to use a secret to deploy, push or publish. Deploy commands, deploy targets, CI watch
      lines and post-deploy instructions are omitted for them.
    - `scripts/workflow-guard-check.mjs` checks both release workflows and the publisher's ref check.
+   - **Landing fence** (docs/design/post-deploy-wait.md). A grouped parent is a duty like any other
+     here: its completes and holds carry the run's fence, and its `duty_integrate` raises the fence
+     past every complete it sent (after a restart or resume, or a complete whose answer was lost)
+     before it reads the group, seals or publishes. A refused or unknown fence answer seals and
+     publishes nothing. A delivery child's `duty_integrate` is a private Contribute: nothing anyone
+     deploys or waits for lands, so it raises no fence and is never held. Its completes still carry
+     the fence like every complete, and a child the board has finished contributes nothing more.
+   - **Bridge**. The protocol is stamped on the tool call the bridge decoded and checked (readRPC),
+     which is the message it forwards. Every spelling of `delivery_protocol` a session wrote is
+     dropped first, so only the daemon's exact field reaches the board.
 4. **Console relationship and progress** — Engineer, `parent-delivery-4-console`.
    Duty `duty_01M8Y4HDND9MZWSVZSTXV721PK`.
    Depends on 1 and uses 3 for complete browser exercise. Parent/child detail and row
