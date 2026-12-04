@@ -3547,7 +3547,7 @@ async function checkDeliveryDeploy(ctx, body, duty) {
 
 /**
  * The answer to a hold that names the duty's latest wait again: held already, when it still waits in it
- * on the caller's machine, and otherwise refused, because a wait that ended is never held again.
+ * on the caller's machine, and otherwise refused: the latest wait, once ended, is not held again.
  */
 function sameDeployWait(ctx, duty) {
   const wait = deployWaitOf(duty);
@@ -3610,6 +3610,8 @@ export async function deployWaitDuty(ctx, body) {
       waiting_on: "deploy",
       delivery_started: true,
       deploy_wait: held,
+      // This hold and no other, also when a later one is given the same name: see `deployReportDuty`.
+      waiting_rev: rowRev(duty) + 1,
       waiting_for: waitingFor || null,
       wake_at: wakeAt,
       pending_outcome: summary,
@@ -3658,8 +3660,14 @@ export async function deployWaitDuty(ctx, body) {
  * it waited: then it is woken for them. The write records how the wait ended (`deploy_wait`).
  *
  * Safe to send again. A report for the duty's latest wait that has already ended, by this report, another,
- * the clock or a person, changes nothing and is answered `applied: false` with how it ended. Only a report
- * that names another wait than the duty's latest is refused.
+ * the clock or a person, changes nothing and is answered `applied: false` with how it ended, and one that
+ * names another wait than the duty's latest is refused as such. Both are answered from the row alone, to
+ * the wait's own machine as to any other on the board, before the report or the delivery rules are looked
+ * at: a machine whose first answer was lost must be able to learn it, whatever has changed since.
+ *
+ * The row keeps only its latest wait, so a name the duty had before that one can be held again. A report
+ * is therefore pinned to the hold it first read (`waiting_rev`): a retry after a lost write never applies
+ * to a later hold, even one of the same name on the same machine.
  */
 export async function deployReportDuty(ctx, body) {
   const agentId = agentIdFrom(ctx, body, { required: true });
@@ -3668,19 +3676,25 @@ export async function deployReportDuty(ctx, body) {
   let duty = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, duty, ctx.store);
   if (!ctx.caller.machineId) throw forbidden("only the machine following a duty's deploy reports it");
-  await checkDeliveryDeploy(ctx, body, duty);
-  const report = str(body.report, "report", { required: true, max: MAX_DEPLOY_REPORT });
-  if (body.complete != null && typeof body.complete !== "boolean") throw badRequest("'complete' must be true or false");
+  const hold = duty.waiting_rev;
+  let payload = null;
   for (let attempt = 1; ; attempt++) {
     const wait = deployWaitOf(duty);
     if (wait?.id !== waitId) {
       throw conflict(`duty '${duty.key}' is not in the deploy wait this report is for`, { reason: "other_wait", status: duty.status, deploy_wait: wait });
     }
     if (!wait.waiting) return { ok: true, duty_id: duty.key, status: duty.status, applied: false, deploy_wait: wait };
+    if (duty.waiting_rev !== hold) {
+      throw conflict(`duty '${duty.key}' was held again under this name since this report was sent; the wait it was for has ended`, {
+        reason: "other_wait", held_again: true, status: duty.status, deploy_wait: wait,
+      });
+    }
     if (wait.machine_id !== ctx.caller.machineId) throw forbidden(`another machine follows the deploy duty '${duty.key}' waits for`);
+    // Only a report that can still be applied is held to what applying needs.
+    payload ||= await deployReportPayload(ctx, body, duty);
     if (attempt > 3) throw unavailable("this deploy is still waiting, but its duty is being changed — try reporting again");
     try {
-      return await recordDeployReport(ctx, project, duty, agentId, { report, reportId, complete: body.complete === true, protocol: body.delivery_protocol });
+      return await recordDeployReport(ctx, project, duty, agentId, { ...payload, reportId });
     } catch (err) {
       if (!err.details?.concurrent_write) throw err;
       // An edit or a note can win without ending this wait, and anything else that won ended it: read
@@ -3690,6 +3704,13 @@ export async function deployReportDuty(ctx, body) {
       duty = latest;
     }
   }
+}
+
+async function deployReportPayload(ctx, body, duty) {
+  await checkDeliveryDeploy(ctx, body, duty);
+  const report = str(body.report, "report", { required: true, max: MAX_DEPLOY_REPORT });
+  if (body.complete != null && typeof body.complete !== "boolean") throw badRequest("'complete' must be true or false");
+  return { report, complete: body.complete === true, protocol: body.delivery_protocol };
 }
 
 async function recordDeployReport(ctx, project, duty, agentId, { report, reportId, complete, protocol }) {

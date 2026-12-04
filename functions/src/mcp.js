@@ -14,7 +14,9 @@
 // A tool that fails answers `isError: true` with the message as text rather than a
 // JSON-RPC error. The model is the one that has to recover — being told "duty is
 // needs_decision, not queued" is what lets it, and a protocol-level error would instead
-// look to most clients like the server broke.
+// look to most clients like the server broke. A refusal that carries details (which wait a
+// duty is in, why it cannot be finished) gives them as `structuredContent.error`, in the
+// shape REST answers, for the daemon between the session and this endpoint to act on.
 
 import { HttpError, badRequest, json, readBoundedText } from "./http.js";
 import { listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
@@ -763,7 +765,8 @@ async function dispatch(ctx, msg) {
       } catch (err) {
         const message = err instanceof HttpError ? `${err.code}: ${err.message}` : "internal error";
         if (!(err instanceof HttpError)) console.log("mcp tool failed:", name, err && err.stack);
-        return rpcOk(id, { content: [{ type: "text", text: message }], isError: true });
+        const refusal = err instanceof HttpError && err.details ? { error: { code: err.code, message: err.message, details: err.details } } : null;
+        return rpcOk(id, { content: [{ type: "text", text: message }], isError: true, ...(refusal ? { structuredContent: refusal } : {}) });
       }
     }
     default:

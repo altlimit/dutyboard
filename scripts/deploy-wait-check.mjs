@@ -702,6 +702,94 @@ assert.ok(!ROUTE_PATHS.includes("/duty/deploying") && !ROUTE_PATHS.includes("/du
   assert.equal(f.row(id).status, "queued");
 }
 
+// --- a report in flight never reaches a later hold, even one of the same name -----------------------
+// The row keeps only its latest wait, so a name it had before that can be held again. Forced: a report for
+// A is paused at its write while A is woken, B is held and woken, and A is held again.
+for (const complete of [false, true]) {
+  const f = await fixture();
+  const id = await f.held();
+  const [a, b] = [newId("a"), newId("a")];
+  const hold = (wait_id, outcome_summary) => deployWaitDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id, outcome_summary });
+  const wake = async (wait_id) => {
+    await deployReportDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id, report_id: newId("b"), report: `Deployed ${wait_id}.` });
+    await claimDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1" });
+  };
+  await hold(a, "First landing.");
+  const stale = { duty_id: id, agent_id: "m1/1", wait_id: a, report_id: newId("b"), report: "The first hold's report.", complete };
+  let after;
+  const late = await interleave(f, "duties", id, (row) => row?.status === (complete ? "done" : "queued"), () => deployReportDuty(f.ctx(laptop), stale), async () => {
+    await wake(a);
+    await hold(b, "Second landing.");
+    await wake(b);
+    await hold(a, "Third landing.");
+    after = saved(f);
+  });
+  assert.deepEqual([late.error?.status, late.error?.details?.reason, late.error?.details?.held_again], [409, "other_wait", true], `complete: ${complete}`);
+  assert.deepEqual([late.error.details.status, late.error.details.deploy_wait], ["blocked", { id: a, machine_id: "m1", waiting: true, by: null, report_id: null, status: null }]);
+  assert.deepEqual(saved(f), after, "the later hold, its thread and the finishes are as that hold left them");
+  assert.deepEqual([f.row(id).status, f.row(id).pending_outcome, f.row(id).deploy_report, f.row(id).outcome_summary ?? null], ["blocked", "Third landing.", null, null]);
+  assert.equal(f.thread(id).filter((entry) => /first hold's report/.test(entry.message)).length, 0);
+  // Sent again, the same report is read against the hold that is there now, as any report for it is:
+  // the name is all the board has to tell them apart. Applied once, then answered.
+  const fresh = await deployReportDuty(f.ctx(laptop), stale);
+  assert.deepEqual([fresh.applied, fresh.status, fresh.deploy_wait.report_id], [true, complete ? "done" : "queued", stale.report_id]);
+  if (complete) assert.match(f.row(id).outcome_summary, /^Third landing\.\n\nThe first hold's report\.$/);
+  notApplied(await unchanged(f, () => deployReportDuty(f.ctx(laptop), stale)), "report", complete ? "done" : "queued", stale.report_id);
+}
+{
+  // An edit that wins the write leaves the hold what it was: the same report retries and is applied.
+  const f = await fixture();
+  const id = await f.waiting();
+  const rev = f.row(id).waiting_rev;
+  assert.ok(rev > 0 && !("waiting_rev" in (await getDuty(f.ctx(laptop), { duty_id: id })).duty), "kept on the row, never answered");
+  const retried = await interleave(f, "duties", id, (row) => row?.status === "queued", () => reportDeploy(f, id), () => updateDuty(f.ctx(), { duty_id: id, title: "Edited meanwhile" }));
+  assert.deepEqual([retried.value?.applied, f.row(id).title, f.row(id).waiting_rev], [true, "Edited meanwhile", null]);
+}
+
+// --- what a report is held to depends on whether it can still be applied ----------------------------
+{
+  const f = await fixture();
+  const id = await f.waiting();
+  const wait = f.row(id).deploy_wait.id;
+  const unusable = [{ report: "" }, { report: "r".repeat(4001) }, { report: 7 }, { complete: "yes" }];
+  const send = (extra) => deployReportDuty(f.ctx(laptop), { duty_id: id, agent_id: "m1/1", wait_id: wait, report_id: newId("b"), report: "Deployed.", ...extra });
+  // While it waits, a report that could be applied is refused for what is wrong with it.
+  for (const extra of unusable) await refused(f, 400, () => send(extra), /report|complete/);
+  // For another wait, it is refused as that, whatever else it says.
+  for (const extra of unusable) await refused(f, 409, () => send({ ...extra, wait_id: newId("a") }), /not in the deploy wait/, "other_wait");
+  const first = await send({});
+  // Once the wait has ended, how it ended is the answer, whatever else the request says.
+  for (const extra of [{}, ...unusable]) {
+    assert.deepEqual(await unchanged(f, () => send(extra)), { ok: true, duty_id: id, status: "queued", applied: false, deploy_wait: first.deploy_wait });
+  }
+  // Who may ask does not change: the ids, a machine, this board.
+  await refused(f, 400, () => send({ report_id: "short" }), /report_id/);
+  await refused(f, 403, () => deployReportDuty(f.ctx(token), { duty_id: id, wait_id: wait, report_id: newId("b"), report: "Deployed." }), /only the machine/);
+  await refused(f, 404, () => deployReportDuty(f.ctx(elsewhere), { duty_id: id, agent_id: "m3/1", wait_id: wait, report_id: newId("b"), report: "Deployed." }), /not found/);
+}
+
+// --- a hold whose write fails for another reason is not read again ----------------------------------
+for (const applied of [false, true]) {
+  const f = await fixture();
+  const id = await f.held();
+  const ask = { duty_id: id, agent_id: "m1/1", wait_id: newId("a"), outcome_summary: "Landed." };
+  const { transaction, get } = f.store;
+  const failure = new Error("datastore unavailable");
+  let reads = 0;
+  // The reply to the write is lost: with `applied`, after the datastore took it.
+  f.store.transaction = async (ops) => {
+    if (applied) await transaction(ops);
+    f.store.get = async (...args) => { reads++; return get(...args); };
+    throw failure;
+  };
+  await assert.rejects(() => deployWaitDuty(f.ctx(laptop), ask), (err) => err === failure, "the failure itself is answered, not a guess from a second read");
+  assert.equal(reads, 0, "and nothing is read after it");
+  Object.assign(f.store, { transaction, get });
+  // The machine asks again and learns where the board is.
+  const again = await deployWaitDuty(f.ctx(laptop), ask);
+  assert.deepEqual([again.status, again.repeated, f.thread(id).length], ["blocked", applied, 1]);
+}
+
 // --- an agent cannot finish a duty that waits for its deploy ----------------------------------------
 {
   const f = await fixture();
@@ -718,7 +806,13 @@ assert.ok(!ROUTE_PATHS.includes("/duty/deploying") && !ROUTE_PATHS.includes("/du
     const before = saved(f);
     for (const [name, said] of [["duty_complete", { outcome_summary: "Checked." }], ["duty_fail", { reason: "Gave up." }]]) {
       const result = await tool(caller, name, { duty_id: id, ...who, ...said });
-      assert.ok(result.isError && /waiting for its deploy/.test(JSON.stringify(result)), JSON.stringify(result));
+      // A tool's refusal as ever, text for the session, and with it what REST answers, for the runner.
+      assert.deepEqual(Object.keys(result).sort(), ["content", "isError", "structuredContent"]);
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /^CONFLICT: duty '.*' is waiting for its deploy/);
+      assert.deepEqual(result.structuredContent, {
+        error: { code: "CONFLICT", message: result.content[0].text.slice("CONFLICT: ".length), details: { reason: "waiting_for_deploy", deploy_wait: view } },
+      });
     }
     assert.deepEqual(saved(f), before, "the tools change nothing either");
   }
@@ -738,6 +832,9 @@ assert.ok(!ROUTE_PATHS.includes("/duty/deploying") && !ROUTE_PATHS.includes("/du
   await claimDuty(f.ctx(laptop), { duty_id: filed, agent_id: "m1/1" });
   await deployingDuty(f.ctx(laptop), { duty_id: filed, agent_id: "m1/1", outcome_summary: "Changed it." });
   assert.equal((await cancelDuty(f.ctx(filer), { duty_id: filed })).status, "failed");
+  // A refusal with nothing to add stays the text it was.
+  const plain = await tool(laptop, "duty_complete", { duty_id: "duty_nope", outcome_summary: "Checked." });
+  assert.deepEqual(plain, { content: [{ type: "text", text: plain.content[0].text }], isError: true });
   // And once woken, the session's complete is what it always was.
   const woken = await f.waiting();
   await reportDeploy(f, woken);

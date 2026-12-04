@@ -2120,6 +2120,8 @@ async function main() {
       check("delivery acknowledgments replay without advancing the generation again", ack.generation === index + 1 &&
         isDeepStrictEqual(await machineCall(route + "ack", ackBody), ack), ack);
       check("delivery children cannot wait for deployment", (await machineCall("/duty/deploy-wait", { ...begin, wait_id: "c".repeat(32), outcome_summary: "No child deploy." }, true)).status === 409);
+      const childReport = await machineCall("/duty/deploy-report", { ...begin, wait_id: "c".repeat(32), report_id: "d".repeat(32), report: "No child deploy." }, true);
+      check("nor be reported: a child has no wait for a report to be for", childReport.status === 409 && childReport.json.error?.details?.reason === "other_wait" && childReport.json.error.details.deploy_wait === null, childReport);
       await machineCall("/duty/complete", { duty_id: child, agent_id: lane2, ...protocol, outcome_summary: "No change needed." });
       if (index === 0) {
         const usage = await machineCall("/duty/usage", { duty_id: child, ms: 60_000, ...protocol });
@@ -2273,7 +2275,9 @@ async function main() {
     check(
       "an agent cannot complete or fail a duty that waits for its deploy, over REST or MCP, and it still waits",
       skips.every((r) => r.status === 409 && r.json.error?.details?.reason === "waiting_for_deploy" && isDeepStrictEqual(r.json.error.details.deploy_wait, waitView)) &&
-        skipTools.every((r) => r?.isError && /waiting for its deploy/.test(JSON.stringify(r))) &&
+        skipTools.every((r) => r?.isError === true && /^CONFLICT: .*waiting for its deploy/.test(r.content?.[0]?.text || "") &&
+          r.structuredContent?.error?.code === "CONFLICT" && r.structuredContent.error.details?.reason === "waiting_for_deploy" &&
+          isDeepStrictEqual(r.structuredContent.error.details.deploy_wait, waitView)) &&
         stillHeld.status === "blocked" && stillHeld.waiting_on === "deploy" && isDeepStrictEqual(stillHeld.deploy_wait, waitView) && stillHeld.updated_at === heldRow.updated_at,
       { skips, skipTools, stillHeld },
     );
@@ -2369,6 +2373,43 @@ async function main() {
     await call("/duty/deploy-wait", { duty_id: calledOff.duty_id, agent_id: lane1, wait_id: deployName(), outcome_summary: "Landed." }, mkey, onDeploys);
     const cancelled = await call("/duty/cancel", { duty_id: calledOff.duty_id, reason: "Not needed." }, human);
     check("a person can still cancel a duty that waits for its deploy", cancelled.status === "failed" && (await call("/duty/get", { duty_id: calledOff.duty_id }, human)).duty.deploy_wait.by === "moved", cancelled);
+
+    // At the limits: names of 16 and 64 characters, a summary and a report of 4,000. One character more is
+    // refused while the report could still be applied, and is beside the point once the wait has ended.
+    for (const length of [16, 64]) {
+      const edge = await call("/duty/enqueue", { project_id: deployPid, title: `Names of ${length}`, brief: "At the limit." }, human);
+      await call("/duty/claim", { duty_id: edge.duty_id, agent_id: lane1 }, mkey, onDeploys);
+      const [wait_id, report_id] = ["a".repeat(length), "b".repeat(length)];
+      const asked = { duty_id: edge.duty_id, agent_id: lane1, wait_id };
+      const longSummary = await call("/duty/deploy-wait", { ...asked, outcome_summary: "o".repeat(4001) }, mkey, { ...onDeploys, expectStatus: true });
+      const notHeld = (await call("/duty/get", { duty_id: edge.duty_id }, human)).duty;
+      const heldEdge = await call("/duty/deploy-wait", { ...asked, outcome_summary: "o".repeat(4000) }, mkey, { ...onDeploys, expectStatus: true });
+      const longReport = await call("/duty/deploy-report", { ...asked, report_id, report: "r".repeat(4001) }, mkey, { ...onDeploys, expectStatus: true });
+      const waitingEdge = (await call("/duty/get", { duty_id: edge.duty_id }, human)).duty;
+      const reportedEdge = await call("/duty/deploy-report", { ...asked, report_id, report: "r".repeat(4000) }, mkey, { ...onDeploys, expectStatus: true });
+      const wokenEdge = (await call("/duty/get", { duty_id: edge.duty_id }, human)).duty;
+      const entriesEdge = (await threadOf(edge.duty_id)).length;
+      const replayEdge = await call("/duty/deploy-report", { ...asked, report_id, report: "r".repeat(4001), complete: "yes" }, mkey, { ...onDeploys, expectStatus: true });
+      const afterReplay = (await call("/duty/get", { duty_id: edge.duty_id }, human)).duty;
+      const endedEdge = { id: wait_id, machine_id: paired.machine_id, waiting: false, by: "report", report_id, status: "queued" };
+      check(
+        `a wait and a report named in ${length} characters are taken with 4,000 characters of summary and report, and 4,001 are refused`,
+        longSummary.status === 400 && notHeld.status === "active" && !notHeld.deploy_wait &&
+          heldEdge.status === 200 && heldEdge.json.deploy_wait.id === wait_id && waitingEdge.pending_outcome === "o".repeat(4000) &&
+          longReport.status === 400 && waitingEdge.status === "blocked" && waitingEdge.deploy_wait.waiting === true &&
+          reportedEdge.status === 200 && reportedEdge.json.applied === true && isDeepStrictEqual(reportedEdge.json.deploy_wait, endedEdge) &&
+          wokenEdge.deploy_report === "r".repeat(4000) && isDeepStrictEqual(wokenEdge.deploy_wait, endedEdge),
+        { longSummary, heldEdge, longReport, reportedEdge, wokenEdge },
+      );
+      check(
+        "and once the wait has ended, a repeat is told how, whatever its report says, and nothing is written",
+        replayEdge.status === 200 && replayEdge.json.applied === false && replayEdge.json.status === "queued" && isDeepStrictEqual(replayEdge.json.deploy_wait, endedEdge) &&
+          afterReplay.updated_at === wokenEdge.updated_at && afterReplay.deploy_report === "r".repeat(4000) && (await threadOf(edge.duty_id)).length === entriesEdge,
+        { replayEdge, afterReplay },
+      );
+      await call("/duty/claim", { duty_id: edge.duty_id, agent_id: lane1 }, mkey, onDeploys);
+      await call("/duty/complete", { duty_id: edge.duty_id, agent_id: lane1, outcome_summary: "Checked." }, mkey, onDeploys);
+    }
 
     // Nothing deployed: finished with no session, as /duty/complete finishes — here the last piece of a split
     // duty, so the pieces are checked together.

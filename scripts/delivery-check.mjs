@@ -39,6 +39,8 @@ const waitName = "a".repeat(32);
 const reportName = "b".repeat(32);
 const deployingDuty = (ctx, body) => deployWaitDuty(ctx, { wait_id: waitName, ...body });
 const deployedDuty = (ctx, body) => deployReportDuty(ctx, { wait_id: waitName, report_id: reportName, ...body });
+/** A duty's row and thread as saved, to see that a refusal or a replay wrote nothing. */
+const savedDuty = (f, id) => structuredClone([f.row(id), [...f.table("threads").values()].filter((entry) => entry.duty_id === id)]);
 const refuse = (status, fn, pattern = /./) => assert.rejects(fn, (err) => {
   assert.equal(err.status, status, err.message);
   assert.match(err.message, pattern);
@@ -187,7 +189,11 @@ const race = (f, match, first, second) => interleaveStoreCall(f.store, "transact
     duty_id: child, agent_id: "m1/2", message: "Move it.", set_status: "blocked",
   }), /machine/);
   await refuse(409, () => deployingDuty(f.ctx(), { ...request(child, "m1/2"), outcome_summary: outcome }), /never deploy/);
-  await refuse(409, () => deployedDuty(f.ctx(), { ...request(child, "m1/2"), report: outcome }), /never deploy/);
+  // A child never waits, so a report for it is for a wait it does not have: refused, nothing written.
+  const childBefore = savedDuty(f, child);
+  await assert.rejects(() => deployedDuty(f.ctx(), { ...request(child, "m1/2"), report: outcome }), (err) =>
+    err.status === 409 && err.details?.reason === "other_wait" && err.details.deploy_wait === null);
+  assert.deepEqual(savedDuty(f, child), childBefore);
   await refuse(409, () => f.child(child, {}, "m1/2"), /own delivery group/);
 
   const begin = wire(child, "m1/2", 0, "contrib1");
@@ -270,10 +276,30 @@ const race = (f, match, first, second) => interleaveStoreCall(f.store, "transact
   await refuse(409, () => f.finish(root, "m1/1"), /waiting for its deploy/);
   assert.equal(f.row(root).waiting_on, "deploy");
   const report = { ...request(root), report: "Finished.", complete: true };
+  // A report that can still be applied is held to the delivery rules: a machine that is not ready, or
+  // does not speak the protocol, applies nothing.
+  const waitingRoot = savedDuty(f, root);
+  await f.store.putOne("machine_readiness", laptop.machineId, { items: [] });
+  await refuse(409, () => deployedDuty(f.ctx(), report), /machine readiness/);
+  await refuse(409, () => deployedDuty(f.ctx(), { ...report, complete: false }), /machine readiness/);
+  await f.store.putOne("machine_readiness", laptop.machineId, ready);
+  await refuse(409, () => deployedDuty(f.ctx(), { ...report, complete: false, delivery_protocol: undefined }), /machine readiness/);
+  await refuse(409, () => deployedDuty(f.ctx(), { ...report, delivery_protocol: undefined }), /machine readiness/);
+  assert.deepEqual(savedDuty(f, root), waitingRoot);
   const finished = await deployedDuty(f.ctx(), report);
   assert.deepEqual([finished.status, finished.applied, f.row(root).deploy_wait.by, f.row(root).deploy_wait.status], ["done", true, "report", "done"]);
-  const again = await deployedDuty(f.ctx(), report);
-  assert.deepEqual([again.status, again.applied, again.deploy_wait.by, again.deploy_wait.report_id], ["done", false, "report", reportName]);
+  // Its answer lost, the machine sends it again, and is told the receipt the row keeps whatever has
+  // changed since: its readiness gone, the protocol left out, the report itself no longer acceptable.
+  const receipt = savedDuty(f, root);
+  const ended = { id: waitName, machine_id: laptop.machineId, waiting: false, by: "report", report_id: reportName, status: "done" };
+  await f.store.putOne("machine_readiness", laptop.machineId, { items: [] });
+  for (const replay of [report, { ...report, delivery_protocol: undefined }, { ...report, report: "r".repeat(4001), complete: "yes" }, { ...report, report_id: "c".repeat(32) }]) {
+    assert.deepEqual(await deployedDuty(f.ctx(), replay), { ok: true, duty_id: root, status: "done", applied: false, deploy_wait: ended });
+  }
+  await assert.rejects(() => deployedDuty(f.ctx(), { ...report, wait_id: "d".repeat(32) }), (err) =>
+    err.status === 409 && err.details?.reason === "other_wait" && err.details.deploy_wait.report_id === reportName);
+  assert.deepEqual(savedDuty(f, root), receipt, "a replay writes nothing");
+  await f.store.putOne("machine_readiness", laptop.machineId, ready);
   await refuse(409, () => deployingDuty(f.ctx(), held), /has ended/);
   assert.equal(f.row(child).delivery_retained, false);
   assert.ok(f.row(child).expires_at > Date.now());

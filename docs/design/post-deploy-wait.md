@@ -74,9 +74,24 @@ helper, used by every answer below):
 `/duty/get`, the poll and the claim (`briefOf`) answer it as `deploy_wait` whenever the row has one;
 a duty that never waited has no such field. While it waits, `by`, `report_id` and `status` are null.
 
-`waiting_rev`, which named a wait inside the report's own retry on `main`, is no longer written: the
-retry names the wait by `deploy_wait.id`, which the board never takes twice. It was never answered or
-taken, and writes that end a wait still clear it on rows that have one.
+`waiting_rev` stays what it is on `main`: written by each hold, cleared by whatever ends it, internal
+to the report's own retry, never answered or taken. It is what tells two holds of one name apart
+(below).
+
+**The row keeps one wait, the latest.** That bounds what the board can say, and the daemon must not
+assume more:
+
+- "Never held again" holds for a name only while it is the duty's latest wait. After a later wait
+  under another name, the earlier name is unknown to the board and a hold under it is a new wait
+  (A, then B, then A again is three waits). A machine's names come from what landed, so this needs
+  the same landings to be waited for twice with others between.
+- A report already in flight is pinned to the hold it first read (`waiting_rev`): when its write
+  loses and the duty has since been held again, also under the same name on the same machine, it is
+  refused (`other_wait`, with `details.held_again: true`) and nothing is applied.
+- A report that *arrives* after the name was held again cannot be told from a report for the new
+  hold: it is read against the hold that is there, and applied. It is for the same landings, so it
+  says what a report for the new hold would.
+- How an earlier wait ended is not kept once a later hold replaces it: a report for it is `other_wait`.
 
 ### `POST /duty/deploy-wait`
 
@@ -90,7 +105,7 @@ gets 403 and a duty on another board 404, whatever the wait. Then, in this order
    - it waits, on the caller's machine: `200 { ok, duty_id, status: "blocked", wake_at, repeated: true, deploy_wait }`.
      Nothing is written, no thread entry, the summary is not looked at.
    - otherwise: `409`, `details: { reason: "wait_ended", status, assigned_agent_id, deploy_wait }`. A
-     wait that ended is never held again. `status` and `assigned_agent_id` are the duty's now. Another
+     wait that ended is not held again while it is the duty's latest (see above). `status` and `assigned_agent_id` are the duty's now. Another
      machine naming a wait that still waits gets the same refusal, with `deploy_wait.waiting: true`.
 3. Everything `/duty/deploying` checked, unchanged: active, `work`, held by `agent_id` on this
    machine, the delivery rules, the reviewed-role refusal, a person's unread note. A 409 carries
@@ -106,21 +121,28 @@ gets 403 and a duty on another board 404, whatever the wait. Then, in this order
 ### `POST /duty/deploy-report`
 
 `{ duty_id, agent_id, wait_id, report_id, report (≤ 4000), complete?, delivery_protocol? }`. Both ids
-required, same pattern. The body is checked first, as `/duty/deployed` checked it: the ids, `report`
-and `complete` (400), a caller that is not a machine (403), and the delivery rules for a grouped duty
-(a child never deploys: 409). Then, in this order:
+required, same pattern. First who is asking and for which wait: the two ids (400), a caller that is
+not a machine (403), a duty on another board (404). Steps 1 and 2 are then answered from the row
+alone, before `report`, `complete` or the delivery rules are looked at, so a machine whose first
+answer was lost learns how the wait ended whatever has changed since (its readiness, the protocol
+on the request) and whatever else the repeat says. Any machine on the board gets those two answers.
+A delivery child never has a wait, so a report for one is `other_wait`. In this order:
 
 1. `duty.deploy_wait?.id !== wait_id`: `409`, `details: { reason: "other_wait", status, deploy_wait }`.
 2. It no longer waits in that wait: **`200 { ok, duty_id, status, applied: false, deploy_wait }`**,
    whoever ended it. `status` is the duty's now; `deploy_wait` says how the wait ended and by which
    report. Nothing is written.
-3. It waits, and the caller is not `deploy_wait.machine_id`: 403.
+3. It waits, and the caller is not `deploy_wait.machine_id`: 403. Then what applying needs, as
+   `/duty/deployed` checked it: the delivery rules for a grouped duty (409), `report` required and at
+   most 4000 characters, `complete` a boolean (400). Nothing is written when one fails.
 4. Applied as `/duty/deployed` applied it (`recordDeployReport`: wake, or finish when `complete` and no
    person wrote meanwhile), and the same write sets `deploy_wait.by: "report"`, `report_id`,
    `status` (`"queued"` or `"done"`), `at`. Answer `{ ok, duty_id, status, applied: true, deploy_wait }`.
 5. In the existing retry after a concurrent write the duty is read again and steps 1 to 4 run on what
    it says now: a duty that left the wait meanwhile is answered as 2, not 409, and one held again
-   under another name as 1. Five identical reports at once: one `applied: true`, four `applied: false`
+   under another name as 1. One that waits again under the same name, in a later hold than the one
+   this request first read, is refused `409`, `details: { reason: "other_wait", held_again: true,
+   status, deploy_wait }`: the hold the report was for has ended, and the row no longer says how. Five identical reports at once: one `applied: true`, four `applied: false`
    with the same `deploy_wait`. A wait that is still there after three tries, because the duty keeps
    being edited, answers 503 and nothing is written; a duty removed meanwhile answers the 409 of the
    lost write.
@@ -131,7 +153,9 @@ The clock (`wakeStalled`) sets `deploy_wait.by: "clock"`, `status: "queued"`, `a
 
 `/duty/complete` and `/duty/fail` (REST and MCP) from an agent, for a duty that `waitingForDeploy`:
 `409`, `details: { reason: "waiting_for_deploy", deploy_wait }`, for any agent: the session that held
-it, another on its machine, a board token. Not refused: the finish inside
+it, another on its machine, a board token. Over MCP the tool answers as any refused tool does
+(`isError: true`, the message as text) and also `structuredContent: { error: { code, message,
+details } }`, the body REST answers; every tool refusal that has `details` now carries them so. Not refused: the finish inside
 `/duty/deploy-report`, a cancel (a person, or the token that filed it), anything a person does. Put
 the check where only those two routes reach it (they are the callers of `finishDuty` that pass no
 duty). This settles note `duty_01M8ZQ72CPRZDV8R73JY60QQ3D`.
