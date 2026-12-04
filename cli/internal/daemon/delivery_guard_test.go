@@ -233,3 +233,24 @@ func TestAResumedParentReadsTheHeadsBeforeImporting(t *testing.T) {
 		t.Fatal("the resumed parent's run does not know it is grouped")
 	}
 }
+
+// A claimed duty the board says is a delivery child is launched as one: on a machine its group is
+// not bound to, it is parked, and no session starts on a fresh worktree of the base.
+func TestLaunchKnowsAClaimedDeliveryChild(t *testing.T) {
+	f := newExecuteFixture(t)
+	duty := &board.Duty{ID: f.run.DutyID, Title: "Piece", Kind: "work", Brief: "Do it.", Status: "active",
+		DeliveryParentID: testRoot, DeliveryProtocol: 1, DeliveryMachineID: "machine_elsewhere"}
+	f.d.launch(f.ctx, f.run.Board, f.run.Agent, duty, false)
+	f.until("the child parked or its session started", func() bool {
+		_, err := os.Stat(filepath.Join(f.dir, "started"))
+		return err == nil || slices.Contains(f.board.seen().log, "/duty/checkpoint")
+	})
+	_, startErr := os.Stat(filepath.Join(f.dir, "started"))
+	if startErr == nil {
+		_ = os.WriteFile(filepath.Join(f.dir, "end"), nil, 0o600)
+	}
+	f.settle()
+	if startErr == nil || !slices.Contains(f.board.seen().log, "/duty/checkpoint") {
+		t.Fatalf("a delivery child bound elsewhere started a session (%t), requests %v; want it parked unstarted", startErr == nil, f.board.seen().log)
+	}
+}
