@@ -10,8 +10,8 @@
 // $FAKE_CLAUDE_LOG so the smoke test can assert on it.
 //
 // What it does is steered by the duty: the setup and rules prompts are recognised by their wording,
-// and a work duty's title can carry [park], [crash], [slow], [stray], [deploy-check] or
-// [deploy-overlap].
+// and a work duty's title can carry [park], [crash], [slow], [stray], [deploy-check],
+// [deploy-overlap], [deploy-late-hold] or [deploy-finish-race].
 //
 // On a board with a team it works as the role its system prompt names (scripts/smoke-team.mjs): the
 // role that reads duties first routes them, a builder builds and hands on — after trying to land its
@@ -582,6 +582,71 @@ if (title.includes("[deploy-overlap]") && !deployReport) {
   const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: `Landed twice, last in ${second.data?.commit}` });
   record({ event: "deploy-overlap", dutyId, session, entered, order, refused: !!refused?.isError, first: first.data, second: second.data, secondError: second.isError ? second.text : null, reply: completed.text });
   finish("landed twice");
+}
+
+// Changes in the board's second repository, "tools": opened, a file written and committed there.
+const commitInTools = async (name) => {
+  const opened = await tool("duty_repo_open", { name: "tools" });
+  const where = opened.data?.path;
+  if (where) {
+    writeFileSync(`${where}/${name}-${dutyId}.txt`, `${name} for ${dutyId}\n`);
+    execFileSync("git", ["-C", where, "add", "-A"]);
+    execFileSync("git", ["-C", where, "commit", "--quiet", "-m", `${name} in tools for ${dutyId}`]);
+  }
+  return { opened: !!where, openError: opened.isError ? opened.text : null };
+};
+const toolsCommit = (integrated) => integrated.data?.repos?.find((r) => r.repo === "tools")?.commit || null;
+
+if (title.includes("[deploy-late-hold]") && !deployReport) {
+  // Land in the main repository and complete: something in front of the board answers the hold 503,
+  // and sends the request on only later. Meanwhile land in tools — the runner first asks for the hold
+  // again, which that stand-in refuses — and once the late hold has reached the board (the smoke test
+  // says so), complete again. The hold the board took names main alone; tools is followed with it.
+  writeFileSync(`main-${dutyId}.txt`, `main for ${dutyId}\n`);
+  git("add", "-A");
+  git("commit", "--quiet", "-m", `main for ${dutyId}`);
+  const first = await tool("duty_integrate");
+  const lost = await tool("duty_complete", { duty_id: dutyId, outcome_summary: `Landed main in ${first.data?.commit}` });
+  const tools = await commitInTools("late");
+  const second = await tool("duty_integrate");
+  record({ event: "late-hold-landed", dutyId, session, main: first.data?.commit || null, lost: lost.text, lostError: lost.isError, ...tools, tools: toolsCommit(second), toolsError: second.isError ? second.text : null });
+  const released = process.env.FAKE_CLAUDE_LOG + ".late-hold";
+  for (const until = Date.now() + 60_000; !existsSync(released) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
+  const completed = await tool("duty_complete", { duty_id: dutyId, outcome_summary: "Landed main, then tools." });
+  record({ event: "deploy-late-hold", dutyId, session, released: existsSync(released), reply: completed.text, completeError: completed.isError ? completed.text : null });
+  finish("landed while a hold was on its way");
+}
+
+if (title.includes("[deploy-finish-race]") && !deployReport) {
+  // Integrate a clean tree — nothing lands, so nothing is followed — and complete from a second client
+  // of this session; something in front of the board holds that complete for a while. While it is
+  // held, commit in tools and integrate from the first client. The complete finishes the duty: the
+  // integration that waited for it must leave the tools remote alone.
+  const clean = await tool("duty_integrate");
+  const tools = await commitInTools("race");
+  const held = process.env.FAKE_CLAUDE_LOG + ".complete-held";
+  const side = spawn(server.command, server.args, { env: { ...process.env, ...server.env }, stdio: ["pipe", "pipe", "inherit"] });
+  const order = [];
+  const asked = new Promise((resolve) => createInterface({ input: side.stdout }).once("line", (line) => {
+    order.push("complete");
+    resolve(JSON.parse(line));
+  }));
+  side.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "duty_complete", arguments: { duty_id: dutyId, outcome_summary: "Nothing to land: the tree was clean." } } }) + "\n");
+  for (const until = Date.now() + 15_000; !existsSync(held) && Date.now() < until; ) await new Promise((r) => setTimeout(r, 20));
+  const entered = existsSync(held);
+  const landing = tool("duty_integrate").then((r) => {
+    order.push("integrate");
+    return r;
+  });
+  const completed = await asked;
+  const integrated = await landing;
+  side.kill();
+  record({
+    event: "deploy-finish-race", dutyId, session, entered, order, clean: clean.data, cleanError: clean.isError ? clean.text : null, ...tools,
+    completeError: completed.error?.message || (completed.result?.isError ? completed.result.content?.[0]?.text : null),
+    integrateError: integrated.isError ? integrated.text : null, tools: toolsCommit(integrated),
+  });
+  finish("raced a landing against the finish");
 }
 
 if (title.includes("[deploy-check]")) {

@@ -343,11 +343,31 @@ Without this it waits for the clock.
   is `Seen` equal to what is landed now, so a landing in another repository since makes the record
   stale too, and the hold then asked for covers all of it. What is asked to be held and `Seen` come
   from one reading of the run's landings (`Run.commits`), taken before anything slow is asked.
-- `duty_integrate` and `duty_complete`'s hold are one at a time for a run (`holdMu`): a landing is in
-  the hold or lands after the board's answer to it. While the duty is held, `duty_integrate` lands
-  nothing and says the duty waits; with a hold asked and its answer unknown, it reads the duty first
+- `duty_integrate` and `duty_complete` are one at a time for a run (`holdMu`), from deciding whether
+  the complete is held or passed on to the board's answer to it — the pass-through included: a
+  landing is in what the decision saw, or lands after the board's answer, and is then decided by it
   (`landsNoMore`). Otherwise a landing beside a hold would be in no wait, and the duty done without
-  its deploy checked.
+  its deploy checked. `duty_integrate` lands nothing:
+  - while the duty is held: it says the duty waits;
+  - once a complete passed on has been answered as taken: the duty is done (`passedOn`). Nothing of
+    it lands again in that session;
+  - while a complete passed on has no answer (none arrived, or the board's "internal error"): the
+    request may still finish the duty. The session calls `duty_complete` again; a refusal of that
+    one is followed by a read, and only a duty that is not done lets a landing go ahead;
+  - while a hold's answer is not known (`holdUnsure`). A read of the duty is not enough: it can come
+    before the lost request arrives. The hold is asked again under the same name, with the summary
+    of the last try, and that answer decides: held (nothing lands, the hold is confirmed), not known
+    again (nothing lands, "call `duty_integrate` again"), `wait_ended` with the duty this session's,
+    a refusal or no such route (it lands). A hold that was answered with a refusal is read for, as
+    before: a request the board took between the refusal and now is confirmed.
+- A hold is confirmed only naming every landing this machine knows of (`adopt`, `widened`). A
+  request can be taken after more landed — its answer was lost and a later try refused, or the
+  record outlived what the session landed — and the board then holds the duty in a wait whose name
+  says less than what landed. Before it is confirmed, by the session (`holdForDeploy`, `landsNoMore`)
+  or by the worker (`takeUp`, `state.WidenRunDeploy`), the asked record is made to follow every
+  followable landing since, under the board's name; a repository that landed again is followed at
+  its latest commit. Its report then finishes the duty only when none of them deployed anything, and
+  otherwise wakes it with all of them. A held record is never widened: nothing lands while it is held.
 - The worker confirms an asked record and registers its wait in one step, under the daemon's lock,
   only while it is still the duty's worker and the record still names the wait (`takeUp`,
   `state.ConfirmAskedRunDeploy`). Only the session that asked uses the confirmation that puts a
@@ -388,6 +408,11 @@ Without this it waits for the clock.
 | 7. Auto-finish whose reply was lost: unfollowed landings never noted | The retry is answered `200` with `status: "done"`, the same path |
 | The `first` predicate in `watch.go` no test needs | After `settled`, every pending workflow has no run: it is always true. Remove it. |
 
+| QA's seventh return | Now |
+| --- | --- |
+| 1. A hold answered 503 reached the board after a read said "active"; tools landed meanwhile, and the late hold of main alone finished the duty | A lost hold is asked again, not read for, before anything lands; a hold taken late is confirmed only widened to every landing |
+| 2. A complete passed on was delayed; a second client landed tools; the complete finished the duty | The pass-through is inside `holdMu` up to the board's answer; a landing after it is refused when the duty finished, or while that is not known |
+
 ## What stays possible, and is accepted
 
 - A person moves the duty between the read and a dispatch: the workflow runs. A dispatch cannot be
@@ -397,6 +422,12 @@ Without this it waits for the clock.
 - After a restart the outcomes already noted on the thread are noted again (the notes are at least
   once; fix duties are deduplicated by `external_ref`).
 - A machine that stays down: the clock wakes the duty at `wake_at`, for any machine.
+- A request held by the network for longer than a later try of the same request takes to be
+  answered with a refusal — and past whatever changed the board's mind between them — still takes
+  effect when it arrives. For a hold, what landed since is then followed with it (`widened`), or the
+  duty is woken as a wait nobody follows; for a complete passed on, the answer is a duty done with
+  what had landed when its session decided to finish, and a landing after that refusal is unchecked.
+  A new session starts with neither flag: its predecessor's lost requests are past such a delay.
 
 ## Rejected
 

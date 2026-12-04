@@ -57,9 +57,17 @@ type Run struct {
 	repoMu     sync.Mutex // serializes worktree operations and protects landed, followed and held
 	landed     map[string]string
 	followed   map[string]string // repository → the last commit a deploy wait followed
-	// holdMu lets one duty_complete at a time ask for the duty to be held for its deploy, and keeps
-	// duty_integrate from landing anything while one does.
+	// holdMu makes a duty_complete — asking for the duty to be held for its deploy, or passing the
+	// complete on to the board — and a duty_integrate one at a time: a landing waits for the board's
+	// answer to a complete in flight, and is then decided by it. It guards the three fields below.
 	holdMu sync.Mutex
+	// holdSummary is the outcome summary the last hold was asked with; holdUnsure is the board's
+	// answer to that hold not being known, so that the request may still reach the board and take
+	// effect. Nothing lands until a hold asked again under the same name has been answered.
+	holdSummary string
+	holdUnsure  bool
+	// finish is what became of the last complete passed on to the board (see passedOn).
+	finish finishState
 	// Child is a duty whose work is delivered through its parent's landing, never its own.
 	Child bool
 

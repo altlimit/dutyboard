@@ -20,7 +20,9 @@
 //   - on a board that checks each deploy before a duty is done, a landing CI deploys is held, followed
 //     through scripts/fake-gh.mjs, and the same conversation is woken with how it went — or the duty is
 //     completed with no second session when nothing deployed; a daemon restarted while it follows a
-//     deploy, or before it learned whether the board held the duty, still has the deploy checked.
+//     deploy, or before it learned whether the board held the duty, still has the deploy checked; a
+//     hold that reaches the board late, after tools landed, has tools checked too, and a complete
+//     passed on finishes the duty before a landing waiting for it can push.
 
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -159,26 +161,56 @@ async function main() {
   await call("/connect/approve", { user_code: started.user_code }, human);
   const paired = await call("/connect/poll", { device_code: started.device_code });
   execFileSync("mkdir", ["-p", home]);
-  // The daemon reaches the board through a stand-in, which can hold a request so that it never
-  // arrives: what the network does to a hold whose answer the daemon then never learns.
-  const between = { hold: null, held: [] };
+  // The daemon reaches the board through a stand-in, which does to a request what the network can:
+  //   hold     — never forwarded, never answered: the daemon's request times out or dies with it;
+  //   late     — the next request to the path is answered 503 at once, and sent on to the board only
+  //              when the test releases it (between.release());
+  //   refuse   — the next request to the path is answered 409 at once, and never sent on;
+  //   delay    — the next MCP call of a duty's duty_complete is held for a while, marker written,
+  //              and then sent on, its answer returned.
+  const between = { hold: null, held: [], late: null, parked: [], refuse: null, delay: null };
+  between.release = async () => {
+    const parked = between.parked.splice(0);
+    for (const send of parked) await send();
+    return parked.length;
+  };
+  const answerWith = (res, status, code, message) => {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { code, message } }));
+  };
   const standIn = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     if (between.hold && req.url.endsWith(between.hold)) {
       between.held.push(req.url);
-      return; // never forwarded, never answered: the daemon's request times out or dies with it
+      return;
+    }
+    const body = Buffer.concat(chunks);
+    const headers = { ...req.headers };
+    delete headers.host;
+    delete headers["content-length"];
+    const send = () => fetch(API + req.url, { method: req.method, headers, body: req.method === "GET" || req.method === "HEAD" ? undefined : body });
+    if (between.late && req.url.endsWith(between.late)) {
+      between.late = null;
+      between.parked.push(() => send().then((r) => r.arrayBuffer()));
+      return answerWith(res, 503, "unavailable", "the stand-in answered for the board, which has not seen this request yet");
+    }
+    if (between.refuse && req.url.endsWith(between.refuse)) {
+      between.refuse = null;
+      return answerWith(res, 409, "conflict", "refused on the way, by the stand-in in front of the board");
+    }
+    if (between.delay && req.url.endsWith("/mcp") && body.includes('"duty_complete"') && body.includes(between.delay.duty)) {
+      const { ms, marker } = between.delay;
+      between.delay = null;
+      writeFileSync(marker, "");
+      await sleep(ms);
     }
     try {
-      const headers = { ...req.headers };
-      delete headers.host;
-      delete headers["content-length"];
-      const answer = await fetch(API + req.url, { method: req.method, headers, body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(chunks) });
+      const answer = await send();
       res.writeHead(answer.status, { "content-type": answer.headers.get("content-type") || "application/json" });
       res.end(Buffer.from(await answer.arrayBuffer()));
     } catch (err) {
-      res.writeHead(502, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: { code: "stand_in", message: String(err) } }));
+      answerWith(res, 502, "stand_in", String(err));
     }
   });
   // The daemon's live connection goes to the same origin: passed through as it is.
@@ -875,6 +907,73 @@ async function main() {
         !!overlapDone && overlapWoken?.deployReport === `Deployed: deploy.yml passed for ${laterCommit.slice(0, 12)} — https://github.example/smoke/actions/runs/75`,
         overlapWoken,
       );
+
+      // --- landing and finishing, with two repositories ----------------------------------------
+      // The board's second repository, tools, deploys too: its runs pass, and the main repository's
+      // never start.
+      const checkedWithTools = (deploy) => call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: true }, repos: [{ name: "tools", repo_url: `file://${toolsRemote}`, deploy }] } }, human);
+      await checkedWithTools({ method: "ci", workflows: ["tools.yml"] });
+      scriptGH({ auth: true, runs: [], remotes: { "tools.git": [{ id: 77, path: ".github/workflows/tools.yml", status: "completed", conclusion: "success" }] } });
+      await sleep(3000);
+      const toolsHead = () => sh("git", ["--git-dir", toolsRemote, "rev-parse", "main"]).trim();
+
+      // A hold of the main landing is answered 503 by something in front of the board, which sends
+      // it on later. The session lands in tools meanwhile: the hold is asked again first, and that
+      // try is refused on the way, so the landing goes ahead. The late hold then reaches the board,
+      // naming main alone: tools reached its remote, so its deploy must be checked before Done.
+      between.late = "/duty/deploy-wait";
+      between.refuse = "/duty/deploy-wait";
+      const lateHold = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] [deploy-late-hold] Land in tools while a hold is on its way", brief: "Anything." }, human);
+      const lateLanded = await until("tools landed while a hold was on its way", () => events(log).find((e) => e.event === "late-hold-landed" && e.dutyId === lateHold.duty_id), 90_000);
+      const lateMain = lateLanded?.main || "";
+      const lateTools = lateLanded?.tools || "";
+      check(
+        "a hold answered 503 is asked again before tools lands, and the landing goes ahead once that try is refused",
+        lateLanded?.lostError === true && /call duty_complete again/.test(lateLanded.lost || "") && !lateLanded.toolsError && !!lateTools &&
+          toolsHead() === lateTools && between.parked.length === 1 && between.refuse === null,
+        lateLanded,
+      );
+      check("and the board has not seen the first hold yet", (await get(lateHold.duty_id)).status === "active");
+      await between.release();
+      const lateTaken = await until("the late hold taken", async () => (await get(lateHold.duty_id)).waiting_on === "deploy", 20_000);
+      writeFileSync(log + ".late-hold", "");
+      const lateEvent = await until("completed again", () => events(log).find((e) => e.event === "deploy-late-hold" && e.dutyId === lateHold.duty_id), 30_000);
+      check(
+        "the late hold of main alone is taken up following tools too",
+        !!lateTaken && lateEvent?.reply === `Not done yet: this board checks each deploy before a duty is done. The runner is following deploy.yml for ${lateMain.slice(0, 12)}; tools.yml for ${lateTools.slice(0, 12)} in \`tools\` and will wake this conversation with its outcome. Stop now.`,
+        lateEvent,
+      );
+      const lateWoken = await until("woken with the tools deploy", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === lateHold.duty_id), 60_000);
+      const lateDone = await until("the late-hold duty done", async () => {
+        const d = await get(lateHold.duty_id);
+        return d.status === "done" && d;
+      }, 30_000);
+      check(
+        "tools reached its remote, so the duty is woken to check its deploy, in the same conversation, before it is done",
+        lateWoken?.resumed === true && lateWoken.session === lateLanded?.session &&
+          (lateWoken.deployReport || "").includes(`Deployed: tools.yml passed for ${lateTools.slice(0, 12)} in \`tools\` — https://github.example/smoke/actions/runs/77`) &&
+          (lateWoken.deployReport || "").includes(`Nothing to deploy for ${lateMain.slice(0, 12)}: deploy.yml did not start for this commit.`) &&
+          lateDone?.outcome_summary === "Checked the deployed work: it is live." && sessions(lateHold.duty_id) === 2,
+        { lateWoken, lateDone },
+      );
+
+      // A clean tree is integrated — nothing lands, so the complete is passed on — and something in
+      // front of the board holds that complete. Meanwhile the session commits in tools and integrates
+      // from a second client. The complete finishes the duty: the landing waits for it, and then must
+      // leave the tools remote alone.
+      const toolsBefore = toolsHead();
+      const race = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] [deploy-finish-race] Finish a clean tree while tools lands", brief: "Anything." }, human);
+      between.delay = { duty: race.duty_id, ms: 2500, marker: log + ".complete-held" };
+      const raceEvent = await until("the finish raced", () => events(log).find((e) => e.event === "deploy-finish-race" && e.dutyId === race.duty_id), 90_000);
+      const raceDone = await get(race.duty_id);
+      check(
+        "a complete passed on for a clean tree finishes the duty, and a landing that waited for it leaves the tools remote alone",
+        raceEvent?.entered === true && !raceEvent.cleanError && raceEvent.order?.join(",") === "complete,integrate" && !raceEvent.completeError &&
+          /^nothing was landed: this duty is complete/.test(raceEvent.integrateError || "") && !raceEvent.tools && toolsHead() === toolsBefore &&
+          raceDone.status === "done" && raceDone.outcome_summary === "Nothing to land: the tree was clean." && sessions(race.duty_id) === 1,
+        { raceEvent, status: raceDone.status, summary: raceDone.outcome_summary },
+      );
+      await checkedWithTools({});
 
       // As it was for the checks that follow: the box unticked, the GitHub CLI signed out.
       await call("/projects/profile", { project_id: boardId, profile: { deploy: { method: "ci", workflow: "deploy.yml", check_after: false } } }, human);

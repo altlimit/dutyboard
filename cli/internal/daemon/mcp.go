@@ -271,12 +271,21 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 	if reply, handled := d.localTool(ctx, s, msg.ID, p.Name, p.Arguments); handled {
 		return reply, nil
 	}
-	if p.Name == "duty_complete" {
+	// finishing is the run whose complete goes to the board from here: what the board answers decides
+	// whether anything of it lands again (passedOn).
+	var finishing *Run
+	if p.Name == "duty_complete" && s.run != nil {
+		// Deciding whether a complete is held or passed on, and passing it on, are one step against
+		// duty_integrate (holdMu): a landing waits for the board's answer to this complete and is then
+		// decided by it, so it is either in what the decision saw or refused.
+		s.run.holdMu.Lock()
+		defer s.run.holdMu.Unlock()
 		// On a board that checks each deploy before a duty is done, a duty whose landing deploys waits
 		// for that deploy instead: the board is not told it is complete.
 		if reply, held := d.holdForDeploy(ctx, s, msg.ID, p.Arguments); held {
 			return reply, nil
 		}
+		finishing = s.run
 	}
 	if s.run != nil && s.run.Files && s.run.Kind != "note_review" && p.Name == "duty_complete" {
 		// What the task made goes on the duty before the duty says it is done, so a person told it is
@@ -328,7 +337,11 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 	params, _ := json.Marshal(p)
 	msg.Params = params
 	forwarded, _ := json.Marshal(msg)
-	return d.forwardMCP(ctx, s, forwarded)
+	reply, err := d.forwardMCP(ctx, s, forwarded)
+	if finishing != nil {
+		d.passedOn(ctx, finishing, reply, err)
+	}
+	return reply, err
 }
 
 // guard refuses what a headless session may not do. It answers the refusal as the agent will read it.
@@ -530,11 +543,11 @@ func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, 
 			return toolText(id, "this board has no repository, so there is nothing to integrate: put what the task produced in out/ and call duty_complete", true), true
 		}
 		run := s.run
-		// One at a time with duty_complete asking for the duty to be held for its deploy, and not at
-		// all once it is held.
+		// One at a time with duty_complete — asking for a hold, or passing a complete on — and decided
+		// by what the board answered it (landsNoMore).
 		run.holdMu.Lock()
 		defer run.holdMu.Unlock()
-		if words, held := d.landsNoMore(ctx, run); held {
+		if words, held := d.landsNoMore(ctx, run, s.agent); held {
 			return toolText(id, words, true), true
 		}
 		v := d.view(run.Board)

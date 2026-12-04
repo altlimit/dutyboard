@@ -322,16 +322,18 @@ func TestAWaitThatEndedIsNotHeldAgain(t *testing.T) {
 	})
 }
 
-// A hold was asked for and nothing is known of it; then the session lands more. What became of the
-// first hold is read before another is asked for under another name.
+// A hold was asked for and nothing is known of it; then more lands (here behind the bridge's back:
+// duty_integrate itself lands nothing until the hold is answered). What became of the first hold is
+// read before another is asked for under another name, and a hold the board took after all follows
+// what landed since: the wait keeps the board's name and follows the later commit.
 func TestLandingMoreAfterAHoldWasAsked(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		fault fault
-		want  string // what the hold after the second landing follows
+		first bool // the wait held is the first hold's
 	}{
-		{"the first hold was taken", fault{lose: true}, "deploy-site.yml for 0123456789ab"},
-		{"the first hold never arrived", fault{never: true}, "deploy-site.yml for fedcba987654"},
+		{"the first hold was taken", fault{lose: true}, true},
+		{"the first hold never arrived", fault{never: true}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newWaitFixture(t)
@@ -344,12 +346,13 @@ func TestLandingMoreAfterAHoldWasAsked(t *testing.T) {
 				t.Fatalf("with the duty unreadable, duty_complete answered %q", text)
 			}
 			text, isError := f.complete("Shipped more")
-			if isError || !strings.Contains(text, tc.want) {
-				t.Fatalf("duty_complete answered %q (error %t); want it held for %s", text, isError, tc.want)
+			if isError || !strings.Contains(text, "deploy-site.yml for fedcba987654") {
+				t.Fatalf("duty_complete answered %q (error %t); want it held for the later commit", text, isError)
 			}
 			rec, _ := f.record()
-			if seen := f.board.seen(); len(seen.holds) != 1 || seen.status != "blocked" || rec.Deploy == nil || !rec.Deploy.Held || rec.Deploy.ID != seen.wait.ID {
-				t.Fatalf("holds = %d, the duty is %s in %+v, record %+v; want one wait, the record's", len(seen.holds), seen.status, seen.wait, rec.Deploy)
+			if seen := f.board.seen(); len(seen.holds) != 1 || seen.status != "blocked" || rec.Deploy == nil || !rec.Deploy.Held || rec.Deploy.ID != seen.wait.ID ||
+				(rec.Deploy.ID == f.firstWait()) != tc.first || len(rec.Deploy.Landings) != 1 || rec.Deploy.Landings[0].Commit != nextSHA || rec.Followed[""] != nextSHA {
+				t.Fatalf("holds = %d, the duty is %s in %+v, record %+v; want one wait, the record's, following the later commit", len(seen.holds), seen.status, seen.wait, rec.Deploy)
 			}
 		})
 	}
@@ -443,7 +446,7 @@ func TestADisplacedWorkerRestoresNothing(t *testing.T) {
 	if rec, _ := f.record(); rec.Deploy != nil {
 		t.Fatalf("the fixture's session left the wait on record: %+v", rec.Deploy)
 	}
-	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait); taken || old.wait != nil {
+	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait, false); taken || old.wait != nil {
 		t.Fatal("a displaced worker took the wait up")
 	}
 	rec, _ = f.record()
@@ -472,7 +475,7 @@ func TestADisplacedWorkerRestoresNothing(t *testing.T) {
 	f.d.mu.Lock()
 	delete(f.d.waits, f.run.DutyID)
 	f.d.mu.Unlock()
-	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait); taken {
+	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait, false); taken {
 		t.Fatal("a displaced worker confirmed what a later session asked")
 	}
 	if rec, _ := f.record(); rec.Deploy == nil || rec.Deploy.Held || len(rec.Followed) != 0 {
@@ -496,7 +499,7 @@ func TestADisplacedWorkerRestoresNothing(t *testing.T) {
 	}
 	// Nor does a worker still registered take up a wait the record no longer names.
 	f.d.waits = map[string]*waitWorker{f.run.DutyID: old}
-	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait); taken {
+	if taken, _ := f.d.takeUp(f.run.DutyID, old, &asked, wait, false); taken {
 		t.Fatal("a worker took up a wait that is not on record")
 	}
 	if rec, _ := f.record(); rec.Deploy != nil && rec.Deploy.ID == asked.ID && rec.Deploy.Held && rec.Followed[""] == "" {

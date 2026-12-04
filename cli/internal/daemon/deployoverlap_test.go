@@ -138,7 +138,7 @@ func TestIntegratingAndHolding(t *testing.T) {
 		}
 	})
 
-	t.Run("a hold whose answer was lost is read for: the board holds the duty, so nothing lands", func(t *testing.T) {
+	t.Run("a hold whose answer was lost is asked again: the board holds the duty, so nothing lands", func(t *testing.T) {
 		f := newWaitFixture(t)
 		f.net.add("/duty/deploy-wait", fault{lose: true})
 		if text, isError := f.complete("Shipped it"); !isError || !strings.Contains(text, "call duty_complete again") {
@@ -151,13 +151,12 @@ func TestIntegratingAndHolding(t *testing.T) {
 		}
 	})
 
-	t.Run("and when that read fails, nothing lands either", func(t *testing.T) {
+	t.Run("and when that answer is lost too, nothing lands either", func(t *testing.T) {
 		f := newWaitFixture(t)
-		f.net.add("/duty/deploy-wait", fault{lose: true})
+		f.net.add("/duty/deploy-wait", fault{lose: true}, fault{status: 503})
 		f.complete("Shipped it")
-		f.net.add("/duty/get", fault{status: 503})
 		if text, isError := f.integrate(); !isError || !strings.Contains(text, "call duty_integrate again") {
-			t.Fatalf("duty_integrate answered %q with the duty unread", text)
+			t.Fatalf("duty_integrate answered %q with the hold's answer unknown", text)
 		}
 	})
 

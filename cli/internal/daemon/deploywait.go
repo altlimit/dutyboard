@@ -529,7 +529,8 @@ func unknown(err error) bool {
 // holdForDeploy asks the board to hold a session's duty_complete when its duty landed something
 // this machine can follow the deploy of, on a board that checks each deploy before a duty is done.
 // It answers the reply for the session and true, or false when the complete goes to the board as it
-// is. It asks, and no more: following and reporting are the worker's (driveWait).
+// is. It asks, and no more: following and reporting are the worker's (driveWait). The caller holds
+// the run's holdMu until the complete has gone to the board, or not.
 //
 // A complete is passed on in exactly three cases: nothing to follow; the board says this landing's
 // wait was held and has ended, and the duty is this session's again; and a board with no such route,
@@ -539,8 +540,6 @@ func (d *Daemon) holdForDeploy(ctx context.Context, s *session, id json.RawMessa
 	if run == nil {
 		return nil, false
 	}
-	run.holdMu.Lock()
-	defer run.holdMu.Unlock()
 	again := func(why string, err error) (json.RawMessage, bool) {
 		d.log.Printf("holding %s for its deploy: %s: %v", run.DutyID, why, err)
 		return toolText(id, "this board checks each deploy before a duty is done, and the runner could not learn whether the board holds this duty for its deploy ("+run.mask(err.Error())+") — call duty_complete again", true), true
@@ -549,7 +548,10 @@ func (d *Daemon) holdForDeploy(ctx context.Context, s *session, id json.RawMessa
 		return toolText(id, "this board checks each deploy before a duty is done, and it did not take this duty to wait for its deploy, so the duty is not complete: "+run.mask(words), true), true
 	}
 	held := func(rec *state.DeployWait) (json.RawMessage, bool) {
-		d.confirm(run, rec)
+		rec, err := d.adopt(ctx, run, rec)
+		if err != nil {
+			return again("recording what the board holds", err)
+		}
 		d.log.Printf("%s: %q landed; held until %s settles", run.Board, clip(run.mask(run.Title), 60), run.mask(waitingFor(landingsOf(run.Board, run.DutyID, rec))))
 		return toolText(id, heldAnswer(run, rec), false), true
 	}
@@ -565,12 +567,14 @@ func (d *Daemon) holdForDeploy(ctx context.Context, s *session, id json.RawMessa
 	case rec != nil && maps.Equal(rec.Seen, landed):
 		// Asked before, and nothing has landed since, in any repository: asked again as it was.
 	case rec != nil:
-		// Asked before, and the session has landed more since: what became of that hold comes first.
+		// Asked before, and more has landed since: what became of that hold comes first. When the board
+		// holds the duty in it after all, it is adopted with everything landed since (adopt).
 		duty, err := d.api.Get(ctx, run.Board, run.DutyID)
 		if err != nil {
 			return again("reading the duty", err)
 		}
 		if d.waitsHere(duty) == rec.ID {
+			run.holdUnsure = false
 			return held(rec)
 		}
 		if _, err := state.ForgetRunDeploy(run.DutyID, rec.ID); err != nil {
@@ -594,76 +598,253 @@ func (d *Daemon) holdForDeploy(ctx context.Context, s *session, id json.RawMessa
 	}
 
 	summary, _ := args["outcome_summary"].(string)
-	following := cutEnd(run.mask(waitingFor(landingsOf(run.Board, run.DutyID, rec))), 490)
 	// The summary goes as it is, masked: the board keeps 4,000 characters of it and refuses more,
 	// as it does for any completion.
-	_, err := d.api.HoldForDeploy(ctx, run.Board, run.DutyID, s.agent, rec.ID, run.mask(summary), following)
+	run.holdSummary = run.mask(summary)
+	answer := d.askHold(ctx, run, s.agent, rec)
+	switch answer.outcome {
+	case holdTaken:
+		return held(rec)
+	case holdUnknown:
+		return again(answer.why, answer.err)
+	case holdEnded:
+		if answer.ours {
+			return nil, false
+		}
+	case holdNoRoute:
+		return nil, false
+	}
+	// Refused: the record stays asked, and nothing is passed on. A refusal to hold does not say the
+	// board would refuse to finish.
+	return refusal(answer.words)
+}
+
+// What became of asking the board to hold a duty in a wait (askHold).
+type holdOutcome int
+
+const (
+	holdTaken   holdOutcome = iota // the board holds the duty in the wait, now or already
+	holdUnknown                    // nothing is known of what the board did: the request may still take effect
+	holdEnded                      // the wait was held and has ended: it is never held again
+	holdNoRoute                    // the board has no such route, and the duty is active and the session's
+	holdRefused                    // the board refused, in words
+)
+
+type holdAnswer struct {
+	outcome holdOutcome
+	words   string // the board's, for a refusal
+	ours    bool   // holdEnded: the duty is active, and the asking agent's
+	why     string // holdUnknown: what could not be learned
+	err     error
+}
+
+// askHold asks the board to hold the run's duty in the wait rec, with the summary the session last
+// completed with, and says what the board did, from its answer and, for a 404, a read. A wait that
+// ended is cleared from the record and its commits counted as followed; a board with no such route
+// leaves nothing on record. Whether the answer is known is kept on the run (holdUnsure): a request
+// whose answer was lost can still reach the board and hold the duty, so nothing lands until a later
+// one is answered. The caller holds the run's holdMu, and confirms a hold that was taken (adopt).
+func (d *Daemon) askHold(ctx context.Context, run *Run, agent string, rec *state.DeployWait) (answer holdAnswer) {
+	defer func() { run.holdUnsure = answer.outcome == holdUnknown }()
+	following := cutEnd(run.mask(waitingFor(landingsOf(run.Board, run.DutyID, rec))), 490)
+	_, err := d.api.HoldForDeploy(ctx, run.Board, run.DutyID, agent, rec.ID, run.holdSummary, following)
 	var refused *board.Error
 	switch {
 	case err == nil:
-		return held(rec)
-	case unknown(err):
-		return again("asking the board", err)
-	case !errors.As(err, &refused):
-		return again("asking the board", err)
+		return holdAnswer{outcome: holdTaken}
+	case unknown(err) || !errors.As(err, &refused):
+		return holdAnswer{outcome: holdUnknown, why: "asking the board", err: err}
 	case refused.Status == http.StatusConflict && board.RefusalOf(err).Reason == "wait_ended":
 		// This landing's wait was held, and has ended: it is not waited for twice.
 		d.confirm(run, rec)
 		if _, err := state.EndRunDeploy(run.DutyID, rec.ID); err != nil {
 			d.log.Printf("clearing the deploy %s waited for: %v", run.DutyID, err)
 		}
-		if said := board.RefusalOf(err); said.Status == "active" && said.AgentID == s.agent {
-			return nil, false
-		}
-		return refusal(refused.Message)
+		said := board.RefusalOf(err)
+		return holdAnswer{outcome: holdEnded, words: refused.Message, ours: said.Status == "active" && said.AgentID == agent}
 	case refused.Status == http.StatusNotFound:
 		// No such route on an older board, or no such duty: a read says which, and whether an
 		// earlier try was taken before the board lost the route.
 		duty, readErr := d.api.Get(ctx, run.Board, run.DutyID)
 		switch {
 		case board.IsStatus(readErr, http.StatusNotFound):
-			return refusal(refused.Message)
+			return holdAnswer{outcome: holdRefused, words: refused.Message}
 		case readErr != nil:
-			return again("reading the duty", readErr)
+			return holdAnswer{outcome: holdUnknown, why: "reading the duty", err: readErr}
 		case d.waitsHere(duty) == rec.ID:
-			return held(rec)
-		case duty.Status == "active" && duty.AssignedAgentID == s.agent:
+			return holdAnswer{outcome: holdTaken}
+		case duty.Status == "active" && duty.AssignedAgentID == agent:
 			if _, err := state.ForgetRunDeploy(run.DutyID, rec.ID); err != nil {
-				return again("forgetting the hold", err)
+				return holdAnswer{outcome: holdUnknown, why: "forgetting the hold", err: err}
 			}
 			d.sayChanged("deploy-checks:"+run.Board, fmt.Sprintf("%s checks each deploy before a duty is done, but its DutyBoard is too old to hold one: duties complete on landing until it is upgraded", run.Board))
-			return nil, false
+			return holdAnswer{outcome: holdNoRoute}
 		}
-		return refusal("the board has no way to hold this duty, and the duty is " + duty.Status)
+		return holdAnswer{outcome: holdRefused, words: "the board has no way to hold this duty, and the duty is " + duty.Status}
 	}
-	// Refused: the record stays asked, and nothing is passed on. A refusal to hold does not say the
-	// board would refuse to finish.
-	return refusal(refused.Message)
+	return holdAnswer{outcome: holdRefused, words: refused.Message}
 }
 
-// landsNoMore is what a session is told when it integrates while its duty is held for its deploy,
-// and true; false when the duty is not held and integrating goes ahead. The caller holds the run's
-// holdMu, as holdForDeploy does: a landing never overlaps a hold being asked for, so every landing is
-// either in what the hold was asked for or lands after the board has answered. What lands while the
-// duty waits would be in no wait at all, and the duty done without its deploy checked.
-func (d *Daemon) landsNoMore(ctx context.Context, run *Run) (string, bool) {
+// adopt confirms that the board holds the run's duty in the asked wait rec, made to name everything
+// the run has landed (widened), and answers the wait as confirmed. The caller holds holdMu, so
+// nothing lands meanwhile.
+func (d *Daemon) adopt(ctx context.Context, run *Run, rec *state.DeployWait) (*state.DeployWait, error) {
+	if wider, widened := d.widened(ctx, run, rec); widened {
+		ok, err := state.WidenRunDeploy(run.DutyID, rec.ID, wider.Landings, wider.Seen)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			d.log.Printf("%s: the board holds %s for an earlier hold; it follows what landed since too", run.Board, run.DutyID)
+		}
+		rec = wider
+	}
+	d.confirm(run, rec)
+	return rec, nil
+}
+
+// widened is the asked wait rec made to follow every landing of the run it does not follow yet: the
+// board took a hold whose request was sent before more landed — its answer was lost, or a refusal
+// was answered to a later try — and once it holds the duty, the duty is finished or woken by this
+// wait's report alone. A wait that names less than what landed could finish the duty with a landing
+// unchecked. The name stays: it is the board's. A repository that landed again is followed at its
+// latest commit, which is what its deploy now is. It answers false when nothing landed since rec was
+// asked, or nothing of it is followable.
+func (d *Daemon) widened(ctx context.Context, run *Run, rec *state.DeployWait) (*state.DeployWait, bool) {
+	landed, unfollowed := run.commits()
+	if maps.Equal(rec.Seen, landed) {
+		return rec, false
+	}
+	wider := *rec
+	wider.Seen = landed
+	wider.Landings = slices.Clone(rec.Landings)
+	for _, l := range recordLandings(d.followable(ctx, d.landings(ctx, run, d.view(run.Board), unfollowed))) {
+		i := slices.IndexFunc(wider.Landings, func(x state.DeployLanding) bool { return x.Repo == l.Repo })
+		switch {
+		case i < 0:
+			wider.Landings = append(wider.Landings, l)
+		case wider.Landings[i].Commit != l.Commit:
+			wider.Landings[i] = l
+		}
+	}
+	return &wider, true
+}
+
+// finishState is what became of the last complete a session passed on to the board.
+type finishState int
+
+const (
+	finishNone    finishState = iota // none was passed on, or the board refused the last one
+	finishUnknown                    // its answer was lost: it may still finish the duty
+	finishDone                       // the board finished the duty
+)
+
+// passedOn takes the board's answer to a complete the session passed on (reply, or err when none
+// arrived), with the run's holdMu still held: an integration waiting for it then sees what it did.
+// Once the board has finished the duty nothing of it lands again, and while that is not known — the
+// request may still arrive and finish it — nothing lands until a later complete is answered.
+func (d *Daemon) passedOn(ctx context.Context, run *Run, reply json.RawMessage, err error) {
+	var answer struct {
+		Result *struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	switch {
+	case err != nil || len(reply) == 0 || json.Unmarshal(reply, &answer) != nil || answer.Result == nil:
+		// No answer, or not the tool's: whether the board took it is not known.
+		if run.finish != finishDone {
+			run.finish = finishUnknown
+		}
+	case !answer.Result.IsError:
+		run.finish = finishDone
+	case len(answer.Result.Content) > 0 && strings.HasPrefix(answer.Result.Content[0].Text, "internal error"):
+		// The board failed while it was at it: whether it wrote is not known.
+		if run.finish != finishDone {
+			run.finish = finishUnknown
+		}
+	case run.finish == finishUnknown:
+		// Refused now; an earlier complete whose answer was lost may have finished the duty since.
+		duty, readErr := d.api.Get(ctx, run.Board, run.DutyID)
+		switch {
+		case readErr != nil:
+			d.log.Printf("reading %s after its complete was refused: %v", run.DutyID, readErr)
+		case duty.Status == "done" || duty.Status == "failed":
+			run.finish = finishDone
+		default:
+			run.finish = finishNone
+		}
+	case run.finish != finishDone:
+		run.finish = finishNone
+	}
+}
+
+// landsNoMore is what a session is told when it integrates and nothing may land, and true; false when
+// integrating goes ahead. The caller holds the run's holdMu, as a duty_complete does from deciding
+// to its answer: so every landing is either in what a hold asked for, or lands after the board has
+// answered — never beside a complete the board may still take. Nothing lands:
+//
+//   - once a complete passed on has finished the duty, or while its answer is not known;
+//   - while the duty waits for its deploy: it would be in no wait, and the duty done unchecked;
+//   - while a hold's answer is not known. The hold is asked again under the same name, which the
+//     board answers as it answered the first, until an answer says what the board did. A read is
+//     not enough: it can come before the lost request arrives.
+func (d *Daemon) landsNoMore(ctx context.Context, run *Run, agent string) (string, bool) {
+	switch run.finish {
+	case finishDone:
+		return "nothing was landed: this duty is complete on the board, and nothing more of it lands. Stop now.", true
+	case finishUnknown:
+		return "nothing was landed: the runner could not learn whether the board took this duty's duty_complete, which may still finish it — call duty_complete again; nothing more lands until the board has answered it", true
+	}
 	rec := deployRecord(run.DutyID)
 	if rec == nil {
 		return "", false
 	}
-	if !rec.Held {
-		// Asked for, and the answer never learned: a read says whether the board holds the duty.
-		duty, err := d.api.Get(ctx, run.Board, run.DutyID)
-		if err != nil {
-			return "nothing was landed: this board checks each deploy before a duty is done, and the runner could not learn whether the board holds this duty for its deploy (" + run.mask(err.Error()) + ") — call duty_integrate again", true
-		}
-		if d.waitsHere(duty) != rec.ID {
-			return "", false
-		}
-		d.confirm(run, rec)
+	waits := func(rec *state.DeployWait) (string, bool) {
+		return "nothing was landed: this duty waits for its deploy, and nothing more of it lands until then. The runner is following " +
+			cutEnd(run.mask(waitingFor(landingsOf(run.Board, run.DutyID, rec))), 490) + " and will wake this conversation with its outcome. Stop now.", true
 	}
-	return "nothing was landed: this duty waits for its deploy, and nothing more of it lands until then. The runner is following " +
-		cutEnd(run.mask(waitingFor(landingsOf(run.Board, run.DutyID, rec))), 490) + " and will wake this conversation with its outcome. Stop now.", true
+	unsure := func(err error) (string, bool) {
+		return "nothing was landed: this board checks each deploy before a duty is done, and the runner could not learn whether the board holds this duty for its deploy (" + run.mask(err.Error()) + ") — call duty_integrate again", true
+	}
+	if rec.Held {
+		return waits(rec)
+	}
+	if run.holdUnsure {
+		// The hold's answer was lost: it is asked again, and its answer decides.
+		answer := d.askHold(ctx, run, agent, rec)
+		switch answer.outcome {
+		case holdTaken:
+			rec, err := d.adopt(ctx, run, rec)
+			if err != nil {
+				return unsure(err)
+			}
+			return waits(rec)
+		case holdUnknown:
+			return unsure(answer.err)
+		case holdEnded:
+			if !answer.ours {
+				return "nothing was landed: " + run.mask(answer.words), true
+			}
+		}
+		// Ended with the duty this session's, refused, or no such route: the board holds nothing.
+		return "", false
+	}
+	// Asked, and answered: a read says whether the board holds the duty after all.
+	duty, err := d.api.Get(ctx, run.Board, run.DutyID)
+	if err != nil {
+		return unsure(err)
+	}
+	if d.waitsHere(duty) != rec.ID {
+		return "", false
+	}
+	rec, err = d.adopt(ctx, run, rec)
+	if err != nil {
+		return unsure(err)
+	}
+	return waits(rec)
 }
 
 // waitWorker is the one worker driving a duty's wait.
@@ -834,12 +1015,19 @@ func (d *Daemon) driveWait(ctx, wctx context.Context, id string, w *waitWorker) 
 		return
 	}
 
-	// 2. Follow what was asked.
+	// 2. Follow what was asked — and, for a hold only asked, what landed after it was asked: the board
+	// took the request late, and this wait's report is what finishes or wakes the duty (widened).
+	widened := false
+	if !held.Held {
+		if wider, ok := d.widened(ctx, run, &held); ok {
+			held, widened = *wider, true
+		}
+	}
 	landings := landingsOf(rec.Board, id, &held)
 	wait := newDeployWait(held.ID, time.UnixMilli(held.Since), landings, run.mask)
 	wait.opts = d.followOptions()
 	for attempt := 1; ; attempt++ {
-		taken, err := d.takeUp(id, w, &held, wait)
+		taken, err := d.takeUp(id, w, &held, wait, widened)
 		if err == nil && !taken {
 			return
 		}
@@ -955,13 +1143,25 @@ func (d *Daemon) reportRefused(ctx context.Context, boardID, duty string, err er
 // confirms nothing, restores nothing and follows nothing. A record confirmed already is not written
 // again: a wait that is followed does not depend on the state file taking a write that changes
 // nothing. An error is the record not taking the write, and the wait still the worker's to take up.
-func (d *Daemon) takeUp(duty string, w *waitWorker, held *state.DeployWait, wait *deployWait) (bool, error) {
+// widened is held made to name what landed after it was asked, written with the confirmation.
+func (d *Daemon) takeUp(duty string, w *waitWorker, held *state.DeployWait, wait *deployWait, widened bool) (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.waits[duty] != w {
 		return false, nil
 	}
 	if !held.Held {
+		if widened {
+			ok, err := state.WidenRunDeploy(duty, held.ID, held.Landings, held.Seen)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				d.log.Printf("the deploy wait of %s is no longer on record as asked: not followed", duty)
+				return false, nil
+			}
+			d.log.Printf("the board holds %s for an earlier hold; it follows what landed since too", duty)
+		}
 		confirmed, err := state.ConfirmAskedRunDeploy(duty, held.ID)
 		if err != nil {
 			return false, err

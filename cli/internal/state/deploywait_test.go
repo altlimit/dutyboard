@@ -149,3 +149,37 @@ func TestRunDeployOutlivesTheSessionsRecord(t *testing.T) {
 		t.Fatalf("the record put back is %+v, followed %v", rec, rec.Followed)
 	}
 }
+
+// An asked wait is widened under its own name, before it is confirmed; a held one, or another wait,
+// is left as it is.
+func TestWidenRunDeploy(t *testing.T) {
+	t.Setenv("DUTYBOARD_HOME", t.TempDir())
+	const duty = "duty_widen"
+	if err := SaveRunRecord(duty, &RunRecord{Board: "b", Agent: "m/1"}); err != nil {
+		t.Fatal(err)
+	}
+	asked := DeployWait{ID: "aaaa", Landings: []DeployLanding{{Commit: "aaa"}}, Seen: map[string]string{"": "aaa"}}
+	if err := AskRunDeploy(duty, asked); err != nil {
+		t.Fatal(err)
+	}
+	wider := []DeployLanding{{Commit: "aaa"}, {Repo: "tools", Commit: "bbb"}}
+	seen := map[string]string{"": "aaa", "tools": "bbb"}
+	if ok, err := WidenRunDeploy(duty, "zzzz", wider, seen); ok || err != nil {
+		t.Fatalf("another wait was widened: %t, %v", ok, err)
+	}
+	if ok, err := WidenRunDeploy(duty, "aaaa", wider, seen); !ok || err != nil {
+		t.Fatalf("the asked wait was not widened: %t, %v", ok, err)
+	}
+	if rec := readRun(t, duty); len(rec.Deploy.Landings) != 2 || !maps.Equal(rec.Deploy.Seen, seen) || rec.Deploy.Held || len(rec.Followed) != 0 {
+		t.Fatalf("widened to %+v, followed %v", rec.Deploy, rec.Followed)
+	}
+	if confirmed, err := ConfirmAskedRunDeploy(duty, "aaaa"); !confirmed || err != nil {
+		t.Fatal(confirmed, err)
+	}
+	if rec := readRun(t, duty); rec.Followed["tools"] != "bbb" || rec.Followed[""] != "aaa" {
+		t.Fatalf("confirming the widened wait followed %v", rec.Followed)
+	}
+	if ok, err := WidenRunDeploy(duty, "aaaa", wider[:1], map[string]string{"": "aaa"}); ok || err != nil {
+		t.Fatalf("a held wait was changed: %t, %v", ok, err)
+	}
+}

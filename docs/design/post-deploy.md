@@ -147,6 +147,17 @@ delivery is never held: its parent's landing is what deploys.
 The summary goes to the board as the session gave it, masked: the board keeps 4,000 characters and
 refuses more, as for any completion, and that refusal is the session's answer.
 
+**Landing and finishing are one at a time, and the board's answer decides.** A session's
+`duty_complete` — asked as a hold, or passed on to the board — and its `duty_integrate` (from any
+client of the session) take turns: a landing waits for the board's answer to a complete in flight.
+It then lands nothing when the duty is held, when a complete passed on finished the duty, or while
+the answer to either is not known — a request whose answer was lost may still reach the board. A
+hold whose answer was lost is asked again under its name before anything lands; a complete whose
+answer was lost is resolved by the session calling `duty_complete` again. And a hold the board took
+late, after more had landed, is confirmed only once it follows everything the duty landed, under
+the board's name for it: the duty is never finished by a report of a wait that leaves out a landing
+this machine knows of ([post-deploy-wait.md](post-deploy-wait.md), *Built as written*).
+
 The wait covers every landed repository this machine can follow. One it cannot follow (no `gh`
 there, no clone, no workflow named) is left out of the wait, and is noted when the duty is done, as
 deploy-watch notes it, also when the duty is finished for nothing deploying. If none can be

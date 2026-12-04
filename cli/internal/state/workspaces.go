@@ -3,6 +3,7 @@ package state
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"sync"
@@ -278,6 +279,22 @@ func ConfirmAskedRunDeploy(duty, id string) (confirmed bool, err error) {
 		rec.Followed = followed
 	})
 	return confirmed, err
+}
+
+// WidenRunDeploy makes the asked wait id follow landings, and have seen seen, before it is confirmed:
+// the board took a hold whose request was sent before more landed, and a confirmed wait must name
+// every landing. It answers false, and changes nothing, when the record no longer names the wait or
+// the wait is held already: what a held wait follows is fixed.
+func WidenRunDeploy(duty, id string, landings []DeployLanding, seen map[string]string) (widened bool, err error) {
+	err = changeRun(duty, func(rec *RunRecord) {
+		if rec.Deploy == nil || rec.Deploy.ID != id || rec.Deploy.Held {
+			return
+		}
+		wait := *rec.Deploy
+		wait.Landings, wait.Seen = slices.Clone(landings), maps.Clone(seen)
+		rec.Deploy, widened = &wait, true
+	})
+	return widened, err
 }
 
 // ForgetRunDeploy removes the wait id from a duty's record if the board never held it, and says

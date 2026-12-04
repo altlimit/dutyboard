@@ -8,6 +8,8 @@
 //   { "auth": true,                      // false, or no file: `gh auth status` fails, as when signed out
 //     "runs": [{ "id": 71, "path": ".github/workflows/deploy.yml", "status": "completed", "conclusion": "success" }],
 //     "commits": { "<commit>": [] },     // the runs of one commit, instead of "runs"
+//     "remotes": { "tools.git": [] },    // the runs of any commit of a repository whose origin's
+//                                        // address contains the key, instead of "runs"
 //     "jobs": { "71": [{ "name": "deploy", "conclusion": "success" }] },
 //     "log": "deploy\tUpload\tError: …",  // what `gh run view <id> --log-failed` prints
 //     "auth_wait": "/tmp/x" }            // once /tmp/x.armed exists, one `gh auth status` writes
@@ -22,6 +24,7 @@
 // Anything else fails, as it would for a repository GitHub does not know. Each call is appended to
 // $FAKE_GH_LOG, with the commit it asked about.
 
+import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
@@ -58,7 +61,13 @@ if (args[0] === "auth" && args[1] === "status") {
 if (args[0] === "api") {
   const listing = /^repos\/\{owner\}\/\{repo\}\/actions\/runs\?head_sha=([0-9a-f]+)&per_page=100$/.exec(args[1] || "");
   if (listing) {
-    const runs = ((script.commits || {})[listing[1]] || script.runs || []).map((run) => ({
+    // The repository asked about is the one gh runs in: its origin says which.
+    let origin = "";
+    try {
+      origin = execFileSync("git", ["remote", "get-url", "origin"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    } catch {}
+    const ofRemote = Object.entries(script.remotes || {}).find(([key]) => origin.includes(key))?.[1];
+    const runs = ((script.commits || {})[listing[1]] || ofRemote || script.runs || []).map((run) => ({
       event: "push",
       conclusion: "",
       created_at: "2026-01-01T00:00:00Z",
