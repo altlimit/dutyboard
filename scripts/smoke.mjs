@@ -1201,6 +1201,71 @@ async function main() {
       ownerUnread = [addedAgain, keptAgain];
     }
 
+    // /notify/settings: a person's own choice to be told when a report is ready. Off until they turn it
+    // on, kept in a row no browser reads, and only ever the caller's.
+    {
+      const settings = (token, body = {}) => call("/notify/settings", body, token, { expectStatus: true });
+      const answers = (res, reports) => res.status === 200 && isDeepStrictEqual(res.json, { reports });
+      check("report notifications start off", answers(await settings(human), false) && answers(await settings(member), false));
+      check("a person turns them on", answers(await settings(human, { reports: true }), true));
+      check("and is answered what was saved, with nothing sent", answers(await settings(human), true));
+      for (const [label, reports] of [["a string", "true"], ["a number", 1], ["an object", {}], ["a list", [true]]]) {
+        const res = await settings(human, { reports });
+        check(`/notify/settings refuses ${label}`, res.status === 400 && /'reports' must be true or false/.test(res.json.error?.message), res);
+      }
+      check("a refused value leaves the setting as it was", answers(await settings(human), true));
+      check("another person's choice is their own", answers(await settings(stranger, { reports: false, uid: ownerUid }), false) && answers(await settings(member), false));
+      check("and the owner's row survives it", answers(await settings(human), true));
+      check("an agent token has no setting", (await settings(reporter, { reports: true })).status === 403);
+      check("nor a submit token", (await settings(submitToken, { reports: true })).status === 403);
+      const browserReads = await dsQuery("notify_settings", { limit: 5 }, human);
+      check("no browser reads the settings, its own included", browserReads.status === 403 || (browserReads.status === 200 && browserReads.docs.length === 0), browserReads.status);
+      if (LOCAL) {
+        const row = await dsGet("notify_settings", ownerUid, "dev");
+        check("the row is the person's, and holds only the setting",
+          isDeepStrictEqual(Object.keys(row).sort(), ["key", "reports", "updated_at"]) && row.reports === true && typeof row.updated_at === "number", row);
+      }
+
+      // A report finished: the owner asked and is told on their own channel; the member did not, and is not.
+      const sockets = [];
+      try {
+        for (const token of [human, member]) {
+          const minted = await call("/live/me", {}, token);
+          sockets.push({ channel: minted.channels[0], socket: await openSocket(minted) });
+        }
+        const [mine, theirs] = sockets;
+        const told = await fileReport("Told when ready");
+        await call("/duty/claim", { duty_id: told }, reporter);
+        await call("/duty/complete", { duty_id: told, outcome_summary: "## Steady\n\nNo gauge moved." }, reporter);
+        const isReport = (duty_id) => (f) => f.data?.t === "report" && f.data.duty_id === duty_id;
+        const frame = await mine.socket.next((f) => f.channel === mine.channel && isReport(told)(f));
+        check("a finished report is told to a person who asked",
+          frame && frame.data.title === "Report ready · Unread reports" && frame.data.body === "Told when ready: Steady"
+            && frame.data.url === `#/b/${board}/d/${told}` && frame.data.project_id === board, frame);
+        check("and not to one who did not", (await theirs.socket.next(isReport(told), 500)) === null);
+        check("who has it unread all the same", (await unread(member, memberUid)).includes(told));
+
+        // Marked done by hand: unread for everyone else, so told to everyone else who asked.
+        await settings(member, { reports: true });
+        const byHand = await fileReport("Done by hand");
+        await call("/duty/update", { duty_id: byHand, status: "done" }, human);
+        const memberTold = await theirs.socket.next((f) => f.channel === theirs.channel && isReport(byHand)(f));
+        check("a report marked done by hand is told to the others who asked", memberTold && memberTold.data.body === "Done by hand", memberTold);
+        check("and not to the person who did it", (await mine.socket.next(isReport(byHand), 500)) === null);
+
+        check("turned off again", answers(await settings(human, { reports: false }), false) && answers(await settings(member, { reports: false }), false));
+        const quiet = await fileReport("Nobody asked");
+        await finishReport(quiet);
+        check("once turned off nobody is told", (await mine.socket.next(isReport(quiet), 500)) === null && (await theirs.socket.next(isReport(quiet), 100)) === null);
+        // Read again, so the lists checked below are as they were.
+        const finishes = await Promise.all([told, byHand, quiet].map(finishOf));
+        await call("/reports/read", { report_ids: finishes }, human);
+        await call("/reports/read", { report_ids: finishes }, member);
+      } finally {
+        for (const { socket } of sockets) socket.close();
+      }
+    }
+
     const extra = await fileReport("One more");
     await finishReport(extra);
     check("the member has one unread again", isDeepStrictEqual(await unread(member, memberUid), [extra]));
@@ -3443,6 +3508,9 @@ async function main() {
     // By id it acts on the caller's own rows, and an outsider naming a report removes nothing (checked
     // above). The form that names a board is the one that has to be refused.
     "/reports/read": () => ({ all: true, project_id: projectId }),
+    // Whether the caller is told of reports: their own row, keyed by their own uid. An outsider's choice
+    // changes nobody else's, and tokens and machines are refused, both checked above.
+    "/notify/settings": null,
   };
 
   const uncovered = ROUTE_PATHS.filter((p) => !(p in outsiderArgs));

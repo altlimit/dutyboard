@@ -19,7 +19,7 @@
 // for. The console reads the board directly (row rules, live over a channel) and posts
 // every change back through here.
 
-import { liveMe, pushKey, pushSubscribe, pushTest, pushUnsubscribe } from "./notify.js";
+import { liveMe, notifySettings, pushKey, pushSubscribe, pushTest, pushUnsubscribe } from "./notify.js";
 import { readReports, sweepStaleUnread } from "./reports.js";
 import { HttpError, badRequest, errorResponse, json, readJson, forbidden, notFound, str } from "./http.js";
 import { makeStore } from "./store.js";
@@ -244,6 +244,7 @@ const ROUTES = {
   "/push/unsubscribe": pushUnsubscribe,
   "/push/test": pushTest,
   "/reports/read": readReports,
+  "/notify/settings": notifySettings,
   "/connect/lookup": lookupPairing,
   "/connect/approve": approvePairing,
   "/connect/deny": denyPairing,

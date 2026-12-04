@@ -423,6 +423,65 @@ const fifty = await (async () => {
   return { finish: finish.calls, started, runs };
 })();
 
+// A report finished on a full board where everyone asked to be told and each has every device a person
+// can have: 26 people at 22 calls each is more than a run has. The request tells as many as it can afford,
+// whole (their tab and all ten devices), and leaves the rest with the report unread. Run once with every
+// push delivered, and once with every device gone, when each push also costs the delete of its subscription.
+const reportTold = await (async () => {
+  const DEVICES = 10;
+  const keys = await makeVapidKeys();
+  const realFetch = globalThis.fetch;
+  const outcomes = [];
+  try {
+    for (const answer of [201, 410]) {
+      const t = testStore();
+      const p = platform(t);
+      const people = ["owner", ...Array.from({ length: MAX_MEMBERS }, (_, n) => `member-${n}`)];
+      await t.store.putOne("projects", "loud", { owner_uid: "owner", name: "Loud", created_at: 1 });
+      await t.store.putOne("tokens", sha256Hex("db_loud"), { project_id: "loud", owner_uid: "owner", name: "Loud", default_agent_id: "reporter" });
+      await t.store.putOne("settings", "webpush", keys);
+      for (const uid of people) {
+        if (uid !== "owner") await t.store.putOne("memberships", `loud:${uid}`, { project_id: "loud", uid, owner_uid: "owner" });
+        await t.store.putOne("notify_settings", uid, { reports: true, updated_at: 1 });
+        for (let n = 0; n < DEVICES; n++) {
+          await t.store.putOne("push_subscriptions", `${uid}-device-${n}`, {
+            uid, endpoint: `https://fcm.googleapis.com/fcm/send/${uid}-device-${n}`, p256dh: keys.public_key, auth: Buffer.alloc(16, 1).toString("base64url"),
+          });
+        }
+      }
+      const told = [];
+      const publish = p.env.channel.publish;
+      p.env.channel.publish = async (target, channel, payload) => {
+        if (payload.t === "report") told.push(channel.replace(/^user\./, ""));
+        return publish(target, channel, payload);
+      };
+      const pushed = [];
+      globalThis.fetch = async (url) => {
+        pushed.push(new URL(url).pathname.split("/").at(-1));
+        return new Response(null, { status: answer });
+      };
+      const c = { caller: { kind: "agent", projectId: "loud", defaultAgentId: "reporter" }, defaultAgentId: "reporter", store: t.store, cfg: {}, env: {}, publish: async () => {} };
+      const { duty_id } = await enqueueDuty(c, { project_id: "loud", title: "Levels", brief: "Read the gauges.", report: true });
+      await claimDuty(c, { duty_id });
+
+      const finish = await run(p, "/duty/complete", { token: "db_loud", body: { duty_id, outcome_summary: "Steady." } });
+      assert.equal(finish.status, 200, JSON.stringify(finish.body));
+      assert.equal(t.table("duties").get(duty_id).status, "done");
+      assert.equal([...t.table("unread_reports").values()].filter((r) => r.duty_id === duty_id).length, people.length, "unread for everyone, told or not");
+      assert.ok(told.length > 0 && told.length < people.length, `${told.length} told: some, and not all`);
+      assert.ok(new Set(told).size === told.length && told.every((uid) => people.includes(uid)), "each told once");
+      assert.deepEqual(pushed.sort(), told.flatMap((uid) => Array.from({ length: DEVICES }, (_, n) => `${uid}-device-${n}`)).sort(), "on every device of theirs, and nobody else's");
+      assert.equal(t.table("push_subscriptions").size, answer === 410 ? (people.length - told.length) * DEVICES : people.length * DEVICES);
+      // A push is a request out of the run, counted against it with the calls to its services.
+      assert.ok(finish.calls + pushed.length <= RUN_CALLS - RUN_RESERVE, `${finish.calls} calls and ${pushed.length} pushes leave the reserve alone`);
+      outcomes.push({ answer, told: told.length, calls: finish.calls, pushes: pushed.length });
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  return outcomes;
+})();
+
 // A person deleting a duty with 50,000 entries in its thread: one request deletes what it can afford and
 // says so; the first request removes the duty from the board, and retries finish the cleanup.
 const deleted = await (async () => {
@@ -606,6 +665,7 @@ console.log(
     `31 due schedules and one conflicting edit: ${scheduleRuns.join(", ")} calls across two ticks. ` +
     `Needs you reached all 26 people with zero push devices in ${fanoutCalls} calls. ` +
     `A finish from fifty notes, ten with long threads: ${fifty.finish} calls, ${fifty.started} notes started, the rest in ${fifty.runs.length} clock runs (${fifty.runs.join(", ")}). ` +
+    `A report finished with 26 people asking to be told on 10 devices each: ${reportTold.map((r) => `${r.told} told in ${r.calls} calls and ${r.pushes} pushes${r.answer === 410 ? " to devices that are gone" : ""}`).join("; ")}. ` +
     `A person deleting a 50,000-entry thread: ${deleted.map((a) => `${a.status} in ${a.calls} calls`).join(", ")}. ` +
     `One removal at its most: ${bound} calls, against REMOVAL_CALLS ${REMOVAL_CALLS}. ` +
     `250 stale unread rows forgotten in ${staleUnread} clock runs. ` +

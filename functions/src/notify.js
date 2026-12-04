@@ -1,14 +1,19 @@
-// Telling people a duty needs them.
+// Telling people a duty needs them, or that a report is ready to read.
 //
-// Two ways, both started by the same moment — a duty parked on a question (`needs_decision`):
+// Two moments start it. A duty parked on a question (`needs_decision`) is told to everyone who can see
+// the board — its owner and its members — except the person who parked it themselves. A report duty
+// reaching `done` is told to those of them it is unread for who asked to hear of reports
+// (`notify_settings`, off until a person turns it on). Each is told two ways:
 //
 //   live   an event on the person's own channel, `user.<uid>`. Any console tab they have open, on
 //          any board or none, turns it into a browser notification. Nothing to set up.
 //   push   Web Push to every device they turned it on for, so it arrives with no tab open, and on a
 //          phone. The subscriptions are theirs: stored here by uid, readable by no browser rule.
 //
-// Everyone who can see the board is told — its owner and its members — except the person who parked
-// it themselves.
+//   notify_settings   key "<uid>"   { reports: boolean, updated_at }
+//
+// One row per person, theirs alone, with no browser rule: read and written through `/notify/settings`.
+// A missing row means reports are off.
 
 import { HttpError, badRequest, str } from "./http.js";
 import { requireHuman } from "./identity.js";
@@ -24,6 +29,9 @@ export const userChannel = (uid) => `user.${uid}`;
 const MAX_DEVICES = 10;
 const VAPID_CALLS = 3; // Read, create, and read back the key on a cold start.
 const PUSH_CALLS = 2; // One fetch and a possible deletion per device.
+
+/** What telling one person costs at the most: the publish, their devices, and a send and a possible delete for each. */
+const TELL_CALLS = 2 + PUSH_CALLS * MAX_DEVICES;
 
 /** How long a push waits for its push service before the request that caused it moves on. */
 const PUSH_TIMEOUT_MS = 4000;
@@ -114,6 +122,21 @@ export async function pushTest(ctx) {
   return { ok: true, ...pushed };
 }
 
+/**
+ * `POST /notify/settings` — `{ reports?: boolean }`. What the caller is told about, beyond questions:
+ * written when `reports` is sent, and answered either way. Only ever the caller's own row.
+ */
+export async function notifySettings(ctx, body) {
+  const caller = requireHuman(ctx.caller);
+  if (body.reports == null) {
+    const saved = await ctx.store.get("notify_settings", caller.uid);
+    return { reports: !!saved && saved.reports === true };
+  }
+  if (typeof body.reports !== "boolean") throw badRequest("'reports' must be true or false");
+  await ctx.store.putOne("notify_settings", caller.uid, { reports: body.reports, updated_at: Date.now() });
+  return { reports: body.reports };
+}
+
 /** `POST /live/me` — a subscribe-only token for the caller's own channel. */
 export async function liveMe(ctx) {
   const caller = requireHuman(ctx.caller);
@@ -175,6 +198,27 @@ async function pushTo(ctx, rows, payload, topic) {
 
 const withTimeout = (p, ms) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer in ${ms}ms`)), ms))]);
 
+/** `payload` to each of `people`, in their open tabs and on their devices, as far as the run affords. */
+async function tell(ctx, people, payload, topic) {
+  // Finish the live sends first so optional push work cannot consume their budget.
+  const liveCount = affordable(ctx, 1, people.length);
+  await Promise.all(people.slice(0, liveCount).map(uid => liveTo(ctx, uid, payload)));
+  const lookupCount = affordable(ctx, 1, people.length);
+  const subscriptions = await Promise.allSettled(people.slice(0, lookupCount).map(uid => pushSubscriptions(ctx, uid)));
+  const devices = subscriptions.flatMap(result => {
+    if (result.status === "fulfilled") return result.value;
+    console.log("reading push subscriptions failed (ignored):", result.reason?.message);
+    return [];
+  });
+  await pushTo(ctx, devices, payload, topic);
+}
+
+/** The board's name. The project a duty write resolves carries only its key and owner: the name is one
+ *  read more, paid only when someone is about to be told. */
+const boardName = async (ctx, project) => project.name || ((await ctx.store.get("projects", project.key)) || {}).name || project.key;
+
+const boardDutyUrl = (project, duty) => `#/b/${encodeURIComponent(project.key)}/d/${encodeURIComponent(duty.key)}`;
+
 /**
  * A duty on `project` is waiting on a person: tell everyone who can see the board, but the caller.
  * Never throws — being told is a courtesy; the duty is already parked.
@@ -185,33 +229,67 @@ export async function notifyNeedsYou(ctx, project, duty, question) {
     const uids = await boardPeople(ctx, project);
     if (ctx.caller.kind === "human") uids.delete(ctx.caller.uid);
     if (!uids.size) return;
-    // The project a duty write resolves carries only its key and owner: the name is one read more,
-    // paid only when someone is about to be told.
-    const name = project.name || ((await ctx.store.get("projects", project.key)) || {}).name || project.key;
-
+    const name = await boardName(ctx, project);
     const payload = {
       t: "needs_you",
       title: `Needs you · ${name}`,
       body: clip(`${duty.title}: ${question}`, 240),
       project_id: project.key,
       duty_id: duty.key,
-      url: `#/b/${encodeURIComponent(project.key)}/d/${encodeURIComponent(duty.key)}`,
+      url: boardDutyUrl(project, duty),
     };
-    // Finish the live sends first so optional push work cannot consume their budget.
-    const people = [...uids];
-    const liveCount = affordable(ctx, 1, people.length);
-    await Promise.all(people.slice(0, liveCount).map(uid => liveTo(ctx, uid, payload)));
-    const lookupCount = affordable(ctx, 1, people.length);
-    const subscriptions = await Promise.allSettled(people.slice(0, lookupCount).map(uid => pushSubscriptions(ctx, uid)));
-    const devices = subscriptions.flatMap(result => {
-      if (result.status === "fulfilled") return result.value;
-      console.log("reading push subscriptions failed (ignored):", result.reason?.message);
-      return [];
-    });
-    await pushTo(ctx, devices, payload, duty.key);
+    await tell(ctx, [...uids], payload, duty.key);
   } catch (err) {
     console.log("notifying failed (ignored):", err && err.message);
   }
+}
+
+/**
+ * A report on `project` is done and unread for `uids` (what `fileUnread` answered): tell those of them
+ * who asked to hear of reports. `duty` carries the outcome it finished with. Never throws — the report
+ * is already waiting in each person's unread list, told or not.
+ */
+export async function notifyReport(ctx, project, duty, uids) {
+  try {
+    // The settings and the board's name.
+    if (!uids.length || !canAfford(ctx, 2)) return;
+    const settings = await ctx.store.getMany("notify_settings", uids);
+    const asked = uids.filter(uid => settings.get(uid)?.reports === true);
+    if (!asked.length) return;
+    const name = await boardName(ctx, project);
+
+    const outcome = firstLine(duty.outcome_summary);
+    const payload = {
+      t: "report",
+      title: `Report ready · ${name}`,
+      body: clip(outcome ? `${duty.title}: ${outcome}` : duty.title, 240),
+      project_id: project.key,
+      duty_id: duty.key,
+      url: boardDutyUrl(project, duty),
+    };
+    const count = affordable(ctx, TELL_CALLS, asked.length);
+    if (count < asked.length) console.log(`report ${duty.key}: ${asked.length - count} of ${asked.length} people not notified: the run has no calls left`);
+    await tell(ctx, asked.slice(0, count), payload, duty.key);
+  } catch (err) {
+    console.log("notifying of a report failed (ignored):", err && err.message);
+  }
+}
+
+// A letter or a digit: a rule (`---`) or a fence says nothing. Explicit ranges, because the local
+// emulator's runtime reads `\p{L}` as the letters p and L.
+const SAYS_SOMETHING = /[0-9A-Za-z\u00C0-\uFFFF]/;
+
+/** The first line of markdown that says something, without its markup: a notification shows plain text. */
+function firstLine(markdown) {
+  for (const line of String(markdown || "").split("\n")) {
+    const text = line
+      .replace(/^\s*(?:#{1,6}|>+|[-*+]|\d+[.)])\s+/, "")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .trim();
+    if (SAYS_SOMETHING.test(text)) return text;
+  }
+  return "";
 }
 
 const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);

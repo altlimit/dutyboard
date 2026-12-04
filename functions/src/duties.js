@@ -41,7 +41,7 @@
 
 import { dutyAgentOptions, isFolderBoard } from "./profile.js";
 import { olderRelease } from "./version.js";
-import { notifyNeedsYou } from "./notify.js";
+import { notifyNeedsYou, notifyReport } from "./notify.js";
 import { clearUnread, fileUnread, removeUnread, reportIdFor } from "./reports.js";
 import { badRequest, conflict, forbidden, notFound, unavailable, str, oneOf, intIn, clip } from "./http.js";
 import { dutyId, threadId, ulid, sha256Hex } from "./ids.js";
@@ -3181,7 +3181,11 @@ ${clip(summary, 3960)}`;
   await noteScheduleOutcome(ctx, duty, summary);
   // And a report waits, unread, for everyone on its board but a person who finished it themselves.
   // Same again.
-  if (reportId) await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.kind === "human" ? ctx.caller.uid : null, now });
+  // Those of them who asked to hear of reports are told this one is ready.
+  if (reportId) {
+    const unreadFor = await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.kind === "human" ? ctx.caller.uid : null, now });
+    await notifyReport(ctx, project, { ...duty, outcome_summary: summary }, unreadFor);
+  }
   // And the notes it came from, when the board says a note goes once its work is done. Same again.
   await removeFinishedSourceNotes(ctx, project.key, duty, terminal);
 
@@ -4232,8 +4236,10 @@ export async function updateDuty(ctx, body) {
   // A report marked done by hand is unread for everyone else on the board. One that left done, or
   // stopped being a report, is unread for nobody, and so is one already done whose flag is turned on.
   // Best-effort, after this edit's write.
-  if (reportId && reportId !== duty.report_id) await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.uid, now });
-  else if (!reportId) await clearUnread(ctx, duty);
+  if (reportId && reportId !== duty.report_id) {
+    const unreadFor = await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.uid, now });
+    await notifyReport(ctx, project, { ...next, key: duty.key }, unreadFor);
+  } else if (!reportId) await clearUnread(ctx, duty);
   // Finished by hand is finished: the notes it came from go as they would on duty_complete.
   if (isTerminal && next.status !== duty.status) await removeFinishedSourceNotes(ctx, project.key, duty, next.status);
 

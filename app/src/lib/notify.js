@@ -1,4 +1,4 @@
-// Browser notifications for "a duty needs you".
+// Browser notifications for "a duty needs you" and, for a person who asked, "a report is ready".
 //
 // Two paths, one permission:
 //
@@ -83,7 +83,14 @@ export async function disablePush() {
 
 export const sendTest = () => api("/push/test");
 
+/** Whether the person is told when a report is ready: `{ reports }`. Off until they turn it on. */
+export const reportSetting = () => api("/notify/settings");
+export const saveReportSetting = (reports) => api("/notify/settings", { reports });
+
 // --- in a tab ------------------------------------------------------------------------------
+
+/** What arrives on a person's channel that is shown to them. The function decides who is sent which. */
+const SHOWN = new Set(["needs_you", "report", "test"]);
 
 let live = null;
 
@@ -102,7 +109,7 @@ function start() {
   if (live || !supported || !isSignedIn()) return;
   live = subscribeLive({ mintWith: () => api("/live/me") }, (frame) => {
     const data = frame && frame.data;
-    if (data && (data.t === "needs_you" || data.t === "test")) show(data);
+    if (data && SHOWN.has(data.t)) show(data);
   });
 }
 

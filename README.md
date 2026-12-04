@@ -1090,8 +1090,10 @@ once, and is put right on the next check.
 
 ## Notifications
 
-When a duty lands in **Needs you**, everyone on its board is told — except whoever parked it. The
-console's **Notifications** page turns it on:
+When a duty lands in **Needs you**, everyone on its board is told — except whoever parked it. When a
+report duty is done, the people it is unread for are told too, each only if they ticked **Reports,
+when one is ready** on the console's **Notifications** page: it is off until a person turns it on
+(`notify_settings/<uid>`, a row only the function reads). The same page turns notifications on:
 
 - **In a tab.** Allow notifications once, and any open console tab — in the background, on any page —
   shows one, from the person's own live channel (`user.<uid>`).
@@ -1337,8 +1339,9 @@ only when you first try it hosted.
 | `/live/boards` | human | One subscribe-only token for the board channels of up to 40 boards, for a page that shows them all. |
 | `/tokens/*` | owner | `mint` (with a `scope`: `agent`, or `submit` for an integration, and an optional runner to pin it to), `list`, `update` (its name and runner), `revoke`. |
 | `/tokens/webhook` · `/tokens/webhook/test` | owner | Set or remove a token's webhook; queue a `ping` to it. |
-| `/live/token` · `/live/me` | human | A subscribe-only channel token for one board; or for the person's own channel, where "needs you" events arrive. |
+| `/live/token` · `/live/me` | human | A subscribe-only channel token for one board; or for the person's own channel, where "needs you" and "report ready" events arrive. |
 | `/push/*` | human | `key` (the deployment's VAPID public key), `subscribe` and `unsubscribe` a device, `test`. |
+| `/notify/settings` | human | Whether the caller is told when a report is ready: `{ reports?: boolean }` saves it when sent, and answers `{ reports }` either way. Off until turned on. |
 | `/reports/read` | human | Mark report duties read, for the caller alone: `{ report_ids }` (1 to 50; a done report's `report_id` names that finish of it), or `{ all: true, project_id? }` a page of 200 at a time, answering `more`. Each finish of a report is unread for everyone on its board but a person who finished it, until they read it, it leaves done, stops being a report, is removed, or 90 days pass. |
 | `/connect/start` · `/connect/poll` | anyone | A `dutyboard` daemon pairing: start, then poll until approved for its `dbm_` machine key (handed over once). |
 | `/connect/lookup` · `/connect/approve` · `/connect/deny` | human | Approve or refuse a pairing by the code the daemon printed. |
@@ -1496,5 +1499,6 @@ checked, not assumed.
 
 ## What this is not
 
-No sub-boards, and no notifications beyond "a duty needs you" — no email, no digest. Deliberately:
-the point is the loop, and each of those is a real feature rather than a corner to cut.
+No sub-boards, and no notifications beyond "a duty needs you" and "a report is ready" — no email, no
+digest. Deliberately: the point is the loop, and each of those is a real feature rather than a corner
+to cut.
