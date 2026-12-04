@@ -85,7 +85,9 @@ async function readUnread(asked, limit) {
       query("unread_reports", {
         where: [...mine(), { field: "project_id", op: "=", value: b.project_id }, { field: "board_at", op: "=", value: b.created_at }],
         order: [{ field: "finished_at", dir: "desc" }],
-        limit,
+        // The spare rows too, from each board: with one board (the In tray) they are the only place
+        // a stand-in for a row left by a failed delete can come from.
+        limit: limit + SPARE_ROWS,
       }),
     ),
   );

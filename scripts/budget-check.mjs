@@ -424,9 +424,10 @@ const fifty = await (async () => {
 })();
 
 // A report finished on a full board where everyone asked to be told and each has every device a person
-// can have: 26 people at 22 calls each is more than a run has. The request tells as many as it can afford,
-// whole (their tab and all ten devices), and leaves the rest with the report unread. Run once with every
-// push delivered, and once with every device gone, when each push also costs the delete of its subscription.
+// can have: 26 people with ten devices each is more pushes than a run has. Everyone is told in their open
+// tabs (one call each), and the pushes go to as many devices as the run affords; the report is unread for
+// all of them either way. Run once with every push delivered, and once with every device gone, when each
+// push also costs the delete of its subscription.
 const reportTold = await (async () => {
   const DEVICES = 10;
   const keys = await makeVapidKeys();
@@ -468,10 +469,11 @@ const reportTold = await (async () => {
       assert.equal(finish.status, 200, JSON.stringify(finish.body));
       assert.equal(t.table("duties").get(duty_id).status, "done");
       assert.equal([...t.table("unread_reports").values()].filter((r) => r.duty_id === duty_id).length, people.length, "unread for everyone, told or not");
-      assert.ok(told.length > 0 && told.length < people.length, `${told.length} told: some, and not all`);
-      assert.ok(new Set(told).size === told.length && told.every((uid) => people.includes(uid)), "each told once");
-      assert.deepEqual(pushed.sort(), told.flatMap((uid) => Array.from({ length: DEVICES }, (_, n) => `${uid}-device-${n}`)).sort(), "on every device of theirs, and nobody else's");
-      assert.equal(t.table("push_subscriptions").size, answer === 410 ? (people.length - told.length) * DEVICES : people.length * DEVICES);
+      assert.deepEqual([...told].sort(), [...people].sort(), "everyone who asked is told in their tabs, once");
+      const devices = new Set(people.flatMap((uid) => Array.from({ length: DEVICES }, (_, n) => `${uid}-device-${n}`)));
+      assert.ok(pushed.length > 0 && pushed.length < devices.size, `${pushed.length} pushes: some, and not all`);
+      assert.ok(new Set(pushed).size === pushed.length && pushed.every((d) => devices.has(d)), "each device pushed once at most, and only the devices of people told");
+      assert.equal(t.table("push_subscriptions").size, answer === 410 ? devices.size - pushed.length : devices.size);
       // A push is a request out of the run, counted against it with the calls to its services.
       assert.ok(finish.calls + pushed.length <= RUN_CALLS - RUN_RESERVE, `${finish.calls} calls and ${pushed.length} pushes leave the reserve alone`);
       outcomes.push({ answer, told: told.length, calls: finish.calls, pushes: pushed.length });

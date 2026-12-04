@@ -281,10 +281,13 @@ console repeats `all` while `more` is true, at most 10 times per click.
     project_id, duty_id, url: "#/b/<board>/d/<duty>" }
   ```
 
-  **Budget:** `affordable(ctx, 2 + 2 * MAX_DEVICES, n)` people. That is one publish, one device
-  query, and a send and a possible delete per device. Push sends are counted here as well, because
-  the hosted platform may count outgoing requests against the run. Anyone past what the run can
-  afford still has the unread row; the skip is logged.
+  **Budget:** paid step by step, as `notifyNeedsYou` does (the shared `tell`): one publish for each
+  person who asked, as many as `affordable(ctx, 1, n)`; then one device query each; then a send and a
+  possible delete per device actually found, bounded by `affordable(ctx, 2, devices)`. Push sends are
+  counted here as well, because the hosted platform may count outgoing requests against the run.
+  Anyone past what the run can afford still has the unread row; a skip is logged. As built, this
+  replaced an earlier reservation of `2 + 2 * MAX_DEVICES` calls for every person up front, which
+  left people without devices untold on a full board (combined acceptance, 2026-12-04).
 - **Console:** `app/src/lib/notify.js` shows `t === "report"` as well as `needs_you` and `test`.
   `app/public/sw.js` already shows any payload, tagged by duty, and needs no change beyond a check.
   Notifications.vue gets a section on what you are told about: "Questions waiting on you", always
@@ -304,8 +307,9 @@ person has left, or of a deleted board, are never read or counted.
 - `unreadReports({ limit, boards, unread })`: the list across boards, built from the counts so that
   rows which do not count can never crowd out ones that do. It takes the boards with `n > 0`, the
   `limit` with the newest `last` first (no other board can hold one of the newest `limit`), and
-  queries each: `project_id` and `board_at` equal to the board's, `finished_at` descending, `limit`
-  rows. It merges them newest first, takes the first `limit + 4`, reads their duties with one
+  queries each: `project_id` and `board_at` equal to the board's, `finished_at` descending, `limit + 4`
+  rows (the spare rows asked of each board, so one board's In tray has them too). It merges them
+  newest first, takes the first `limit + 4`, reads their duties with one
   `getDocs("duties", keys)`, and keeps a row only when its duty came back `done`, `report`, and with
   the row's `report_id`. With one board (the Office's In tray) it is one query and one `getDocs`:
   `unreadOn(board, limit)` asks the board it is given with no count first, since the page has no
@@ -360,8 +364,8 @@ brief allows. An older daemon simply leaves the block out. Nothing is gated on a
 
 - Finishing a report costs at most 5 more calls: the board row and the members query, one `put` of
   at most 26 rows, the duty read again, and a delete only when the filing landed late. Reopening or
-  unflagging one costs 2 (a query and a delete). Notifying costs at most
-  `1 + (2 + 2 * MAX_DEVICES)` per person told, bounded by `affordable`.
+  unflagging one costs 2 (a query and a delete). Notifying costs a publish and a
+  device query per person told, and two per device pushed, each bounded by `affordable`.
 - Removing a report costs 2 more calls (`REMOVAL_CALLS` + 2); removing any other duty costs none.
   The clock costs 1 more per idle run and 2 at most.
 - Deleting a board, and adding or removing a member, cost exactly what they cost on `main`: they

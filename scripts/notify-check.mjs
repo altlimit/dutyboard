@@ -165,23 +165,24 @@ assert.ok(long.startsWith("Water levels: xxx") && long.endsWith("x…"));
 
 // --- within what the run can afford -------------------------------------------------------------
 
-// Telling one person is budgeted at 22 calls: the publish, their devices, and two for each of ten.
-const TELL = 22;
+// Each step is paid for as it is taken: a live send for each person who asked, then the devices they
+// actually have. Nobody here has a device, so five people cost five calls, not ten devices' worth each.
 const five = ["ann", "bob", "dee", "eve", "fay"];
 for (const uid of ["dee", "eve", "fay"]) await settings(uid, { reports: true });
 logged.length = 0;
-assert.deepEqual(await toldBy(() => notifyReport(ctx(worker, RUN_RESERVE + 5 * TELL), project, report, five)), five);
+assert.deepEqual(await toldBy(() => notifyReport(ctx(worker, RUN_RESERVE + 5), project, report, five)), five);
 assert.deepEqual(logged, [], "everyone who asked was told: nothing to say");
-// Two fit: the rest are skipped, and the skip is logged. They still have the report unread.
-assert.deepEqual(await toldBy(() => notifyReport(ctx(worker, RUN_RESERVE + 3 * TELL - 1), project, report, five)), ["ann", "bob"]);
+// Three fit: the rest are skipped, and the skip is logged. They still have the report unread.
+assert.deepEqual(await toldBy(() => notifyReport(ctx(worker, RUN_RESERVE + 3), project, report, five)), ["ann", "bob", "dee"]);
 assert.equal(logged.length, 1);
-assert.match(logged[0], /duty-1: 3 of 5 people not notified/);
-assert.deepEqual(await toldBy(() => notifyReport(ctx(worker, RUN_RESERVE + TELL - 1), project, report, five)), []);
-assert.match(logged[1], /5 of 5 people not notified/);
-// A run that cannot afford to look reads no setting.
+assert.match(logged[0], /duty-1: 2 of 5 people not told/);
+// A run that cannot afford to look reads no setting, and tells nobody.
+told.length = 0;
 assert.equal(await calls("getMany", "notify_settings", () => notifyReport(ctx(worker, RUN_RESERVE + 1), project, report, five)), 0);
-assert.equal(await calls("getMany", "notify_settings", () => notifyReport(ctx(worker, RUN_RESERVE + 2), project, report, five)), 1);
 assert.deepEqual(told, []);
+// One that can afford the look and two sends tells two people.
+assert.equal(await calls("getMany", "notify_settings", () => notifyReport(ctx(worker, RUN_RESERVE + 2), project, report, five)), 1);
+assert.deepEqual(told.map(([uid]) => uid), ["ann", "bob"]);
 
 // --- push ---------------------------------------------------------------------------------------
 

@@ -30,8 +30,6 @@ const MAX_DEVICES = 10;
 const VAPID_CALLS = 3; // Read, create, and read back the key on a cold start.
 const PUSH_CALLS = 2; // One fetch and a possible deletion per device.
 
-/** What telling one person costs at the most: the publish, their devices, and a send and a possible delete for each. */
-const TELL_CALLS = 2 + PUSH_CALLS * MAX_DEVICES;
 
 /** How long a push waits for its push service before the request that caused it moves on. */
 const PUSH_TIMEOUT_MS = 4000;
@@ -202,6 +200,7 @@ const withTimeout = (p, ms) => Promise.race([p, new Promise((_, reject) => setTi
 async function tell(ctx, people, payload, topic) {
   // Finish the live sends first so optional push work cannot consume their budget.
   const liveCount = affordable(ctx, 1, people.length);
+  if (liveCount < people.length) console.log(`${topic}: ${people.length - liveCount} of ${people.length} people not told: the run has no calls left`);
   await Promise.all(people.slice(0, liveCount).map(uid => liveTo(ctx, uid, payload)));
   const lookupCount = affordable(ctx, 1, people.length);
   const subscriptions = await Promise.allSettled(people.slice(0, lookupCount).map(uid => pushSubscriptions(ctx, uid)));
@@ -267,9 +266,10 @@ export async function notifyReport(ctx, project, duty, uids) {
       duty_id: duty.key,
       url: boardDutyUrl(project, duty),
     };
-    const count = affordable(ctx, TELL_CALLS, asked.length);
-    if (count < asked.length) console.log(`report ${duty.key}: ${asked.length - count} of ${asked.length} people not notified: the run has no calls left`);
-    await tell(ctx, asked.slice(0, count), payload, duty.key);
+    // Everyone who asked, as far as the run goes: `tell` pays for each step as it takes it (a live
+    // send each, then the devices people actually have), rather than setting aside ten devices'
+    // worth for every person before knowing whether they have any.
+    await tell(ctx, asked, payload, duty.key);
   } catch (err) {
     console.log("notifying of a report failed (ignored):", err && err.message);
   }

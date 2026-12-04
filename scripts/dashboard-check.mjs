@@ -304,13 +304,21 @@ await check("one board's In tray is one query of its rows, with no count first",
   assert.deepEqual(sent[0].body, {
     where: [{ field: "uid", op: "=", value: "ann" }, { field: "project_id", op: "=", value: "board" }, { field: "board_at", op: "=", value: 7 }],
     order: [{ field: "finished_at", dir: "desc" }],
-    limit: 6,
+    limit: 10,
   });
 
   sent = [];
   answer.rows = () => ({ documents: [] });
   assert.deepEqual(await unreadOn({ project_id: "board", created_at: 7 }, 6), []);
   assert.equal(sent.length, 1, "no duties to read when the board has no rows");
+
+  // A row a failed delete left behind (its duty reopened) does not shorten the tray: a spare row
+  // from the same query takes its place.
+  sent = [];
+  answer.rows = () => ({ documents: [7, 6, 5, 4, 3, 2, 1].map((n) => doc(`ann:r-${n}`, unreadRow("board", 7, n, n * 100))) });
+  answer.duties = (req) => ({ documents: req.keys.map((k) => doc(k, reportDuty(Number(k.slice(2)), k === "d-7" ? { status: "queued", report_id: null } : {}))) });
+  const filled = await unreadOn({ project_id: "board", created_at: 7 }, 6);
+  assert.deepEqual(filled.map((d) => d.key), ["d-6", "d-5", "d-4", "d-3", "d-2", "d-1"]);
 });
 
 await check("only boards with unread reports are asked, newest first, by their id and when they were made", async () => {
@@ -328,7 +336,7 @@ await check("only boards with unread reports are asked, newest first, by their i
   assert.deepEqual(sent[0].body, {
     where: [{ field: "uid", op: "=", value: "ann" }, { field: "project_id", op: "=", value: "new" }, { field: "board_at", op: "=", value: 3 }],
     order: [{ field: "finished_at", dir: "desc" }],
-    limit: 2,
+    limit: 6,
   });
 
   sent = [];
