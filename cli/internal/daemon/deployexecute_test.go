@@ -12,6 +12,8 @@ import (
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/deploy"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
+	"github.com/altlimit/dutyboard/cli/internal/state"
+	"github.com/altlimit/dutyboard/cli/internal/worktree"
 )
 
 // executeFixture runs the daemon's own execute for the fixture's duty, in a real worktree, with a
@@ -263,5 +265,58 @@ func TestExecuteLeavesAParkedDutyWithNoWaitAlone(t *testing.T) {
 	f.end()
 	if seen := f.board.seen(); seen.asked != 0 || seen.holdAsks != 0 || seen.status != "needs_decision" {
 		t.Fatalf("the board was asked %d times to hold and %d times to take a report for a duty that is %s", seen.holdAsks, seen.asked, seen.status)
+	}
+}
+
+// A duty claimed with its landing fence raised by an earlier run (a restart, another session): launch
+// takes the fence from the claim, so the new run's first complete — held, or passed on — carries it
+// and is not refused as sent before its machine landed more.
+func TestLaunchTakesTheLandingFenceFromTheClaim(t *testing.T) {
+	for _, passed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "held", true: "passed on"}[passed], func(t *testing.T) {
+			f := newExecuteFixture(t)
+			f.board.set(func(b *waitBoard) { b.fence = 3 })
+			// A fresh claim here: no session of this duty ran on this machine, so nothing is due to be
+			// fenced before it lands, and nothing raises the fence for the run to learn it from.
+			rec, _ := f.record()
+			rec.Session = ""
+			if err := state.SaveRunRecord(f.run.DutyID, &rec); err != nil {
+				t.Fatal(err)
+			}
+			duty := &board.Duty{ID: f.run.DutyID, Title: "Ship the change", Kind: "work", Brief: "Do it.", Status: "active", LandingFence: 3}
+			f.d.launch(f.ctx, f.run.Board, f.run.Agent, duty, false)
+			f.until("the session to start", func() bool { _, err := os.Stat(filepath.Join(f.dir, "started")); return err == nil })
+			f.d.mu.Lock()
+			f.run = f.d.runs[duty.ID]
+			f.d.mu.Unlock()
+			// The session lands its work: what duty_integrate records (the fixture's folder is no
+			// repository to land from).
+			f.run.setIntegrated(&worktree.Result{OK: true, Commit: landedSHA})
+			f.land(landedSHA)
+			if passed {
+				// What landed was followed already: the complete has nothing to hold.
+				f.run.repoMu.Lock()
+				f.run.followed = map[string]string{"": landedSHA}
+				f.run.repoMu.Unlock()
+			}
+			want := heldText
+			if passed {
+				want = "completed by the board"
+			}
+			if text, _ := f.tryComplete("Shipped it"); text != want {
+				t.Fatalf("the new run's first duty_complete answered %q; want %q", text, want)
+			}
+			seen := f.board.seen()
+			if seen.refused != 0 || seen.fence != 3 {
+				t.Fatalf("%d completes refused, the fence is %d", seen.refused, seen.fence)
+			}
+			if !passed && (len(seen.holds) != 1 || seen.holds[0]["landing_fence"] != float64(3)) {
+				t.Fatalf("holds = %v; want one, carrying the claimed fence", seen.holds)
+			}
+			if err := os.WriteFile(filepath.Join(f.dir, "end"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.settle()
+		})
 	}
 }
