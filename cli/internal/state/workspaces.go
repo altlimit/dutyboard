@@ -103,6 +103,53 @@ type RunRecord struct {
 	// role. A role the duty comes back to — a builder whose work was sent back — picks its own up
 	// again, rather than reading its own work as a stranger would.
 	Sessions map[string]RoleSession `json:"sessions,omitempty"`
+	// Delivery is a delivery parent's publication of its sealed combined work, kept until the board
+	// records its result: a retry, a lost reply and a restart publish each repository once.
+	Delivery *DeliveryPublication `json:"delivery,omitempty"`
+}
+
+// DeliveryPublication is a delivery parent's publication of one seal. Intents is the exact commit
+// about to be pushed for each repository, written before the push; Outcomes is how each repository
+// was delivered once it settled. Only the functions below change it (ChangeRunDelivery).
+type DeliveryPublication struct {
+	Seal       string                     `json:"seal"`
+	Generation int64                      `json:"generation"`
+	Intents    map[string]string          `json:"intents,omitempty"`
+	Outcomes   map[string]DeliveryOutcome `json:"outcomes,omitempty"`
+}
+
+// DeliveryOutcome is how one sealed repository was delivered: push, squash, pr, branch or no_changes.
+type DeliveryOutcome struct {
+	Head   string `json:"head"`
+	Mode   string `json:"mode"`
+	Number int    `json:"number,omitempty"`
+}
+
+// Published is a repository whose publication began or finished: unsealing would hide it.
+func (p *DeliveryPublication) Published() bool {
+	if p == nil {
+		return false
+	}
+	for _, o := range p.Outcomes {
+		if o.Mode != "no_changes" {
+			return true
+		}
+	}
+	return len(p.Intents) > 0
+}
+
+// ChangeRunDelivery changes a duty's delivery publication in place, without overwriting the session's
+// record. change gets nil when there is none, and its answer replaces it.
+func ChangeRunDelivery(duty string, change func(*DeliveryPublication) *DeliveryPublication) error {
+	return changeRun(duty, func(rec *RunRecord) {
+		var current *DeliveryPublication
+		if rec.Delivery != nil {
+			c := *rec.Delivery
+			c.Intents, c.Outcomes = maps.Clone(c.Intents), maps.Clone(c.Outcomes)
+			current = &c
+		}
+		rec.Delivery = change(current)
+	})
 }
 
 // DeployWait is a duty this machine asked the board to hold before it is done, while the deploy of
@@ -190,7 +237,7 @@ func SaveRunRecord(duty string, rec *RunRecord) error {
 		if len(all[duty].Landed) != 0 {
 			next.Landed = all[duty].Landed
 		}
-		next.Deploy, next.Followed = all[duty].Deploy, all[duty].Followed
+		next.Deploy, next.Followed, next.Delivery = all[duty].Deploy, all[duty].Followed, all[duty].Delivery
 		all[duty] = next
 	}
 	return WriteJSON(Path("state.json"), all, 0o600)

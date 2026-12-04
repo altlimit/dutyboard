@@ -94,6 +94,38 @@ type IntegrateOptions struct {
 	Body        string // a pull request's body, or a line at the end of a squashed commit's message
 	CheckedHead string
 	Mask        func() *redact.Masker
+	// Grouped is set for a delivery parent's combined work, and nil for every other integration.
+	Grouped *Grouped
+}
+
+// Grouped changes integration for a delivery parent's sealed combined work. The reviewed tree holds
+// its children's merge resolutions, which a rebase can drop, so the live base is merged into it
+// instead; the combined tests run in every mode, a pull request or a kept branch too; and the exact
+// commit is recorded before it is pushed, so a lost reply is settled from the remote, not repeated.
+type Grouped struct {
+	// Intent records the commit about to be pushed to the base, before it is pushed.
+	Intent func(commit string) error
+	// Pushed is the commit an earlier attempt recorded an intent for. When the remote base already
+	// has it, that push landed, and it is the result.
+	Pushed string
+}
+
+// merging is a worktree stopped in the middle of a merge.
+func merging(ctx context.Context, path string) bool {
+	_, err := git(ctx, path, "rev-parse", "-q", "--verify", "MERGE_HEAD")
+	return err == nil
+}
+
+// groupedTest runs the combined tests on what is about to be delivered.
+func (m *Manager) groupedTest(ctx context.Context, s Spec, path string, mode Mode, o IntegrateOptions) *Result {
+	if o.Grouped == nil || o.TestCommand == "" {
+		return nil
+	}
+	if out, err := Shell(ctx, path, o.TestCommand, m.environ()); err != nil {
+		return &Result{Mode: mode, TestOutput: tail(s.maskOutput(out), 4000),
+			Message: fmt.Sprintf("the test command (%s) failed on the combined work: fix it, commit, and integrate again", o.TestCommand)}
+	}
+	return nil
 }
 
 // Integrate lands a duty's committed work: on the base branch (push), in a pull request (pr), or on
@@ -111,6 +143,12 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 			return &Result{Mode: o.Mode, Conflicts: conflicts, Message: "a rebase is still stopped on conflicts: resolve them, `git add` them, `git rebase --continue`, then integrate again"}, nil
 		}
 		return &Result{Mode: o.Mode, Message: "a rebase is in progress with nothing left to resolve: run `git rebase --continue`, then integrate again"}, nil
+	}
+	if o.Grouped != nil && merging(ctx, path) {
+		if conflicts := unmerged(ctx, path); len(conflicts) > 0 {
+			return &Result{Mode: o.Mode, Conflicts: conflicts, Message: "a merge is still stopped on conflicts: resolve them, `git add` them, `git commit --no-edit`, then integrate again"}, nil
+		}
+		return &Result{Mode: o.Mode, Message: "a merge is in progress with nothing left to resolve: run `git commit --no-edit`, then integrate again"}, nil
 	}
 	if dirty, _ := git(ctx, path, "status", "--porcelain"); dirty != "" {
 		return &Result{Mode: o.Mode, Message: "the worktree has uncommitted changes — commit what belongs to this duty (and discard what does not), then integrate again:\n" + tail(s.maskOutput(dirty), 1500)}, nil
@@ -152,6 +190,9 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		if ahead == "0" || head == baseHead {
 			return &Result{OK: true, Mode: mode, NoOp: true, Message: "nothing to integrate: no commits on this duty"}, nil
 		}
+		if failed := m.groupedTest(ctx, s, path, mode, o); failed != nil {
+			return failed, nil
+		}
 		return &Result{OK: true, Mode: mode, Branch: s.Branch(), Commit: head,
 			Message: fmt.Sprintf("this repository has no remote, so the work stays on branch %s (at %.12s) for a person to merge into %s", s.Branch(), head, base)}, nil
 	}
@@ -160,6 +201,11 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		return nil, err
 	}
 	target := remote + "/" + base
+	if g := o.Grouped; g != nil && g.Pushed != "" && (mode == ModePush || mode == ModeSquash) {
+		if _, err := git(ctx, path, "merge-base", "--is-ancestor", g.Pushed, target); err == nil {
+			return &Result{OK: true, Mode: mode, Commit: g.Pushed, Message: fmt.Sprintf("pushed %.12s to %s", g.Pushed, base)}, nil
+		}
+	}
 	if ahead, _ := git(ctx, path, "rev-list", "--count", target+"..HEAD"); ahead == "0" {
 		return &Result{OK: true, Mode: mode, NoOp: true, Message: "nothing to integrate: no commits on this duty that " + target + " does not already have"}, nil
 	}
@@ -169,6 +215,9 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 			if err := scanSecrets(ctx, path, target, head, o.Mask()); err != nil {
 				return nil, err
 			}
+		}
+		if failed := m.groupedTest(ctx, s, path, mode, o); failed != nil {
+			return failed, nil
 		}
 		return m.openPR(ctx, s, path, remote, base, head, o)
 	}
@@ -184,7 +233,19 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 	}()
 
 	for attempt := 1; ; attempt++ {
-		if _, err := git(ctx, path, "rebase", target); err != nil {
+		if o.Grouped != nil {
+			// Merge, never rebase: the combined tree is what was reviewed, child resolutions and all.
+			if _, err := git(ctx, path, "merge-base", "--is-ancestor", target, "HEAD"); err != nil {
+				if _, err := git(ctx, path, "merge", "--no-edit", "-m", "Merge "+target+" into the combined delivery", target); err != nil {
+					if conflicts := unmerged(ctx, path); len(conflicts) > 0 {
+						release = false
+						return &Result{Mode: mode, Conflicts: conflicts,
+							Message: fmt.Sprintf("merging %s into the combined work stopped on conflicts: resolve them, `git add` them, `git commit --no-edit`, then integrate again", target)}, nil
+					}
+					return nil, err
+				}
+			}
+		} else if _, err := git(ctx, path, "rebase", target); err != nil {
 			if conflicts := unmerged(ctx, path); len(conflicts) > 0 {
 				release = false // keep the base still while this duty resolves
 				return &Result{Mode: mode, Conflicts: conflicts,
@@ -216,6 +277,11 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		if o.Mask != nil {
 			if err := scanSecrets(ctx, path, target, head, o.Mask()); err != nil {
 				return nil, err
+			}
+		}
+		if o.Grouped != nil && o.Grouped.Intent != nil {
+			if err := o.Grouped.Intent(head); err != nil {
+				return nil, fmt.Errorf("recording what is about to be pushed: %w", err)
 			}
 		}
 		// Push exactly the object checked above even if HEAD moves while Git is pushing.
@@ -375,4 +441,15 @@ func squash(ctx context.Context, path, target string, o IntegrateOptions) (bool,
 		return false, err
 	}
 	return true, nil
+}
+
+// Head is the commit checked out in the worktree at path.
+func Head(ctx context.Context, path string) (string, error) {
+	return commitID(ctx, path, "HEAD")
+}
+
+// Contains reports whether the worktree at path has commit in its checked-out history.
+func Contains(ctx context.Context, path, commit string) bool {
+	_, err := git(ctx, path, "merge-base", "--is-ancestor", commit, "HEAD")
+	return err == nil
 }
