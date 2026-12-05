@@ -303,7 +303,7 @@ async function loadLive(keys, signal) {
  * `agents` is separate because only a transition touches an agent row — claiming, or
  * parking a duty releases whoever held it — and enqueueing never does.
  */
-async function refresh(keys, { agents = true, signal } = {}) {
+async function refresh(keys, { agents = true, signal, unreadToo = false } = {}) {
   error.value = "";
   const all = !keys || !keys.size;
   const jobs = [];
@@ -311,7 +311,7 @@ async function refresh(keys, { agents = true, signal } = {}) {
   if (all || keys.has("done")) jobs.push(loadColumn("done", { signal }));
   if (agents) jobs.push(loadAgents());
   // A report finishing, or one reopened, moves the done column; so it moves the unread reports.
-  if (all || keys.has("done")) jobs.push(unread.load());
+  if (all || keys.has("done") || unreadToo) jobs.push(unread.load());
   await Promise.all(jobs);
   await loadTotals(signal);
 }
@@ -390,6 +390,16 @@ function columnHolding(dutyKey) {
 }
 
 /**
+ * Whether a duty's move can have taken an unread report off the list while no column here held it.
+ * The done column holds only its newest page, so an older report is in no column at all; it is still
+ * one of the unread reports when the list shows it, or when there are more than the list holds.
+ */
+function mayHoldUnread(dutyKey) {
+  const listed = unread.reports.value || [];
+  return listed.some((d) => d.key === dutyKey) || unread.total.value > listed.length;
+}
+
+/**
  * Coalesce events into one refresh of only the columns they touch.
  *
  * Several events land together — an interrupt moves a parent and creates a child — so
@@ -397,6 +407,7 @@ function columnHolding(dutyKey) {
  * meant six queries for every single thing any agent did, on every open tab.
  */
 let touched = new Set();
+let unreadTouched = false;
 function scheduleRefresh(frame) {
   const ev = frame && frame.data;
   // About the board's runners, profile or rules, not its duties: nothing in the columns moved, so
@@ -414,6 +425,7 @@ function scheduleRefresh(frame) {
     if (touched) {
       const from = columnHolding(ev.id);
       if (from) touched.add(from);
+      else if (mayHoldUnread(ev.id)) unreadTouched = true;
       if (ev.status && columns.value[ev.status]) touched.add(ev.status);
     }
   }
@@ -421,11 +433,13 @@ function scheduleRefresh(frame) {
   refreshTimer = setTimeout(() => {
     refreshTimer = null;
     const keys = touched;
+    const unreadToo = unreadTouched;
     touched = new Set();
+    unreadTouched = false;
     // `agents` only when the event was unintelligible — an understood one has already
     // patched the strip, and re-reading the collection to confirm it is the query this
     // whole payload exists to avoid.
-    refresh(keys, { agents: !keys });
+    refresh(keys, { agents: !keys, unreadToo });
   }, 400);
 }
 
@@ -463,7 +477,7 @@ function onDeleted(dutyId) {
   drop(dutyId);
   if (attachFailed.value && attachFailed.value.dutyId === dutyId) attachFailed.value = null;
   const from = columnHolding(dutyId);
-  refresh(new Set([from, "blocked", "queued"].filter(Boolean)), { agents: from === "active" });
+  refresh(new Set([from, "blocked", "queued"].filter(Boolean)), { agents: from === "active", unreadToo: !from && mayHoldUnread(dutyId) });
 }
 
 /**
@@ -475,7 +489,7 @@ function onChanged(duty) {
   patch(duty);
   const from = columnHolding(duty.key);
   const keys = new Set([from, duty.status, "blocked", "queued"].filter((k) => k && columns.value[k]));
-  refresh(keys, { agents: from === "active" || duty.status === "active" });
+  refresh(keys, { agents: from === "active" || duty.status === "active", unreadToo: !from && mayHoldUnread(duty.key) });
 }
 useDutyWrites({ changed: onChanged, deleted: onDeleted });
 

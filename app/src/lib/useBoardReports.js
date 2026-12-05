@@ -14,9 +14,12 @@ export function useBoardReports(board, { limit }) {
   const error = ref("");
   const markingAll = ref(false);
   const markAllError = ref("");
-  /** The count when it was read, else what the list holds: the list is all there is to say if it failed. */
-  const total = computed(() => count.value ?? reports.value?.length ?? 0);
+  /** The count, never below what the list holds: a count that failed or raced a finish must not say
+   *  there is less to read than the page is showing. */
+  const total = computed(() => Math.max(count.value ?? 0, reports.value?.length ?? 0));
   let read = 0;
+  /** Counts the page's resets, so a "Mark all read" asked of one board never lands on the next. */
+  let epoch = 0;
 
   /** Never throws: a failed read keeps what was shown, and the page says why through `error`. */
   async function load() {
@@ -33,12 +36,16 @@ export function useBoardReports(board, { limit }) {
       error.value = list.reason.message;
     }
     if (counted.status === "fulfilled") count.value = counted.value;
+    // A count that failed beside a list that did not is out of date: the list is what is known now.
+    else if (list.status === "fulfilled") count.value = null;
   }
   useReportsRead({ changed: load });
 
   /** For a page whose board changed or went away: answers still on their way are dropped. */
   function reset() {
     read++;
+    epoch++;
+    markingAll.value = false;
     reports.value = null;
     count.value = null;
     error.value = "";
@@ -47,20 +54,22 @@ export function useBoardReports(board, { limit }) {
 
   async function readAll() {
     if (markingAll.value || !board.value) return false;
+    const asked = epoch;
     markingAll.value = true;
     markAllError.value = "";
     try {
       await markAllRead(board.value.project_id);
+      if (asked !== epoch) return false;
       // The read the announcement started is newer than any asked for before the write, so what it
       // brings is true; until it answers the list is empty, since the page just emptied it.
       reports.value = [];
       count.value = 0;
       return true;
     } catch (err) {
-      markAllError.value = `Could not mark them all read: ${err.message}`;
+      if (asked === epoch) markAllError.value = `Could not mark them all read: ${err.message}`;
       return false;
     } finally {
-      markingAll.value = false;
+      if (asked === epoch) markingAll.value = false;
     }
   }
 

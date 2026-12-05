@@ -9,6 +9,7 @@
 
 import assert from "node:assert/strict";
 import { build } from "esbuild";
+import { effectScope, ref } from "vue";
 import { enqueueDuty, claimDuty, completeDuty, failDuty, cancelDuty, reopenDuty, updateDuty, sweepOldFinishes, FINISHES_KEPT_MS } from "../functions/src/duties.js";
 import { createSchedule, updateSchedule, upcomingSchedules } from "../functions/src/schedules.js";
 import { listUpcoming } from "../functions/src/projects.js";
@@ -224,6 +225,17 @@ const { UNREAD_COUNTS_REQUEST, mine, markAllRead, markRead, removedIn, unreadByB
   "data:text/javascript;base64," + Buffer.from(reportsCode).toString("base64")
 );
 
+const { outputFiles: [boardReportsBundle] } = await build({
+  entryPoints: ["app/src/lib/useBoardReports.js"],
+  bundle: true,
+  format: "esm",
+  external: ["vue"],
+  define: { "import.meta.env": "{}" },
+  write: false,
+});
+const boardReportsCode = boardReportsBundle.text.replaceAll('from "vue"', `from ${JSON.stringify(import.meta.resolve("vue"))}`);
+const { useBoardReports } = await import("data:text/javascript;base64," + Buffer.from(boardReportsCode).toString("base64"));
+
 /** Every request the console made, and what each kind is answered with. */
 let sent = [];
 let answer = {};
@@ -254,6 +266,149 @@ await check("one board's count is the grouped count narrowed to that board and w
   assert.equal(await unreadCountOn({ project_id: "board", created_at: 7 }), 0);
   answer.count = () => ({});
   assert.equal(await unreadCountOn({ project_id: "board", created_at: 7 }), 0);
+});
+
+await check("one board's reports: the count never says less than the list shows, and the latest read wins", async () => {
+  const board = ref({ project_id: "board", created_at: 7 });
+  // The composable listens for reads in the tab with onUnmounted, which warns outside a component.
+  const warn = console.warn;
+  console.warn = () => {};
+  const scope = effectScope();
+  const reports = scope.run(() => useBoardReports(board, { limit: 6 }));
+  console.warn = warn;
+  const serve = (ns, count) => {
+    answer.rows = () => ({ documents: ns.map((n) => doc(`ann:r-${n}`, unreadRow("board", 7, n, n * 100))) });
+    answer.duties = (req) => ({ documents: req.keys.map((k) => doc(k, reportDuty(Number(k.slice(2))))) });
+    answer.count = () => {
+      if (count === null) throw new Error("datastore unavailable");
+      return { groups: [{ group: { project_id: "board", board_at: 7 }, metrics: { n: count, last: 900 } }] };
+    };
+  };
+  try {
+    sent = [];
+    serve([1], 1);
+    await reports.load();
+    assert.deepEqual([reports.reports.value.map((d) => d.key), reports.count.value, reports.total.value], [["d-1"], 1, 1]);
+
+    // The list answers and the count fails: the count is out of date, so it is dropped, not kept.
+    serve([], null);
+    await reports.load();
+    assert.deepEqual([reports.reports.value, reports.count.value, reports.total.value, reports.error.value], [[], null, 0, ""]);
+
+    // The list fails and the count does not: the list stays as it was and says why.
+    serve([1, 2], 2);
+    await reports.load();
+    answer.rows = () => { throw new Error("rows unavailable"); };
+    await reports.load();
+    assert.deepEqual([reports.reports.value.length, reports.error.value, reports.total.value], [2, "rows unavailable", 2]);
+
+    // A count that raced a finish and is below the list, or at nought beside it, does not hide reports.
+    for (const low of [1, 0]) {
+      serve([3, 2, 1], low);
+      await reports.load();
+      assert.deepEqual([reports.reports.value.length, reports.count.value, reports.total.value, reports.error.value], [3, low, 3, ""]);
+    }
+
+    // Two reads on the way: the one asked for last wins, whichever answers last.
+    const first = Promise.withResolvers();
+    serve([1], 1);
+    const early = answer.rows;
+    answer.rows = async (req) => {
+      await first.promise;
+      return early(req);
+    };
+    const slow = reports.load();
+    serve([5, 4], 2);
+    await reports.load();
+    first.resolve();
+    await slow;
+    assert.deepEqual(reports.reports.value.map((d) => d.key), ["d-5", "d-4"]);
+
+    // A read of one board answering after the page moved on to another is not shown.
+    const gate = Promise.withResolvers();
+    const held = answer.rows;
+    answer.rows = async (req) => {
+      await gate.promise;
+      return held(req);
+    };
+    const pending = reports.load();
+    reports.reset();
+    gate.resolve();
+    await pending;
+    assert.deepEqual([reports.reports.value, reports.count.value, reports.error.value], [null, null, ""]);
+  } finally {
+    scope.stop();
+  }
+});
+
+await check("marking a board read once however often asked, and never on the next board", async () => {
+  const board = ref({ project_id: "board", created_at: 7 });
+  const warn = console.warn;
+  console.warn = () => {};
+  const scope = effectScope();
+  const reports = scope.run(() => useBoardReports(board, { limit: 6 }));
+  console.warn = warn;
+  answer.rows = () => ({ documents: [] });
+  answer.count = () => ({ groups: [] });
+  try {
+    sent = [];
+    const gate = Promise.withResolvers();
+    answer.read = async () => {
+      await gate.promise;
+      return { ok: true, removed: 2 };
+    };
+    reports.reports.value = [reportDuty(1), reportDuty(2)];
+    reports.count.value = 2;
+    const first = reports.readAll();
+    assert.equal(reports.markingAll.value, true);
+    assert.equal(await reports.readAll(), false, "asked again while it is on its way");
+    gate.resolve();
+    assert.equal(await first, true);
+    assert.deepEqual([reports.markingAll.value, reports.reports.value, reports.count.value], [false, [], 0]);
+    assert.deepEqual(sent.filter((r) => r.path.endsWith("/reports/read")).map((r) => r.body), [{ all: true, project_id: "board" }]);
+
+    // The page moves to another board while it is on its way: nothing of it lands there, answered or failed.
+    for (const fails of [false, true]) {
+      const late = Promise.withResolvers();
+      answer.read = async () => {
+        await late.promise;
+        if (fails) throw new Error("gone away");
+        return { ok: true, removed: 1 };
+      };
+      reports.reports.value = [reportDuty(3)];
+      reports.count.value = 1;
+      const away = reports.readAll();
+      reports.reset();
+      assert.equal(reports.markingAll.value, false, "the next board is not left marking");
+      reports.reports.value = [reportDuty(4)];
+      reports.count.value = 1;
+      late.resolve();
+      assert.equal(await away, false);
+      assert.deepEqual([reports.reports.value.map((d) => d.title), reports.count.value, reports.markingAll.value, reports.markAllError.value], [["report 4"], 1, false, ""]);
+    }
+
+    // Marking the next board read while the last one's is still on its way: that one settling does not
+    // end this one's "marking".
+    const gates = [Promise.withResolvers(), Promise.withResolvers()];
+    let asked = 0;
+    answer.read = async () => {
+      await gates[asked++].promise;
+      return { ok: true, removed: 1 };
+    };
+    const previous = reports.readAll();
+    reports.reset();
+    const next = reports.readAll();
+    assert.equal(reports.markingAll.value, true);
+    gates[0].resolve();
+    await previous;
+    assert.equal(reports.markingAll.value, true, "the next board is still marking");
+    gates[1].resolve();
+    assert.equal(await next, true);
+    assert.equal(reports.markingAll.value, false);
+  } finally {
+    answer.read = () => ({ ok: true, removed: 0 });
+    scope.stop();
+  }
 });
 
 await check("each board counts only the group made under its own created_at", () => {

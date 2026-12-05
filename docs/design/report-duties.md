@@ -332,7 +332,7 @@ person has left, or of a deleted board, are never read or counted.
   for one board's page, served by the index its rows are read through. `useBoardReports(board, { limit })`
   (`lib/useBoardReports.js`) reads that and `unreadOn` together for the Board and the Office: the
   latest read wins (an answer asked for before a newer read or "Mark all read" is dropped), a failed
-  list read keeps what was shown and says why, and the count falls back to the list's length.
+  list read keeps what was shown and says why, a count that failed beside a list that did not is dropped, and the total is never below the list's length. A reset (another board) also drops a "Mark all read" still on its way. The Board re-reads when a duty it holds no row for may have been unread: one the list shows, or any when the count is above what the list holds (an older report outside the done column's first page, reopened or removed).
 - `markRead(reportIds)` and `markAllRead(projectId?)`.
 - `useReportsRead({ changed })`, shaped like `useDutyWrites`. A read anywhere in the tab (the
   drawer, a button) re-reads every list showing unread reports.

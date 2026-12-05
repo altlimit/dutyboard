@@ -40,14 +40,17 @@ async function readEverything() {
 }
 /** Reports on `board`, finished one after another by its agent, so each is unread for the people on it. */
 async function finishReports(board, token, titles, { expire_after_days = 0, files = 0 } = {}) {
+  const ids = [];
   for (const title of titles) {
     const { duty_id } = await call("/duty/enqueue", { project_id: board, title, brief: "Read the gauges.", report: true, expire_after_days }, token);
+    ids.push(duty_id);
     await call("/duty/claim", { duty_id, agent_id: "gauge" }, agent[board]);
     for (let n = 1; n <= files; n++) {
       await call("/duty/attach", { duty_id, agent_id: "gauge", name: `gauge-${n}.csv`, content_type: "text/csv", content_base64: "bGV2ZWwsMTIK" }, agent[board]);
     }
     await call("/duty/complete", { duty_id, agent_id: "gauge", outcome_summary: `**${title}**: steady.\n\nNothing to do.` }, agent[board]);
   }
+  return ids;
 }
 const agent = {};
 async function board(id, name, token = auth.id_token) {
@@ -62,6 +65,7 @@ try {
     const mine = `reports-${stamp}`;
     const theirs = `reports-left-${stamp}`;
     const other = `reports-other-${stamp}`;
+    const many = `reports-many-${stamp}`;
     // Someone else's board the demo account was on, and has left: forty newer reports there must not
     // hide the older ones on the account's own board.
     const someone = await post(`${base}/v1/auth/dutyboard-auth/signup`, { email: `reports-${stamp}@dutyboard.test`, name: "Someone", password: "correct-horse-battery-staple" });
@@ -541,6 +545,38 @@ try {
       if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/board-read-${width}-${theme}.png`, fullPage: true });
       await finishReports(mine, auth.id_token, ["Gauge 3", "Gauge 4"]);
 
+      // --- more unread reports than the panel lists, and the page moving to another board --------------
+      await board(many, "Many readings");
+      const bulk = await finishReports(many, auth.id_token, Array.from({ length: 21 }, (_, i) => `Bulk ${i + 1}`));
+      await open(`/b/${mine}`);
+      await notice.getByText("2 unread reports on this board.").waitFor();
+      await opener.click();
+      await panelShows(["Gauge 4", "Gauge 3"]);
+      // Moving to another board closes the panel, and what it then shows is that board's alone.
+      await page.evaluate((id) => { location.hash = `#/b/${id}`; }, many);
+      await unreadPanel.waitFor({ state: "detached" });
+      await notice.getByText("21 unread reports on this board.").waitFor();
+      await opener.click();
+      const newest = Array.from({ length: 20 }, (_, i) => `Bulk ${21 - i}`);
+      await panelShows(newest);
+      await unreadPanel.locator("h2 .badge").filter({ hasText: "21" }).waitFor();
+      const more = unreadPanel.getByText("1 more — they show here as you read these.", { exact: true });
+      await more.waitFor();
+      assert.ok(await fitsWidth(unreadPanel), `the panel fits ${width}px`);
+      // The oldest is in no column here (the done column holds only its newest page) and not on the list:
+      // reopening it takes it off the count all the same.
+      await api("/duty/reopen", { duty_id: bulk[0], note: "once more" });
+      await unreadPanel.locator("h2 .badge").filter({ hasText: /^20$/ }).waitFor();
+      await more.waitFor({ state: "detached" });
+      await panelShows(newest);
+      await unreadPanel.getByRole("button", { name: "Mark all read", exact: true }).click();
+      await unreadPanel.getByText("No unread reports.", { exact: false }).waitFor();
+      assert.equal(await unreadOn(many), 0);
+      await page.keyboard.press("Escape");
+      await unreadPanel.waitFor({ state: "detached" });
+      await notice.waitFor({ state: "detached" });
+      assert.deepEqual(errors, []);
+
       // --- the all-boards Office ---------------------------------------------------------------------
       await finishReports(other, auth.id_token, ["Other gauge"]);
       await open("/office");
@@ -587,6 +623,7 @@ try {
     } finally {
       await context.close();
       await api("/projects/delete", { project_id: other, confirm: other }).catch(() => {});
+      await api("/projects/delete", { project_id: many, confirm: many }).catch(() => {});
       await api("/projects/delete", { project_id: mine, confirm: mine });
       await call("/projects/delete", { project_id: theirs, confirm: theirs }, someone.id_token);
     }
