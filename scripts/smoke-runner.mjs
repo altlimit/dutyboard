@@ -1333,7 +1333,9 @@ async function main() {
     const noteEvent = await until("note review event", () => events(log).find(e => e.event === "note-review" && e.dutyId === review.duty_id), 10_000);
     const reviewStart = events(log).find(e => e.event === "start" && e.dutyId === review.duty_id);
     check("MCP initialization describes the assigned duty across all tested agent CLIs", events(log).filter(e => e.event === "start").every(e => e.mcpAssigned));
-    check("review MCP instructions and tool discovery enforce review-only work", reviewStart?.mcpReview && reviewStart?.tools.includes("duty_suggest") && !reviewStart.tools.includes("duty_integrate") && !reviewStart.tools.includes("duty_schedule_create") && reviewStart.linkedOperations.includes("board_rules") && !reviewStart.linkedOperations.includes("duty_enqueue"), reviewStart?.tools);
+    // The board's only link was removed above, so the review is offered no linked-board tools at all;
+    // which board_call operations a review may use on a linked board is covered by the daemon's Go tests.
+    check("review MCP instructions and tool discovery enforce review-only work", reviewStart?.mcpReview && reviewStart?.tools.includes("duty_suggest") && !reviewStart.tools.includes("duty_integrate") && !reviewStart.tools.includes("duty_schedule_create") && !reviewStart.tools.includes("board_call") && !reviewStart.tools.includes("board_links"), reviewStart?.tools);
     check("ordinary work is not offered the note-review suggestion tool", !codexStart?.mcpReview && !codexStart?.tools.includes("duty_suggest"));
     check("the board agent reads the source note and its attachment", !!reviewed && noteEvent?.source?.duty?.id === note.duty_id && noteEvent?.attachments?.attachments?.some(a => a.name === "context.txt"), noteEvent);
     check("the reviewer reads all notes together", noteEvent?.sourceIDs?.includes(secondNote.duty_id) && noteEvent?.sources?.length === 2, noteEvent);
