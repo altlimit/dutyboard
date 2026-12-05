@@ -227,7 +227,9 @@ two always sees the other, so a filing that lands late takes its own rows back. 
 record: the keys it deletes are of a finish that is over.
 
 Where they are called. Every call comes after the transition's transaction, cannot fail it, and
-comes before `removeFinishedSourceNotes`, which takes whatever the run has left:
+comes before `removeFinishedSourceNotes`, which takes whatever the run has left. A filing also comes
+before the duty's event: a console reads its unread reports when that event arrives, and must find
+the new rows there (the Office's In tray is live only through it):
 
 | Where | When | Call |
 | --- | --- | --- |

@@ -3352,6 +3352,10 @@ ${clip(summary, 3960)}`;
   const waiting = await unblockWaiting(ctx, duty, now, ops, parent);
 
   await writeFinishedDuty(ctx, project.key, now, ops);
+  // A report waits, unread, for everyone on its board but a person who finished it themselves: after
+  // the transaction, unable to fail the finish, and before its event, so a console that reads its
+  // unread reports on that event finds this one.
+  const unreadFor = reportId ? await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.kind === "human" ? ctx.caller.uid : null, now }) : null;
   await ctx.publish(project.key, duty.key, {
     t: "duty",
     id: duty.key,
@@ -3374,13 +3378,8 @@ ${clip(summary, 3960)}`;
   // And, if a schedule filed this duty, what it should tell the next run. Same reasoning as the
   // line above: after the transaction, and unable to fail the finish.
   await noteScheduleOutcome(ctx, duty, summary);
-  // And a report waits, unread, for everyone on its board but a person who finished it themselves.
-  // Same again.
-  // Those of them who asked to hear of reports are told this one is ready.
-  if (reportId) {
-    const unreadFor = await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.kind === "human" ? ctx.caller.uid : null, now });
-    await notifyReport(ctx, project, { ...duty, outcome_summary: summary }, unreadFor);
-  }
+  // Those a report is unread for who asked to hear of reports are told this one is ready. Same again.
+  if (reportId) await notifyReport(ctx, project, { ...duty, outcome_summary: summary }, unreadFor);
   // And the notes it came from, when the board says a note goes once its work is done. Same again.
   await removeFinishedSourceNotes(ctx, project.key, duty, terminal);
 
@@ -4502,6 +4501,9 @@ export async function updateDuty(ctx, body) {
   if (duty.kind === "note") await changeNote(ctx, duty.key, () => editsOf(duty, next));
   else if (isTerminal && !wasTerminal) await writeFinishedDuty(ctx, project.key, now, [...putDuty(duty, next), ...ops]);
   else await writeDutyOps(ctx, [...putDuty(duty, next), ...ops]);
+  // A report marked done by hand is unread for everyone else on the board: best-effort, after this
+  // edit's write, and before its event, so a console that reads its unread reports on it finds this.
+  const unreadFor = reportId && reportId !== duty.report_id ? await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.uid, now }) : null;
   await ctx.publish(project.key, duty.key, { t: "duty", id: duty.key, status: next.status });
 
   for (const id of waiting) await ctx.publish(project.key, id, { t: "duty", id, status: "queued" });
@@ -4511,13 +4513,10 @@ export async function updateDuty(ctx, body) {
   // leave the same world behind it. A duty that is no longer finished must not still be in
   // the index of finished work.
   if (wasTerminal && !isTerminal) await unindexDuties(ctx, [duty.key]);
-  // A report marked done by hand is unread for everyone else on the board. One that left done, or
-  // stopped being a report, is unread for nobody, and so is one already done whose flag is turned on.
-  // Best-effort, after this edit's write.
-  if (reportId && reportId !== duty.report_id) {
-    const unreadFor = await fileUnread(ctx, project, duty, { reportId, except: ctx.caller.uid, now });
-    await notifyReport(ctx, project, { ...next, key: duty.key }, unreadFor);
-  } else if (!reportId) await clearUnread(ctx, duty);
+  // Those it is now unread for who asked are told. One that left done, or stopped being a report, is
+  // unread for nobody, and so is one already done whose flag is turned on. Best-effort too.
+  if (unreadFor) await notifyReport(ctx, project, { ...next, key: duty.key }, unreadFor);
+  else if (!reportId) await clearUnread(ctx, duty);
   // Finished by hand is finished: the notes it came from go as they would on duty_complete.
   if (isTerminal && next.status !== duty.status) await removeFinishedSourceNotes(ctx, project.key, duty, next.status);
 

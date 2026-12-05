@@ -42,6 +42,8 @@ async function suite(clock) {
   Date.now = clock === "still" ? () => base : () => base + ++ticks;
 
   const { store, table } = testStore();
+  /** Each duty event, with who the duty was unread for when it was published. */
+  const published = [];
   // A new caller each time: a person's memberships are remembered on the caller for one request.
   const person = (uid) => ({ kind: "human", uid, name: uid });
   const worker = { kind: "agent", projectId: "board", ownerUid: "owner" };
@@ -51,7 +53,9 @@ async function suite(clock) {
     return {
       caller, store, defaultAgentId: "worker", cfg: { authInstance: "auth" },
       env: { auth: { getUser: async () => null, setClaims: async () => {}, listUsers: async () => ({ users }) } },
-      publish: async () => {},
+      publish: async (_board, _id, event) => {
+        if (event?.t === "duty") published.push({ id: event.id, status: event.status, unread: unreadFor(event.id) });
+      },
       ...(left === undefined ? {} : { budget: { left: () => left } }),
     };
   }
@@ -195,6 +199,18 @@ async function suite(clock) {
     assert.deepEqual(unreadFor(id), []);
   }
   assert.equal(duty(plain).report, true);
+
+  // --- its event comes after its rows -----------------------------------------------------------
+  {
+    // A console reads its unread reports when a duty's event arrives: the rows are there by then.
+    published.length = 0;
+    const byAgent = await finished();
+    const byHand = await file({ report: true });
+    await update(byHand, { status: "done" }, "ann");
+    const at = (id) => published.find((e) => e.id === id && e.status === "done")?.unread;
+    assert.deepEqual(at(byAgent), ["ann", "bob", "owner"], "finished by an agent");
+    assert.deepEqual(at(byHand), ["bob", "owner"], "marked done by hand");
+  }
 
   // --- what ends a finish ---------------------------------------------------------------------
 
