@@ -17,6 +17,7 @@ import QuickDuty from "../components/QuickDuty.vue";
 import DeskDrawer from "../components/DeskDrawer.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
+import NotesPanel from "../components/NotesPanel.vue";
 import SidePanel from "../components/SidePanel.vue";
 import FinishedSearchBox from "../components/FinishedSearchBox.vue";
 import FinishedHits from "../components/FinishedHits.vue";
@@ -60,12 +61,22 @@ const truncated = ref(false);
 const searchable = ref(false);
 const finishedOpen = ref(false);
 const searchBox = ref(null);
+const notesOpen = ref(false);
+const notesPanel = ref(null);
+const notesButton = ref(null);
+const isOwner = ref(false);
 const { query: searchQuery, searching, hits, reindexing, reindexed, error: searchError, run, clear, reindex, drop, patch } =
   useFinishedSearch(projectId);
 
 function openFinished() {
   finishedOpen.value = true;
   run();
+}
+
+async function closeNotes() {
+  notesOpen.value = false;
+  await nextTick();
+  notesButton.value?.focus();
 }
 
 async function closeFinished() {
@@ -214,6 +225,7 @@ async function open() {
     const res = await api("/board/open", { project_id: projectId });
     if (props.projectId !== projectId) return;
     board.value = res.project || null;
+    isOwner.value = res.role === "owner";
     runners.value = res.runners || [];
     searchable.value = res.search === true;
     await Promise.all([loadTeam(), loadDuties(), loadNext()]);
@@ -245,6 +257,7 @@ function onEvent(frame) {
     if (ev.what === "roster") api("/board/open", { project_id: props.projectId }).then((res) => ((board.value = res.project || board.value), loadTeam())).catch(() => {});
     return;
   }
+  notesPanel.value?.refreshSoon();
   if (dutyTimer) return;
   dutyTimer = setTimeout(() => {
     dutyTimer = null;
@@ -281,6 +294,8 @@ watch(
     dutyError.value = "";
     searchable.value = false;
     finishedOpen.value = false;
+    notesOpen.value = false;
+    isOwner.value = false;
     await open();
   },
   { immediate: true },
@@ -327,6 +342,9 @@ watch(reading, async () => {
         </div>
         <div class="row" :class="{ 'board-actions': searchable }">
           <FinishedSearchBox v-if="searchable" ref="searchBox" v-model="searchQuery" :searching="searching" @search="openFinished" />
+          <button v-if="board" ref="notesButton" type="button" class="notes-button" aria-label="Notes" title="Notes" @click="notesOpen = true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v10l-6 6H4z" /><path d="M14 20v-6h6" /></svg>
+          </button>
           <button v-if="officeLoaded" type="button" @click="enter">Full screen</button>
           <QuickDuty v-if="board" ref="quick" :boards="[{ project_id: projectId, name: board.name }]" @added="loadDuties" />
           <router-link class="btn" :to="{ name: 'board', params: { projectId } }">All duties</router-link>
@@ -396,6 +414,7 @@ watch(reading, async () => {
           @reindex="reindex({ confirmWithSearch: true })"
         />
       </SidePanel>
+      <NotesPanel v-if="notesOpen" ref="notesPanel" :project-id="projectId" :can-delete="isOwner" @close="closeNotes" />
       <template v-if="!readingDesk || officeLoaded">
         <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
         <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
@@ -408,6 +427,7 @@ watch(reading, async () => {
 @media (max-width: 700px) {
   .board-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+.notes-button { display: inline-flex; align-items: center; justify-content: center; }
 .in-tray { border: 2px solid var(--border); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; }
 .waiting-room { border: 2px solid var(--warn); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; min-width: 0; }
 </style>

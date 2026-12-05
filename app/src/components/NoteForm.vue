@@ -1,0 +1,23 @@
+<script setup>
+// The panel that adds a note, over whichever page asked for it. The draft lives in `composer`
+// (useNoteComposer), owned by that page, so closing the panel while a save is under way does not lose it.
+import SidePanel from "./SidePanel.vue";
+
+defineProps({ composer: { type: Object, required: true } });
+defineEmits(["save", "cancel"]);
+</script>
+
+<template>
+  <SidePanel label="New note" @close="$emit('cancel')">
+    <form class="stack" @submit.prevent="$emit('save')" @paste="composer.paste">
+      <div class="field"><label for="note-title">Title</label><input id="note-title" v-model="composer.title.value" autofocus required maxlength="200" :disabled="composer.saving.value" /></div>
+      <div class="field"><label for="note-body">Note</label><textarea id="note-body" v-model="composer.brief.value" maxlength="4000" :required="!composer.files.value.length" :disabled="composer.saving.value" placeholder="An idea, a question, or something the board should know…"></textarea></div>
+      <div class="field"><label for="note-files">Files (optional)</label><input id="note-files" type="file" multiple @change="composer.pick" :disabled="composer.saving.value" /></div>
+      <ul v-if="composer.files.value.length"><li v-for="(file, i) in composer.files.value" :key="i">{{ file.name }} <button type="button" class="link" @click="composer.files.value.splice(i, 1)" :disabled="composer.saving.value">Remove</button></li></ul>
+      <p class="hint">You can also paste files here. Saving a note does not start work.</p>
+      <p v-if="composer.upload.value" role="status">Uploading {{ composer.upload.value }}…</p>
+      <p v-if="composer.error.value" class="notice notice--error" role="alert">{{ composer.error.value }}</p>
+      <div class="row"><button class="primary" :disabled="composer.saving.value || !composer.title.value.trim() || (!composer.brief.value.trim() && !composer.files.value.length)">{{ composer.saving.value ? 'Saving…' : 'Save note' }}</button><button type="button" :disabled="composer.saving.value" @click="$emit('cancel')">Cancel</button></div>
+    </form>
+  </SidePanel>
+</template>
