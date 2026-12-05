@@ -43,7 +43,7 @@ import { dutyAgentOptions, isFolderBoard } from "./profile.js";
 import { olderRelease } from "./version.js";
 import { notifyNeedsYou, notifyReport } from "./notify.js";
 import { clearUnread, fileUnread, removeUnread, reportIdFor } from "./reports.js";
-import { badRequest, conflict, forbidden, notFound, unavailable, str, oneOf, intIn, clip } from "./http.js";
+import { badRequest, conflict, forbidden, notFound, unavailable, str, prose, oneOf, intIn, clip } from "./http.js";
 import { dutyId, threadId, ulid, sha256Hex } from "./ids.js";
 import { rosterInForce, hasRoster, roleFor, roleContext, dutyOptions, intakeOf, settingsFrom, ROSTER_MIN_RELEASE, RISKS, RETRO_EVERY, SENT_BACKS_KEPT } from "./roster.js";
 import { memoryOf } from "./memory.js";
@@ -874,7 +874,7 @@ export async function waitDeliveryChildren(ctx, body) {
   await requireDeliveryMachine(ctx, body, root);
   const group = deliveryGroup(root);
   if (group?.phase !== "open") throw conflict("an open delivery parent is required");
-  const message = str(body.message, "message", { required: true, max: 4000 });
+  const message = prose(body.message, "message", { required: true, max: 4000 });
   const reply = { ok: true, duty_id: root.key, delivery_protocol: 1, generation: group.generation };
   if (waitingForChildren(root) && root.assigned_agent_id === agentId) return { ...reply, status: "blocked", ready: false };
   deliveryHeld(root, agentId);
@@ -902,7 +902,7 @@ export async function excludeDeliveryChild(ctx, body) {
   requireHuman(ctx.caller);
   const child = await loadDuty(ctx, body.duty_id);
   const project = await projectOfDuty(ctx.caller, child, ctx.store, { ownerOnly: true });
-  const reason = str(body.reason, "reason", { required: true, max: 1000 });
+  const reason = prose(body.reason, "reason", { required: true, max: 1000 });
   if (!child.delivery_parent_id || !terminalDeliveryChild(child) ||
       child.delivery_contribution?.state !== "pending" || child.delivery_contribution.previous) {
     throw conflict("only a terminal delivery child that has never contributed may be excluded");
@@ -1919,7 +1919,7 @@ async function notesProject(ctx, body) {
 
 export async function createNote(ctx, body) {
   requireHuman(ctx.caller);
-  const brief = str(body.brief, "brief", { max: MAX_BRIEF, fallback: "" });
+  const brief = prose(body.brief, "brief", { max: MAX_BRIEF, fallback: "" });
   if (!brief && !body.expect_files) throw badRequest("add note text or a file");
   return enqueueDuty(ctx, { project_id: body.project_id, title: body.title, brief: brief || "See attached files.", expect_files: body.expect_files }, { note: true });
 }
@@ -1949,7 +1949,7 @@ export async function addAgentNote(ctx, body) {
   }
   if (held.kind === "note_review") throw forbidden("a note review reads notes and suggests duties from them; it does not add notes");
   const title = str(body.title, "title", { required: true, max: 200 });
-  const brief = str(body.brief, "brief", { required: true, max: MAX_BRIEF });
+  const brief = prose(body.brief, "brief", { required: true, max: MAX_BRIEF });
 
   const { rows } = await ctx.store.query("duties", {
     where: [{ field: "project_id", op: "=", value: project.key }, { field: "from_duty_id", op: "=", value: held.key }],
@@ -2409,7 +2409,7 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     owner_uid: project.owner_uid,
     parent_id: str(body.parent_id, "parent_id", { max: 64, fallback: null }) || null,
     title: str(body.title, "title", { required: true, max: 200 }),
-    brief: str(body.brief, "brief", { required: true, max: MAX_BRIEF }),
+    brief: prose(body.brief, "brief", { required: true, max: MAX_BRIEF }),
     status: internal.note ? "note" : review ? "needs_decision" : "queued",
     source_note_id: sources[0]?.key || internal.reviewNotes?.[0] || null,
     source_note_ids: review ? sources.map(n => n.key) : internal.reviewNotes || null,
@@ -2717,7 +2717,7 @@ export async function checkpointDuty(ctx, body) {
     // decision log would stop meaning what it says.
     throw forbidden("agents cannot post a 'resolution' — use /duty/resolve as a human");
   }
-  const message = str(body.message, "message", { required: true, max: 4000 });
+  const message = prose(body.message, "message", { required: true, max: 4000 });
   const options = suggestedOptions(body.suggested_options);
   const setStatus = body.set_status
     ? oneOf(body.set_status, "set_status", ["needs_decision", "blocked", "active"])
@@ -2844,7 +2844,7 @@ export async function handoffDuty(ctx, body) {
   const team = roster.roles.filter((r) => r.id !== from.id).map((r) => `'${r.id}' (${r.name})`).join(", ");
   if (!to) throw badRequest(`this board has no role '${toId}' — you can hand this duty to: ${team}`);
   if (to.id === from.id) throw badRequest(`you are ${from.name} already — hand it to another role (${team}), or carry on`);
-  const note = str(body.note, "note", { required: true, max: 4000 });
+  const note = prose(body.note, "note", { required: true, max: 4000 });
   await unreadNotes(ctx, duty, "handoff");
 
   const settings = settingsFrom(roster.settings);
@@ -3215,7 +3215,7 @@ export async function cancelDuty(ctx, body) {
   const caller = ctx.caller.kind === "human" ? ctx.caller : requireAgent(ctx.caller);
   const duty = await loadDuty(ctx, body.duty_id);
   await projectOfDuty(caller, duty, ctx.store);
-  const reason = str(body.reason, "reason", { max: 1000, fallback: "" });
+  const reason = prose(body.reason, "reason", { max: 1000, fallback: "" });
   const said = reason ? `: ${reason}` : ".";
   if (caller.kind === "human") {
     return finishDuty(ctx, { duty_id: duty.key, reason: `Cancelled by ${caller.name}${said}` }, "failed", { duty, cancelled: true });
@@ -3308,7 +3308,7 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false, 
   if (duty.kind === "note") throw conflict("notes stay in the notes lane; delete a note to remove it");
   if (duty.approval_required && ctx.caller.kind !== "human") throw forbidden("only a person may approve or reject this suggestion");
   const summaryField = terminal === "done" ? "outcome_summary" : "reason";
-  let summary = str(body[summaryField] ?? body.outcome_summary, summaryField, { required: true, max: 4000 });
+  let summary = prose(body[summaryField] ?? body.outcome_summary, summaryField, { required: true, max: 4000 });
 
   if (duty.status === "done" || duty.status === "failed") {
     throw conflict(`duty '${duty.key}' is already ${duty.status}`, { status: duty.status });
@@ -3917,7 +3917,7 @@ export async function deployWaitDuty(ctx, body) {
     if (err.status === 409) err.details = { ...err.details, deploy_wait: deployWaitOf(duty) };
     throw err;
   }
-  const summary = str(body.outcome_summary, "outcome_summary", { required: true, max: MAX_OUTCOME });
+  const summary = prose(body.outcome_summary, "outcome_summary", { required: true, max: MAX_OUTCOME });
   // What the held complete said of being a report, kept for its finish (`finishDuty`); false or absent
   // leaves it as an earlier hold left it, as a complete leaves the flag.
   const report = reportFlag(body.report, duty.kind);
@@ -4046,7 +4046,7 @@ export async function deployReportDuty(ctx, body) {
 
 async function deployReportPayload(ctx, body, duty) {
   await checkDeliveryDeploy(ctx, body, duty);
-  const report = str(body.report, "report", { required: true, max: MAX_DEPLOY_REPORT });
+  const report = prose(body.report, "report", { required: true, max: MAX_DEPLOY_REPORT });
   if (body.complete != null && typeof body.complete !== "boolean") throw badRequest("'complete' must be true or false");
   return { report, complete: body.complete === true, protocol: body.delivery_protocol };
 }
@@ -4296,7 +4296,7 @@ export async function reopenDuty(ctx, body) {
     throw conflict("this delivery parent cannot reopen; file corrective work as a new duty");
   }
   if (excludedChild(duty)) throw conflict("an excluded delivery child cannot reopen; file new work");
-  const note = str(body.note ?? body.reason, "note", { required: true, max: 4000 });
+  const note = prose(body.note ?? body.reason, "note", { required: true, max: 4000 });
 
   if (duty.status !== "done" && duty.status !== "failed") {
     throw conflict(`duty '${duty.key}' is ${duty.status}, so there is nothing to reopen`, { status: duty.status });
@@ -4485,7 +4485,7 @@ export async function updateDuty(ctx, body) {
   if (Object.hasOwn(body, "agent_options")) next.agent_options = dutyAgentOptions(body.agent_options);
   if (Object.hasOwn(body, "report")) next.report = reportFlag(body.report, duty.kind);
   if (body.title != null) next.title = str(body.title, "title", { required: true, max: 200 });
-  if (body.brief != null) next.brief = str(body.brief, "brief", { required: true, max: MAX_BRIEF });
+  if (body.brief != null) next.brief = prose(body.brief, "brief", { required: true, max: MAX_BRIEF });
   if (body.priority != null) {
     next.priority = oneOf(body.priority, "priority", PRIORITIES);
     if (next.priority === "delayed" && duty.priority !== "delayed") throw badRequest("file new work to set a delay");

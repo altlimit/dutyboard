@@ -262,10 +262,22 @@ function blocks(lines, depth = 0) {
   return out.join("");
 }
 
+/**
+ * Text an agent sent with every line break escaped (`\` `n`) — some models escape tool arguments
+ * twice. The server restores these as they arrive (functions/src/http.js `unescapeBreaks`, the same
+ * rule); this is for what was stored before it did.
+ */
+export function unescapeBreaks(s) {
+  if (!s || /[\r\n]/.test(s)) return s;
+  const escaped = /(?<!\\)(?:\\r)?\\n/g;
+  if ((s.match(escaped) || []).length < 2) return s;
+  return s.replace(escaped, "\n").trim();
+}
+
 /** Markdown as HTML that is safe to put in the page with v-html. */
 export function markdown(text) {
   if (text == null || text === "") return "";
-  let s = String(text).replace(/\u0000/g, ""); // never meaningful, and the placeholders' marker
+  let s = unescapeBreaks(String(text).replace(/\u0000/g, "")); // never meaningful, and the placeholders' marker
   if (s.length > MAX_CHARS) s = s.slice(0, MAX_CHARS) + "…";
   try {
     return blocks(s.replace(/\r\n?/g, "\n").split("\n"));
@@ -278,7 +290,7 @@ export function markdown(text) {
 /** The same text as one plain line, for a card's preview: no markers, links as their labels. */
 export function plain(text) {
   if (!text) return "";
-  let s = String(text).replace(/\u0000/g, "");
+  let s = unescapeBreaks(String(text).replace(/\u0000/g, ""));
   if (s.length > MAX_CHARS) s = s.slice(0, MAX_CHARS);
   // A line at a time, with the same line tests the renderer uses.
   const out = [];

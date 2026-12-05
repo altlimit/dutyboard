@@ -107,6 +107,23 @@ export function str(v, field, { required = false, max = 4000, fallback = "" } = 
   return s;
 }
 
+/**
+ * `str` for markdown an agent writes (briefs, notes, outcomes, reports). Some models escape their
+ * tool arguments twice, so every line break arrives as the two characters `\` `n` and the whole
+ * text renders as one paragraph. Text with no real line break and at least two escaped ones is
+ * taken to be that, and its breaks restored; anything with a real break is left as written.
+ */
+export function prose(v, field, opts) {
+  return unescapeBreaks(str(v, field, opts));
+}
+
+export function unescapeBreaks(s) {
+  if (!s || /[\r\n]/.test(s)) return s;
+  const escaped = /(?<!\\)(?:\\r)?\\n/g;
+  if ((s.match(escaped) || []).length < 2) return s;
+  return s.replace(escaped, "\n").trim();
+}
+
 export function oneOf(v, field, allowed, fallback) {
   if (v == null || v === "") {
     if (fallback !== undefined) return fallback;

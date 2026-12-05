@@ -3,6 +3,7 @@
 // the renderer did not build. Run: node scripts/markdown-check.mjs
 
 import { markdown, plain } from "../app/src/lib/markdown.js";
+import { prose, unescapeBreaks } from "../functions/src/http.js";
 
 let passed = 0;
 const failures = [];
@@ -153,6 +154,21 @@ console.log("no text can stall the page");
     }
   }
 }
+
+console.log("escaped line breaks");
+// Some models escape tool arguments twice: every break arrives as `\` `n`. The server restores them
+// (functions/src/http.js) and the console does too, for what was stored before; one rule, both places.
+const doubled = String.raw`Shipped the fix.\n\n- **Root cause:** stale test\n- Files: \`a.go\`\n  - nested`;
+for (const [name, fn] of [["console", (t) => markdown(t)], ["server", (t) => markdown(prose(t, "outcome_summary", { max: 4000 }))]]) {
+  const html = fn(doubled);
+  check(`${name}: an all-escaped outcome renders as a list`, /<p>Shipped the fix\.<\/p>\s*<ul><li><strong>Root cause:<\/strong>/.test(html) && !html.includes("\\n") ? "ok" : html, "ok");
+}
+check("plain: an all-escaped outcome previews by line", plain(String.raw`Done.\n- one\n- two`), "Done. · one · two");
+check("\\r\\n escapes too", unescapeBreaks(String.raw`a\r\nb\r\nc`), "a\nb\nc");
+check("text with a real break is left as written", unescapeBreaks("use `\\n` here\nand `\\n` there"), "use `\\n` here\nand `\\n` there");
+check("a single escaped break is left as written", unescapeBreaks(String.raw`split on \n please`), String.raw`split on \n please`);
+check("an escaped backslash before n is not a break", unescapeBreaks(String.raw`C:\\new\\nested and \\n`), String.raw`C:\\new\\nested and \\n`);
+check("prose still validates like str", (() => { try { prose("", "brief", { required: true }); return "no throw"; } catch (e) { return e.status ?? e.message; } })(), /400|required/);
 
 console.log("plain");
 check("a card's preview", plain("Social run 2.\n- **Logins**: `online`\n- [Mail](https://x.y): 1"), "Social run 2. · Logins: online · Mail: 1");
