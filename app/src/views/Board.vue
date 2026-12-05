@@ -4,6 +4,7 @@ import DutyForm from "../components/DutyForm.vue";
 import FinishedSearchBox from "../components/FinishedSearchBox.vue";
 import FinishedHits from "../components/FinishedHits.vue";
 import BoardNav from "../components/BoardNav.vue";
+import BoardReports from "../components/BoardReports.vue";
 import { computed, nextTick, onUnmounted, provide, ref, watch } from "vue";
 import SidePanel from "../components/SidePanel.vue";
 import DutyDrawer from "../components/DutyDrawer.vue";
@@ -14,6 +15,7 @@ import { STATUS_COLUMNS, ago, columnOrder, sortColumn } from "../lib/duties.js";
 import BoardColumn from "../components/BoardColumn.vue";
 import { activityByDuty, runnerSummary } from "../lib/runners.js";
 import { useFinishedSearch } from "../lib/useFinishedSearch.js";
+import { useBoardReports } from "../lib/useBoardReports.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
 
@@ -50,6 +52,8 @@ const WORKING_SET = 200;
 /** How deep a refresh will re-read a column that someone has paged into. Bounded, because
  *  this runs on every event an agent produces. */
 const MAX_DEPTH = 120;
+/** Unread reports the drawer lists; "Mark all read" takes the rest. */
+const UNREAD_SHOWN = 20;
 
 /** Below this the board stops being columns and becomes one column behind chips. Wide
  *  enough that six columns still get ~170px each, which is the point where a title stops
@@ -117,6 +121,40 @@ watch(reading, async (current) => {
   if (current || !hits.value) return;
   await nextTick();
   if (document.activeElement === document.body) searchBox.value?.focus();
+});
+
+/**
+ * This board's unread reports: a notice under the header opens them in a panel, where each opens in
+ * the duty panel over it and is read by opening. Read when the board is known and when a finished
+ * duty, or a read anywhere in the tab, moves them (see `refresh`).
+ */
+const unread = useBoardReports(board, { limit: UNREAD_SHOWN });
+const unreadOpen = ref(false);
+const unreadList = ref(null);
+const title = ref(null);
+function openUnread() {
+  unreadOpen.value = true;
+}
+async function closeUnread() {
+  unreadOpen.value = false;
+  await nextTick();
+  // The notice that opened the panel goes once nothing is left unread, and focus falls with it.
+  if (document.activeElement === document.body) title.value?.focus();
+}
+async function readAllUnread() {
+  if (await unread.readAll()) await unreadList.value?.focusEmpty();
+}
+watch(board, (current) => {
+  if (current && current.project_id === props.projectId) unread.load();
+});
+// A report opened from the panel is read, so the link that opened it can be gone when the duty panel
+// closes, and focus falls to the page or to the panel's close button. It goes to the report that took
+// the link's place instead.
+watch(reading, async (current) => {
+  if (current || !unreadOpen.value) return;
+  await nextTick();
+  const focused = document.activeElement;
+  if (focused === document.body || focused?.matches(".side__close")) unreadList.value?.focusOpened();
 });
 // Files that did not make it onto a duty that did. Kept apart from `error` because it needs
 // a link to the duty — the duty exists, and that page is where to try again.
@@ -272,6 +310,8 @@ async function refresh(keys, { agents = true, signal } = {}) {
   if (all || [...keys].some((k) => k !== "done")) jobs.push(loadLive(all ? null : keys, signal));
   if (all || keys.has("done")) jobs.push(loadColumn("done", { signal }));
   if (agents) jobs.push(loadAgents());
+  // A report finishing, or one reopened, moves the done column; so it moves the unread reports.
+  if (all || keys.has("done")) jobs.push(unread.load());
   await Promise.all(jobs);
   await loadTotals(signal);
 }
@@ -498,6 +538,9 @@ watch(
   () => props.projectId,
   () => {
     resetColumns();
+    unread.reset();
+    unreadOpen.value = false;
+    board.value = null;
     picked.value = null;
     openBoard();
     loadAll({ agents: false });
@@ -517,7 +560,7 @@ onUnmounted(() => {
     <BoardNav :project-id="projectId" :name="board?.name" active="board" />
     <div class="row row--between">
       <div>
-        <h1>{{ board ? board.name : projectId }}</h1>
+        <h1 ref="title" tabindex="-1">{{ board ? board.name : projectId }}</h1>
         <p class="row small muted" style="margin: 0; gap: 0.6rem">
           <span class="mono">{{ projectId }}</span>
           <span
@@ -560,6 +603,23 @@ onUnmounted(() => {
       {{ needsYou }} {{ needsYou === 1 ? "duty needs" : "duties need" }} your answer or approval before work can begin or resume.
     </p>
 
+    <p v-if="unread.total.value" class="notice" role="status">
+      {{ unread.total.value }} unread {{ unread.total.value === 1 ? "report" : "reports" }} on this board.
+      <button type="button" class="link" @click="openUnread">Read them</button>
+    </p>
+
+    <SidePanel v-if="unreadOpen" label="Unread reports" @close="closeUnread">
+      <BoardReports
+        ref="unreadList"
+        title="Unread reports"
+        :reports="unread.reports.value"
+        :total="unread.total.value"
+        :error="unread.error.value"
+        :marking-all="unread.markingAll.value"
+        :mark-all-error="unread.markAllError.value"
+        @read-all="readAllUnread"
+      />
+    </SidePanel>
     <SidePanel v-if="showForm" label="New duty" @close="showForm = false">
       <DutyForm
         ref="addForm"

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Emulator E2E for unread reports: the Dashboard's list, the Boards page's Reports column, a board's
-// In tray in its Office, and the list under the all-boards Office. npm run setup, npm run demo,
+// In tray at the top of its Office, the unread notice and panel on its Board page, and the list under
+// the all-boards Office. npm run setup, npm run demo,
 // npm run dev; use an installed Playwright. It reads as the demo account, and marks every report of
 // that account read. Each width runs in both themes.
 import assert from "node:assert/strict";
@@ -346,45 +347,199 @@ try {
       await readable(reportsCell(mine).locator(".badge"), "the Reports count");
       if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/boards-${width}-${theme}.png`, fullPage: true });
 
-      // --- one board's In tray ----------------------------------------------------------------------
+      // --- one board's In tray, at the top of its Office -----------------------------------------------
+      // The first read of the list fails: the tray says so and is not empty, and the next live event
+      // recovers it in the same view.
+      await page.route("**/col/unread_reports/query", (route) => route.fulfill({ status: 503, json: { error: { message: "datastore unavailable" } } }), { times: 1 });
       await open(`/b/${mine}/office`);
+      const tray = page.locator("section.board-reports").filter({ has: page.getByRole("heading", { name: /^In tray/ }) });
       const room = (name) => page.locator("section.room").filter({ has: page.getByRole("heading", { name }) });
-      const tray = room(/^In tray/);
-      const trayTitles = () => tray.locator("li > a").allTextContents();
+      const trayItems = tray.locator("li.unread");
+      const trayTitles = () => trayItems.locator(".duty__title").allTextContents();
       const trayShows = (want) => until(async () => JSON.stringify(await trayTitles()) === JSON.stringify(want), `the In tray shows ${JSON.stringify(want)}`);
-      await trayShows(["Gauge 3", "Gauge 2", "Gauge 1"]);
-      assert.match(await tray.locator("li").last().locator(".room__note").textContent(), /^(just now|.* ago) · Gauge 1: steady\. · Nothing to do\.$/);
-      // Above the Out tray, which lists the same duties as finished work.
-      const outTray = room(/^Out tray/);
-      await outTray.waitFor();
-      assert.ok(await tray.evaluate((a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING), await outTray.elementHandle()), "the In tray is above the Out tray");
-      await readable(tray.locator("li > a").first(), "an In tray report");
-      await readable(tray.locator(".room__note").first(), "an In tray report's outcome");
+      const trayBadge = tray.locator("h2 .badge");
+      const trayEmpty = tray.getByText("No unread reports. A duty marked as a report lands here when it is done.", { exact: true });
+      const trayRead = (title) => trayItems.filter({ has: page.getByText(title, { exact: true }) }).getByRole("button", { name: `Mark read: ${title}`, exact: true });
+      const trayLink = (title) => trayItems.filter({ has: page.getByText(title, { exact: true }) }).locator("a");
+      await tray.getByText(/Unread reports could not be read: datastore unavailable/).waitFor();
+      assert.equal(await trayEmpty.count(), 0);
+      await finishReports(mine, auth.id_token, ["Gauge 4"]);
+      await trayShows(["Gauge 4", "Gauge 3", "Gauge 2", "Gauge 1"]);
+      await tray.getByText(/could not be read/).waitFor({ state: "detached" });
+      await until(async () => (await trayBadge.textContent()) === "4", "the count in the heading");
+      assert.match(await trayItems.last().locator(".duty__ask").textContent(), /^Gauge 1: steady\. · Nothing to do\.$/);
+      // Above everything else the details hold: the rooms, and the Out tray that lists the same duties.
+      for (const below of [room(/^Across the floor/), room(/^Out tray/)]) {
+        await below.waitFor();
+        assert.ok(await tray.evaluate((a, b) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING), await below.elementHandle()), "the In tray is above the rooms");
+      }
+      await readable(trayLink("Gauge 3").locator(".duty__title"), "an In tray report");
+      await readable(trayItems.first().locator(".duty__ask"), "an In tray report's outcome");
+      await readable(trayBadge, "the In tray count");
       assert.ok(await fitsWidth(tray), `the In tray fits ${width}px`);
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), theme);
+      if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/office-${width}-${theme}.png`, fullPage: true });
 
       // By keyboard: a report opens in the panel and leaves the tray; closing the panel puts focus on the
       // report that took its place, not the top of the page.
-      await tray.getByRole("link", { name: "Gauge 2", exact: true }).focus();
+      await trayLink("Gauge 2").focus();
       await page.keyboard.press("Enter");
       await drawer.getByRole("heading", { name: "Gauge 2" }).waitFor();
-      await trayShows(["Gauge 3", "Gauge 1"]);
-      assert.equal(await unreadOn(mine), 2);
+      await trayShows(["Gauge 4", "Gauge 3", "Gauge 1"]);
+      assert.equal(await unreadOn(mine), 3);
       await page.keyboard.press("Escape");
       await drawer.waitFor({ state: "detached" });
-      await until(async () => (await focusedText()) === "Gauge 1", "focus on the report after the one read");
+      await until(async () => (await focusedText()).startsWith("Gauge 1"), "focus on the report after the one read");
+      // "Mark read" by keyboard sends one write however often it is pressed, and moves focus on.
+      reads.length = 0;
+      const oneRead = await hold("**/reports/read");
+      await trayRead("Gauge 3").focus();
+      await page.keyboard.press("Enter");
+      await oneRead.requested;
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(200);
+      oneRead.release();
+      await trayShows(["Gauge 4", "Gauge 1"]);
+      await until(async () => (await focusedText()).startsWith("Gauge 1"), "focus on the report that took its place");
+      await until(async () => (await trayBadge.textContent()) === "2", "the count follows");
+      assert.equal(reads.length, 1);
 
-      // A report finished while the office is open lands in the tray, newest first.
-      await finishReports(mine, auth.id_token, ["Gauge 4"]);
-      await trayShows(["Gauge 4", "Gauge 3", "Gauge 1"]);
-      // The last one read, with the pointer: focus goes to the one before it once the panel closes.
-      await tray.getByRole("link", { name: "Gauge 1", exact: true }).click();
+      // Reports finished while the office is open land in the tray, newest first.
+      await finishReports(mine, auth.id_token, ["Gauge 5", "Gauge 6"]);
+      await trayShows(["Gauge 6", "Gauge 5", "Gauge 4", "Gauge 1"]);
+      // A list read for one report's read, answering after another's, does not bring it back.
+      const lateTray = await hold("**/col/unread_reports/query");
+      await trayLink("Gauge 1").click();
       await drawer.getByRole("heading", { name: "Gauge 1" }).waitFor();
-      await trayShows(["Gauge 4", "Gauge 3"]);
+      await lateTray.requested;
       await drawer.getByRole("button", { name: "Close", exact: true }).click();
       await drawer.waitFor({ state: "detached" });
-      await until(async () => (await focusedText()) === "Gauge 3", "focus on the report before the one read");
-      assert.equal(await unreadOn(mine), 2);
-      if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/office-${width}-${theme}.png`, fullPage: true });
+      await trayLink("Gauge 4").click();
+      await drawer.getByRole("heading", { name: "Gauge 4" }).waitFor();
+      await trayShows(["Gauge 6", "Gauge 5"]);
+      await drawer.getByRole("button", { name: "Close", exact: true }).click();
+      await drawer.waitFor({ state: "detached" });
+      lateTray.release();
+      await page.waitForTimeout(500);
+      assert.deepEqual(await trayTitles(), ["Gauge 6", "Gauge 5"], "the held list did not bring a read report back");
+      // The last one read, with the pointer: focus goes to the one before it once the panel closes.
+      await trayLink("Gauge 5").click();
+      await drawer.getByRole("heading", { name: "Gauge 5" }).waitFor();
+      await trayShows(["Gauge 6"]);
+      await drawer.getByRole("button", { name: "Close", exact: true }).click();
+      await drawer.waitFor({ state: "detached" });
+      await until(async () => (await focusedText()).startsWith("Gauge 6"), "focus on the report before the one read");
+      assert.equal(await unreadOn(mine), 1);
+
+      // "Mark all read" empties the tray and leaves focus on its empty line.
+      reads.length = 0;
+      await tray.getByRole("button", { name: "Mark all read", exact: true }).click();
+      await trayEmpty.waitFor();
+      await until(async () => (await focusedText()) === (await trayEmpty.textContent()).trim(), "focus on the empty tray");
+      await trayBadge.waitFor({ state: "detached" });
+      assert.deepEqual(reads, [{ all: true, project_id: mine }]);
+      assert.equal(await unreadOn(mine), 0);
+      assert.deepEqual(errors, []);
+
+      // --- the same reports on the Board page: a notice, and a panel with them -------------------------
+      await finishReports(mine, auth.id_token, ["Dial 1", "Dial 2", "Dial 3"]);
+      await page.route("**/col/unread_reports/query", (route) => route.fulfill({ status: 503, json: { error: { message: "datastore unavailable" } } }), { times: 1 });
+      await open(`/b/${mine}`);
+      const notice = page.getByRole("status").filter({ hasText: /unread reports? on this board/ });
+      await notice.getByText("3 unread reports on this board.").waitFor();
+      await readable(notice, "the unread notice");
+      assert.ok(await fitsWidth(notice), `the notice fits ${width}px`);
+      const unreadPanel = page.getByRole("dialog", { name: "Unread reports", exact: true });
+      const opener = notice.getByRole("button", { name: "Read them", exact: true });
+      // The first read of the list failed: the panel says so, and does not say there is nothing.
+      await opener.click();
+      await unreadPanel.getByText(/Unread reports could not be read: datastore unavailable/).waitFor();
+      assert.equal(await unreadPanel.getByText("No unread reports.", { exact: false }).count(), 0);
+      await page.keyboard.press("Escape");
+      await unreadPanel.waitFor({ state: "detached" });
+      await until(async () => (await focusedText()) === "Read them", "focus back on the notice's button");
+      // Recovered by the next read of the board, in the same view.
+      await opener.click();
+      const panelItems = unreadPanel.locator("li.unread");
+      const panelShows = (want) => until(async () => JSON.stringify(await panelItems.locator(".duty__title").allTextContents()) === JSON.stringify(want), `the panel shows ${JSON.stringify(want)}`);
+      const panelRead = (title) => panelItems.filter({ has: page.getByText(title, { exact: true }) }).getByRole("button", { name: `Mark read: ${title}`, exact: true });
+      const panelLink = (title) => panelItems.filter({ has: page.getByText(title, { exact: true }) }).locator("a");
+      await finishReports(mine, auth.id_token, ["Dial 4"]);
+      await panelShows(["Dial 4", "Dial 3", "Dial 2", "Dial 1"]);
+      await unreadPanel.getByText(/could not be read/).waitFor({ state: "detached" });
+      await unreadPanel.locator("h2 .badge").filter({ hasText: "4" }).waitFor();
+      await readable(panelLink("Dial 3").locator(".duty__title"), "a report in the panel");
+      assert.ok(await fitsWidth(unreadPanel), `the panel fits ${width}px`);
+      assert.equal(await panelItems.first().locator(".badge").count(), 0, "a board's own list does not name the board");
+      if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/board-${width}-${theme}.png`, fullPage: true });
+
+      // A report opens in the duty panel over this one and is read. Escape closes the top panel only,
+      // and focus lands on the report that took its place, inside the panel that is left.
+      await panelLink("Dial 3").focus();
+      await page.keyboard.press("Enter");
+      await drawer.getByRole("heading", { name: "Dial 3" }).waitFor();
+      await panelShows(["Dial 4", "Dial 2", "Dial 1"]);
+      await page.keyboard.press("Escape");
+      await drawer.waitFor({ state: "detached" });
+      assert.ok(await unreadPanel.isVisible(), "the unread panel is still open");
+      await until(async () => (await focusedText()).startsWith("Dial 2"), "focus on the report after the one read");
+      // "Mark read" in the panel, pressed twice while it is on its way, sends one write.
+      reads.length = 0;
+      const boardRead = await hold("**/reports/read");
+      await panelRead("Dial 2").focus();
+      await page.keyboard.press("Enter");
+      await boardRead.requested;
+      await page.keyboard.press("Enter");
+      await page.waitForTimeout(200);
+      boardRead.release();
+      await panelShows(["Dial 4", "Dial 1"]);
+      await until(async () => (await focusedText()).startsWith("Dial 1"), "focus on the report that took its place");
+      assert.equal(reads.length, 1);
+
+      // A list read before "Mark all read", answering after it, does not bring any back.
+      const lateBoard = await hold("**/col/unread_reports/query");
+      await finishReports(mine, auth.id_token, ["Dial 5"]);
+      await lateBoard.requested;
+      await unreadPanel.getByRole("button", { name: "Mark all read", exact: true }).click();
+      await panelItems.first().waitFor({ state: "detached" });
+      await unreadPanel.getByText("No unread reports.", { exact: false }).waitFor();
+      lateBoard.release();
+      await page.waitForTimeout(500);
+      assert.deepEqual(await panelItems.allTextContents(), []);
+      assert.ok(await unreadPanel.getByText("No unread reports.", { exact: false }).evaluate((p) => p === document.activeElement), "focus on the empty list");
+      assert.equal(await unreadOn(mine), 0);
+      await unreadPanel.locator("h2 .badge").waitFor({ state: "detached" });
+      // Closing: the notice is gone with the last report, so focus goes to the board's heading.
+      await page.keyboard.press("Escape");
+      await unreadPanel.waitFor({ state: "detached" });
+      await notice.waitFor({ state: "detached" });
+      await until(async () => (await focusedText()) === (await page.getByRole("heading", { level: 1 }).textContent()).trim(), "focus on the board's heading");
+      assert.deepEqual(errors, []);
+      // Nothing unread, so the Board says nothing about it.
+      assert.equal(await page.getByText(/unread reports? on this board/).count(), 0);
+      // One finished while the board is open brings the notice, with no reload.
+      await finishReports(mine, auth.id_token, ["Dial 6"]);
+      await notice.getByText("1 unread report on this board.").waitFor();
+      await finishReports(mine, auth.id_token, ["Dial 7"]);
+      await notice.getByText("2 unread reports on this board.").waitFor();
+      await opener.click();
+      await panelShows(["Dial 7", "Dial 6"]);
+      // Pressed again while it is on its way, "Mark all read" sends nothing more.
+      reads.length = 0;
+      const allRead = await hold("**/reports/read");
+      const markEvery = unreadPanel.getByRole("button", { name: "Mark all read", exact: true });
+      await markEvery.click();
+      await allRead.requested;
+      await markEvery.click({ force: true });
+      await page.waitForTimeout(200);
+      allRead.release();
+      await unreadPanel.getByText("No unread reports.", { exact: false }).waitFor();
+      assert.deepEqual(reads, [{ all: true, project_id: mine }]);
+      await page.keyboard.press("Escape");
+      await unreadPanel.waitFor({ state: "detached" });
+      assert.equal(await unreadOn(mine), 0);
+      if (process.env.REPORTS_SHOTS) await page.screenshot({ path: `${process.env.REPORTS_SHOTS}/board-read-${width}-${theme}.png`, fullPage: true });
+      await finishReports(mine, auth.id_token, ["Gauge 3", "Gauge 4"]);
 
       // --- the all-boards Office ---------------------------------------------------------------------
       await finishReports(other, auth.id_token, ["Other gauge"]);
@@ -428,7 +583,7 @@ try {
       await until(async () => (await reportsCell(mine).locator(".sr-only").count()) === 1, "the Reports column empties");
       assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), theme);
       assert.deepEqual(errors, []);
-      console.log(`Unread reports: the Boards column, the In tray and the Office list, by keyboard and live, passed at ${width}px (${theme}).`);
+      console.log(`Unread reports: the Boards column, the In tray, the Board's unread panel and the Office list, by keyboard and live, passed at ${width}px (${theme}).`);
     } finally {
       await context.close();
       await api("/projects/delete", { project_id: other, confirm: other }).catch(() => {});

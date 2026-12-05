@@ -53,7 +53,7 @@ be changed by writing on this duty or on the piece that builds it.
 | A report sent back and finished again? | Unread again for everyone, including people who read the first one. Each finish is a report of its own (`report_id`). | The outcome they read is not the outcome that is there now. |
 | Someone removed from a board, then added again? | What they had not read when they left is unread again, if it is still a done report and under 90 days old. Nothing is deleted when they leave. | It is still true that they have not read it. Deleting on the way out is the one cleanup that can hit a later membership. |
 | "Boards column" | A **Reports** column on the Boards page table (unread count per board). On a board's own page each report's card gets a `report` badge. | The Boards page is a table of per-board counts. A board page's columns are statuses, and a report is a `done` duty. |
-| Office | An **In tray** room on a board's office, above the Out tray, and an Unread reports list under the building on the all-boards Office. | It mirrors the Out tray and the Waiting on you list that are already there. |
+| Office | An **In tray** at the top of a board's office, with its count and "Mark all read", a notice and panel of the same on its Board page, and an Unread reports list under the building on the all-boards Office. | It mirrors the Out tray and the Waiting on you list that are already there. |
 
 ## What exists, and is reused
 
@@ -328,6 +328,11 @@ person has left, or of a deleted board, are never read or counted.
 - A row whose duty came back and is not that report any more is one a failed delete left behind:
   `unreadReports` passes those to `markRead`, best-effort, so the count stops including them. A row
   whose duty did not come back is only hidden.
+- `unreadCountOn(board)`: the same grouped count with `project_id` and `board_at` added to `where`,
+  for one board's page, served by the index its rows are read through. `useBoardReports(board, { limit })`
+  (`lib/useBoardReports.js`) reads that and `unreadOn` together for the Board and the Office: the
+  latest read wins (an answer asked for before a newer read or "Mark all read" is dropped), a failed
+  list read keeps what was shown and says why, and the count falls back to the list's length.
 - `markRead(reportIds)` and `markAllRead(projectId?)`.
 - `useReportsRead({ changed })`, shaped like `useDutyWrites`. A read anywhere in the tab (the
   drawer, a button) re-reads every list showing unread reports.
@@ -343,7 +348,8 @@ person has left, or of a deleted board, are never read or counted.
 | `Dashboard.vue` | 3 | An "Unread reports" panel in `overview__main`, between "Needs you" and "Recently finished". Up to 8 items, newest first: title, board badge, "finished …", the outcome's first lines (`plain`), the file count, and a "Mark read" button outside the link. The head shows the count badge (from `unread`) and "Mark all read". Empty: "No unread reports. A duty marked as a report lands here when it is done." |
 | `Duty.vue` | 3 | After loading a `done` report that has a `report_id`, `getDocs("unread_reports", ["<uid>:<report_id>"])`. When that row exists, `markRead([report_id])`. Best-effort. |
 | `BoardTable.vue`, `Boards.vue` | 5 | A "Reports" column after "Needs you", from `unread` (`n`). `rowInfo` merges it into `c` as `c.reports` (`rowCounts` in `lib/boards.js`): null until the unread reports are counted, so the cell stays blank rather than saying "none". Sorting is unchanged. |
-| `Office.vue` | 5 | An "In tray" room (`OfficeRoom.vue`) above the Out tray: this board's unread reports (6, `unreadOn`), newest first, each with when it finished and its outcome. Each opens in the panel. It is re-read with the duties (so live, when one is finished) and on `useReportsRead`. A report read in the panel leaves the tray; when the panel closes, focus goes to the report that took its place, or the one before it, or the empty line. |
+| `Office.vue` | 5 | The "In tray" (`BoardReports.vue`) at the top of the details, above Failed, Waiting room and Across the floor: this board's unread reports (8, `unreadOn`), newest first, in the Dashboard's list component (`UnreadReports.vue`, no board badge, each with "Mark read"). The heading carries the count (`unreadCountOn`) and "Mark all read" for the board. Read through `useBoardReports`: with the duties (so live, when one is finished) and on `useReportsRead`. A report read in the panel leaves the tray; when the panel closes, focus goes to the report that took its place, or the one before it, or the empty line. A failed read says so and is never shown as empty. |
+| `Board.vue` | 5 | Under the header, "N unread reports on this board" with a "Read them" button, shown while the count is above nought. It opens a panel (`SidePanel`, "Unread reports") with the same `BoardReports.vue`: up to 20, the count, "Mark all read", and a line for how many more there are. A report opens in the duty panel over it and is read; Escape closes the top panel only, and focus goes to the report that took the link's place. Read through `useBoardReports` once the board is known, again whenever a refresh touches the done column, and on `useReportsRead`. Closing the panel with the notice gone puts focus on the board's heading. |
 | `OfficeAll.vue` | 5 | Under `WaitingOnYou`: an "Unread reports" heading with the count, and the Dashboard's list component (`UnreadReports.vue`) with board names, up to 8, and its "Mark read" and focus handling. "Mark all read" stays on the Dashboard. Re-read with the office's duties and on `useReportsRead`. |
 
 ## The agent's side (piece 6)

@@ -220,7 +220,7 @@ const { outputFiles: [bundle] } = await build({
   write: false,
 });
 const reportsCode = bundle.text.replaceAll('from "vue"', `from ${JSON.stringify(import.meta.resolve("vue"))}`);
-const { UNREAD_COUNTS_REQUEST, mine, markAllRead, markRead, removedIn, unreadByBoard, unreadOn, unreadReports, unreadTotal } = await import(
+const { UNREAD_COUNTS_REQUEST, mine, markAllRead, markRead, removedIn, unreadByBoard, unreadCountOn, unreadOn, unreadReports, unreadTotal } = await import(
   "data:text/javascript;base64," + Buffer.from(reportsCode).toString("base64")
 );
 
@@ -231,7 +231,7 @@ globalThis.fetch = async (url, { body }) => {
   const path = new URL(url).pathname;
   const req = { path, body: JSON.parse(body) };
   sent.push(req);
-  const kind = path.endsWith("/col/unread_reports/query") ? "rows" : path.endsWith("/col/duties/documents/get") ? "duties" : path.endsWith("/reports/read") ? "read" : null;
+  const kind = path.endsWith("/col/unread_reports/query") ? "rows" : path.endsWith("/col/unread_reports/aggregate") ? "count" : path.endsWith("/col/duties/documents/get") ? "duties" : path.endsWith("/reports/read") ? "read" : null;
   assert.ok(kind, `unexpected request to ${path}`);
   const json = await answer[kind](req.body);
   return { ok: true, status: 200, json: async () => json };
@@ -239,6 +239,22 @@ globalThis.fetch = async (url, { body }) => {
 const doc = (key, data) => ({ key, data });
 const unreadRow = (project_id, board_at, n, finished_at) => ({ uid: "ann", project_id, board_at, duty_id: `d-${n}`, report_id: `r-${n}`, finished_at });
 const reportDuty = (n, over = {}) => ({ project_id: "board", title: `report ${n}`, status: "done", report: true, report_id: `r-${n}`, ...over });
+
+await check("one board's count is the grouped count narrowed to that board and when it was made", async () => {
+  sent = [];
+  answer.count = () => ({ groups: [{ group: { project_id: "board", board_at: 7 }, metrics: { n: 31, last: 900 } }] });
+  assert.equal(await unreadCountOn({ project_id: "board", created_at: 7 }), 31);
+  assert.deepEqual(sent.map((r) => r.path.replace(/.*\/col\//, "")), ["unread_reports/aggregate"]);
+  assert.deepEqual(sent[0].body, {
+    ...UNREAD_COUNTS_REQUEST,
+    where: [{ field: "uid", op: "=", value: "ann" }, { field: "project_id", op: "=", value: "board" }, { field: "board_at", op: "=", value: 7 }],
+  });
+  // A group made under an older board of the same id adds nothing, and no group is none.
+  answer.count = () => ({ groups: [{ group: { project_id: "board", board_at: 3 }, metrics: { n: 9, last: 100 } }] });
+  assert.equal(await unreadCountOn({ project_id: "board", created_at: 7 }), 0);
+  answer.count = () => ({});
+  assert.equal(await unreadCountOn({ project_id: "board", created_at: 7 }), 0);
+});
 
 await check("each board counts only the group made under its own created_at", () => {
   assert.deepEqual(UNREAD_COUNTS_REQUEST.group, ["project_id", "board_at"]);

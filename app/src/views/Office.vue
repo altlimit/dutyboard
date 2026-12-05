@@ -10,6 +10,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import BoardNav from "../components/BoardNav.vue";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
 import OfficeDisplay from "../components/OfficeDisplay.vue";
+import BoardReports from "../components/BoardReports.vue";
 import OfficeRoom from "../components/OfficeRoom.vue";
 import WaitingOnYou from "../components/WaitingOnYou.vue";
 import QuickDuty from "../components/QuickDuty.vue";
@@ -27,7 +28,7 @@ import { ago } from "../lib/duties.js";
 import { officeRoomRow, outcomeNote } from "../lib/officeRooms.js";
 import { activityByDuty } from "../lib/runners.js";
 import { officeFeed, roleNames, waitingBehind } from "../lib/team.js";
-import { unreadOn, useReportsRead } from "../lib/reports.js";
+import { useBoardReports } from "../lib/useBoardReports.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
 const projectId = computed(() => props.projectId);
@@ -37,7 +38,7 @@ const WORKING_SET = 200;
 const DONE_PAGE = 6;
 const DONE_MAX = 60;
 /** Unread reports the In tray lists. */
-const IN_TRAY = 6;
+const IN_TRAY = 8;
 const DUTY_READ_TIMEOUT = 10000;
 const LIVE_STATUSES = ["queued", "active", "needs_decision", "blocked", "failed"];
 
@@ -92,11 +93,12 @@ const feed = computed(() => officeFeed([...duties.value, ...recent.value], names
   key: e.key, projectId: props.projectId, dutyId: e.duty_id, title: e.title,
   note: `${e.text} · ${ago(e.at)}`, noteTone: e.sent_back ? "back" : "", board: null,
 })));
-/** This board's reports you have not read, newest first; null until first read. */
-const inTray = ref(null);
-const inTrayError = ref("");
+/** This board's reports you have not read: the In tray, at the top of the details. */
+const inTray = useBoardReports(board, { limit: IN_TRAY });
 const inTrayRoom = ref(null);
-const inTrayRows = computed(() => (inTray.value || []).map((d) => officeRoomRow(d, { note: outcomeNote(d) })));
+async function readAllInTray() {
+  if (await inTray.readAll()) await inTrayRoom.value?.focusEmpty();
+}
 const machinesOnline = computed(() => runners.value.filter((r) => r.online !== false).length);
 const moreDone = computed(() => !!doneCursor.value && done.value.length < DONE_MAX);
 
@@ -113,26 +115,6 @@ const readDone = (projectId, limit, signal, cursor) => query("duties", {
 
 let dutyRead = 0;
 let pendingAppend = null;
-let trayRead = 0;
-
-/** The In tray, read with the duties and after any read in this tab. Never throws: a failed read
- *  keeps what was shown, and says why only when nothing was. */
-async function loadInTray() {
-  const b = board.value;
-  if (!b || b.project_id !== props.projectId) return;
-  const read = ++trayRead;
-  try {
-    const rows = await unreadOn({ project_id: b.project_id, created_at: b.created_at }, IN_TRAY);
-    // A list asked for before a report was read must not bring it back after a newer one landed.
-    if (read !== trayRead) return;
-    inTray.value = rows;
-    inTrayError.value = "";
-  } catch (err) {
-    if (read === trayRead) inTrayError.value = err.message;
-  }
-}
-// A report read here — opened in the panel — or anywhere else in the tab leaves the tray.
-useReportsRead({ changed: loadInTray });
 
 async function loadDuties() {
   const projectId = props.projectId;
@@ -145,7 +127,7 @@ async function loadDuties() {
     const limit = Math.min(DONE_MAX, Math.max(DONE_PAGE, done.value.length));
     const signal = AbortSignal.timeout(DUTY_READ_TIMEOUT);
     // A report finished, reopened or removed moves the duties, so the tray is read with them.
-    const tray = loadInTray();
+    const tray = inTray.load();
     const [live, finished] = await Promise.all([
       query("duties", {
         where: [
@@ -294,9 +276,7 @@ watch(
     done.value = [];
     doneCursor.value = null;
     doneLoaded.value = false;
-    trayRead++;
-    inTray.value = null;
-    inTrayError.value = "";
+    inTray.reset();
     loadingMore.value = false;
     dutyError.value = "";
     searchable.value = false;
@@ -307,7 +287,7 @@ watch(
 );
 onUnmounted(() => {
   dutyRead++;
-  trayRead++;
+  inTray.reset();
   pendingAppend = null;
   clearInterval(nextTimer);
   if (socket) socket.close();
@@ -371,17 +351,19 @@ watch(reading, async () => {
       <WaitingOnYou class="waiting-room" @open="openDuty" :duties="needsYou" :boards="{ [projectId]: rooms[0] || {} }" single @answered="loadDuties" />
     </template>
     <template #details>
+      <BoardReports
+        ref="inTrayRoom"
+        class="in-tray"
+        :reports="inTray.reports.value"
+        :total="inTray.total.value"
+        :error="inTray.error.value"
+        :marking-all="inTray.markingAll.value"
+        :mark-all-error="inTray.markAllError.value"
+        @read-all="readAllInTray"
+      />
       <OfficeRoom v-if="failed.length" title="Failed" :rows="failed" :shown="4" tone="fail" />
       <OfficeRoom v-if="blocked.length" title="Waiting room" :sub="`behind other work · ${blocked.length}`" :rows="blocked" :shown="4" />
       <OfficeRoom title="Across the floor" sub="latest handoffs" :rows="feed" :empty="teamed ? 'No duty has been handed on yet.' : 'Handoffs appear here once the board has a team.'" />
-      <OfficeRoom
-        v-if="inTray || inTrayError"
-        ref="inTrayRoom"
-        title="In tray"
-        sub="reports you have not read"
-        :rows="inTrayRows"
-        :empty="inTray ? 'Nothing to read. A duty marked as a report lands here when it is done.' : `Unread reports could not be read: ${inTrayError}`"
-      />
       <OfficeRoom v-if="doneLoaded" title="Out tray" sub="recently updated" :rows="finished" empty="Nothing finished yet." tone="done" :more="moreDone" :loading="loadingMore || (moreDone && refreshingDuties)" @more="loadMoreDone" />
     </template>
     <template #panels>
@@ -426,5 +408,6 @@ watch(reading, async () => {
 @media (max-width: 700px) {
   .board-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+.in-tray { border: 2px solid var(--border); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; }
 .waiting-room { border: 2px solid var(--warn); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; min-width: 0; }
 </style>

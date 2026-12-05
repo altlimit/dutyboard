@@ -8,7 +8,7 @@
 //
 // docs/design/report-duties.md, "Console", has the reasoning.
 import { onUnmounted } from "vue";
-import { api, currentUser, getDocs, query } from "./altengine.js";
+import { aggregate, api, currentUser, getDocs, query } from "./altengine.js";
 
 /** Pages one "Mark all read" takes before it stops; each page is 200 rows. */
 const MARK_ALL_PAGES = 10;
@@ -76,6 +76,19 @@ export async function unreadReports({ limit, boards, unread }) {
  * first: the page shows one board, and asking it costs what counting it would.
  */
 export const unreadOn = (board, limit) => readUnread([board], limit);
+
+/**
+ * How many unread reports one board has, for its own page: the grouped count of `UNREAD_COUNTS_REQUEST`
+ * narrowed to the board and when it was made, so it answers with that board's group alone and is served
+ * by the index the rows are read through.
+ */
+export async function unreadCountOn(board) {
+  const res = await aggregate("unread_reports", {
+    ...UNREAD_COUNTS_REQUEST,
+    where: [...mine(), { field: "project_id", op: "=", value: board.project_id }, { field: "board_at", op: "=", value: board.created_at }],
+  });
+  return unreadByBoard(res.groups, [board])[board.project_id]?.n || 0;
+}
 
 /** The rows of the boards `asked`, newest first, each joined to its duty (see unreadReports). */
 async function readUnread(asked, limit) {
