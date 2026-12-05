@@ -753,6 +753,9 @@ func (d *Daemon) publishGroup(ctx context.Context, run *Run, v board.BoardView, 
 	answer := integrationAnswer(main, all, v)
 	answer["ok"], answer["destination"], answer["generation"] = true, "base", seal.Generation
 	answer["children"] = d.includedChildren(ctx, run)
+	if deploy := d.deploysOwed(ctx, run, v); len(deploy) > 0 {
+		answer["deploy"] = deploy
+	}
 	return answer, false, ""
 }
 

@@ -173,8 +173,14 @@ followed, nothing is held.
 
 Otherwise `duty_complete` is passed on unchanged. With `command` and `altengine`, the session deploys
 itself, so nothing is held. The prompt gives deploy steps to repository work sessions that can land
-and complete in push or squash mode. Those steps apply when integration succeeds and lands deployable
-changes. A blank `command` is missing configuration. With the box ticked, the prompt asks the session
+and complete in push or squash mode. For `altengine`, those steps apply when integration succeeds and
+lands deployable changes. For `command`, the daemon decides which repository deploys: a successful
+`duty_integrate` lists under `deploy` the worktree of each repository that deploys by `command` and
+landed a commit it has not yet been told to deploy (`deploysOwed` in `cli/internal/daemon/ship.go`).
+The prompt runs a repository's command only when its worktree is listed, the main repository's and
+each other repository's alike, so a duty that changed only one repository never runs another's
+deploy. What was told is kept in memory: after a daemon restart a landing may be listed once more,
+never missed. A blank `command` is missing configuration. With the box ticked, the prompt asks the session
 to check what it deployed (`check_note`) after a successful deploy, then complete.
 
 The held call answers the session: *"Not done yet: this board checks each deploy before a duty is
@@ -379,7 +385,8 @@ No browser grant changes: the console already reads `duties` rows.
 - `cli/internal/prompt/templates/work.md`: the wake block. For CI, `system.md` will say the duty
   waits for its deploy when `CheckAfter` is set. For `command` and `altengine`, `system.md` describes
   the method and gives eligible sessions the deploy steps after a successful landing, including a
-  `with-secrets` line for commands that need secrets. With `CheckAfter`, it asks them to check after
+  `with-secrets` line for commands that need secrets. A `command` deploy runs only for the
+  worktrees `duty_integrate` lists under `deploy`. With `CheckAfter`, it asks them to check after
   deploying.
 - A readiness item `deploy_checks` (`state: ok`, `needed: false`), present on a daemon that holds
   completes, with the boards that have the box ticked in `boards`. The console reads its absence to say which machines must be updated. Item keys are

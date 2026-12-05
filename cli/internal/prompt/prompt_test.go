@@ -735,10 +735,16 @@ func TestDeployPromptRequiresLanding(t *testing.T) {
 			t.Run(tc.name+"/"+method, func(t *testing.T) {
 				deploy := board.Deploy{Method: method, CheckAfter: true, CheckNote: "Check the live build ID."}
 				var action string
+				gate := []string{
+					"Deploy only if `duty_integrate` succeeds (`ok: true`) and lands deployable changes for this duty",
+					"(`mode` is `push` or `squash`, it returns a `commit`, and `no_op` is absent or false)",
+				}
 				if method == "command" {
 					deploy.Command = "npm run deploy"
 					deploy.Secrets = []string{"DEPLOY_TOKEN"}
 					action = "with-secrets DEPLOY_TOKEN --"
+					// The daemon names the landed repositories: a command runs only for what changed.
+					gate = []string{"Deploy only if `duty_integrate` lists this worktree under `deploy` (it lists only repositories that landed new commits)"}
 				} else {
 					deploy.AltengineTargets = []board.AltengineTarget{{Kind: "static", Instance: "demo"}}
 					action = "`altengine_deploy_static`"
@@ -757,13 +763,11 @@ func TestDeployPromptRequiresLanding(t *testing.T) {
 				if !strings.Contains(out, "- Deploys by: "+method) {
 					t.Fatal("missing deploy method description")
 				}
-				for _, instruction := range []string{
-					"Deploy only if `duty_integrate` succeeds (`ok: true`) and lands deployable changes for this duty",
-					"(`mode` is `push` or `squash`, it returns a `commit`, and `no_op` is absent or false)",
+				for _, instruction := range append(gate,
 					action,
 					"After that deploy succeeds, check that this duty's changes work where they were deployed, and only then call `duty_complete`.",
 					deploy.CheckNote,
-				} {
+				) {
 					if strings.Contains(out, instruction) != tc.wantDeploy {
 						t.Errorf("instruction %q present = %v, want %v", instruction, !tc.wantDeploy, tc.wantDeploy)
 					}
@@ -935,6 +939,26 @@ func TestRepositoryDeployPrompts(t *testing.T) {
 			if !strings.Contains(task, want) {
 				t.Errorf("setup (fresh = %t) prompt lacks %q", fresh, want)
 			}
+		}
+	}
+}
+
+func TestOtherRepoDeployCommandWaitsForItsLanding(t *testing.T) {
+	site := Repo{Name: "site", URL: "git@x:site", Path: "/w/site", Deploy: board.Deploy{Method: "command", Command: "./ship.sh"}}
+	for _, tc := range []struct {
+		name, mode string
+		want       bool
+	}{{"push", "push", true}, {"pull request", "pr", false}} {
+		in := Input{Duty: board.Duty{Kind: "work"}, Mode: tc.mode, Board: board.BoardView{Profile: &board.Profile{}}, Repos: []Repo{site}}
+		out, err := System(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "(`./ship.sh`") {
+			t.Fatalf("%s: the repository's deploy command is missing", tc.name)
+		}
+		if got := strings.Contains(out, "run it in that worktree only when `duty_integrate` lists it under `deploy`"); got != tc.want {
+			t.Errorf("%s: landing rule present = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

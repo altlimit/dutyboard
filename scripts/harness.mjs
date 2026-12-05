@@ -398,8 +398,12 @@ function gateGoCli(changedFiles) {
     const set = new Set();
     for (const f of cliChanged) {
       const rel = f.replace(/^cli\//, "");
-      const dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : ".";
-      if (existsSync(join(cliDir, dir))) {
+      let dir = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : ".";
+      // A file outside any Go package (prompt templates) is tested by the nearest package above it,
+      // the one that embeds it.
+      const hasGo = (d) => existsSync(join(cliDir, d)) && readdirSync(join(cliDir, d)).some((n) => n.endsWith(".go"));
+      while (dir !== "." && !hasGo(dir)) dir = dir.includes("/") ? dir.slice(0, dir.lastIndexOf("/")) : ".";
+      if (hasGo(dir)) {
         set.add("./" + dir.replace(/^\.\/?/, ""));
       }
     }

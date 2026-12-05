@@ -64,6 +64,48 @@ func (d *Daemon) landings(ctx context.Context, run *Run, v board.BoardView, unfo
 	return out
 }
 
+// deploysOwed answers, for a duty_integrate that succeeded, the worktrees whose own deploy command
+// the session runs now: each repository that deploys by `command` and landed a commit it has not yet
+// been told to deploy. A repository this duty left alone, or one already landed and told, is not
+// listed, so a deploy command runs only for what changed. Told is kept in memory only: a restarted
+// daemon may list a landing once more, never miss one.
+func (d *Daemon) deploysOwed(ctx context.Context, run *Run, v board.BoardView) []string {
+	if run.Child || v.Profile == nil {
+		return nil
+	}
+	byCommand := func(dep board.Deploy) bool {
+		return dep.Method == "command" && strings.TrimSpace(dep.Command) != ""
+	}
+	type owed struct {
+		name string
+		path func() string
+	}
+	var candidates []owed
+	if byCommand(v.Profile.Deploy) {
+		candidates = append(candidates, owed{"", func() string { return run.Worktree }})
+	}
+	for _, r := range v.Profile.Repos {
+		if byCommand(r.Deploy) {
+			candidates = append(candidates, owed{r.Name, func() string { return d.wt.PathOf(d.repoSpec(ctx, run.Board, run.DutyID, r)) }})
+		}
+	}
+	run.repoMu.Lock()
+	defer run.repoMu.Unlock()
+	var out []string
+	for _, c := range candidates {
+		commit := run.landed[c.name]
+		if commit == "" || commit == run.deployTold[c.name] {
+			continue
+		}
+		if run.deployTold == nil {
+			run.deployTold = map[string]string{}
+		}
+		run.deployTold[c.name] = commit
+		out = append(out, c.path())
+	}
+	return out
+}
+
 // followLanding is how watchDeploy starts each landing's watcher; a test counts the starts. It is
 // set in init, as followDeploy reaches watchDeploy again.
 var followLanding func(d *Daemon, ctx context.Context, run *Run, l landing, opts deploy.Options, watch *landingWatch)

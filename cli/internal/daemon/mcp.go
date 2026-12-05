@@ -709,13 +709,13 @@ func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, 
 		for _, r := range all {
 			ok = ok && r.OK
 		}
+		answer := integrationAnswer(main, all, v)
 		if ok {
 			run.setIntegrated(main)
+			if deploy := d.deploysOwed(ctx, run, v); len(deploy) > 0 {
+				answer["deploy"] = deploy
+			}
 		}
-		if len(boardRepos(v)) == 0 {
-			return toolJSON(id, main, !main.OK), true
-		}
-		answer := integrationAnswer(main, all, v)
 		return toolJSON(id, answer, !ok), true
 	case "duty_repo_open":
 		if s.run == nil {

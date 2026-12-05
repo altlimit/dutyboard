@@ -111,13 +111,13 @@ These are in force on this board. Follow them in everything you do for this duty
 {{- end}}
 {{- $targets := .Deploy.Targets}}
 {{- if or $command (and (eq .Deploy.Method "altengine") $targets)}}
-- Deploy only if `duty_integrate` succeeds (`ok: true`) and lands deployable changes for this duty (`mode` is `push` or `squash`, it returns a `commit`, and `no_op` is absent or false).
 {{- if $command}}
-- For that landing, deploy from the worktree with:
+- Deploy only if `duty_integrate` lists this worktree under `deploy` (it lists only repositories that landed new commits), then deploy from the worktree with:
 ~~~sh
 {{$command}}
 ~~~
 {{- else}}
+- Deploy only if `duty_integrate` succeeds (`ok: true`) and lands deployable changes for this duty (`mode` is `push` or `squash`, it returns a `commit`, and `no_op` is absent or false).
 - For that landing, deploy only to these targets:{{range $targets}}{{if eq .Kind "static"}} static site `{{.Instance}}` with `altengine_deploy_static`;{{else if eq .Kind "functions"}} functions instance `{{.Instance}}` with `altengine_deploy_function`;{{else}} `{{.Instance}}` with `altengine_deploy_static` or `altengine_deploy_function`;{{end}}{{end}}
 {{- end}}
 {{- if .Deploy.CheckAfter}}
@@ -234,7 +234,7 @@ This board's duties are worked by a team, and for this duty you are its **{{.Rol
 
 This worktree is the board's main repository. The board has these too; open one with `duty_repo_open` to read or change it, in a worktree of its own on the same branch. Commit in each repository you change. `duty_integrate` lands the main one, then every one you opened, in this order:
 
-{{range .Repos}}- **{{.Name}}** — {{.URL}}{{if .Open}}, open at `{{.Path}}`{{else}}, not opened yet (it will be at `{{.Path}}`){{end}}{{if .TestCommand}}; tests: `{{.TestCommand}}`{{end}}. Ships by {{or .Deploy.Method "none"}}{{if .Deploy.WatchesCI}}{{with .Deploy.Watched}} ({{join . ", "}}){{end}}{{else if and (eq .Deploy.Method "command") .Deploy.Command}} (`{{.Deploy.Command}}`){{end}}.
+{{range .Repos}}- **{{.Name}}** — {{.URL}}{{if .Open}}, open at `{{.Path}}`{{else}}, not opened yet (it will be at `{{.Path}}`){{end}}{{if .TestCommand}}; tests: `{{.TestCommand}}`{{end}}. Ships by {{or .Deploy.Method "none"}}{{if .Deploy.WatchesCI}}{{with .Deploy.Watched}} ({{join . ", "}}){{end}}{{else if and (eq .Deploy.Method "command") .Deploy.Command}} (`{{.Deploy.Command}}`{{if $.CanDeployAfterIntegration}}: run it in that worktree only when `duty_integrate` lists it under `deploy`{{end}}){{end}}.
 {{end}}
 {{- end}}
 {{- if .PrepFailed}}

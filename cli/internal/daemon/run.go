@@ -57,6 +57,7 @@ type Run struct {
 	repoMu     sync.Mutex // serializes worktree operations and protects landed, followed and held
 	landed     map[string]string
 	followed   map[string]string // repository → the last commit a deploy wait followed
+	deployTold map[string]string // repository → the last landed commit duty_integrate said to deploy (deploysOwed)
 	// holdMu makes a duty_complete — asking for the duty to be held for its deploy, or passing the
 	// complete on to the board — and a duty_integrate one at a time: a landing waits for the board's
 	// answer to a complete in flight, and is then decided by it. It guards the fields below.

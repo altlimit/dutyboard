@@ -588,3 +588,42 @@ func TestFollowedForSaysTheTimeItWasFollowed(t *testing.T) {
 		}
 	}
 }
+
+// A repository's deploy command is owed only for a commit it landed, once: the repositories a duty
+// left alone, and those deploying another way, are never listed.
+func TestDeploysOwedOnlyForLandedCommandRepos(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	d := &Daemon{opt: Options{Config: &state.Config{ProjectsRoot: root}}, wt: &worktree.Manager{Root: filepath.Join(root, "worktrees")}}
+	cmd := board.Deploy{Method: "command", Command: "./deploy.sh"}
+	v := board.BoardView{Profile: &board.Profile{Deploy: cmd, Repos: []board.Repo{
+		{Name: "site", Deploy: cmd},
+		{Name: "api", Deploy: cmd},
+		{Name: "docs", Deploy: board.Deploy{Method: "ci", Workflows: []string{"docs.yml"}}},
+		{Name: "blank", Deploy: board.Deploy{Method: "command"}},
+	}}}
+	run := &Run{Board: "b", DutyID: "d1", Worktree: filepath.Join(root, "main")}
+	sitePath := d.wt.PathOf(d.repoSpec(ctx, "b", "d1", v.Profile.Repos[0]))
+
+	if got := d.deploysOwed(ctx, run, v); len(got) != 0 {
+		t.Fatalf("nothing landed, yet owed %v", got)
+	}
+	// Only the site landed: the main repository's and api's commands are not run.
+	run.landed = map[string]string{"site": "c1", "docs": "c2", "blank": "c3"}
+	if got := d.deploysOwed(ctx, run, v); !slices.Equal(got, []string{sitePath}) {
+		t.Fatalf("owed %v, want only the site's worktree %s", got, sitePath)
+	}
+	if got := d.deploysOwed(ctx, run, v); len(got) != 0 {
+		t.Fatalf("the site's landing was owed twice: %v", got)
+	}
+	// A later integration lands the main repository and a new site commit: both are owed again.
+	run.landed[""], run.landed["site"] = "c4", "c5"
+	if got := d.deploysOwed(ctx, run, v); !slices.Equal(got, []string{run.Worktree, sitePath}) {
+		t.Fatalf("owed %v, want the main worktree and the site's", got)
+	}
+	// A delivery child never deploys.
+	child := &Run{Board: "b", DutyID: "d2", Child: true, landed: map[string]string{"": "c6"}}
+	if got := d.deploysOwed(ctx, child, v); len(got) != 0 {
+		t.Fatalf("a delivery child was owed %v", got)
+	}
+}
