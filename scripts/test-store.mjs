@@ -28,6 +28,24 @@ function positions(order) {
   return { of, compare };
 }
 
+/** What a write keeps: a plain copy, also of a row read through `fresh`. */
+const copy = (value) => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
+
+/**
+ * A row as a read hands it back. The emulator runs functions in goja, which gives a new object for
+ * every read of a field that holds one, so two reads of `row.a` are never `===`: code must compare
+ * such values by what they hold. Each read here is its own copy, and so is each read of a nested field.
+ */
+function fresh(value) {
+  if (value === null || typeof value !== "object") return value;
+  return new Proxy(copy(value), {
+    get(target, prop, receiver) {
+      const field = Reflect.get(target, prop, receiver);
+      return field !== null && typeof field === "object" ? fresh(field) : field;
+    },
+  });
+}
+
 export function testStore() {
 const collections = new Map();
 const table = (name) => { if (!collections.has(name)) collections.set(name, new Table()); return collections.get(name); };
@@ -41,11 +59,11 @@ const matches = (row, where = []) => where.every(({ field, op, value }) => op ==
 const unique = new Set(["duties.api_ref"]);
 const store = {
   delete: async (c, keys) => { let n = 0; for (const k of keys) n += table(c).delete(k) ? 1 : 0; return n; },
-  get: async (c, k) => table(c).get(k) || null,
-  getOrFail: async (c, k) => { const row = table(c).get(k); if (!row) throw new Error("not found"); return row; },
-  getMany: async (c, keys) => new Map(keys.filter(k => table(c).has(k)).map(k => [k, table(c).get(k)])),
-  putOne: async (c, k, data) => { table(c).set(k, { ...structuredClone(data), key: k }); return k; },
-  put: async (c, docs) => docs.map(({ key, data }) => { table(c).set(key, { ...structuredClone(data), key }); return key; }),
+  get: async (c, k) => { const row = table(c).get(k); return row ? fresh(row) : null; },
+  getOrFail: async (c, k) => { const row = table(c).get(k); if (!row) throw new Error("not found"); return fresh(row); },
+  getMany: async (c, keys) => new Map(keys.filter(k => table(c).has(k)).map(k => [k, fresh(table(c).get(k))])),
+  putOne: async (c, k, data) => { table(c).set(k, { ...copy(data), key: k }); return k; },
+  put: async (c, docs) => docs.map(({ key, data }) => { table(c).set(key, { ...copy(data), key }); return key; }),
   // A cursor is `test:<query>:<sort position of the last row answered>`, like the datastore's, so one
   // kept from an earlier request still goes on from the right row.
   query: async (c, { where, limit = 100, order = [], cursor } = {}) => {
@@ -87,7 +105,7 @@ const store = {
     }
     for (const op of ops) {
       if (op.op === "delete") table(op.collection).delete(op.key);
-      else table(op.collection).set(op.key, { ...structuredClone(op.data), key: op.key });
+      else table(op.collection).set(op.key, { ...copy(op.data), key: op.key });
     }
   },
 };

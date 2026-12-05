@@ -1034,10 +1034,12 @@ export async function deliveryOperation(ctx, body, action) {
 const DELIVERY_ROLLBACKS = new Set(["abort", "unseal"]);
 
 function replayDeliveryOperation(entry, action, digest, dutyId, rootId) {
-  const step = entry.start.action === action ? entry.start : entry.end;
+  // By value: a runtime may hand back a fresh object on every read of the same field.
+  const isStart = entry.start.action === action;
+  const step = isStart ? entry.start : entry.end;
   if (!step) return null;
   if (step.digest !== digest) throw conflict("operation_id already used for a different delivery request");
-  if (step === entry.start && entry.end) {
+  if (isStart && entry.end) {
     if (DELIVERY_ROLLBACKS.has(entry.end.action)) {
       throw conflict(`this delivery ${action} was rolled back by ${entry.end.action}; start a new operation`,
         { reason: "rolled_back", settled_by: entry.end.action });
