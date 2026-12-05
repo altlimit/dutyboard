@@ -4457,6 +4457,9 @@ export async function updateDuty(ctx, body) {
       if (next.status === "blocked") next.parked_at = now;
     }
     if (next.status === "done" || next.status === "failed") Object.assign(next, { affinity: null, pending_outcome: null, pending_report: null, deploy_report: null });
+    // A person's move ends what a held complete decided: whether it was a report is the next finish's
+    // to say. Its summary stays, for the next session to read.
+    else if (next.status !== duty.status) next.pending_report = null;
     if (next.status !== duty.status) next.finished_at = next.status === "done" || next.status === "failed" ? now : null;
   }
   if (body.expire_after_days != null) next.expire_after_days = expireDays(body.expire_after_days);

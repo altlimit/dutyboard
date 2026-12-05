@@ -333,7 +333,9 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 		if p.Name == "board_call" {
 			p.Arguments["source_duty_id"] = s.run.DutyID
 		}
-		if (p.Name == "duty_enqueue" || p.Name == "duty_suggest") && (s.run.Kind == "note_review" || p.Arguments["spawned_by"] == nil) {
+		// An immediate_blocker interrupts the duty it comes from, and the board parks only the duty
+		// named as spawned_by, so a session's blocker always names its own duty.
+		if (p.Name == "duty_enqueue" || p.Name == "duty_suggest") && (s.run.Kind == "note_review" || p.Arguments["spawned_by"] == nil || p.Arguments["priority"] == "immediate_blocker") {
 			p.Arguments["spawned_by"] = s.run.DutyID
 		}
 		if p.Name == "duty_enqueue" {

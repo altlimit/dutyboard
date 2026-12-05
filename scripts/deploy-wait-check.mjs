@@ -1024,6 +1024,16 @@ for (const applied of [false, true]) {
   const byHand = await f.waiting({ report: true });
   await updateDuty(f.ctx(), { duty_id: byHand, status: "done" });
   assert.deepEqual([f.row(byHand).pending_report ?? null, f.row(byHand).pending_outcome ?? null], [null, null]);
+
+  // A person moving it on ends what the held complete said of being a report; its summary stays for
+  // the next session. That session's complete, saying nothing of it, finishes no report.
+  f = await fixture();
+  const moved = await f.waiting({ report: true });
+  await updateDuty(f.ctx(), { duty_id: moved, status: "queued" });
+  assert.deepEqual([f.row(moved).status, f.row(moved).pending_report ?? null, typeof f.row(moved).pending_outcome], ["queued", null, "string"]);
+  await claimDuty(f.ctx(laptop), { duty_id: moved, agent_id: "m1/1" });
+  await completeDuty(f.ctx(laptop), { duty_id: moved, agent_id: "m1/1", outcome_summary: "Redone." });
+  assert.deepEqual([f.row(moved).status, f.row(moved).report ?? false], ["done", false]);
 }
 
 // --- every other change of status ends the wait ----------------------------------------------------

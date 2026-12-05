@@ -358,7 +358,14 @@ async function main() {
     const repeatedDelay = await call("/duty/enqueue", { project_id: delayPid, title: "Delayed race", brief: "One retry", priority: "delayed", delay_seconds: 10, external_ref: "delayed-race" }, human);
     check("repeated filing keeps original delay", repeatedDelay.eligible_at === delayed.eligible_at && repeatedDelay.delay_seconds === 2);
     await new Promise(resolve => setTimeout(resolve, Math.max(0, delayed.eligible_at - Date.now())));
-    const delayedRace = await Promise.all(["delayed-one", "delayed-two"].map(agent_id => call("/duty/claim", { duty_id: delayed.duty_id, agent_id }, delayAgent, { expectStatus: true })));
+    // The host clock can step back after the wait (WSL does, by up to ~2 s); while the server still
+    // calls the duty early, both claimers are refused with its deadline, so race again.
+    let delayedRace;
+    for (let tries = 0; tries < 10; tries++) {
+      delayedRace = await Promise.all(["delayed-one", "delayed-two"].map(agent_id => call("/duty/claim", { duty_id: delayed.duty_id, agent_id }, delayAgent, { expectStatus: true })));
+      if (!delayedRace.every(r => r.status === 409 && r.json?.error?.details?.eligible_at)) break;
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
     check("two claimers at expiry have exactly one winner", delayedRace.filter(r => r.status === 200).length === 1 && delayedRace.filter(r => r.status === 409).length === 1, delayedRace.map(r => r.status));
     const delayedWinner = await dsGet("duties", delayed.duty_id, human);
     check("expired delayed duty has one holder and lane", delayedWinner.status === "active" && !!delayedWinner.holder && !!delayedWinner.lane, delayedWinner);

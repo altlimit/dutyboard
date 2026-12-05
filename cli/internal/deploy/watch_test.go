@@ -435,6 +435,45 @@ func TestFollowSince(t *testing.T) {
 	}
 }
 
+// A watch taken up again keeps a monotonic reading, so its own Within check and its context's
+// deadline agree even when the wall clock steps back (WSL steps it by seconds).
+func TestWatchStartIsMonotonic(t *testing.T) {
+	now := time.Now()
+	for _, since := range []time.Time{{}, now.Add(-time.Minute).Round(0), now.Add(-2 * time.Hour).Round(0), now.Add(time.Hour).Round(0)} {
+		start := watchStart(Options{Poll: time.Second, Within: time.Hour, Since: since}, now)
+		if !strings.Contains(start.String(), " m=") {
+			t.Errorf("watchStart(Since %v) = %v: no monotonic reading", since, start)
+		}
+	}
+	if got, want := watchStart(Options{Poll: time.Second, Within: time.Hour, Since: now.Add(-time.Minute).Round(0)}, now), now.Add(-time.Minute); !got.Equal(want) {
+		t.Errorf("watchStart counts from %v; want the landing, %v", got, want)
+	}
+}
+
+// A listing that Within cuts off, after one that showed the run, is not a failure to list: the run
+// is reported still running.
+func TestFollowListingCutOffByWithinReportsRunning(t *testing.T) {
+	running := Run{ID: 7, Path: "release.yml", Status: "in_progress"}
+	calls := 0
+	g := testGitHub{
+		runs: func(call context.Context) ([]Run, error) {
+			if calls++; calls == 1 {
+				return []Run{running}, nil
+			}
+			<-call.Done()
+			return nil, call.Err()
+		},
+		jobs: func(int64) ([]Job, error) { return nil, nil },
+	}
+	var kinds []OutcomeKind
+	err := Follow(t.Context(), g, "clone", "sha", []string{"release.yml"}, Options{Poll: time.Millisecond, Within: 80 * time.Millisecond}, func(o Outcome) {
+		kinds = append(kinds, o.Kind)
+	})
+	if err != nil || !slices.Contains(kinds, Running) || kinds[len(kinds)-1] != Settled {
+		t.Fatalf("Follow = %v, reported %v; want still running, then settled", err, kinds)
+	}
+}
+
 func TestFollowUsesItsDeadlineForAnOutstandingListing(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()

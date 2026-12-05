@@ -262,7 +262,10 @@ filed by the machine, with no `agent_id`: by the time a deploy fails the lane th
 another duty — or the same one, claimed again after its wait ended — and an `immediate_blocker` in an
 agent's name parks whatever that agent holds. The board, too, parks only the duty the filing is
 `spawned_by` (or any held one, when the filing names none), so a fix from a runner that still sends
-the lane's id interrupts nobody either. The fix stays in the failing duty's lineage (`spawned_by`) and
+the lane's id interrupts no other duty the lane has moved on to. It does still park the failing duty
+itself when that lane has claimed it again, until the runner is updated. For the same reason the
+daemon always sets a session's own `immediate_blocker` to be `spawned_by` the session's duty, so an
+agent's blocker parks the duty it comes from whatever `spawned_by` it passed. The fix stays in the failing duty's lineage (`spawned_by`) and
 first in the queue.
 
 ### What landed, in each repository

@@ -12,6 +12,12 @@ import (
 // What reached the board's /mcp for each duty_set_blocker call a session made.
 func blockerCalls(t *testing.T) (*Daemon, *Run, func() []map[string]any) {
 	t.Helper()
+	return forwardedCalls(t, "duty_set_blocker")
+}
+
+// What reached the board's /mcp for each call of the named tool a session made.
+func forwardedCalls(t *testing.T, tool string) (*Daemon, *Run, func() []map[string]any) {
+	t.Helper()
 	var sent syncBuffer
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -31,7 +37,7 @@ func blockerCalls(t *testing.T) (*Daemon, *Run, func() []map[string]any) {
 					Arguments map[string]any `json:"arguments"`
 				} `json:"params"`
 			}
-			if line == "" || json.Unmarshal([]byte(line), &msg) != nil || msg.Params.Name != "duty_set_blocker" {
+			if line == "" || json.Unmarshal([]byte(line), &msg) != nil || msg.Params.Name != tool {
 				continue
 			}
 			calls = append(calls, msg.Params.Arguments)
@@ -64,6 +70,32 @@ func TestSetBlockerLinksOnlyTheSessionsDuty(t *testing.T) {
 	}
 	if _, set := got[1]["affinity"]; set || got[1]["agent_id"] != run.Agent {
 		t.Fatalf("holding another duty back was sent as %v", got[1])
+	}
+}
+
+// The board parks only the duty an immediate_blocker names as spawned_by, so a session's blocker
+// always names the session's duty: one naming another would interrupt nothing, and the session
+// would be told to stop for a park that never happened. Other filings keep what they say.
+func TestEnqueueBlockerNamesTheSessionsDuty(t *testing.T) {
+	d, run, calls := forwardedCalls(t, "duty_enqueue")
+	for _, args := range []map[string]any{
+		{"title": "Fix", "priority": "immediate_blocker", "spawned_by": "other"},
+		{"title": "Fix", "priority": "immediate_blocker"},
+		{"title": "Later", "priority": "next", "spawned_by": "other"},
+		{"title": "Later", "priority": "backlog"},
+	} {
+		if _, err := redactionCall(d, run, "duty_enqueue", args); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := calls()
+	if len(got) != 4 {
+		t.Fatalf("forwarded %d filings, want 4", len(got))
+	}
+	for i, want := range []string{run.DutyID, run.DutyID, "other", run.DutyID} {
+		if got[i]["spawned_by"] != want {
+			t.Errorf("filing %d (%v) was sent with spawned_by %v; want %s", i, got[i]["priority"], got[i]["spawned_by"], want)
+		}
 	}
 }
 

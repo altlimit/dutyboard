@@ -206,6 +206,17 @@ type Options struct {
 	Since time.Time
 }
 
+// watchStart is when a watch's deadlines count from: now, or Since for a watch taken up again. A
+// watch taken up after its deadline still lists the runs once: they finished meanwhile. Since has no
+// monotonic reading, so it is carried as an offset from now; the deadlines then run on the same clock
+// as the watch's context, and a wall clock stepping back cannot end the context before them.
+func watchStart(o Options, now time.Time) time.Time {
+	if o.Since.IsZero() || !o.Since.Before(now) {
+		return now
+	}
+	return now.Add(maxTime(o.Since, now.Add(o.Poll-o.Within)).Sub(now))
+}
+
 // Follow reports the outcomes for the named workflows as they become known. A watch uses one run
 // listing per poll, and stops once all workflows settle or their deadlines pass.
 //
@@ -227,11 +238,7 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 	if o.Within <= 0 {
 		o.Within = 60 * time.Minute
 	}
-	start := time.Now()
-	if !o.Since.IsZero() && o.Since.Before(start) {
-		// A watch taken up after its deadline still lists the runs once: they finished meanwhile.
-		start = maxTime(o.Since, start.Add(o.Poll-o.Within))
-	}
+	start := watchStart(o, time.Now())
 	grace, late, end := start.Add(o.Grace), start.Add(o.Late), start.Add(o.Within)
 	watchCtx, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
@@ -272,6 +279,10 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 			return ctx.Err()
 		}
 		now := time.Now()
+		if err != nil && listed && watchCtx.Err() != nil {
+			// A listing cut off by Within itself: the top of the loop says what is still running.
+			continue
+		}
 		if err != nil {
 			failures++
 			if !listed || failures >= 3 {

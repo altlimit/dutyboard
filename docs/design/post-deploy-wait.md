@@ -126,7 +126,8 @@ gets 403 and a duty on another board 404, whatever the wait. Then, in this order
    Answer `{ ok, duty_id, status: "blocked", wake_at, repeated: false, deploy_wait }`. A `report: true`
    from the held complete is kept as `pending_report` beside `pending_outcome` (false or absent leaves
    an earlier hold's): the finish by a `complete: true` report, or the woken session's complete that
-   says nothing of it, makes the duty a report ([report-duties.md](report-duties.md)).
+   says nothing of it, makes the duty a report ([report-duties.md](report-duties.md)). A person's
+   change of status clears it, as a finish by hand also clears `pending_outcome`.
 5. A write that loses to a concurrent one is read again: if the duty's wait is now `wait_id`, answer
    as 2 (held, or `wait_ended` when it was reported in between). Five holds at once answer five times
    `200`, one of them `repeated: false`, with one thread entry. A hold that lost to anything else (a
