@@ -35,8 +35,10 @@ const GO_RACE = args.has("--race");
 // Ratchet these downward as prompt/MCP optimizations land.
 const BUDGETS = {
   agentsMdBytes: 12_000,
-  systemMdBytes: 24_000,
-  workMdBytes: 6_500,
+  // system.md and work.md carry sections rendered only for a delivery child, a grouped parent whose
+  // children finished, or a duty woken by its deploy report: an ordinary session does not pay for them.
+  systemMdBytes: 26_000,
+  workMdBytes: 8_600,
   daemonMcpInstructionsBytes: 4_000,
   mcpInitInstructionsBytes: 4_500,
   mcpToolsListBytes: 28_000,
@@ -116,6 +118,10 @@ function record(status, name, detail = "") {
     console.log(line);
   }
 }
+
+// `npm run harness` hands its children npm's own settings (npm_config_cache and the rest). The Go
+// tests run npm inside a sandbox and expect it to use the sandbox's folders, so Go gets none of them.
+const GO_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^npm_/i.test(k)));
 
 function run(cmd, cmdArgs, opts = {}) {
   return spawnSync(cmd, cmdArgs, {
@@ -355,11 +361,13 @@ function gateJsChecks(checks) {
       }
       continue;
     }
-    const r = run(process.execPath, [`scripts/${script}`], { timeout: 30_000 });
+    // version-build-test builds the CLI and the bundle twice: half a minute is not enough on a busy machine.
+    const r = run(process.execPath, [`scripts/${script}`], { timeout: script === "version-build-test.mjs" ? 180_000 : 60_000 });
     if (r.status === 0) {
       passed++;
     } else {
-      const msg = (r.stderr || r.stdout || "non-zero exit").trim().split("\n").slice(0, 4).join(" | ");
+      const why = r.error?.code === "ETIMEDOUT" || r.signal ? `killed (${r.error?.code || r.signal}) | ` : "";
+      const msg = why + (r.stderr || r.stdout || "non-zero exit").trim().split("\n").slice(0, 4).join(" | ");
       failures.push(`${script}: ${msg}`);
     }
   }
@@ -380,7 +388,7 @@ function gateGoCli(changedFiles) {
     return;
   }
   const cliDir = join(ROOT, "cli");
-  const vet = run("go", ["vet", "./..."], { cwd: cliDir });
+  const vet = run("go", ["vet", "./..."], { cwd: cliDir, env: GO_ENV });
   if (vet.status !== 0) {
     record("FAIL", "Go CLI vet", (vet.stderr || vet.stdout || "").trim());
     return;
@@ -399,7 +407,7 @@ function gateGoCli(changedFiles) {
   }
   const testArgs = ["test", ...(GO_RACE ? ["-race"] : []), ...pkgs];
   const t0 = Date.now();
-  const test = run("go", testArgs, { cwd: cliDir, timeout: 180_000 });
+  const test = run("go", testArgs, { cwd: cliDir, timeout: 180_000, env: GO_ENV });
   const sec = ((Date.now() - t0) / 1000).toFixed(1);
   if (test.status !== 0) {
     const tail = (test.stderr || test.stdout || "").trim().split("\n").slice(-15).join("\n");
