@@ -956,6 +956,76 @@ for (const applied of [false, true]) {
   assert.deepEqual([f.row(won).status, f.row(won).landing_fence ?? null], ["done", null]);
 }
 
+// --- a failed deploy filed when a wait ends interrupts nobody ---------------------------------------
+// The wait's lane may hold another duty by then: the fix is filed spawned by the duty that failed, by the
+// machine (no agent_id) or, from a runner before this, in the lane's name. Either way it only goes first
+// in the queue; an agent's own interrupting filing still parks what it holds.
+{
+  const f = await fixture();
+  const failing = await f.waiting();
+  await stopWork(f, failing);
+  const other = await f.held({ title: "Unrelated work" });
+  const fix = (extra) => enqueueDuty(f.ctx(laptop), {
+    project_id: "board", title: "Fix the failed deploy", brief: "deploy-site.yml failed.", priority: "immediate_blocker", spawned_by: failing, ...extra,
+  });
+  const byMachine = await fix({ external_ref: "deploy-failed:1" });
+  const byLane = await fix({ external_ref: "deploy-failed:2", agent_id: "m1/1" });
+  assert.deepEqual([f.row(other).status, f.row(other).assigned_agent_id, f.row(other).blocked_by ?? null], ["active", "m1/1", null], "the lane's duty is left alone");
+  assert.equal([...f.table("agents").values()].find((a) => a.agent_id === "m1/1")?.active_duty_id, other, "and the lane still holds it");
+  for (const id of [byMachine.duty_id, byLane.duty_id]) {
+    assert.deepEqual([f.row(id).status, f.row(id).priority, f.row(id).spawned_by, f.row(id).parent_id ?? null], ["queued", "immediate_blocker", failing, null], "first in the queue, in the failing duty's lineage");
+  }
+  // The lane's own blocker, spawned by what it holds or by nothing, still parks it.
+  const own = await enqueueDuty(f.ctx(laptop), { project_id: "board", title: "Needed first", brief: "Blocks this.", priority: "immediate_blocker", spawned_by: other, agent_id: "m1/1" });
+  assert.deepEqual([f.row(other).status, f.row(other).blocked_by], ["blocked", own.duty_id]);
+}
+
+// --- a complete held for its deploy keeps what it said of being a report ----------------------------
+{
+  // Finished by the report: a report, and nothing pending left.
+  let f = await fixture();
+  const asked = await f.held();
+  await refused(f, 400, () => deployingDuty(f.ctx(laptop), { duty_id: asked, agent_id: "m1/1", outcome_summary: "Checked.", report: "yes" }), /'report' must be true or false/);
+  f = await fixture();
+  const byReport = await f.waiting({ report: true });
+  assert.equal(f.row(byReport).pending_report, true);
+  assert.equal((await getDuty(f.ctx(laptop), { duty_id: byReport })).duty.pending_report, true, "the machine and the console see it");
+  assert.notEqual(f.row(byReport).report, true, "not a report until it is done");
+  await reportDeploy(f, byReport, "Nothing to deploy.", true);
+  assert.deepEqual([f.row(byReport).status, f.row(byReport).report, f.row(byReport).pending_report ?? null], ["done", true, null]);
+
+  // Woken, and finished by the session's complete that says nothing of it: a report too. A second hold
+  // that says nothing of it keeps what the first said.
+  f = await fixture();
+  const byWake = await f.waiting({ report: true });
+  await reportDeploy(f, byWake, "Deployed: it passed.");
+  await claimDuty(f.ctx(laptop), { duty_id: byWake, agent_id: "m1/1" });
+  await deployingDuty(f.ctx(laptop), { duty_id: byWake, agent_id: "m1/1", outcome_summary: "Fixed it." });
+  assert.equal(f.row(byWake).pending_report, true, "a later hold that says nothing keeps it");
+  await reportDeploy(f, byWake, "Deployed: the fix passed.");
+  await claimDuty(f.ctx(laptop), { duty_id: byWake, agent_id: "m1/1" });
+  await completeDuty(f.ctx(laptop), { duty_id: byWake, agent_id: "m1/1", outcome_summary: "Checked: live." });
+  assert.deepEqual([f.row(byWake).status, f.row(byWake).report, f.row(byWake).pending_report ?? null], ["done", true, null]);
+
+  // The woken session says it is not one after all; and a hold that never said so finishes as ever.
+  f = await fixture();
+  const notAfterAll = await f.waiting({ report: true });
+  await reportDeploy(f, notAfterAll, "Deployed: it passed.");
+  await claimDuty(f.ctx(laptop), { duty_id: notAfterAll, agent_id: "m1/1" });
+  await completeDuty(f.ctx(laptop), { duty_id: notAfterAll, agent_id: "m1/1", outcome_summary: "Changed the page.", report: false });
+  assert.deepEqual([f.row(notAfterAll).status, f.row(notAfterAll).report ?? false], ["done", false]);
+  const plain = await f.waiting();
+  assert.equal(f.row(plain).pending_report ?? null, null);
+  await reportDeploy(f, plain, "Nothing to deploy.", true);
+  assert.deepEqual([f.row(plain).status, f.row(plain).report ?? false], ["done", false]);
+
+  // A person finishing it by hand clears what was pending, as it clears the pending summary.
+  f = await fixture();
+  const byHand = await f.waiting({ report: true });
+  await updateDuty(f.ctx(), { duty_id: byHand, status: "done" });
+  assert.deepEqual([f.row(byHand).pending_report ?? null, f.row(byHand).pending_outcome ?? null], [null, null]);
+}
+
 // --- every other change of status ends the wait ----------------------------------------------------
 {
   const f = await fixture();

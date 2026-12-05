@@ -132,7 +132,7 @@ func TestDeploymentReports(t *testing.T) {
 		{name: "run-level skip", runs: []deploy.Run{siteSkipped},
 			wantNotes: []string{"Not deployed: deploy-site.yml was skipped for 0123456789ab. https://github.com/owner/repo/actions/runs/43"}},
 		{name: "still running", runs: []deploy.Run{siteRunning},
-			wantNotes: []string{"deploy-site.yml was still in_progress for 0123456789ab after 60 minutes; the runner stopped following it — https://github.com/owner/repo/actions/runs/43"}},
+			wantNotes: []string{"deploy-site.yml was still in_progress for 0123456789ab after 1 second; the runner stopped following it — https://github.com/owner/repo/actions/runs/43"}},
 		{name: "first listing error", err: errors.New("no GitHub remote"),
 			wantNotes: []string{"Did not see deploy-site.yml, release.yml finish for 0123456789ab: no GitHub remote"}},
 		{name: "legacy workflow", runs: []deploy.Run{siteOK, releaseFail}, legacy: true, wantNotes: []string{sitePassed}},
@@ -574,5 +574,17 @@ func TestIntegrationKeepsLandedCommitsAcrossRetriesAndRestart(t *testing.T) {
 	}
 	if err := state.SaveRunLanding(run.DutyID, "", first.Commit); err == nil {
 		t.Fatal("an integration wrote a landing after the run record was removed")
+	}
+}
+
+// How long a deploy was followed is said as the follow was set, not as 60 minutes always.
+func TestFollowedForSaysTheTimeItWasFollowed(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0: "60 minutes", 60 * time.Minute: "60 minutes", 90 * time.Minute: "90 minutes", time.Minute: "1 minute",
+		150 * time.Second: "3 minutes", 5 * time.Second: "5 seconds", 130 * time.Millisecond: "1 second", time.Second: "1 second",
+	} {
+		if got := followedFor(d); got != want {
+			t.Errorf("followedFor(%s) = %q; want %q", d, got, want)
+		}
 	}
 }

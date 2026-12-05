@@ -1033,12 +1033,17 @@ type DeployWaitAnswer struct {
 // the deploy of what it landed, with summary kept as its pending outcome. waitID is this machine's
 // name for the wait: asking again under the same name is answered as the first time was.
 // waitingFor names the workflows and commits.
-func (c *Client) HoldForDeploy(ctx context.Context, board, dutyID, agentID, waitID, summary, waitingFor string, fence int64) (*DeployWaitAnswer, error) {
+func (c *Client) HoldForDeploy(ctx context.Context, board, dutyID, agentID, waitID, summary, waitingFor string, fence int64, report *bool) (*DeployWaitAnswer, error) {
 	var out DeployWaitAnswer
-	err := c.Call(ctx, "/duty/deploy-wait", board, map[string]any{
+	body := map[string]any{
 		"duty_id": dutyID, "agent_id": agentID, "wait_id": waitID, "outcome_summary": summary, "waiting_for": waitingFor,
 		"landing_fence": fence, "delivery_protocol": DeliveryProtocol,
-	}, &out)
+	}
+	// What the held complete said of being a report, kept for its finish; absent, as the complete had it.
+	if report != nil {
+		body["report"] = *report
+	}
+	err := c.Call(ctx, "/duty/deploy-wait", board, body, &out)
 	return &out, err
 }
 

@@ -636,7 +636,7 @@ func TestDeployOutcomesWakeOrCompleteTheHeldDuty(t *testing.T) {
 	}
 	failedLog := strings.Repeat("deploy\tBuild\tok\n", 20) + "deploy\tUpload\tError: bucket refused the upload é"
 	site := func(status, conclusion string) deploy.Run { return shipRun("deploy-site.yml", 43, status, conclusion) }
-	stillRunning := "deploy-site.yml was still in_progress for 0123456789ab after 60 minutes; the runner stopped following it — https://github.com/owner/repo/actions/runs/43"
+	stillRunning := "deploy-site.yml was still in_progress for 0123456789ab after 1 second; the runner stopped following it — https://github.com/owner/repo/actions/runs/43"
 	for _, tc := range []struct {
 		name         string
 		runs         []deploy.Run
@@ -805,7 +805,7 @@ func TestALateRunSeenBeforeTheWaitEndsIsWaitedFor(t *testing.T) {
 		wantReport string
 	}{
 		{"going, and then it finishes", shipRun("deploy-site.yml", 43, "in_progress", ""), true, sitePassed},
-		{"going still when its time is up", shipRun("deploy-site.yml", 43, "in_progress", ""), false, "deploy-site.yml was still in_progress for 0123456789ab after 60 minutes"},
+		{"going still when its time is up", shipRun("deploy-site.yml", 43, "in_progress", ""), false, "deploy-site.yml was still in_progress for 0123456789ab after 1 second"},
 		{"finished already, its jobs slow to read", shipRun("deploy-site.yml", 43, "completed", "success"), true, sitePassed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -58,12 +58,17 @@ rm -f "` + dir + `/started" "` + dir + `/end"
 	return &executeFixture{waitFixture: f, dir: dir}
 }
 
+// claimed is the duty as a claim hands it over now.
+func (f *executeFixture) claimed() *board.Duty {
+	return &board.Duty{ID: f.run.DutyID, Title: "Ship the change", Kind: "work", Brief: "Do it.", Status: "active", DeployWait: f.board.seen().wait}
+}
+
 // execute starts the daemon's execute for the duty as a claim does — the claimed duty as the board
 // has it now — followed by what launch does when it returns, and waits for its session to start.
 func (f *executeFixture) execute() {
 	f.t.Helper()
 	f.done = make(chan struct{})
-	duty := &board.Duty{ID: f.run.DutyID, Title: "Ship the change", Kind: "work", Brief: "Do it.", Status: "active", DeployWait: f.board.seen().wait}
+	duty := f.claimed()
 	go func() {
 		defer close(f.done)
 		f.d.execute(f.ctx, f.ctx, f.run, duty, true)

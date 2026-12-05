@@ -425,7 +425,7 @@ const TOOLS = [
       properties: {
         duty_id: s("The duty you are finishing."),
         outcome_summary: s("What was actually done, in markdown: one sentence first, then a few bullets when there is more than one change."),
-        report: { type: "boolean", description: "true only when the outcome summary and any attached files are this duty's whole output: nothing was changed, landed or deployed. It then waits, unread, for everyone on the board. A duty filed as a report already is one." },
+        report: { type: "boolean", description: "true when the outcome summary and any attached files are what people should read of this duty: its findings, not only a record of a change. Once done it waits, unread, for everyone on the board; a complete held while what it landed deploys keeps this, and the duty is a report when it is done. A duty filed as a report already is one." },
         agent_id: s("Which agent you are. Defaults to the id configured on this connection."),
       },
       required: ["duty_id", "outcome_summary"],

@@ -107,7 +107,7 @@ assume more:
 
 ### `POST /duty/deploy-wait`
 
-`{ duty_id, agent_id, wait_id, outcome_summary, waiting_for?, wait_minutes?, delivery_protocol? }`.
+`{ duty_id, agent_id, wait_id, outcome_summary, waiting_for?, wait_minutes?, report?, landing_fence?, delivery_protocol? }`.
 REST only, agent on a machine, through `identify`'s allowlist and `projectOfDuty`, as
 `/duty/deploying` was. Who is asking comes first, as on every route: a caller that is not a machine
 gets 403 and a duty on another board 404, whatever the wait. Then, in this order:
@@ -123,7 +123,10 @@ gets 403 and a duty on another board 404, whatever the wait. Then, in this order
    machine, the delivery rules, the reviewed-role refusal, a person's unread note. A 409 carries
    `details.deploy_wait` (the duty's other wait, or null) and `details.status`.
 4. The hold, as now, plus `deploy_wait: { id, machine_id, by: null, report_id: null, status: null, at }`.
-   Answer `{ ok, duty_id, status: "blocked", wake_at, repeated: false, deploy_wait }`.
+   Answer `{ ok, duty_id, status: "blocked", wake_at, repeated: false, deploy_wait }`. A `report: true`
+   from the held complete is kept as `pending_report` beside `pending_outcome` (false or absent leaves
+   an earlier hold's): the finish by a `complete: true` report, or the woken session's complete that
+   says nothing of it, makes the duty a report ([report-duties.md](report-duties.md)).
 5. A write that loses to a concurrent one is read again: if the duty's wait is now `wait_id`, answer
    as 2 (held, or `wait_ended` when it was reported in between). Five holds at once answer five times
    `200`, one of them `repeated: false`, with one thread entry. A hold that lost to anything else (a
@@ -439,6 +442,15 @@ Without this it waits for the clock.
   reported as "may or may not have started".
 - A daemon stopped between recording a dispatch and sending it never sends it; that workflow is
   reported `missing`. So across a restart a workflow is dispatched once or not at all.
+- A failure a wait gathered and nobody was told of is filed when the wait ends (`closeWait`) as
+  deploy-watch files any failed deploy: by the machine, `spawned_by` the duty, interrupting nobody
+  ([deploy-watch.md](deploy-watch.md), *Fix duties*). Ending a held wait as a session starts on the
+  duty (`endWait`, in `execute` and before each later session of the run) is followed by a read of the
+  duty: one that is no longer this lane's active duty gets no session.
+- A duty parked or moved mid-session whose landing went ahead has its hold refused (it is not
+  active), so no wait follows that deploy then. The landing stays on the run record, unfollowed, and
+  the duty's next complete is held following it. A duty finished by hand meanwhile has it noted as
+  any finished duty's landings are.
 
 ## What the findings become
 

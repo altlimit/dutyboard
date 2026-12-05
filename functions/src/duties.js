@@ -1207,6 +1207,7 @@ export async function getDuty(ctx, body) {
       waiting_for: duty.waiting_for || null,
       wake_at: duty.wake_at || null,
       pending_outcome: duty.pending_outcome || null,
+      pending_report: duty.pending_report || null,
       deploy_report: duty.deploy_report || null,
       spawned_by: duty.spawned_by || null,
       blocked_by: duty.blocked_by || null,
@@ -2237,7 +2238,8 @@ export async function suggestDuty(ctx, body) {
  *
  * `immediate_blocker` from an agent that is holding something means "I cannot continue
  * until this is done": the held duty moves to `blocked` referencing the new child, and
- * the agent is freed to claim the child on its next poll.
+ * the agent is freed to claim the child on its next poll. Filed `spawned_by` another duty
+ * than the one held, it interrupts nothing: it is only first in the queue.
  */
 function deliveryFilingId(body, held, spawning) {
   const named = str(body.delivery_parent_id, "delivery_parent_id", { max: 64 });
@@ -2479,7 +2481,9 @@ export async function enqueueDuty(ctx, body, internal = {}) {
   } else if (priority === "immediate_blocker" && agentId && !review) {
     const aKey = agentKey(project.key, agentId);
     const agent = await ctx.store.get("agents", aKey);
-    if (agent && agent.active_duty_id) {
+    // Only the duty the filing comes from is interrupted: one spawned by another duty (a machine filing
+    // the failed deploy of a duty whose lane has moved on) orders the queue and parks nothing.
+    if (agent && agent.active_duty_id && (!spawningID || spawningID === agent.active_duty_id)) {
       const held = await ctx.store.get("duties", agent.active_duty_id);
       if (held && held.status === "active") {
         if (deliveryMember(held)) throw conflict("file an interrupting child into the held delivery group");
@@ -3241,7 +3245,9 @@ async function finishDuty(ctx, body, terminal, { duty: held, cancelled = false, 
   if (!held && terminal === "done") refuseFenced(duty, body);
   const agentId = agentIdFrom(ctx, body, { required: false });
   const now = Date.now();
-  const report = terminal === "done" && reportFlag(body.report, duty.kind);
+  // A complete held for its deploy may have said it is a report (`pending_report`): its finish — by the
+  // report, or by the woken session's complete that says nothing of it — makes the duty one.
+  const report = terminal === "done" && (reportFlag(body.report, duty.kind) ?? (duty.pending_report === true || undefined));
 
   if (duty.kind === "note") throw conflict("notes stay in the notes lane; delete a note to remove it");
   if (duty.approval_required && ctx.caller.kind !== "human") throw forbidden("only a person may approve or reject this suggestion");
@@ -3270,6 +3276,7 @@ ${clip(summary, 3960)}`;
   const finished = {
     ...PARKED,
     pending_outcome: null,
+    pending_report: null,
     ...(deployWait ? { deploy_wait: deployWait } : {}),
     status: terminal,
     outcome_summary: summary,
@@ -3856,6 +3863,9 @@ export async function deployWaitDuty(ctx, body) {
     throw err;
   }
   const summary = str(body.outcome_summary, "outcome_summary", { required: true, max: MAX_OUTCOME });
+  // What the held complete said of being a report, kept for its finish (`finishDuty`); false or absent
+  // leaves it as an earlier hold left it, as a complete leaves the flag.
+  const report = reportFlag(body.report, duty.kind);
   const waitingFor = str(body.waiting_for, "waiting_for", { max: 500 });
   const minutes = intIn(body.wait_minutes, "wait_minutes", DEPLOY_WAIT_MINUTES.min, DEPLOY_WAIT_MINUTES.max, DEPLOY_WAIT_MINUTES.fallback);
   try {
@@ -3887,6 +3897,7 @@ export async function deployWaitDuty(ctx, body) {
       waiting_for: waitingFor || null,
       wake_at: wakeAt,
       pending_outcome: summary,
+      pending_report: report === true || duty.pending_report === true || null,
       blocked_by: null,
       holder: null,
       lane: null,
@@ -4445,7 +4456,7 @@ export async function updateDuty(ctx, body) {
       Object.assign(next, next.status === "active" ? { ...NOT_WAITING, blocked_by: null } : PARKED);
       if (next.status === "blocked") next.parked_at = now;
     }
-    if (next.status === "done" || next.status === "failed") Object.assign(next, { affinity: null, pending_outcome: null, deploy_report: null });
+    if (next.status === "done" || next.status === "failed") Object.assign(next, { affinity: null, pending_outcome: null, pending_report: null, deploy_report: null });
     if (next.status !== duty.status) next.finished_at = next.status === "done" || next.status === "failed" ? now : null;
   }
   if (body.expire_after_days != null) next.expire_after_days = expireDays(body.expire_after_days);

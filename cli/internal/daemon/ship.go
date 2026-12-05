@@ -209,7 +209,7 @@ func (d *Daemon) deployOutcome(ctx context.Context, run *Run, l landing, outcome
 		line.head = fmt.Sprintf("Nothing to deploy for %s: %s for this commit.", landing, detail)
 	case deploy.Running:
 		line.verdict = "still " + orDefault(result.Status, "running")
-		line.head = fmt.Sprintf("%s was still %s for %s after 60 minutes", workflow, result.Status, landing)
+		line.head = fmt.Sprintf("%s was still %s for %s after %s", workflow, result.Status, landing, followedFor(outcome.Within))
 		line.rest = "; the runner stopped following it — " + result.URL
 		told := line
 		told.rest += " Look at it yourself: `gh run view " + result.URL + "`."
@@ -236,12 +236,15 @@ func (d *Daemon) deployOutcome(ctx context.Context, run *Run, l landing, outcome
 				brief += "Open `" + spec.Name + "` with `duty_repo_open`. "
 			}
 			brief += fmt.Sprintf("Fix what broke so the deploy passes, then integrate as usual.\n\nFailing steps (tail):\n```\n%s\n```", logTail)
+			// Filed by the machine, in no lane's name: an immediate_blocker from an agent parks the duty
+			// that agent holds, and by now the lane that landed this may hold another duty, or this one
+			// claimed again. spawned_by keeps the fix in the failing duty's lineage; the priority only
+			// puts it at the front of the queue.
 			id, err := d.api.Enqueue(ctx, run.Board, map[string]any{
 				"title":        clip(run.mask("Fix the failed deploy of "+landing+" ("+workflow+")"), 197),
 				"brief":        clip(run.mask(brief), 3900),
 				"priority":     "immediate_blocker",
 				"spawned_by":   run.DutyID,
-				"agent_id":     run.Agent,
 				"external_ref": fmt.Sprintf("deploy-failed:%d", result.ID),
 			})
 			if err != nil {
@@ -260,6 +263,22 @@ func (d *Daemon) deployOutcome(ctx context.Context, run *Run, l landing, outcome
 	}
 	watch.add(outcome.Kind, line, 0, nil)
 	d.deployNote(ctx, run, note())
+}
+
+// followedFor says how long a deploy was followed (deploy.Options.Within, 60 minutes unless
+// shortened): in minutes, or in seconds when that is under a minute.
+func followedFor(d time.Duration) string {
+	if d <= 0 {
+		d = 60 * time.Minute
+	}
+	unit, n := "minute", int64((d+30*time.Second)/time.Minute)
+	if d < time.Minute {
+		unit, n = "second", max(int64((d+500*time.Millisecond)/time.Second), 1)
+	}
+	if n != 1 {
+		unit += "s"
+	}
+	return fmt.Sprintf("%d %s", n, unit)
 }
 
 func orDefault(s, def string) string {

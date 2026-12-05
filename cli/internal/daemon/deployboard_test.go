@@ -48,6 +48,18 @@ type waitBoard struct {
 	fence   int64
 	noFence bool
 	fences  []int64 // the fences asked for, in order
+	// fenceAnswer, when set, is the fence /duty/fence answers instead of the board's own.
+	fenceAnswer int64
+	// lane is the duty the run's agent holds active, as the board's agents row says ("" none). A filing
+	// of an immediate_blocker in that agent's name parks it, as the function does — unless it is spawned
+	// by another duty; oldBlocker is a function from before that rule, which parks it regardless.
+	// parkOnFix parks the fixture's duty on any filing: the board changing it meanwhile.
+	lane                  string
+	oldBlocker, parkOnFix bool
+	takeOnFix             bool     // another lane takes the duty on any filing
+	parked                []string // duties a filing parked
+	// parkAfterRead parks the duty once a read has answered it active: a person between two reads.
+	parkAfterRead bool
 	// unread is a person's note written while the session worked: the next complete is refused for it,
 	// once, as the function refuses it.
 	unread bool
@@ -56,6 +68,7 @@ type waitBoard struct {
 
 	// What it took, and what it was asked.
 	holds     []map[string]any // holds taken
+	asks      []map[string]any // every hold that reached it, taken or not
 	reports   []map[string]any // reports applied
 	holdAsks  int
 	asked     int // reports received
@@ -116,6 +129,9 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			refuse(http.StatusConflict, "the duty waits for its deploy", details("waiting_for_deploy"))
 		case b.status != "active" || text("agent_id") != b.agent:
 			refuse(http.StatusConflict, "the duty is not an active work duty this agent holds", details("not_held"))
+		case b.fenceAnswer != 0:
+			// Something that is not this board's fence: answered, and nothing written.
+			answer(map[string]any{"ok": true, "landing_fence": b.fenceAnswer, "raised": false})
 		case int64(n) <= b.fence:
 			answer(map[string]any{"ok": true, "landing_fence": b.fence, "raised": false})
 		default:
@@ -124,6 +140,7 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case "/duty/deploy-wait":
 		b.holdAsks++
+		b.asks = append(b.asks, body)
 		id := text("wait_id")
 		switch {
 		case b.old:
@@ -178,6 +195,20 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "{}")
 	case "/duty/enqueue":
 		b.fixes = append(b.fixes, body)
+		spawned := text("spawned_by")
+		if body["priority"] == "immediate_blocker" && text("agent_id") != "" && b.lane != "" && (b.oldBlocker || spawned == "" || spawned == b.lane) {
+			b.parked = append(b.parked, b.lane)
+			if b.lane == "duty_1" {
+				b.status = "blocked"
+			}
+			b.lane = ""
+		}
+		if b.parkOnFix {
+			b.status = "blocked"
+		}
+		if b.takeOnFix {
+			b.agent = "m/2"
+		}
 		answer(map[string]string{"duty_id": fmt.Sprintf("duty_fix_%d", len(b.fixes))})
 	case "/duty/get":
 		b.gets++
@@ -199,6 +230,9 @@ func (b *waitBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		answer(map[string]any{"duty": duty})
+		if b.parkAfterRead && b.status == "active" {
+			b.status, b.parkAfterRead = "blocked", false
+		}
 	case "/mcp":
 		params, _ := body["params"].(map[string]any)
 		args, _ := params["arguments"].(map[string]any)
@@ -255,6 +289,9 @@ type boardSeen struct {
 	holdAsks, asked, refused, finishes, gets int
 	fence                                    int64
 	fences                                   []int64
+	lane                                     string
+	parked                                   []string
+	asks                                     []map[string]any
 }
 
 func (b *waitBoard) seen() boardSeen {
@@ -262,7 +299,8 @@ func (b *waitBoard) seen() boardSeen {
 	defer b.mu.Unlock()
 	return boardSeen{status: b.status, wait: b.view(), holds: slices.Clone(b.holds), reports: slices.Clone(b.reports),
 		fixes: slices.Clone(b.fixes), notes: slices.Clone(b.notes), completes: slices.Clone(b.completes), log: slices.Clone(b.log),
-		holdAsks: b.holdAsks, asked: b.asked, refused: b.refused, finishes: b.finishes, gets: b.gets, fence: b.fence, fences: slices.Clone(b.fences)}
+		holdAsks: b.holdAsks, asked: b.asked, refused: b.refused, finishes: b.finishes, gets: b.gets, fence: b.fence, fences: slices.Clone(b.fences),
+		lane: b.lane, parked: slices.Clone(b.parked), asks: slices.Clone(b.asks)}
 }
 
 func (b *waitBoard) set(change func(*waitBoard)) {

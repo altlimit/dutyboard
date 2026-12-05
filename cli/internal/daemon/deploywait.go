@@ -603,6 +603,11 @@ func (d *Daemon) holdForDeploy(ctx context.Context, s *session, id json.RawMessa
 	// The summary goes as it is, masked: the board keeps 4,000 characters of it and refuses more,
 	// as it does for any completion.
 	run.holdSummary = run.mask(summary)
+	// Whether it says the duty is a report goes with it: the board keeps that for the duty's finish.
+	run.holdReport = nil
+	if report, ok := args["report"].(bool); ok {
+		run.holdReport = &report
+	}
 	answer := d.askHold(ctx, run, s.agent, rec)
 	switch answer.outcome {
 	case holdTaken:
@@ -651,7 +656,7 @@ func (d *Daemon) askHold(ctx context.Context, run *Run, agent string, rec *state
 	following := cutEnd(run.mask(waitingFor(landingsOf(run.Board, run.DutyID, rec))), 490)
 	// Sent under the run's fence: whatever becomes of it, nothing lands until the fence is past it.
 	run.fenceDue = true
-	_, err := d.api.HoldForDeploy(ctx, run.Board, run.DutyID, agent, rec.ID, run.holdSummary, following, run.completeFence())
+	_, err := d.api.HoldForDeploy(ctx, run.Board, run.DutyID, agent, rec.ID, run.holdSummary, following, run.completeFence(), run.holdReport)
 	var refused *board.Error
 	switch {
 	case err == nil:
@@ -911,8 +916,16 @@ func (d *Daemon) raiseFence(ctx context.Context, run *Run, agent string, rec *st
 	got, err := d.api.Fence(ctx, run.Board, run.DutyID, agent, n)
 	var refused *board.Error
 	switch {
+	case err == nil && got < n:
+		// The board keeps the higher of what it had and what was asked, so this cannot be its answer to
+		// this fence: what it holds is not known, and nothing lands on it.
+		d.log.Printf("fencing %s before it lands more: asked %d, answered %d", run.DutyID, n, got)
+		return "nothing was landed: the board answered a fence below the one asked for (" + strconv.FormatInt(got, 10) + " < " + strconv.FormatInt(n, 10) + ") — call duty_integrate again", fenceRefused
 	case err == nil:
-		run.fence, run.fenceAsked, run.fenceDue = max(got, n), 0, false
+		// Raised to n, or already at or past it (raised: false): either way the board's fence is above
+		// every fence a complete of this run was sent under (each carries at most n-1), so all of them
+		// are refused should they still arrive.
+		run.fence, run.fenceAsked, run.fenceDue = got, 0, false
 		// What was sent before can no longer take effect: neither a complete nor a hold whose answer was lost.
 		run.holdUnsure = false
 		if run.finish == finishUnknown {
@@ -1373,8 +1386,9 @@ func (d *Daemon) wakeIfUnknown(ctx context.Context, run *Run, duty *board.Duty) 
 // endWait ends whatever wait this machine has for a duty a session is about to work, or works
 // still: the duty is not waiting, so the board's word on its latest wait (how) says how it ended. A
 // wait that was only asked for is forgotten: the session asks again, under the same name, and the
-// board's answer says what became of the earlier try.
-func (d *Daemon) endWait(ctx context.Context, run *Run, how *board.DeployWait) {
+// board's answer says what became of the earlier try. It answers whether it closed a held wait, which
+// may have filed what that wait gathered (closeWait).
+func (d *Daemon) endWait(ctx context.Context, run *Run, how *board.DeployWait) (closed bool) {
 	d.mu.Lock()
 	w := d.waits[run.DutyID]
 	delete(d.waits, run.DutyID)
@@ -1397,7 +1411,9 @@ func (d *Daemon) endWait(ctx context.Context, run *Run, how *board.DeployWait) {
 		_, _ = state.ForgetRunDeploy(run.DutyID, rec.ID)
 	default:
 		d.closeWait(ctx, run, rec.ID, nil, wait, how)
+		return true
 	}
+	return false
 }
 
 // closeWait is the only code that closes a held wait: it ends this machine's answering for the

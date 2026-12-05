@@ -59,13 +59,15 @@ type Run struct {
 	followed   map[string]string // repository → the last commit a deploy wait followed
 	// holdMu makes a duty_complete — asking for the duty to be held for its deploy, or passing the
 	// complete on to the board — and a duty_integrate one at a time: a landing waits for the board's
-	// answer to a complete in flight, and is then decided by it. It guards the three fields below.
+	// answer to a complete in flight, and is then decided by it. It guards the fields below.
 	holdMu sync.Mutex
 	// holdSummary is the outcome summary the last hold was asked with; holdUnsure is the board's
 	// answer to that hold not being known, so that the request may still reach the board and take
 	// effect. Nothing lands until a hold asked again under the same name has been answered.
 	holdSummary string
 	holdUnsure  bool
+	// holdReport is what the last hold's complete said of being a report (nil: nothing), asked with it.
+	holdReport *bool
 	// finish is what became of the last complete passed on to the board (see passedOn).
 	finish finishState
 	// fence is the duty's landing fence as this run knows it, and fenceAsked a raise of it whose answer
@@ -323,13 +325,31 @@ func (d *Daemon) rulesFor(ctx context.Context, boardID string) (int, string) {
 	return version, body
 }
 
+// stillHeld reads the duty again once ending its wait may have filed something, before a session is
+// started on it: a duty that is no longer this lane's active one — parked, moved, taken — is not worked.
+// A read that fails starts the session, as before: its tools find out what the board says.
+func (d *Daemon) stillHeld(ctx context.Context, run *Run) bool {
+	fresh, err := d.api.Get(ctx, run.Board, run.DutyID)
+	if err != nil {
+		d.log.Printf("reading %s before starting its session: %v", run.DutyID, err)
+		return true
+	}
+	if fresh.Status == "active" && fresh.AssignedAgentID == run.Agent {
+		return true
+	}
+	d.log.Printf("%s: %q is %s now, not this session's to work; not starting it", run.Board, clip(run.mask(run.Title), 60), fresh.Status)
+	return false
+}
+
 // execute works one duty until the board says it is no longer this session's to work. dctx is the
 // daemon's own context; rctx is the session's, which a person moving the duty cancels.
 func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty, resuming bool) {
 	// A duty being worked no longer waits for a deploy: a person moved it, or it was woken. Whatever
 	// wait this machine has for it ends before this session touches the duty's work, by what the
 	// board says became of it.
-	d.endWait(dctx, run, duty.DeployWait)
+	if d.endWait(dctx, run, duty.DeployWait) && !d.stillHeld(dctx, run) {
+		return
+	}
 	v := d.view(run.Board)
 	if records, _ := state.RunRecords(); duty.Check != "" && records[run.DutyID].Check == "" {
 		if d.check(dctx, rctx, run, v, duty) {
@@ -599,8 +619,12 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 				return
 			}
 			// Still this run's to work: a wait asked for and not taken, or one a person ended by moving
-			// the duty back, is over before the next session asks again.
-			d.endWait(dctx, run, fresh.DeployWait)
+			// the duty back, is over before the next session asks again — and when ending it may have
+			// filed something, the duty is read again before that session starts.
+			if d.endWait(dctx, run, fresh.DeployWait) && !d.stillHeld(dctx, run) {
+				d.afterPark(dctx, run, rec)
+				return
+			}
 			if outcome.Limited && !run.byBoard.Load() {
 				until := outcome.ResetsAt
 				if until.IsZero() || !until.After(time.Now()) {

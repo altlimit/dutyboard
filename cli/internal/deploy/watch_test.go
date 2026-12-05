@@ -418,7 +418,13 @@ func TestFollowSince(t *testing.T) {
 			err := Follow(ctx, g, "clone", "sha", []string{"release.yml"}, Options{
 				Poll: 20 * time.Millisecond, Grace: 200 * time.Millisecond, Late: 400 * time.Millisecond, Within: 600 * time.Millisecond,
 				Since: start.Add(-tc.ago),
-			}, func(o Outcome) { kinds = append(kinds, o.Kind) })
+			}, func(o Outcome) {
+				kinds = append(kinds, o.Kind)
+				// Still running is said with how long it was followed: the whole Within, from the landing.
+				if o.Kind == Running && o.Within != 600*time.Millisecond {
+					t.Errorf("running after %s; want the Options' Within", o.Within)
+				}
+			})
 			if err != nil || calls == 0 || !slices.Equal(kinds[:min(len(kinds), 2)], tc.want) {
 				t.Fatalf("Follow = %v after %d listings, reported %v; want %v", err, calls, kinds, tc.want)
 			}

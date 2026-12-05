@@ -32,7 +32,7 @@ func TestDeliveryProtocolOnTheWire(t *testing.T) {
 	_, _ = c.Poll(ctx)
 	_ = c.Checkpoint(ctx, "b", "d", "m/1", "note", "m", "", false)
 	_ = c.ReportUsage(ctx, "b", "d", 0)
-	_, _ = c.HoldForDeploy(ctx, "b", "d", "m/1", "w", "s", "f", 5)
+	_, _ = c.HoldForDeploy(ctx, "b", "d", "m/1", "w", "s", "f", 5, nil)
 	_, _ = c.ReportDeploy(ctx, "b", "d", "m/1", "w", "r", "x", false)
 	_, _ = c.NewNotes(ctx, "b", "d", "m/1")
 	for _, path := range []string{"/duty/claim", "/machine/poll", "/duty/checkpoint", "/duty/usage", "/duty/deploy-wait", "/duty/deploy-report", "/duty/notes"} {

@@ -162,6 +162,8 @@ type Outcome struct {
 	Workflows   []string // for None
 	Run         Run
 	SkippedJobs []string
+	// Within is how long the commit's runs were followed, for Running: the Options' Within.
+	Within time.Duration
 }
 
 // Classify decides what a completed run shipped. An unavailable or empty job listing preserves
@@ -258,7 +260,7 @@ func Follow(ctx context.Context, gh GitHub, repo, commit string, workflows []str
 		if !time.Now().Before(end) {
 			for _, p := range pending {
 				if p.run.ID != 0 {
-					report(Outcome{Kind: Running, Workflow: p.workflow, Run: p.run})
+					report(Outcome{Kind: Running, Workflow: p.workflow, Run: p.run, Within: o.Within})
 				}
 			}
 			settle()

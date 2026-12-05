@@ -209,6 +209,33 @@ func TestWhatTheFenceAnswerDecides(t *testing.T) {
 		}
 	})
 
+	t.Run("the board's fence is already past the one asked: it lands, and the run carries the board's", func(t *testing.T) {
+		f := sent(t)
+		// Raised by an earlier run since this one learned it.
+		f.board.set(func(b *waitBoard) { b.fence = 5 })
+		lands(t, f)
+		if seen := f.board.seen(); seen.fence != 5 || len(seen.fences) != 1 || seen.fences[0] != 1 || f.run.fence != 5 {
+			t.Fatalf("fence %d after %v asked; the run has %d", seen.fence, seen.fences, f.run.fence)
+		}
+		// Whatever this run sent before (under 0) is below it; what it sends now carries it.
+		if text, isError := f.tryComplete("Nothing new to land"); isError || text != "completed by the board" {
+			t.Fatalf("the next complete answered %q (error %t)", text, isError)
+		}
+	})
+
+	t.Run("an answer below the fence asked is not the board's: nothing lands", func(t *testing.T) {
+		f := sent(t)
+		f.board.set(func(b *waitBoard) { b.fenceAnswer = -1 })
+		if text, isError := f.integrate(); !isError || !strings.Contains(text, "below the one asked for") {
+			t.Fatalf("duty_integrate answered %q (error %t)", text, isError)
+		}
+		if !f.run.fenceDue {
+			t.Fatal("the fence is no longer due after an answer that was not the board's")
+		}
+		f.board.set(func(b *waitBoard) { b.fenceAnswer = 0 })
+		lands(t, f)
+	})
+
 	t.Run("the duty is gone: nothing lands", func(t *testing.T) {
 		f := sent(t)
 		f.board.set(func(b *waitBoard) { b.gone = true })

@@ -184,7 +184,8 @@ row means reports are off.
 | --- | --- |
 | `/duty/enqueue`, MCP `duty_enqueue`, `duty_suggest` | optional `report: boolean`, stored on the duty. Submit and cross-board tokens may set it on what they file. |
 | `/duty/update` (people) | optional `report: boolean`. Turning it off on a `done` duty clears its unread rows (piece 2). Turning it on for a duty that is already `done` does not make it unread for anyone. |
-| `/duty/complete`, MCP `duty_complete` | optional `report: boolean`. `true` sets the flag in the same write that finishes the duty. `false` or absent leaves the flag as it was. Read only on the `done` path. |
+| `/duty/complete`, MCP `duty_complete` | optional `report: boolean`. `true` sets the flag in the same write that finishes the duty. `false` or absent leaves the flag as it was — absent, after a hold that said `true` (`pending_report`), sets it. Read only on the `done` path. |
+| `/duty/deploy-wait` (machine) | optional `report: boolean`, from the held complete. `true` is kept as `pending_report` until the duty's finish. |
 | `/schedules/create`, `/schedules/update`, MCP `duty_schedule_create`, `duty_schedule_update` | optional `report: boolean` on the schedule. Each duty it files carries it. `scheduleView` answers it. |
 | `briefOf` | `report: true` when set, so poll, claim, `duty_get`, `duty_list` and `duty_changes` show it. |
 | Webhook payload (`snapshotOf`) | `report: true/false`. |
@@ -192,9 +193,17 @@ row means reports are off.
 MCP descriptions. For filing and schedules: *"true when this duty's whole output is a report for
 people to read, with findings in outcome_summary and anything longer attached, and nothing in the
 project is to change. Once done it waits, unread, for everyone on the board."* For `duty_complete`:
-*"true only when the outcome summary and any attached files are this duty's whole output: nothing was
-changed, landed or deployed. It then waits, unread, for everyone on the board. A duty filed as a
-report already is one."*
+*"true when the outcome summary and any attached files are what people should read of this duty: its
+findings, not only a record of a change. Once done it waits, unread, for everyone on the board; a
+complete held while what it landed deploys keeps this, and the duty is a report when it is done. A
+duty filed as a report already is one."*
+
+A `duty_complete` the machine holds for its deploy ([post-deploy-wait.md](post-deploy-wait.md)) passes
+`report` on to `/duty/deploy-wait`, which keeps it on the row as `pending_report` beside
+`pending_outcome` (shown on `/duty/get`). The duty's finish — by the deploy report, or by the woken
+session's `duty_complete` that says nothing of it — sets `report: true`; an explicit `report: false`
+then wins. A later hold that says nothing keeps it; any finish, or a person marking the duty done or
+failed, clears it.
 
 ### Unread rows (piece 2)
 

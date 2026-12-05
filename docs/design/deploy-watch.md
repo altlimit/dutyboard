@@ -243,7 +243,7 @@ repository other than the main one. `<workflows>` is the names joined with `, `.
 | `skipped` | `Not deployed: deploy-site.yml passed for <commit> but skipped publish, deploy — usually because a newer commit superseded this one. <url>` (run-level skip: `… was skipped for <commit>.`) | no |
 | `none` | `Nothing to deploy for <commit>: neither deploy-site.yml nor release.yml started for this commit.` One workflow: `…: deploy.yml did not start for this commit.` Three or more: `…: none of a.yml, b.yml, c.yml started for this commit.` | no |
 | `failed` | `release.yml failed for <commit> (<url>). Filed <id> to fix it.` (unchanged) | yes |
-| `running` | `release.yml was still <status> for <commit> after 60 minutes; the runner stopped following it — <url>` | no (was: yes) |
+| `running` | `release.yml was still <status> for <commit> after <Within, 60 minutes unless shortened>; the runner stopped following it — <url>` | no (was: yes) |
 | `missing` | `Did not see release.yml start for <commit> after dispatching it.` | no |
 | `Follow` returned an error | `Did not see <workflows> finish for <commit>: <error>` (unchanged for one workflow) | no |
 | no `gh` | `CI (<workflows>) deploys <commit>; not watched, because …` (unchanged for one) | no |
@@ -257,7 +257,13 @@ the duty, the failing log's tail from `FailedLog`), with three differences: the 
 workflow (`Fix the failed deploy of <sha> (release.yml)`), since one commit can now fail twice; the
 brief names the repository and says to open it with `duty_repo_open` when it is not the main one;
 and `external_ref` is `deploy-failed:<run id>` (GitHub's id of the run; the board allows 128
-characters, which a workflow name could pass), so a fix is never filed twice for one run.
+characters, which a workflow name could pass), so a fix is never filed twice for one run. A fix is
+filed by the machine, with no `agent_id`: by the time a deploy fails the lane that landed it may hold
+another duty — or the same one, claimed again after its wait ended — and an `immediate_blocker` in an
+agent's name parks whatever that agent holds. The board, too, parks only the duty the filing is
+`spawned_by` (or any held one, when the filing names none), so a fix from a runner that still sends
+the lane's id interrupts nobody either. The fix stays in the failing duty's lineage (`spawned_by`) and
+first in the queue.
 
 ### What landed, in each repository
 

@@ -176,7 +176,8 @@ async function main() {
   // late and delay name a path, or { duty } for the next MCP call of that duty's duty_complete;
   // refuseTool names a duty whose next duty_complete is answered as the board answers a refusal (an
   // unread note, say): the tool's error, and never sent on.
-  const between = { hold: null, held: [], late: null, parked: [], refuse: null, delay: null, refuseTool: null, lose: null, order: null };
+  //   unavailable — every request to the path is answered 503 at once, until it is cleared.
+  const between = { hold: null, held: [], late: null, parked: [], refuse: null, delay: null, refuseTool: null, lose: null, order: null, unavailable: null, unavailableSeen: 0 };
   between.release = async () => {
     const parked = between.parked.splice(0);
     const answers = [];
@@ -217,6 +218,10 @@ async function main() {
       between.late = null;
       between.parked.push(() => send().then(async (r) => ({ status: r.status, body: await r.json().catch(() => null) })));
       return answerWith(res, 503, "unavailable", "the stand-in answered for the board, which has not seen this request yet");
+    }
+    if (between.unavailable && req.url.endsWith(between.unavailable)) {
+      between.unavailableSeen++;
+      return answerWith(res, 503, "unavailable", "the stand-in answered for the board, which never saw this request");
     }
     if (between.refuse && req.url.endsWith(between.refuse)) {
       between.refuse = null;
@@ -872,7 +877,9 @@ async function main() {
       );
       check("in two sessions, and its worktree is gone once it is done", sessions(checked.duty_id) === 2 && !existsSync(worktree(checked.duty_id)), sessions(checked.duty_id));
       const meanwhileDone = await until("meanwhile duty done", async () => (await get(meanwhile.duty_id)).status === "done", 60_000);
-      check("and the duty that landed meanwhile is woken for its own commit, and finished", !!meanwhileDone && events(log).find((e) => e.event === "deploy-woken" && e.dutyId === meanwhile.duty_id)?.deployReport?.includes(meanwhileLanded?.integrate?.commit?.slice(0, 12)));
+      // The session writes its event after its complete is answered: the board can say done first.
+      const meanwhileWoken = await until("meanwhile duty's woken event", () => events(log).find((e) => e.event === "deploy-woken" && e.dutyId === meanwhile.duty_id), 10_000);
+      check("and the duty that landed meanwhile is woken for its own commit, and finished", !!meanwhileDone && meanwhileWoken?.deployReport?.includes(meanwhileLanded?.integrate?.commit?.slice(0, 12)));
 
       // Nothing deploys: the duty is completed with what its session said, and no second session.
       scriptGH({ auth: true, runs: [{ id: 72, path: ".github/workflows/ci.yml", status: "completed", conclusion: "success" }] });
@@ -881,7 +888,7 @@ async function main() {
         const d = await get(quiet.duty_id);
         return d.status === "done" && d;
       }, 60_000);
-      const quietEvent = events(log).find((e) => e.event === "deploy-landed" && e.dutyId === quiet.duty_id);
+      const quietEvent = await until("the quiet duty's landed event", () => events(log).find((e) => e.event === "deploy-landed" && e.dutyId === quiet.duty_id), 10_000);
       const quietCommit = quietEvent?.integrate?.commit || "";
       check(
         "a landing no workflow starts for is completed with no second session, saying so",
@@ -952,6 +959,36 @@ async function main() {
         !!overlapDone && overlapWoken?.deployReport === `Deployed: deploy.yml passed for ${laterCommit.slice(0, 12)} — https://github.example/smoke/actions/runs/75`,
         overlapWoken,
       );
+
+      // A held duty's deploy fails, and its report cannot get through; the hold freed the lane, which
+      // takes an unrelated duty. A person then cancels the held one: the wait ends, and the failure it
+      // gathered — told to nobody — is filed. It goes first in the queue and interrupts nothing: the
+      // duty the lane is working stays active.
+      scriptGH({ auth: true, commits, runs: [{ id: 81, path: ".github/workflows/deploy.yml", status: "completed", conclusion: "failure" }], log: "deploy\tUpload\tError: the disk is full" });
+      between.unavailable = "/duty/deploy-report";
+      const fixesBefore = new Set((await fixes()).map((d) => d.id));
+      const failing = await call("/duty/enqueue", { project_id: boardId, title: "[deploy-check] Ship something whose deploy fails as the lane moves on", brief: "Anything." }, human);
+      await until("the failing duty held", async () => (await get(failing.duty_id)).waiting_on === "deploy", 60_000);
+      await until("its report tried and refused on the way", () => between.unavailableSeen > 0, 60_000);
+      const laneWork = await call("/duty/enqueue", { project_id: boardId, title: "[slow] Unrelated work on the freed lane", brief: "Sleeps." }, human);
+      await until("the unrelated duty's session", () => events(log).find((e) => e.event === "slow-start" && e.dutyId === laneWork.duty_id), 60_000);
+      const laneHeld = await get(laneWork.duty_id);
+      await call("/duty/cancel", { duty_id: failing.duty_id, reason: "Not needed after all." }, human);
+      between.unavailable = null;
+      const filed = await until("the gathered failure filed", async () => (await fixes()).find((d) => !fixesBefore.has(d.id)), 60_000);
+      const failureFix = filed && await get(filed.id);
+      await sleep(2000);
+      const laneAfter = await get(laneWork.duty_id);
+      check(
+        "a failure filed when a wait ends goes first in the queue and parks nothing: the lane's other duty stays active",
+        !!failureFix && failureFix.spawned_by === failing.duty_id && failureFix.priority === "immediate_blocker" && failureFix.status === "queued" && laneHeld.status === "active" &&
+          laneAfter.status === "active" && laneAfter.assigned_agent_id === laneHeld.assigned_agent_id && !laneAfter.blocked_by,
+        { failureFix, lane: { before: laneHeld.status, after: laneAfter.status, blocked_by: laneAfter.blocked_by } },
+      );
+      if (failureFix) await call("/duty/cancel", { duty_id: failureFix.id, reason: "Smoke: not to be worked." }, human);
+      await call("/duty/cancel", { duty_id: laneWork.duty_id, reason: "Smoke: done with it." }, human);
+      await until("the unrelated duty called off", async () => (await get(laneWork.duty_id)).status === "failed", 30_000);
+      await sleep(3000);
 
       // --- landing and finishing, with two repositories ----------------------------------------
       // The board's second repository, tools, deploys too: its runs pass, and the main repository's
@@ -1274,7 +1311,7 @@ async function main() {
     await call("/board/access/set", { project_id: receiving, source_project_id: boardId, level: "write" }, human);
     const linkedDuty = await call("/duty/enqueue", { project_id: boardId, title: "[linked] Ask the receiving board", brief: "Read target rules and file a duty with input." }, human);
     const linkedDone = await until("source duty used its board link", async () => (await get(linkedDuty.duty_id)).status === "done", 30_000);
-    const linkEvent = events(log).find(e => e.event === "linked" && e.dutyId === linkedDuty.duty_id);
+    const linkEvent = await until("the linked duty's event", () => events(log).find(e => e.event === "linked" && e.dutyId === linkedDuty.duty_id), 10_000);
     check("the daemon discovers directional grants and reads the receiving board's rules", !!linkedDone && linkEvent?.target?.project_id === receiving && linkEvent?.rules?.body === "Keep source context with each duty.", linkEvent);
     check("WRITE files a duty and its input while refusing completion", linkEvent?.filed?.status === "queued" && !!linkEvent?.attached && linkEvent?.denied && !linkEvent?.errors?.length, linkEvent);
     const crossDuty = linkEvent?.filed?.duty_id ? (await call("/duty/get", { duty_id: linkEvent.filed.duty_id }, human)).duty : null;
@@ -1320,7 +1357,7 @@ async function main() {
     const anotherReview = await call("/note/process", { note_id: note.duty_id }, human);
     check("the next review includes only the cleared note", JSON.stringify((await get(anotherReview.duty_id)).source_note_ids) === JSON.stringify([note.duty_id]));
     const rereviewed = await until("note reviewed again", async () => (await get(anotherReview.duty_id)).status === "done", 30_000);
-    const again = events(log).find(e => e.event === "note-review" && e.dutyId === anotherReview.duty_id);
+    const again = await until("the second review's event", () => events(log).find(e => e.event === "note-review" && e.dutyId === anotherReview.duty_id), 10_000);
     check("clearing allows a fresh review which sees the previous suggestions and their status", !!rereviewed && anotherReview.duty_id !== review.duty_id && again?.source?.suggestions?.some(d => d.id === suggested && d.status === "done") && again?.source?.suggestions?.some(d => d.status === "failed"), again?.source);
 
     // Model catalogs and an ordered, cross-agent quota fallback on the same worktree.
@@ -1432,7 +1469,7 @@ async function main() {
       const d = await get(unknown.duty_id);
       return d.status === "done" && d;
     }, 30_000);
-    const unknownLanded = events(log).find((e) => e.event === "deploy-landed" && e.dutyId === unknown.duty_id);
+    const unknownLanded = await until("the unknown hold's landed event", () => events(log).find((e) => e.event === "deploy-landed" && e.dutyId === unknown.duty_id), 10_000);
     check(
       "restarted, the daemon holds the retried completion, follows its deploy and wakes the conversation",
       /^Not done yet/.test(unknownLanded?.reply || "") && /^Deployed: deploy\.yml passed for [0-9a-f]{12} — /.test(unknownWoken?.deployReport || "") &&
