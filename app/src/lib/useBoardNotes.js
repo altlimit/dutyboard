@@ -1,9 +1,19 @@
 // A board's notes, read, linked, deleted and added — shared by the Notes page and the notes panel
 // in the office, so both draw the same cards from the same reads.
-import { nextTick, onUnmounted, ref, toValue } from "vue";
+import { onUnmounted, ref, toValue, watch } from "vue";
 import { api, putSigned } from "./altengine.js";
 import { pastedFiles } from "./paste.js";
-import { announceDutyWrite } from "./useDutyPanel.js";
+import { announceDutyWrite, useDutyWrites } from "./useDutyPanel.js";
+
+const noteListeners = new Set();
+
+/**
+ * A note was added to a board. Its own live event is this tab's echo and is ignored, and the form that
+ * saved it may be closed by the time it lands, so every list of that board that is open hears of it here.
+ */
+export function announceNotesWrite(projectId) {
+  for (const listener of noteListeners) listener(projectId);
+}
 
 /**
  * The board's notes. `canApply` lets a page hold a read back while it has notes in its hands (a card
@@ -61,9 +71,20 @@ export function useBoardNotes(projectId, { canApply = () => true } = {}) {
     clearing.value = new Set();
     removing.value = new Set();
   }
-  onUnmounted(() => generation++);
+  const heard = (id) => { if (id === toValue(projectId)) load(); };
+  noteListeners.add(heard);
+  onUnmounted(() => { generation++; noteListeners.delete(heard); });
+  useDutyWrites({
+    changed: load,
+    // Gone at once, and read again to settle anything else the delete moved.
+    deleted(id) {
+      notes.value = notes.value.filter((n) => n.id !== id);
+      load();
+    },
+  });
 
   async function clearLink(note) {
+    if (clearing.value.has(note.id)) return;
     const board = generation;
     clearing.value.add(note.id);
     error.value = "";
@@ -86,8 +107,7 @@ export function useBoardNotes(projectId, { canApply = () => true } = {}) {
     error.value = "";
     try {
       await api("/duty/delete", { duty_id: note.id });
-      if (board === generation) notes.value = notes.value.filter((n) => n.id !== note.id);
-      // Pages draw this list again on hearing it, which also drops any read begun before the delete.
+      // Every list drops it on hearing this, and reads again, which also discards any read begun before.
       announceDutyWrite("deleted", note.id);
       return true;
     } catch (err) {
@@ -102,13 +122,42 @@ export function useBoardNotes(projectId, { canApply = () => true } = {}) {
 }
 
 /**
- * Focus for a page that just lost a note card: if the card held it, it falls to the page, so move it
- * to the first card left, or to `fallback` when there are none.
+ * Keeps keyboard focus on a usable control when the card holding it changes under it: deleted from
+ * another tab or from the note's own panel, or its Clear link gone once cleared. The browser drops
+ * focus to the page then, which in a modal panel is outside it. `watched` is what to look again at
+ * when it changes; `fallback` is where focus goes when no card is left.
+ *
+ * Bind the returned handlers to the element around the cards.
  */
-export async function keepFocus(container, fallback) {
-  await nextTick();
-  if (document.activeElement && document.activeElement !== document.body) return;
-  (toValue(container)?.querySelector(".sticky h2 a") || toValue(fallback))?.focus({ preventScroll: true });
+export function useNoteFocus(root, fallback, watched) {
+  let held = null;
+  const cardsOf = () => [...(toValue(root)?.querySelectorAll(".sticky") ?? [])];
+
+  function focusin(event) {
+    const card = event.target.closest(".sticky");
+    held = { el: event.target, id: card?.dataset.noteId ?? null, index: card ? cardsOf().indexOf(card) : -1 };
+  }
+  /** Focus that went to another control, or was clicked away, is not ours to bring back. */
+  function focusout(event) {
+    const target = event.target;
+    if (event.relatedTarget) {
+      if (!toValue(root)?.contains(event.relatedTarget)) held = null;
+      return;
+    }
+    setTimeout(() => { if (held?.el === target && target.isConnected) held = null; });
+  }
+
+  watch(watched, () => {
+    if (!held || (document.activeElement && document.activeElement !== document.body)) return;
+    const cards = cardsOf();
+    const same = held.id && cards.find((card) => card.dataset.noteId === held.id);
+    const next = held.el.isConnected && !held.el.matches(":disabled")
+      ? held.el
+      : (same || cards[Math.min(Math.max(held.index, 0), cards.length - 1)])?.querySelector("h2 a");
+    (next || toValue(fallback))?.focus({ preventScroll: true });
+  }, { flush: "post" });
+
+  return { focusin, focusout };
 }
 
 /** The form that adds a note: its draft, its files, and the two requests that save it. */
@@ -119,9 +168,11 @@ export function useNoteComposer(projectId) {
   const upload = ref("");
   const saving = ref(false);
   const error = ref("");
+  /** The note is saved, but some of its files are not. */
+  const warning = ref("");
 
   function reset() {
-    title.value = brief.value = error.value = upload.value = "";
+    title.value = brief.value = error.value = warning.value = upload.value = "";
     files.value = [];
   }
   function pick(event) {
@@ -133,15 +184,16 @@ export function useNoteComposer(projectId) {
   }
 
   /**
-   * Saves the note, then each file against it. Answers `{ warning }` once the note exists (the warning
-   * names files that failed to upload), or null when it was not saved: the draft is kept and `error` says why.
+   * Saves the note, then each file against it. True once the note exists, with `warning` naming any file
+   * that failed to upload; false when it was not saved, the draft kept and `error` saying why.
    */
   async function save() {
-    if (saving.value) return null;
+    if (saving.value) return false;
     saving.value = true;
-    error.value = "";
+    error.value = warning.value = "";
+    const id = toValue(projectId);
     try {
-      const res = await api("/note/create", { project_id: toValue(projectId), title: title.value, brief: brief.value, expect_files: files.value.length });
+      const res = await api("/note/create", { project_id: id, title: title.value, brief: brief.value, expect_files: files.value.length });
       const failed = [];
       for (const file of files.value) {
         upload.value = file.name;
@@ -153,15 +205,17 @@ export function useNoteComposer(projectId) {
         }
       }
       reset();
-      return { warning: failed.length ? `Note saved, but some files failed. Open the note to retry: ${failed.join("; ")}` : "" };
+      if (failed.length) warning.value = `Note saved, but some files failed. Open the note to retry: ${failed.join("; ")}`;
+      announceNotesWrite(id);
+      return true;
     } catch (err) {
       error.value = err.message;
-      return null;
+      return false;
     } finally {
       saving.value = false;
       upload.value = "";
     }
   }
 
-  return { title, brief, files, upload, saving, error, reset, pick, paste, save };
+  return { title, brief, files, upload, saving, error, warning, reset, pick, paste, save };
 }

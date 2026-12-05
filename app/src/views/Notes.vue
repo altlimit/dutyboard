@@ -5,8 +5,8 @@ import DutyLink from "../components/DutyLink.vue";
 import NoteCard from "../components/NoteCard.vue";
 import NoteForm from "../components/NoteForm.vue";
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
-import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
-import { keepFocus, useBoardNotes, useNoteComposer } from "../lib/useBoardNotes.js";
+import { useDutyPanel } from "../lib/useDutyPanel.js";
+import { useBoardNotes, useNoteComposer, useNoteFocus } from "../lib/useBoardNotes.js";
 import { api, subscribeLive } from "../lib/altengine.js";
 import { notesReviewEvery, statusLabel } from "../lib/duties.js";
 
@@ -20,6 +20,7 @@ let socket, timer, generation = 0;
 const { notes, review, loading, loaded, readError, error, clearing, removing, load, reset, clearLink, remove } =
   useBoardNotes(() => props.projectId, { canApply: () => !dragging.value && !moving.value.size });
 const composer = useNoteComposer(() => props.projectId);
+const { focusin, focusout } = useNoteFocus(scroller, addButton, () => [notes.value, removing.value.size, clearing.value.size]);
 // A note, or the duty an agent left it from, read and edited in a panel over the board (useDutyPanel).
 const { reading, closeDuty } = useDutyPanel({ projectId: computed(() => props.projectId) });
 /** Adding a note opens a panel over the board, focused on its title; the stickies stay put. */
@@ -39,7 +40,6 @@ const canvasSize = computed(() => ({
 function cardStyle(n, i) { const p = position(n, i); return { left: `${p.x}px`, top: `${p.y}px` }; }
 
 function refreshSoon() { clearTimeout(timer); timer = setTimeout(load, 200); }
-useDutyWrites({ changed: load, deleted: load });
 watch(() => props.projectId, async () => {
   const current = ++generation;
   socket?.close(); clearTimeout(timer);
@@ -60,14 +60,7 @@ onUnmounted(() => { generation++; socket?.close(); clearTimeout(timer); });
 
 async function add() {
   error.value = notice.value = "";
-  const saved = await composer.save();
-  if (!saved) return;
-  if (saved.warning) error.value = saved.warning;
-  showForm.value = false;
-  await load();
-}
-async function removeNote(n) {
-  if (await remove(n)) await keepFocus(scroller, addButton);
+  if (await composer.save()) showForm.value = false;
 }
 async function suggest() {
   busy.value = true; error.value = notice.value = "";
@@ -129,6 +122,7 @@ function nudge(event, n, i) {
     <p v-if="notes.length && !review" class="hint">{{ eligible.length ? `${eligible.length} ${eligible.length === 1 ? 'note ready' : 'notes ready'} for suggestions.` : 'All notes have linked suggestions. Add a note or clear a link to suggest again.' }}</p>
     <p v-if="notes.length && review" class="notice"><DutyLink :project-id="projectId" :duty-id="review.id">{{ review.title }}</DutyLink> · {{ statusLabel(review.status) }}. Notes added now will be included in the next review.</p>
     <p v-if="error || readError" class="notice notice--error" role="alert">{{ error || readError }}</p>
+    <p v-if="composer.warning.value" class="notice notice--warn" role="status">{{ composer.warning.value }}</p>
     <p v-if="notes.length && notice && review" class="notice" role="status">{{ notice }}</p>
     <NoteForm v-if="showForm" :composer="composer" @save="add" @cancel="showForm = false" />
     <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
@@ -136,7 +130,7 @@ function nudge(event, n, i) {
     <div v-else-if="loaded && !notes.length" class="panel empty">Your notes board is empty. Add an idea, reference or file to get started.</div>
     <template v-else-if="notes.length">
       <p class="hint drag-hint">Drag a card by its handle to arrange it. You can also focus the handle and use arrow keys; hold Shift for larger steps. Positions are saved for everyone on the board.</p>
-      <div ref="scroller" class="notes-scroll" aria-label="Notes board">
+      <div ref="scroller" class="notes-scroll" aria-label="Notes board" @focusin="focusin" @focusout="focusout">
         <div class="notes-canvas" :style="canvasSize">
           <NoteCard
             v-for="(n, i) in notes"
@@ -151,7 +145,7 @@ function nudge(event, n, i) {
             :reviewing="!!review"
             :class="{ 'sticky--moving': dragging?.id === n.id }"
             :style="cardStyle(n, i)"
-            @delete="removeNote(n)"
+            @delete="remove(n)"
             @clear="clearLink(n)"
           >
             <template #handle>

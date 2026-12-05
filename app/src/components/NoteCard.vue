@@ -18,13 +18,15 @@ defineProps({
   reviewing: { type: Boolean, default: false },
 });
 defineEmits(["delete", "clear"]);
+// A busy button is aria-disabled, not disabled: a disabled control drops keyboard focus to the page,
+// and nothing brings it back when a failed request lets the control work again.
 </script>
 
 <template>
-  <article class="sticky" :class="[`sticky--${index % 4}`, `sticky--${variant}`]">
+  <article class="sticky" :data-note-id="note.id" :class="[`sticky--${index % 4}`, `sticky--${variant}`]">
     <div class="sticky__top">
       <slot name="handle" />
-      <button v-if="canDelete" type="button" class="sticky__action sticky__delete" :aria-label="`Delete note ${note.title}`" :disabled="deleting" @click="$emit('delete')">{{ deleting ? "Deleting…" : "Delete" }}</button>
+      <button v-if="canDelete" type="button" class="sticky__action sticky__delete" :aria-label="`Delete note ${note.title}`" :aria-disabled="deleting || undefined" @click="deleting || $emit('delete')">{{ deleting ? "Deleting…" : "Delete" }}</button>
     </div>
     <p v-if="note.from" class="sticky__from">
       Left by {{ note.from.name || "an agent" }} while working
@@ -33,7 +35,7 @@ defineEmits(["delete", "clear"]);
     <h2><DutyLink :project-id="projectId" :duty-id="note.id">{{ note.title }}</DutyLink></h2>
     <p class="sticky__body">{{ plain(note.brief) }}</p>
     <div class="sticky__footer"><span v-if="note.attachment_count">{{ note.attachment_count }} {{ note.attachment_count === 1 ? 'file' : 'files' }} · </span><DutyLink :project-id="projectId" :duty-id="note.id">Open note &amp; suggestions →</DutyLink>
-      <div v-if="note.has_suggestions" class="sticky__links"><span>Linked</span><button type="button" class="sticky__action sticky__clear" :aria-label="`Clear suggestion link for ${note.title}`" :disabled="reviewing || clearing" @click="$emit('clear')">Clear link</button></div>
+      <div v-if="note.has_suggestions" class="sticky__links"><span>Linked</span><button type="button" class="sticky__action sticky__clear" :aria-label="`Clear suggestion link for ${note.title}`" :aria-disabled="reviewing || clearing || undefined" @click="reviewing || clearing || $emit('clear')">Clear link</button></div>
     </div>
   </article>
 </template>
@@ -51,7 +53,8 @@ defineEmits(["delete", "clear"]);
 .sticky__body { margin: 0; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
 .sticky__links { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 4px; }
 .sticky__action { color: inherit; background: transparent; border: 0; padding: 2px 4px; font-size: .8rem; text-decoration: underline; min-height: 28px; }
-.sticky__action:hover:not(:disabled) { color: #30291d; background: #30291d14; }
+.sticky__action:hover:not([aria-disabled]) { color: #30291d; background: #30291d14; }
+.sticky__action[aria-disabled] { opacity: .55; cursor: default; text-decoration: none; }
 .sticky__action:focus-visible { outline: 2px solid #514a3b; outline-offset: 2px; }
 .sticky__clear { padding-left: 0; font-size: inherit; }
 .sticky__delete { margin-left: auto; }

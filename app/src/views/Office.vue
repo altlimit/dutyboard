@@ -22,6 +22,7 @@ import SidePanel from "../components/SidePanel.vue";
 import FinishedSearchBox from "../components/FinishedSearchBox.vue";
 import FinishedHits from "../components/FinishedHits.vue";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
+import { useNoteComposer } from "../lib/useBoardNotes.js";
 import { useFinishedSearch } from "../lib/useFinishedSearch.js";
 import { api, query, subscribeLive } from "../lib/altengine.js";
 import { provideOfficeQuestions } from "../lib/officeQuestions.js";
@@ -65,6 +66,8 @@ const notesOpen = ref(false);
 const notesPanel = ref(null);
 const notesButton = ref(null);
 const isOwner = ref(false);
+// The note being written outlives the panel it is written in.
+const noteComposer = useNoteComposer(projectId);
 const { query: searchQuery, searching, hits, reindexing, reindexed, error: searchError, run, clear, reindex, drop, patch } =
   useFinishedSearch(projectId);
 
@@ -258,6 +261,8 @@ function onEvent(frame) {
     return;
   }
   notesPanel.value?.refreshSoon();
+  // A note moved or reviewed changes no duty the office draws.
+  if (ev.t === "notes" || ev.status === "note") return;
   if (dutyTimer) return;
   dutyTimer = setTimeout(() => {
     dutyTimer = null;
@@ -296,6 +301,7 @@ watch(
     finishedOpen.value = false;
     notesOpen.value = false;
     isOwner.value = false;
+    noteComposer.reset();
     await open();
   },
   { immediate: true },
@@ -414,7 +420,7 @@ watch(reading, async () => {
           @reindex="reindex({ confirmWithSearch: true })"
         />
       </SidePanel>
-      <NotesPanel v-if="notesOpen" ref="notesPanel" :project-id="projectId" :can-delete="isOwner" @close="closeNotes" />
+      <NotesPanel v-if="notesOpen" ref="notesPanel" :project-id="projectId" :composer="noteComposer" :can-delete="isOwner" @close="closeNotes" />
       <template v-if="!readingDesk || officeLoaded">
         <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="projectId" :duty-id="reading.dutyId" @close="closeDuty" />
         <ScheduleDrawer v-else-if="readingSchedule" :key="readingSchedule.scheduleId" :project-id="projectId" :schedule-id="readingSchedule.scheduleId" @close="closeSchedule" @open="openDuty" />
@@ -424,9 +430,6 @@ watch(reading, async () => {
 </template>
 
 <style scoped>
-@media (max-width: 700px) {
-  .board-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
 .notes-button { display: inline-flex; align-items: center; justify-content: center; }
 .in-tray { border: 2px solid var(--border); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; }
 .waiting-room { border: 2px solid var(--warn); border-radius: 4px; background: var(--surface); padding: 0.7rem 0.8rem; min-width: 0; }
