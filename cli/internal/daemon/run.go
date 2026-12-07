@@ -20,6 +20,7 @@ import (
 	"github.com/altlimit/dutyboard/cli/internal/deploy"
 	"github.com/altlimit/dutyboard/cli/internal/hints"
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
+	"github.com/altlimit/dutyboard/cli/internal/mcpgateway"
 	"github.com/altlimit/dutyboard/cli/internal/prompt"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
 	"github.com/altlimit/dutyboard/cli/internal/state"
@@ -99,6 +100,8 @@ type Run struct {
 	notesAsked, notesFailed time.Time
 	// missingSince is when the board first answered without this duty among those this machine holds.
 	missingSince time.Time
+	// gateway proxies this session attempt's board MCP servers inside the daemon.
+	gateway *mcpgateway.Gateway
 }
 
 func (r *Run) set(s, detail string) {
@@ -158,6 +161,26 @@ func (r *Run) Team() *board.Team {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.team
+}
+
+func (r *Run) setGateway(g *mcpgateway.Gateway) {
+	r.mu.Lock()
+	old := r.gateway
+	r.gateway = g
+	r.mu.Unlock()
+	if old != nil && old != g {
+		old.Close()
+	}
+}
+
+func (r *Run) mcpGateway() *mcpgateway.Gateway {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gateway
+}
+
+func (r *Run) closeGateway() {
+	r.setGateway(nil)
 }
 
 func (r *Run) cancelByBoard() {
@@ -272,6 +295,7 @@ func (d *Daemon) endRun(run *Run) {
 	// Its worktree may be one left in the daemon's home while the session worked in it.
 	d.moveDue = true
 	d.mu.Unlock()
+	run.closeGateway()
 	d.removeSecretFiles(run)
 }
 
@@ -542,6 +566,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		if sandboxed {
 			job.Sandbox = d.sessionSandbox(job)
 		}
+		run.setGateway(d.newMCPGateway(run, servers, job))
 		rec.Repos = run.openRepos()
 		_ = state.SaveRunRecord(run.DutyID, &rec)
 		run.set("working", choice.Agent+" · "+choice.Model+" · "+choice.Effort)
@@ -549,6 +574,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 
 		agent, err := runner.For(agentName(v))
 		if err != nil {
+			run.closeGateway()
 			d.park(dctx, run, v, "The runner on this machine could not start this duty: "+err.Error())
 			return
 		}
@@ -559,6 +585,7 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		}
 		started := time.Now()
 		outcome := agent.Run(rctx, job)
+		run.closeGateway()
 		continuing = false // the conversation the session after this one resumes is this one, in this folder
 		if closeLog != nil {
 			if err := closeLog(); err != nil {
@@ -960,15 +987,12 @@ func (d *Daemon) job(run *Run, v board.BoardView, path, system, task string, rec
 		Name:       clip(run.mask(run.Title), 80),
 		Timeout:    180 * time.Minute,
 		SessionDir: state.Path("run", "sessions", run.Token),
-		// The local bridge is the session's DutyBoard server. The run token in its environment is how
-		// the daemon knows which session a message came from. Only this server is told the daemon's
-		// home, where it reads the bridge's secret: an MCP server is started by the agent, not by the
-		// model, and its environment is not the session's.
-		MCPServers: append([]runner.MCPServer{{
-			Name: "dutyboard", Command: d.exe, Args: []string{"mcp"},
-			Env:     map[string]string{homeVar: state.Home()},
-			Secrets: map[string]string{"DUTYBOARD_RUN_TOKEN": run.Token},
-		}}, servers...),
+		// The local bridge is the session's DutyBoard server, and every board MCP server is proxied
+		// through the same bridge (`dutyboard mcp --server <name>`) so third-party credentials never
+		// leave the daemon. Only these bridge commands are told the daemon's home, where they read the
+		// bridge's secret: an MCP server is started by the agent, not by the model, and its environment
+		// is not the session's.
+		MCPServers: d.proxiedMCPServers(run, servers),
 		// A worktree's commits are written to its clone's git folder, and setup installs into the tools
 		// folder: an agent that sandboxes its writes to the worktree needs both.
 		Writable: append(append([]string{tools.Dir()}, d.repoWritable(v)...), d.repoPlaceholders(context.Background(), run, v)...),

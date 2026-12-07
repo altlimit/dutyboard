@@ -29,8 +29,10 @@ import (
 //   - MCP servers are read from the workspace's .agents/mcp_config.json, which the runner writes into
 //     the worktree for the session, as Cursor's. It has no envFile and expands no variables, and
 //     Antigravity starts a server with its own environment, which every command it runs gets too. So
-//     no secret is ever written there: the run token is in the session's environment already, and a
-//     server that needs any other secret is left out (AntigravitySkipped).
+//     no secret is ever written there: the daemon proxies every board MCP server over
+//     `dutyboard mcp --server <name>` using the run token already in the session's environment, and
+//     any direct caller passing an un-proxied server with another secret is still skipped here
+//     (AntigravitySkipped).
 //   - A server in the user's own ~/.gemini/config/mcp_config.json is started in place of a workspace
 //     server of the same name, even one it marks disabled.
 //   - The prompt goes on stdin as a stream-json message, with the instructions at its top, so neither
@@ -247,16 +249,22 @@ func antigravitySecretSkipped(s MCPServer, env []string) string {
 	return ""
 }
 
+// AntigravityShadowed says why a server name cannot be given to an Antigravity session on this
+// machine — because the user's own Antigravity config already defines it — or "".
+func AntigravityShadowed(name string) string {
+	if antigravityUserServers()[name] {
+		return "shares its name with a server in this machine's own Antigravity config, which would start instead"
+	}
+	return ""
+}
+
 // AntigravitySkipped says why a board's MCP server is left out of Antigravity sessions on this
 // machine, or "".
 func AntigravitySkipped(s MCPServer) string {
 	if why := antigravitySecretSkipped(s, nil); why != "" {
 		return why
 	}
-	if antigravityUserServers()[s.Name] {
-		return "shares its name with a server in this machine's own Antigravity config, which would start instead"
-	}
-	return ""
+	return AntigravityShadowed(s.Name)
 }
 
 // envValue is key's value in env as a process started with it would see it: the last one given.

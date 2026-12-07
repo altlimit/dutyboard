@@ -74,6 +74,10 @@ func (d *Daemon) chooseAgent(ctx context.Context, v board.BoardView, respectLimi
 			continue
 		}
 		selected := withChoice(v, option)
+		if problem := d.agentMCPProblem(selected); problem != "" {
+			problems = append(problems, problem)
+			continue
+		}
 		if selected.Service() {
 			if _, missing := d.boardMCPServers(selected); len(missing) > 0 {
 				problems = append(problems, strings.Join(missing, "; "))

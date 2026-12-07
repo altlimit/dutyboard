@@ -278,6 +278,12 @@ func TestAntigravityRefusesAShadowedServer(t *testing.T) {
 	if why := AntigravitySkipped(MCPServer{Name: "docs", URL: "https://docs.example/mcp"}); why != "" {
 		t.Errorf("a plain server is given: %q", why)
 	}
+	if why := AntigravityShadowed("github"); !strings.Contains(why, "own Antigravity config") {
+		t.Errorf("AntigravityShadowed(github) = %q", why)
+	}
+	if why := AntigravityShadowed("docs"); why != "" {
+		t.Errorf("AntigravityShadowed(docs) = %q", why)
+	}
 }
 
 func TestAntigravityModelList(t *testing.T) {

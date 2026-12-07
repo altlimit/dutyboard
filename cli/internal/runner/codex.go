@@ -163,6 +163,14 @@ func codexArgs(j Job) (args, env []string) {
 	if j.Instructions != "" {
 		config("developer_instructions", j.Instructions)
 	}
+	addedEnv := map[string]bool{}
+	addEnv := func(k, v string) {
+		kv := k + "=" + v
+		if !addedEnv[kv] {
+			addedEnv[kv] = true
+			env = append(env, kv)
+		}
+	}
 	for _, s := range j.MCPServers {
 		key := "mcp_servers." + tomlKey(s.Name)
 		// These are the servers authorized for this board's unattended session. "never"
@@ -176,7 +184,7 @@ func codexArgs(j Job) (args, env []string) {
 				for _, h := range sortedKeys(s.Secrets) {
 					name := secretEnvName(s.Name, h)
 					headers[h] = name
-					env = append(env, name+"="+s.Secrets[h])
+					addEnv(name, s.Secrets[h])
 				}
 				config(key+".env_http_headers", headers)
 			}
@@ -189,7 +197,7 @@ func codexArgs(j Job) (args, env []string) {
 			if len(s.Secrets) > 0 {
 				names := sortedKeys(s.Secrets)
 				for _, k := range names {
-					env = append(env, k+"="+s.Secrets[k])
+					addEnv(k, s.Secrets[k])
 				}
 				config(key+".env_vars", names)
 			}

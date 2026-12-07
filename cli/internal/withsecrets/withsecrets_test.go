@@ -133,6 +133,9 @@ type daemon struct {
 func (*daemon) MCP(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
 	return nil, nil
 }
+func (*daemon) MCPProxy(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
+	return nil, nil
+}
 func (*daemon) Reload()                              {}
 func (*daemon) Stop()                                {}
 func (*daemon) Accept(string)                        {}

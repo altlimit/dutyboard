@@ -41,6 +41,9 @@ type Handler interface {
 	// MCP answers one JSON-RPC message; nil for a notification. runToken names a session the daemon
 	// started (empty for an interactive session), and cwd is where that session is working.
 	MCP(ctx context.Context, runToken, cwd string, message json.RawMessage) (json.RawMessage, error)
+	// MCPProxy answers one JSON-RPC message for a board's registered MCP server, proxied through the
+	// daemon so credentials never leave it.
+	MCPProxy(ctx context.Context, runToken, server string, message json.RawMessage) (json.RawMessage, error)
 	// Reload re-reads links and settings, after another invocation linked a folder.
 	Reload()
 	// Stop shuts the daemon down as Ctrl+C would: sessions end, and the duties they held are resumed
@@ -120,6 +123,7 @@ type request struct {
 	Op       string          `json:"op"`
 	RunToken string          `json:"run_token,omitempty"`
 	Cwd      string          `json:"cwd,omitempty"`
+	Server   string          `json:"server,omitempty"`
 	Message  json.RawMessage `json:"message,omitempty"`
 	ID       string          `json:"id,omitempty"`
 	Names    []string        `json:"names,omitempty"`
@@ -212,7 +216,15 @@ func serveConn(ctx context.Context, c net.Conn, h Handler, secret string) {
 		}
 		switch req.Op {
 		case "mcp":
-			reply, err := h.MCP(ctx, req.RunToken, req.Cwd, req.Message)
+			var (
+				reply json.RawMessage
+				err   error
+			)
+			if req.Server != "" {
+				reply, err = h.MCPProxy(ctx, req.RunToken, req.Server, req.Message)
+			} else {
+				reply, err = h.MCP(ctx, req.RunToken, req.Cwd, req.Message)
+			}
 			res := response{Reply: reply}
 			if err != nil {
 				res.Error = err.Error()
@@ -479,6 +491,12 @@ func Hook(in io.Reader, out io.Writer, reply func(event, text string) []byte) {
 // rather than the server failing to start — an agent can say "the daemon is down"; a missing
 // server it cannot explain.
 func ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
+	return ServeStdioServer(ctx, "", in, out)
+}
+
+// ServeStdioServer is `dutyboard mcp [--server <name>]`: when server is empty it speaks DutyBoard's
+// own MCP server; otherwise it proxies the named board MCP server through the running daemon.
+func ServeStdioServer(ctx context.Context, server string, in io.Reader, out io.Writer) error {
 	runToken := os.Getenv("DUTYBOARD_RUN_TOKEN")
 	cwd, _ := os.Getwd()
 	sc := bufio.NewScanner(in)
@@ -507,7 +525,7 @@ func ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
 		var failure string
 		if client == nil {
 			failure = ErrNotRunning.Error()
-		} else if res, err := client.do(request{Op: "mcp", RunToken: runToken, Cwd: cwd, Message: line}); err != nil {
+		} else if res, err := client.do(request{Op: "mcp", RunToken: runToken, Cwd: cwd, Server: server, Message: line}); err != nil {
 			failure = err.Error()
 			client = nil
 		} else if res.Error != "" {

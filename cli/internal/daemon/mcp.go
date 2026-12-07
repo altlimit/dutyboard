@@ -247,6 +247,35 @@ func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMess
 	}
 }
 
+// MCPProxy answers one JSON-RPC message from `dutyboard mcp --server <name>`, forwarding it to the
+// session's daemon-side MCP gateway so credentials never leave the daemon.
+func (d *Daemon) MCPProxy(ctx context.Context, runToken, server string, raw json.RawMessage) (json.RawMessage, error) {
+	msg, decoded, err := readRPC(raw)
+	if err != nil {
+		return nil, err
+	}
+	if runToken == "" {
+		return nil, errors.New("board MCP servers are only proxied for sessions started by the daemon")
+	}
+	d.mu.Lock()
+	run := d.tokens[runToken]
+	d.mu.Unlock()
+	if run == nil {
+		return nil, errors.New("this session is not one the daemon is running — it may have been stopped")
+	}
+	if run.byBoard.Load() {
+		if msg.Method == "tools/call" && len(msg.ID) > 0 && string(msg.ID) != "null" {
+			return toolText(msg.ID, "this duty was moved on the board and this session is being stopped: stop now", true), nil
+		}
+		return nil, errors.New("this duty was moved on the board and this session is being stopped")
+	}
+	gw := run.mcpGateway()
+	if gw == nil {
+		return nil, fmt.Errorf("MCP server %q is not active for this session", server)
+	}
+	return gw.Handle(ctx, server, decoded)
+}
+
 // callTool answers a tools/call: refused, answered here, or passed to the board with what only the
 // daemon may fill in.
 func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMessage, error) {

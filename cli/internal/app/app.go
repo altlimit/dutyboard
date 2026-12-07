@@ -58,11 +58,22 @@ type Flags struct {
 
 // Main runs the program and returns its exit code.
 func Main(args []string) int {
-	// `dutyboard mcp` is started by an agent, not a person: MCP over stdio, bridged to the daemon.
+	// `dutyboard mcp [--server <name>]` is started by an agent, not a person: MCP over stdio, bridged
+	// to the daemon. Without --server it speaks DutyBoard's own server; with --server it proxies a
+	// board's registered MCP server so credentials never leave the daemon.
 	if len(args) > 0 && args[0] == "mcp" {
+		mfs := flag.NewFlagSet("dutyboard mcp", flag.ContinueOnError)
+		var server string
+		mfs.StringVar(&server, "server", "", "proxy this board MCP server through the running daemon")
+		if err := mfs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return 2
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if err := localmcp.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
+		if err := localmcp.ServeStdioServer(ctx, server, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}

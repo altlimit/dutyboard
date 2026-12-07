@@ -20,12 +20,20 @@ import (
 type fakeDaemon struct {
 	notes map[string]string
 	grant func(runToken string, names []string) (*Grant, error)
+	proxy func(runToken, server string, msg json.RawMessage) (json.RawMessage, error)
 	// asked counts what reached the handler other than notes and secrets.
 	asked *atomic.Int32
 }
 
 func (f fakeDaemon) MCP(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
 	f.count()
+	return nil, nil
+}
+func (f fakeDaemon) MCPProxy(_ context.Context, runToken, server string, msg json.RawMessage) (json.RawMessage, error) {
+	f.count()
+	if f.proxy != nil {
+		return f.proxy(runToken, server, msg)
+	}
 	return nil, nil
 }
 func (f fakeDaemon) Reload()       { f.count() }
@@ -186,6 +194,9 @@ func TestARunTokenAloneAsksOnlyWhatASessionMay(t *testing.T) {
 			t.Errorf("%s with a wrong secret was answered: %s", op, got)
 		}
 	}
+	if got := ask(map[string]any{"op": "mcp", "server": "shop", "run_token": "tok", "message": map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}}); got != `{"error":"refused"}` {
+		t.Errorf("proxied mcp with only a run token was answered: %s", got)
+	}
 	if got := ask(map[string]any{"op": "notes"}); got != `{"error":"refused"}` {
 		t.Errorf("notes with neither a secret nor a run token was answered: %s", got)
 	}
@@ -310,5 +321,26 @@ func TestSecretsGivesUpOnADaemonThatDoesNotAnswer(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the client did not give up on the unresponsive daemon within 2 seconds")
+	}
+}
+
+func TestServeStdioServerRoutesToMCPProxy(t *testing.T) {
+	var gotToken, gotServer string
+	serve(t, fakeDaemon{proxy: func(runToken, server string, msg json.RawMessage) (json.RawMessage, error) {
+		gotToken, gotServer = runToken, server
+		return json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`), nil
+	}})
+	t.Setenv("DUTYBOARD_RUN_TOKEN", "tok-123")
+
+	var out bytes.Buffer
+	in := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+	if err := ServeStdioServer(context.Background(), "altlimit-shop", in, &out); err != nil {
+		t.Fatalf("ServeStdioServer: %v", err)
+	}
+	if gotToken != "tok-123" || gotServer != "altlimit-shop" {
+		t.Fatalf("routed token=%q server=%q", gotToken, gotServer)
+	}
+	if strings.TrimSpace(out.String()) != `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}` {
+		t.Fatalf("stdout = %q", out.String())
 	}
 }
