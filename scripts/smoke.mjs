@@ -3626,6 +3626,7 @@ async function main() {
     "/duty/deploy-wait": (d) => ({ duty_id: d, agent_id: "x", wait_id: "0".repeat(32), outcome_summary: "no" }),
     "/duty/deploy-report": (d) => ({ duty_id: d, agent_id: "x", wait_id: "0".repeat(32), report_id: "1".repeat(32), report: "no", complete: true }),
     "/duty/fence": (d) => ({ duty_id: d, agent_id: "x", landing_fence: 1 }),
+    "/duty/stack": (d) => ({ duty_id: d, agent_id: "x", stack: null }),
     "/duty/children": (d) => ({ duty_id: d }),
     "/duty/blocker": (d) => ({ duty_id: d, blocked_by: d, agent_id: "x" }),
     "/duty/wait-children": (d) => ({ duty_id: d, agent_id: "x", message: "wait", delivery_protocol: 1 }),

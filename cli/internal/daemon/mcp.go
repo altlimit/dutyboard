@@ -643,6 +643,10 @@ func (d *Daemon) filterTools(reply json.RawMessage, s *session) (json.RawMessage
 		}
 		out = append(out, t)
 	}
+	// Building on another duty's pull request, only where this session's duty could (offersStack).
+	if s.run != nil && !intake && d.offersStack(context.Background(), s.run) {
+		out = append(out, stackToolDef)
+	}
 	// A delivery child is never offered a deploy (and refused one it asks for anyway: deployRefusal).
 	if s.run != nil && s.run.Kind != "note_review" && !s.run.Team().MustHandOff() && !s.run.Child {
 		// Only the tools for the kinds the board allows: a board that publishes a site is not offered a
@@ -729,6 +733,14 @@ func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, 
 			run.set("working", "")
 			return toolText(id, "this worktree was not prepared yet, and preparing it failed, so nothing was landed — get it ready (the board's prep command below), then integrate again:\n\n"+failed, true), true
 		}
+		// The pull request this duty builds on may have merged, or closed, since it was stacked.
+		run.repoMu.Lock()
+		stuck := d.settleStack(ctx, run, v, false)
+		run.repoMu.Unlock()
+		if stuck != "" {
+			run.set("working", "")
+			return toolText(id, run.mask(stuck), true), true
+		}
 		main, all, err := d.integrateAll(ctx, run, v, nil)
 		run.set("working", "")
 		if err != nil {
@@ -746,6 +758,15 @@ func (d *Daemon) localTool(ctx context.Context, s *session, id json.RawMessage, 
 			}
 		}
 		return toolJSON(id, answer, !ok), true
+	case "duty_stack":
+		if s.run == nil {
+			return toolText(id, "duty_stack is for sessions the daemon started", true), true
+		}
+		answer, isErr := d.stackTool(ctx, s.run, s.agent, args)
+		if words, ok := answer.(string); ok {
+			return toolText(id, words, isErr), true
+		}
+		return toolJSON(id, answer, isErr), true
 	case "duty_repo_open":
 		if s.run == nil {
 			return toolText(id, "duty_repo_open is for sessions the daemon started", true), true

@@ -220,7 +220,12 @@ func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView, 
 		spec worktree.Spec
 		opts worktree.IntegrateOptions
 	}
-	repos := []integration{{spec: run.Spec, opts: opts}}
+	mainOpts := opts
+	if run.stack != nil {
+		// Only the main repository builds on another pull request (stacked).
+		mainOpts.Body += fmt.Sprintf("\n\nBuilds on #%d, which merges first.", run.stack.PR)
+	}
+	repos := []integration{{spec: run.Spec, opts: mainOpts}}
 	if publish != nil {
 		if _, sealed := publish.sealedHead(""); !sealed {
 			repos = nil

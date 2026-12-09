@@ -698,7 +698,9 @@ type Duty struct {
 	// DeployWait is the duty's latest deploy wait, waiting or ended; nil when it never had one.
 	DeployWait *DeployWait `json:"deploy_wait"`
 	// LandingFence is how far its machine has fenced the duty (Fence): a complete carries at least this.
-	LandingFence   int64  `json:"landing_fence,omitempty"`
+	LandingFence int64 `json:"landing_fence,omitempty"`
+	// Stack is the open pull request the duty's work builds on (SetStack); nil for the board's base.
+	Stack          *Stack `json:"stack,omitempty"`
 	WakeAt         int64  `json:"wake_at"`
 	PendingOutcome string `json:"pending_outcome"`
 	DeployReport   string `json:"deploy_report"`
@@ -1123,6 +1125,22 @@ func RefusalOf(err error) WaitRefusal {
 		_ = json.Unmarshal(e.Details, &out)
 	}
 	return out
+}
+
+// Stack is another duty's open pull request that a duty's work builds on: its worktrees start from
+// Branch and its own pull request merges into it (docs/design/stacked-prs.md).
+type Stack struct {
+	PR     int    `json:"pr"`
+	Branch string `json:"branch"` // the pull request's branch, duty/<duty id>
+	Base   string `json:"base"`   // the branch that pull request merges into
+	Head   string `json:"head"`   // its head when the duty was moved onto it
+}
+
+// SetStack records that a duty agentID holds builds on stack, or, nil, on the board's base again. A
+// 409 says the duty is not the agent's active work duty ("not_held") or is in a delivery group
+// ("delivery"); a 404 is an older board.
+func (c *Client) SetStack(ctx context.Context, board, dutyID, agentID string, stack *Stack) error {
+	return c.Call(ctx, "/duty/stack", board, map[string]any{"duty_id": dutyID, "agent_id": agentID, "stack": stack}, nil)
 }
 
 // Quiet drops a scheduled duty whose check found nothing to do.

@@ -1066,7 +1066,7 @@ func (d *Daemon) waitRun(ctx context.Context, id string, rec state.RunRecord, du
 	secrets := d.secretValues[rec.Board]
 	d.mu.Unlock()
 	run := &Run{Board: rec.Board, DutyID: id, Agent: rec.Agent, Kind: duty.Kind, Title: duty.Title,
-		Files: v.Folder(), Service: v.Service(), Spec: d.specFor(ctx, rec.Board, id, v), opened: rec.Repos,
+		Files: v.Folder(), Service: v.Service(), Spec: stacked(d.specFor(ctx, rec.Board, id, v), duty), opened: rec.Repos, stack: duty.Stack,
 		landed: rec.Landed, followed: rec.Followed, Child: duty.IsDeliveryChild(), Parent: duty.DeliveryParentID}
 	run.redactions.add(secrets...)
 	// And what its sessions were given for the board's MCP servers, as a session's own run masks.

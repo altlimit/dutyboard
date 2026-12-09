@@ -57,6 +57,9 @@ type Run struct {
 	redactions runRedactions
 	repoMu     sync.Mutex // serializes worktree operations and protects landed, followed and held
 	landed     map[string]string
+	// stack is the open pull request the duty's work builds on (stack.go), under repoMu; nil for the
+	// board's base.
+	stack      *board.Stack
 	followed   map[string]string // repository → the last commit a deploy wait followed
 	deployTold map[string]string // repository → the last landed commit duty_integrate said to deploy (deploysOwed)
 	// holdMu makes a duty_complete — asking for the duty to be held for its deploy, or passing the
@@ -381,8 +384,11 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			return
 		}
 	}
-	spec := d.specFor(dctx, run.Board, run.DutyID, v)
+	spec := stacked(d.specFor(dctx, run.Board, run.DutyID, v), duty)
 	spec.MaskOutput = run.mask
+	run.repoMu.Lock()
+	run.stack = duty.Stack
+	run.repoMu.Unlock()
 	// The role that reads duties first mostly reads and passes on: it does not wait for the project to
 	// install. Whoever builds gets a prepared worktree, and nothing lands unprepared (see prepared).
 	spec.PrepLater = routesOnly(duty) && !run.Child
@@ -428,6 +434,8 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			created = !d.wt.Exists(spec)
 			path, err = d.openChild(rctx, run, v, "")
 		} else {
+			// A pull request it builds on that merged since: start from the board's base instead.
+			spec = d.settleStackAtStart(rctx, run, v, spec)
 			path, created, err = d.wt.Ensure(rctx, spec)
 		}
 		if rctx.Err() != nil {

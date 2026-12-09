@@ -694,7 +694,7 @@ func (d *Daemon) sweepFinished(ctx context.Context) {
 		if !gone && duty.Status != "done" && duty.Status != "failed" {
 			continue
 		}
-		run := &Run{Board: rec.Board, DutyID: id, Agent: rec.Agent, Files: v.Folder(), Service: v.Service(), Spec: d.specFor(ctx, rec.Board, id, v), opened: rec.Repos}
+		run := &Run{Board: rec.Board, DutyID: id, Agent: rec.Agent, Files: v.Folder(), Service: v.Service(), Spec: stacked(d.specFor(ctx, rec.Board, id, v), duty), opened: rec.Repos}
 		// A duty someone marked done by hand may have no other copy than its branch, on a repository
 		// with no remote. One called off leaves nothing anyone is waiting for.
 		keepBranch := !gone && duty.Status == "done" && modeFor(ctx, v, run.Spec) == worktree.ModeBranch

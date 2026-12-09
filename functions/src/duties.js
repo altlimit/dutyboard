@@ -3889,6 +3889,62 @@ export async function fenceDuty(ctx, body) {
   }
 }
 
+const STACK_BRANCH = /^duty\/duty_[0-9A-HJKMNP-TV-Z]{1,26}$/;
+const STACK_BASE = /^(?!.*\.\.)(?!\/)(?!.*\/$)[A-Za-z0-9._\/-]{1,200}$/;
+const STACK_HEAD = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+/** `stack` as a machine sends it: null to drop it, or the open pull request the duty's work builds on. */
+function stackOf(body, ownBranch) {
+  const s = body.stack;
+  if (s === null) return null;
+  if (!s || typeof s !== "object" || Array.isArray(s)) throw badRequest("'stack' must be an object or null");
+  if (!Number.isSafeInteger(s.pr) || s.pr < 1) throw badRequest("'stack.pr' must be a pull request number");
+  if (typeof s.branch !== "string" || !STACK_BRANCH.test(s.branch)) throw badRequest("'stack.branch' must be another duty's branch, duty/<duty id>");
+  if (s.branch === ownBranch) throw badRequest("a duty cannot build on its own branch");
+  if (typeof s.base !== "string" || !STACK_BASE.test(s.base) || s.base === ownBranch) throw badRequest("'stack.base' must be the branch that pull request merges into");
+  if (typeof s.head !== "string" || !STACK_HEAD.test(s.head)) throw badRequest("'stack.head' must be a commit id");
+  return { pr: s.pr, branch: s.branch, base: s.base, head: s.head, at: Date.now() };
+}
+
+/**
+ * `POST /duty/stack` — `{ duty_id, agent_id, stack }`. The machine running a work duty's session on a
+ * board that delivers by pull request records that the duty's work builds on another duty's open pull
+ * request (`stack: { pr, branch, base, head }`), or drops that (`stack: null`). Every later worktree,
+ * review and pull request of the duty starts from that branch, not the board's (docs/design/stacked-prs.md).
+ * REST only, never an MCP tool: the daemon checks the pull request before it asks.
+ *
+ * Refused (409, with `reason`) when the duty is not an active work duty this agent holds (`not_held`),
+ * or is part of a delivery group (`delivery`), whose work only its parent delivers.
+ */
+export async function stackDuty(ctx, body) {
+  const agentId = agentIdFrom(ctx, body, { required: true });
+  let duty = await loadDuty(ctx, body.duty_id);
+  await projectOfDuty(ctx.caller, duty, ctx.store);
+  if (!ctx.caller.machineId) throw forbidden("only the machine running a duty's session stacks it");
+  const stack = stackOf(body, `duty/${duty.key}`);
+  for (let attempt = 1; ; attempt++) {
+    const details = { status: duty.status, assigned_agent_id: duty.assigned_agent_id || null };
+    if ((duty.kind || "work") !== "work" || duty.status !== "active" || duty.assigned_agent_id !== agentId) {
+      throw conflict(`duty '${duty.key}' is not an active work duty that '${agentId}' holds`, { ...details, reason: "not_held" });
+    }
+    if (duty.delivery_parent_id || deliveryGroup(duty)) {
+      throw conflict(`duty '${duty.key}' is part of a delivery group, whose parent alone delivers: it cannot build on another pull request`, { ...details, reason: "delivery" });
+    }
+    const same = stack === null ? !duty.stack : duty.stack && ["pr", "branch", "base", "head"].every((k) => duty.stack[k] === stack[k]);
+    if (same) return { ok: true, duty_id: duty.key, stack: duty.stack || null, changed: false };
+    if (attempt > 3) throw unavailable("this duty is being changed — try stacking it again");
+    try {
+      await writeDutyOps(ctx, putDuty(duty, { stack }));
+      return { ok: true, duty_id: duty.key, stack, changed: true };
+    } catch (err) {
+      if (!err.details?.concurrent_write) throw err;
+      const latest = await ctx.store.get("duties", duty.key);
+      if (!latest) throw err;
+      duty = latest;
+    }
+  }
+}
+
 /**
  * `POST /duty/deploy-wait` — `{ duty_id, agent_id, wait_id, outcome_summary, waiting_for?, wait_minutes? }`.
  * The machine running a work duty's session holds the session's `duty_complete`, on a board that checks
@@ -4991,6 +5047,8 @@ function briefOf(duty, { full = false } = {}) {
   if (duty.deploy_wait) out.deploy_wait = deployWaitOf(duty);
   // How far its machine has fenced it: a session's complete carries at least this (`fenceDuty`).
   if (duty.landing_fence) out.landing_fence = duty.landing_fence;
+  // The open pull request its work builds on: its worktrees and its own pull request start there (`stackDuty`).
+  if (duty.stack) out.stack = duty.stack;
   if (duty.pending_outcome) out.pending_outcome = full ? duty.pending_outcome : clip(duty.pending_outcome, BRIEF_IN_POLL);
   if (duty.deploy_report) out.deploy_report = full ? duty.deploy_report : clip(duty.deploy_report, BRIEF_IN_POLL);
   // A scheduled duty with a check: the machine that claims it runs the check before any session.

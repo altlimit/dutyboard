@@ -42,6 +42,7 @@ import {
   deployWaitDuty,
   deployReportDuty,
   fenceDuty,
+  stackDuty,
   listDeliveryChildren,
   waitDeliveryChildren,
   excludeDeliveryChild,
@@ -174,6 +175,9 @@ const ROUTES = {
   // The machine raising a duty's landing fence before it lands after a complete it is unsure of, so that
   // complete cannot finish the duty late (docs/design/post-deploy-wait.md). REST only, as the two above.
   "/duty/fence": fenceDuty,
+  // The machine recording that a duty's work builds on another duty's open pull request
+  // (docs/design/stacked-prs.md). REST only, as the three above: the machine checks the pull request first.
+  "/duty/stack": stackDuty,
   "/duty/children": listDeliveryChildren,
   "/duty/wait-children": waitDeliveryChildren,
   "/duty/child-exclude": excludeDeliveryChild,

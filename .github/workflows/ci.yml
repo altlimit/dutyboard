@@ -76,6 +76,7 @@ jobs:
       - run: node scripts/deploy-profile-check.mjs
       - run: node scripts/deploy-settings-check.mjs
       - run: node scripts/deploy-wait-check.mjs
+      - run: node scripts/stack-check.mjs
       - run: node scripts/duty-removal-check.mjs
       - run: node scripts/duty-blocker-check.mjs
       - run: node scripts/finished-search-check.mjs
