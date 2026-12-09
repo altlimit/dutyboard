@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -70,8 +71,23 @@ func TestClaudeArgs(t *testing.T) {
 		}
 		return ""
 	}
-	if flag("--session-id") != "s1" || flag("--append-system-prompt") != "how" || flag("--permission-mode") != "acceptEdits" {
+	if flag("--session-id") != "s1" || flag("--permission-mode") != "acceptEdits" {
 		t.Errorf("args: %q", args)
+	}
+	if flag("--append-system-prompt") != "" {
+		t.Errorf("instructions must not be placed inline on argv when SessionDir is set: %q", args)
+	}
+	instFile := flag("--append-system-prompt-file")
+	if instFile != filepath.Join(j.SessionDir, "instructions.md") {
+		t.Errorf("--append-system-prompt-file = %q, want instructions.md in SessionDir", instFile)
+	}
+	if got, err := os.ReadFile(instFile); err != nil || string(got) != "how" {
+		t.Errorf("instructions file %q = %q (%v), want %q", instFile, got, err, "how")
+	}
+	for _, a := range args {
+		if a == j.Prompt {
+			t.Errorf("prompt must travel on stdin, not on argv: %q", args)
+		}
 	}
 	allowed := flag("--allowedTools")
 	for _, want := range []string{"Bash", "Edit", "Bash(git log:*)", "mcp__dutyboard", "mcp__playwright__browser_take_screenshot", "mcp__docs"} {
@@ -120,6 +136,35 @@ func TestClaudeArgs(t *testing.T) {
 	args, _ = claudeArgs(j)
 	if flag("--resume") != "s1" || flag("--session-id") != "" || flag("--permission-mode") != "bypassPermissions" {
 		t.Errorf("resuming args: %q", args)
+	}
+
+	// Without a SessionDir, claudeArgs still falls back to inline --append-system-prompt.
+	noDir := Job{Dir: dir, Prompt: "do it", Instructions: "how"}
+	args, err = claudeArgs(noDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flag("--append-system-prompt") != "how" || flag("--append-system-prompt-file") != "" {
+		t.Errorf("without SessionDir: %q", args)
+	}
+}
+
+func TestClaudeLargePromptAndInstructionsStayOffArgv(t *testing.T) {
+	dir := t.TempDir()
+	big := strings.Repeat("x", 40000)
+	j := Job{
+		Dir: dir, Prompt: big, Instructions: big, SessionDir: filepath.Join(dir, "session"),
+	}
+	args, err := claudeArgs(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := windowsCmdLineLen(`C:\Users\Administrator\.local\bin\claude.exe`, args); n > windowsMaxCmdLine {
+		t.Fatalf("command line length %d exceeds Windows CreateProcess budget %d", n, windowsMaxCmdLine)
+	}
+	got, err := os.ReadFile(filepath.Join(j.SessionDir, "instructions.md"))
+	if err != nil || string(got) != big {
+		t.Fatalf("instructions file len=%d err=%v, want %d", len(got), err, len(big))
 	}
 }
 
@@ -214,6 +259,58 @@ func TestClaudeEnvRaisesTheCommandCeiling(t *testing.T) {
 	t.Setenv("BASH_MAX_TIMEOUT_MS", "60000")
 	if got := claudeEnv(nil); len(got) != 0 {
 		t.Fatalf("the machine owner's ceiling was overridden: %q", got)
+	}
+}
+
+func TestClaudeRunStreamsPromptAndInstructionsFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell stand-in")
+	}
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "claude")
+	outPrompt := filepath.Join(dir, "got-prompt.txt")
+	outInst := filepath.Join(dir, "got-instructions.txt")
+	outInstPath := filepath.Join(dir, "got-instructions-path.txt")
+	script := `#!/bin/sh
+inst=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --append-system-prompt-file) inst="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cat > "` + outPrompt + `"
+printf '%s' "$inst" > "` + outInstPath + `"
+if [ -n "$inst" ]; then
+  cat "$inst" > "` + outInst + `"
+fi
+printf '{"type":"result","session_id":"s1","result":"ok"}\n'
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DUTYBOARD_CLAUDE", stub)
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	ForgetChecks()
+	t.Cleanup(ForgetChecks)
+
+	j := Job{Dir: dir, Prompt: "line1\nline2", Instructions: "system rules"}
+	out := (Claude{}).Run(context.Background(), j)
+	if out.Err != nil || out.Result != "ok" {
+		t.Fatalf("Claude.Run = %+v", out)
+	}
+	if got, err := os.ReadFile(outPrompt); err != nil || string(got) != j.Prompt {
+		t.Fatalf("stdin prompt = %q (%v), want %q", got, err, j.Prompt)
+	}
+	if got, err := os.ReadFile(outInst); err != nil || string(got) != j.Instructions {
+		t.Fatalf("instructions file content = %q (%v), want %q", got, err, j.Instructions)
+	}
+	instPath, err := os.ReadFile(outInstPath)
+	if err != nil || len(instPath) == 0 {
+		t.Fatalf("instructions path = %q (%v)", instPath, err)
+	}
+	if _, err := os.Stat(string(instPath)); !os.IsNotExist(err) {
+		t.Fatalf("temporary instructions file %q was not cleaned up", instPath)
 	}
 }
 

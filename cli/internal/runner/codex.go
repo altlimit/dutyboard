@@ -9,9 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/altlimit/dutyboard/cli/internal/sandbox"
 )
@@ -90,20 +92,64 @@ func (c Codex) Run(ctx context.Context, j Job) Outcome {
 		return Outcome{Err: err}
 	}
 	bin := codexBinary()
-	var stdin io.Reader
-	if isScript(bin) {
-		// Only a script shim was found: the prompt goes on stdin ("-"), and the instructions with it,
-		// since neither survives a batch file's arguments.
-		prompt := j.Prompt
-		if j.Instructions != "" {
-			prompt = j.Instructions + "\n\n---\n\n" + j.Prompt
-		}
-		j.Prompt, j.Instructions, stdin = "-", "", strings.NewReader(prompt)
-	}
-	args, env := codexArgs(j)
+	args, env, stdin := codexInvocation(bin, j, runtime.GOOS == "windows")
 	j.Env = append(append([]string{}, j.Env...), env...)
 	j.Sandbox = j.Sandbox.with(codexState(j)...)
 	return runProcess(ctx, j, bin, args, stdin, &codexStream{dir: j.Dir, mask: j.maskText})
+}
+
+// windowsMaxCmdLine is a safe ceiling below Windows CreateProcessW's 32,767 UTF-16 code-unit limit
+// (leaving room for binary path resolution and quoting).
+const windowsMaxCmdLine = 28000
+
+// codexInvocation prepares Codex's arguments, secret environment and stdin. The prompt always travels
+// on stdin ("-"). Instructions stay in `-c developer_instructions=...` where the platform can carry
+// them, and move into stdin on batch shims (which mangle newlines) or when the Windows command line
+// would approach CreateProcessW's limit.
+func codexInvocation(bin string, j Job, onWindows bool) (args, env []string, stdin io.Reader) {
+	resuming := j.Resume && strings.HasPrefix(j.SessionID, codexSessionPrefix)
+	inlinePrompt := func() io.Reader {
+		prompt := j.Prompt
+		if j.Instructions != "" && !resuming {
+			prompt = j.Instructions + "\n\n---\n\n" + j.Prompt
+		}
+		return strings.NewReader(prompt)
+	}
+	if isScript(bin) {
+		stdin = inlinePrompt()
+		j.Instructions = ""
+		args, env = codexArgs(j)
+		return args, env, stdin
+	}
+	args, env = codexArgs(j)
+	if onWindows && j.Instructions != "" && windowsCmdLineLen(bin, args) > windowsMaxCmdLine {
+		stdin = inlinePrompt()
+		j.Instructions = ""
+		args, env = codexArgs(j)
+		return args, env, stdin
+	}
+	return args, env, strings.NewReader(j.Prompt)
+}
+
+// windowsCmdLineLen conservatively estimates the UTF-16 length of the CreateProcessW command line
+// produced for bin and args (matching syscall.EscapeArg quoting/escaping overhead).
+func windowsCmdLineLen(bin string, args []string) int {
+	total := windowsArgLen(bin)
+	for _, a := range args {
+		total += 1 + windowsArgLen(a)
+	}
+	return total
+}
+
+func windowsArgLen(s string) int {
+	n := 2 // surrounding quotes
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+		if r == '"' || r == '\\' {
+			n++
+		}
+	}
+	return n
 }
 
 // codexState is where Codex keeps its conversations, logs and sign-in, which it writes as it works.
@@ -209,7 +255,7 @@ func codexArgs(j Job) (args, env []string) {
 	if resume != "" {
 		args = append(args, resume)
 	}
-	return append(args, j.Prompt), env
+	return append(args, "-"), env
 }
 
 // codexEffort maps a board's effort onto Codex's scale, which has no "max".

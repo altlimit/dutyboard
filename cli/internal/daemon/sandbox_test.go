@@ -81,7 +81,7 @@ func newSandboxMachine(t *testing.T) *sandboxMachine {
 		writeTestFile(t, path, content)
 	}
 	stub := filepath.Join(base, "bin", "claude")
-	writeTestFile(t, stub, "#!/bin/sh\n[ \"$1\" = -p ] && exec /bin/sh -c \"$2\"\nexit 64\n")
+	writeTestFile(t, stub, "#!/bin/sh\n[ \"$1\" = -p ] && exec /bin/sh\nexit 64\n")
 	if err := os.Chmod(stub, 0o755); err != nil {
 		t.Fatal(err)
 	}

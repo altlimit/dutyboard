@@ -89,6 +89,13 @@ func (c Claude) Run(ctx context.Context, j Job) Outcome {
 	if err := c.Check(ctx); err != nil {
 		return Outcome{Err: err}
 	}
+	if j.SessionDir == "" && j.Instructions != "" {
+		dir, err := os.MkdirTemp("", "dutyboard-claude-*")
+		if err != nil {
+			return Outcome{Err: err}
+		}
+		j.SessionDir = dir
+	}
 	if j.SessionDir != "" {
 		defer os.RemoveAll(j.SessionDir)
 	}
@@ -98,7 +105,7 @@ func (c Claude) Run(ctx context.Context, j Job) Outcome {
 	}
 	j.Env = claudeEnv(j.Env)
 	j.Sandbox = j.Sandbox.with(claudeState(j)...)
-	return runProcess(ctx, j, claudeBinary(), args, nil, &claudeStream{dir: j.Dir, last: time.Now(), mask: j.maskText})
+	return runProcess(ctx, j, claudeBinary(), args, strings.NewReader(j.Prompt), &claudeStream{dir: j.Dir, last: time.Now(), mask: j.maskText})
 }
 
 // claudeState is what Claude Code writes as it works: its conversations, settings and refreshed
@@ -132,9 +139,12 @@ func claudeEnv(env []string) []string {
 	return append(env, fmt.Sprintf("%s=%d", key, commandCeiling.Milliseconds()))
 }
 
-// claudeArgs builds the command line for a job, writing the session's MCP config into its SessionDir.
+// claudeArgs builds the command line for a job, writing the session's instructions, MCP config and
+// hook settings into its SessionDir. The prompt is not on the command line: Claude.Run feeds it on
+// stdin so long prompts and system instructions never exceed Windows' 32,767-character CreateProcess
+// limit.
 func claudeArgs(j Job) ([]string, error) {
-	args := []string{"-p", j.Prompt, "--output-format", "stream-json", "--verbose"}
+	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
 	// A session another agent started (its id carries that agent's prefix) is not one Claude Code can
 	// continue: it starts a new one, and says its id in its first event.
 	if id := j.SessionID; id != "" && !strings.Contains(id, ":") {
@@ -145,7 +155,15 @@ func claudeArgs(j Job) ([]string, error) {
 		}
 	}
 	if j.Instructions != "" {
-		args = append(args, "--append-system-prompt", j.Instructions)
+		if j.SessionDir != "" {
+			p, err := writeClaudeInstructions(j)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, "--append-system-prompt-file", p)
+		} else {
+			args = append(args, "--append-system-prompt", j.Instructions)
+		}
 	}
 	if len(j.MCPServers) > 0 {
 		p, err := writeClaudeMCPConfig(j)
@@ -211,6 +229,14 @@ func claudeAllowed(j Job) []string {
 		}
 	}
 	return out
+}
+
+func writeClaudeInstructions(j Job) (string, error) {
+	if err := os.MkdirAll(j.SessionDir, 0o700); err != nil {
+		return "", err
+	}
+	p := filepath.Join(j.SessionDir, "instructions.md")
+	return p, os.WriteFile(p, []byte(j.Instructions), 0o600)
 }
 
 func writeClaudeMCPConfig(j Job) (string, error) {

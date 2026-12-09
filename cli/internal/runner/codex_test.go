@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"io"
 	"strings"
 	"testing"
 )
@@ -39,8 +40,11 @@ func TestCodexArgs(t *testing.T) {
 			t.Errorf("args lack %s:\n%s", want, line)
 		}
 	}
-	if args[len(args)-1] != j.Prompt || strings.Contains(line, "resume") {
-		t.Errorf("a new session ends with the prompt and resumes nothing: %q", args)
+	if args[len(args)-1] != "-" || strings.Contains(line, "resume") {
+		t.Errorf("a new session reads its prompt from stdin (-) and resumes nothing: %q", args)
+	}
+	if strings.Contains(line, j.Prompt) {
+		t.Errorf("prompt must travel on stdin, not on argv: %q", args)
 	}
 	if strings.Contains(line, "Bearer x") || strings.Contains(line, `"t"`) {
 		t.Errorf("a secret is on the command line: %s", line)
@@ -147,5 +151,56 @@ func TestCodexUsesAdvertisedEffortWithoutLegacyMapping(t *testing.T) {
 	args, _ := codexArgs(Job{Effort: "max", NativeEffort: true, Prompt: "work"})
 	if !strings.Contains(strings.Join(args, " "), `model_reasoning_effort="max"`) {
 		t.Fatal("catalog effort was silently changed", args)
+	}
+}
+
+func TestCodexInvocationAvoidsWindowsCommandLineOverflow(t *testing.T) {
+	big := strings.Repeat("rule line\n", 4000) // ~40 KB, over Windows CreateProcessW's 32,767 limit
+	j := Job{Prompt: "the duty", Instructions: big, SessionID: "0000-uuid"}
+
+	// On Unix, large instructions stay in developer_instructions while the prompt goes on stdin.
+	args, _, stdin := codexInvocation("codex", j, false)
+	b, _ := io.ReadAll(stdin)
+	if string(b) != "the duty" {
+		t.Fatalf("unix stdin = %q, want prompt only", string(b))
+	}
+	if !strings.Contains(strings.Join(args, " "), "developer_instructions=") {
+		t.Fatalf("unix invocation should keep developer_instructions: %q", args)
+	}
+
+	// On Windows with a native .exe, oversized instructions fold into stdin so CreateProcessW succeeds.
+	args, _, stdin = codexInvocation(`C:\tools\codex.exe`, j, true)
+	b, _ = io.ReadAll(stdin)
+	if got := string(b); !strings.HasPrefix(got, big) || !strings.HasSuffix(got, "the duty") {
+		t.Fatalf("windows overflow stdin should carry instructions then prompt (len %d)", len(got))
+	}
+	if strings.Contains(strings.Join(args, " "), "developer_instructions=") {
+		t.Fatalf("windows overflow should drop developer_instructions from argv: %q", args)
+	}
+	if n := windowsCmdLineLen(`C:\tools\codex.exe`, args); n > windowsMaxCmdLine {
+		t.Fatalf("windows command line length %d exceeds budget %d", n, windowsMaxCmdLine)
+	}
+
+	// Resuming an existing Codex session omits instructions when folding into stdin.
+	resumed := j
+	resumed.Resume, resumed.SessionID = true, "codex:01a0a59f"
+	args, _, stdin = codexInvocation(`C:\tools\codex.exe`, resumed, true)
+	b, _ = io.ReadAll(stdin)
+	if string(b) != "the duty" {
+		t.Fatalf("resumed windows overflow stdin must not duplicate instructions: len=%d", len(b))
+	}
+	if args[len(args)-2] != "01a0a59f" || args[len(args)-1] != "-" {
+		t.Fatalf("resumed codex args should end with session id and '-': %q", args)
+	}
+
+	// Batch shims always fold instructions into stdin (even when short).
+	short := Job{Prompt: "the duty", Instructions: "be brief"}
+	args, _, stdin = codexInvocation(`C:\npm\codex.cmd`, short, true)
+	b, _ = io.ReadAll(stdin)
+	if got := string(b); got != "be brief\n\n---\n\nthe duty" {
+		t.Fatalf("batch shim stdin = %q", got)
+	}
+	if strings.Contains(strings.Join(args, " "), "developer_instructions=") {
+		t.Fatalf("batch shim should not pass developer_instructions on argv: %q", args)
 	}
 }

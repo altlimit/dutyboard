@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,14 +92,12 @@ func (c Cursor) Run(ctx context.Context, j Job) Outcome {
 	defer restore()
 	// Where Cursor's CLI keeps its settings, conversations and sign-in.
 	j.Sandbox = j.Sandbox.with(j.homePaths(".cursor", filepath.Join(".config", "cursor"))...)
-	return runProcess(ctx, j, cursorBinary(), cursorArgs(j), nil, &cursorStream{dir: j.Dir, mask: j.maskText})
+	return runProcess(ctx, j, cursorBinary(), cursorArgs(j), cursorInput(j), &cursorStream{dir: j.Dir, mask: j.maskText})
 }
 
 const cursorSessionPrefix = "cursor:"
 
-// cursorArgs builds the command line. The prompt is the last argument, with the instructions first
-// on a new conversation (omitted when resuming an existing Cursor session so instructions are not
-// duplicated into the conversation history).
+// cursorArgs builds the command line. The prompt is not on it: see cursorInput.
 func cursorArgs(j Job) []string {
 	args := []string{"-p", "--output-format", "stream-json", "--trust", "--approve-mcps", "--workspace", j.Dir}
 	resuming := j.Resume && strings.HasPrefix(j.SessionID, cursorSessionPrefix)
@@ -120,11 +119,19 @@ func cursorArgs(j Job) []string {
 	for _, d := range j.AddDirs {
 		args = append(args, "--add-dir", d)
 	}
+	return args
+}
+
+// cursorInput is the prompt sent on stdin, with the instructions first on a new conversation
+// (omitted when resuming an existing Cursor session so instructions are not duplicated into the
+// conversation history).
+func cursorInput(j Job) io.Reader {
+	resuming := j.Resume && strings.HasPrefix(j.SessionID, cursorSessionPrefix)
 	prompt := j.Prompt
 	if j.Instructions != "" && !resuming {
 		prompt = j.Instructions + "\n\n---\n\n" + j.Prompt
 	}
-	return append(args, prompt)
+	return strings.NewReader(prompt)
 }
 
 // cursorServerSkipped says why a server cannot be given to a Cursor session, or "".

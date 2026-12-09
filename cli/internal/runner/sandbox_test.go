@@ -40,7 +40,7 @@ func TestASandboxedAgentIsStartedThroughSandboxExec(t *testing.T) {
 	want := []string{"sandbox-exec",
 		"--write", "/w/tree", "--write", "/w/clone/.git",
 		"--write", filepath.Join(home, ".claude"), "--write", filepath.Join(home, ".claude.json"),
-		"--", claude, "-p", "the duty"}
+		"--", claude, "-p", "--output-format", "stream-json"}
 	if len(args) < len(want) || !slices.Equal(args[:len(want)], want) {
 		t.Fatalf("started as %q", args)
 	}

@@ -54,8 +54,8 @@ if (args[0] === "--list-models") {
   process.exit(0);
 }
 const codex = args[0] === "exec";
-// Cursor: `-p --output-format stream-json --trust --workspace <dir> … <prompt>`, MCP servers read from the
-// workspace's .cursor/mcp.json, the instructions at the top of the prompt.
+// Cursor: `-p --output-format stream-json --trust --workspace <dir> …`, the prompt on stdin with
+// instructions at its top, MCP servers read from the workspace's .cursor/mcp.json.
 const cursor = !codex && args.includes("--trust") && args.includes("--workspace");
 if (args[0] === "status" && args.includes("--format")) {
   console.log(JSON.stringify({ status: "authenticated", isAuthenticated: true }));
@@ -100,13 +100,23 @@ if (codex) {
     config[key] = JSON.parse(raw.startsWith("{") ? raw.replace(/"\s=\s"/g, '":"') : raw);
   }
 }
+const readAllStdin = async () => {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks).toString("utf8");
+};
 const codexResume = codex && args[1] === "resume";
 // Antigravity's one stdin message; stdin then closes, which ends its session when the turn does.
 const stdinMessage = antigravity ? JSON.parse((await createInterface({ input: process.stdin })[Symbol.asyncIterator]().next()).value) : null;
-// Cursor and Antigravity put the instructions at the top of the prompt.
-const topPrompt = cursor ? args[args.length - 1] : antigravity ? stdinMessage.message.content : "";
+const claudePromptArg = !antigravity && !codex && !cursor ? opt("-p") : null;
+const claudePromptOnStdin = !antigravity && !codex && !cursor && (!claudePromptArg || claudePromptArg.startsWith("-"));
+const codexPromptOnStdin = codex && args[args.length - 1] === "-";
+const stdinText = antigravity ? "" : cursor || codexPromptOnStdin || claudePromptOnStdin ? await readAllStdin() : "";
+// Cursor, Antigravity, and Codex when instructions did not travel on argv put instructions at the top of the prompt.
+const codexInline = codex && !config.developer_instructions && stdinText.includes("\n\n---\n\n");
+const topPrompt = cursor ? stdinText : antigravity ? stdinMessage.message.content : codexInline ? stdinText : "";
 const cursorSplit = topPrompt.lastIndexOf("\n\n---\n\n");
-const prompt = codex ? args[args.length - 1] : cursor || antigravity ? (cursorSplit >= 0 ? topPrompt.slice(cursorSplit + 7) : topPrompt) : opt("-p") || "";
+const prompt = codex ? (codexInline ? topPrompt.slice(cursorSplit + 7) : codexPromptOnStdin ? stdinText : args[args.length - 1]) : cursor || antigravity ? (cursorSplit >= 0 ? topPrompt.slice(cursorSplit + 7) : topPrompt) : claudePromptOnStdin ? stdinText : claudePromptArg || "";
 const session = codex ? (codexResume ? args[args.length - 2] : randomUUID()) : cursor ? opt("--resume") || randomUUID() : antigravity ? opt("--conversation") || randomUUID() : opt("--resume") || opt("--session-id");
 const resumed = codex ? codexResume : antigravity ? !!opt("--conversation") : !!opt("--resume");
 const record = (entry) =>
@@ -219,7 +229,8 @@ const dutyId = (prompt.match(/`(duty_[0-9A-Z]+)`/) || [])[1];
 const title = (prompt.match(/^# (?!The project|Working|Tools|From)(.+)$/m) || [])[1] || "";
 // What a session woken to check its duty's deploy is told (work.md): how the deploy went.
 const deployReport = (prompt.match(/This is how it went:\n\n([\s\S]*?)\n\nThis board checks each deploy before a duty is done\./) || [])[1] || null;
-const instructions = (codex ? config.developer_instructions : cursor || antigravity ? topPrompt.slice(0, Math.max(cursorSplit, 0)) : opt("--append-system-prompt")) || "";
+const claudeInstructions = opt("--append-system-prompt-file") ? readFileSync(opt("--append-system-prompt-file"), "utf8") : opt("--append-system-prompt");
+const instructions = (codex ? config.developer_instructions || (codexInline ? topPrompt.slice(0, Math.max(cursorSplit, 0)) : "") : cursor || antigravity ? topPrompt.slice(0, Math.max(cursorSplit, 0)) : claudeInstructions) || "";
 const role = (instructions.match(/^# Your role: (.+)$/m) || [])[1] || "";
 record({
   event: "start", dutyId, title, resumed, session, tools,

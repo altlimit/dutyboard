@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,11 +20,18 @@ func TestCursorArgs(t *testing.T) {
 			t.Errorf("args lack %q: %q", want, args)
 		}
 	}
-	if last := args[len(args)-1]; !strings.HasPrefix(last, "the rules") || !strings.HasSuffix(last, "the duty") {
-		t.Errorf("the prompt should carry the instructions first: %q", last)
+	if strings.Contains(line, "the rules") || strings.Contains(line, "the duty") {
+		t.Errorf("prompt and instructions must travel on stdin, not on argv: %q", args)
 	}
 	if strings.Contains(line, "--resume") || strings.Contains(line, "--sandbox") {
 		t.Errorf("a new session with default access: %q", args)
+	}
+	in, err := io.ReadAll(cursorInput(j))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(in); !strings.HasPrefix(got, "the rules") || !strings.HasSuffix(got, "the duty") {
+		t.Errorf("the stdin prompt should carry the instructions first: %q", got)
 	}
 	j.Resume, j.SessionID, j.Access.Mode = true, "cursor:abc-123", "bypassPermissions"
 	resumed := cursorArgs(j)
@@ -31,8 +39,12 @@ func TestCursorArgs(t *testing.T) {
 	if !strings.Contains(line, "--resume abc-123") || !strings.Contains(line, "--sandbox disabled") {
 		t.Errorf("resuming with permissions bypassed: %s", line)
 	}
-	if last := resumed[len(resumed)-1]; last != "the duty" {
-		t.Errorf("resuming an existing Cursor conversation must not re-prepend Instructions: %q", last)
+	resumedIn, err := io.ReadAll(cursorInput(j))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(resumedIn); got != "the duty" {
+		t.Errorf("resuming an existing Cursor conversation must not re-prepend Instructions: %q", got)
 	}
 }
 
