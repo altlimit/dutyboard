@@ -7,7 +7,7 @@
 // it: rows of a board the person has left, of a deleted board, or of a finish that is over show nothing.
 //
 // docs/design/report-duties.md, "Console", has the reasoning.
-import { onUnmounted } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import { aggregate, api, currentUser, getDocs, query } from "./altengine.js";
 
 /** Pages one "Mark all read" takes before it stops; each page is 200 rows. */
@@ -138,25 +138,27 @@ const forget = (reportIds) => api("/reports/read", { report_ids: reportIds });
 /** Mark these finishes read for the signed-in person, and tell every list in the tab. */
 export async function markRead(reportIds) {
   const res = await forget(reportIds);
-  announceReportsRead();
+  announceReportsRead({ reportIds });
   return res.removed || 0;
 }
 
 /**
  * Mark everything read, on one board or all of them. The function clears a page at a time and says
  * when there is `more`; a click takes at most MARK_ALL_PAGES of them. The lists are told even when a
- * later page fails, since the pages before it are gone.
+ * later page fails, since the pages before it are gone; they are told that all of them are read only
+ * once the function says none is left.
  */
 export async function markAllRead(projectId) {
   let removed = 0;
+  let more = true;
   try {
-    for (let page = 0; page < MARK_ALL_PAGES; page++) {
+    for (let page = 0; page < MARK_ALL_PAGES && more; page++) {
       const res = await api("/reports/read", projectId ? { all: true, project_id: projectId } : { all: true });
       removed += res.removed || 0;
-      if (!res.more) break;
+      more = !!res.more;
     }
   } finally {
-    announceReportsRead();
+    announceReportsRead(more ? undefined : { all: projectId || null });
   }
   return removed;
 }
@@ -168,13 +170,58 @@ export async function markAllRead(projectId) {
  */
 const listeners = new Set();
 
-function announceReportsRead() {
-  for (const listener of listeners) listener();
+/** `read` says what was read, when that is known: `{ reportIds }`, or `{ all }` — a board's id, or null for every board. */
+function announceReportsRead(read) {
+  for (const listener of listeners) listener(read);
 }
 
-/** For a page that lists unread reports: hear of every read in the tab while the page is mounted. */
+/**
+ * For a page that lists unread reports: hear of every read in the tab while the page is mounted.
+ * `changed` gets what was read (see announceReportsRead), to take it off at once while it reads again.
+ */
 export function useReportsRead({ changed }) {
-  const listener = () => changed();
+  const listener = (read) => changed(read);
   listeners.add(listener);
   onUnmounted(() => listeners.delete(listener));
+}
+
+const ALL = "all";
+
+/**
+ * The counts `unread` (`unreadByBoard`'s), less the reports read in this tab since they were counted:
+ * a count is read again after a read, and until it lands the badge would still count what the list no
+ * longer shows. A single report's board is found in `reports`, the list the page shows; one read that
+ * is not on it waits for the recount. A new count replaces all of it.
+ */
+export function useUnreadAfterReads(unread, reports) {
+  // project_id → Set of report ids read here, or ALL; "*" is every board.
+  const gone = ref({});
+  watch(unread, () => (gone.value = {}));
+
+  function heard(read) {
+    if (!read) return;
+    if (read.all !== undefined) {
+      gone.value = read.all ? { ...gone.value, [read.all]: ALL } : { "*": ALL };
+      return;
+    }
+    const next = { ...gone.value };
+    for (const id of read.reportIds || []) {
+      const r = (reports.value || []).find((x) => x.report_id === id);
+      if (!r || next[r.project_id] === ALL) continue;
+      next[r.project_id] = new Set(next[r.project_id]).add(id);
+    }
+    gone.value = next;
+  }
+
+  const counted = computed(() => {
+    if (!unread.value) return unread.value;
+    const g = gone.value;
+    const out = {};
+    for (const [id, c] of Object.entries(unread.value)) {
+      const read = g["*"] || g[id];
+      out[id] = { ...c, n: read === ALL ? 0 : Math.max(0, c.n - (read ? read.size : 0)) };
+    }
+    return out;
+  });
+  return { counted, heard };
 }

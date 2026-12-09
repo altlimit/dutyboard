@@ -11,8 +11,10 @@ import SidePanel from "./SidePanel.vue";
 const props = defineProps({
   // `[{ project_id, name }]`: the boards it can be filed on. One means no choice is offered.
   boards: { type: Array, required: true },
+  // Called with the new duty; returns the promise of the page reading it, so the panel closes onto
+  // an office that already shows it.
+  onAdded: { type: Function, default: undefined },
 });
-const emit = defineEmits(["added"]);
 
 const isOpen = ref(false);
 const chosen = ref("");
@@ -30,11 +32,15 @@ async function open(projectId) {
 }
 defineExpose({ open });
 
-function added(e) {
+async function added(e) {
+  try {
+    await props.onAdded?.(e);
+  } catch {
+    // The duty exists; a page that could not read it again says so itself, and shows it on its next read.
+  }
   notice.value = `Added “${e.title}”${props.boards.length > 1 && e.board ? ` to ${e.board}` : ""}.`;
   failed.value = e.failed.length ? { dutyId: e.duty_id, projectId: e.project_id, title: e.title, lines: e.failed } : null;
   isOpen.value = false;
-  emit("added", e);
 }
 </script>
 
@@ -58,7 +64,7 @@ function added(e) {
       :boards="boards.length > 1 ? boards : []"
       id-prefix="office-duty"
       heading="Add a duty"
-      @added="added"
+      :on-added="added"
       @cancel="isOpen = false"
     />
   </SidePanel>

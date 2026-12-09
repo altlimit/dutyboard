@@ -477,6 +477,7 @@ function onDeleted(dutyId) {
   drop(dutyId);
   if (attachFailed.value && attachFailed.value.dutyId === dutyId) attachFailed.value = null;
   const from = columnHolding(dutyId);
+  place(dutyId, null);
   refresh(new Set([from, "blocked", "queued"].filter(Boolean)), { agents: from === "active", unreadToo: !from && mayHoldUnread(dutyId) });
 }
 
@@ -488,10 +489,31 @@ function onDeleted(dutyId) {
 function onChanged(duty) {
   patch(duty);
   const from = columnHolding(duty.key);
+  place(duty.key, duty);
   const keys = new Set([from, duty.status, "blocked", "queued"].filter((k) => k && columns.value[k]));
   refresh(keys, { agents: from === "active" || duty.status === "active", unreadToo: !from && mayHoldUnread(duty.key) });
 }
 useDutyWrites({ changed: onChanged, deleted: onDeleted });
+
+/**
+ * Put a duty written in the panel where it now is — or nowhere, deleted — at once, from the row the
+ * panel already read. The re-read that follows confirms it; until then the card behind the panel
+ * would show what it was before the write.
+ */
+function place(dutyKey, duty) {
+  for (const c of STATUS_COLUMNS) {
+    const col = columns.value[c.key];
+    const at = col.rows.findIndex((d) => d.key === dutyKey);
+    if (at < 0) continue;
+    col.rows.splice(at, 1);
+    if (col.total != null) col.total = Math.max(0, col.total - 1);
+  }
+  const to = duty && columns.value[duty.status];
+  if (!to) return;
+  to.rows.push({ ...duty });
+  sortColumn(duty.status, to.rows);
+  if (to.total != null) to.total++;
+}
 
 async function changeQueuedPriority(dutyId, priority, button) {
   if (savingPriority.value || columns.value.queued.loading) return;
@@ -527,9 +549,10 @@ async function changeQueuedPriority(dutyId, priority, button) {
 
 /** A duty the form filed: say so if some of its files did not make it, and show it in its column. */
 async function onAdded({ duty_id, title, failed }) {
+  // Read first: the panel closes onto a column that already has the duty in it.
+  await refresh(new Set(["queued"]), { agents: false });
   attachFailed.value = failed.length ? { dutyId: duty_id, title, lines: failed } : null;
   showForm.value = false;
-  await refresh(new Set(["queued"]), { agents: false });
 }
 
 const count = (key) => columns.value[key].rows.length;

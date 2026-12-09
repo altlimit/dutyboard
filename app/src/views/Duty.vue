@@ -14,12 +14,12 @@ import { activityByDuty, activityLine, optionLabel } from "../lib/runners.js";
 import NoteActions from "../components/NoteActions.vue";
 import QuotaRetry from "../components/QuotaRetry.vue";
 import Attachments from "../components/Attachments.vue";
-import SaveFeedback from "../components/SaveFeedback.vue";
 import DutyDelivery from "../components/DutyDelivery.vue";
 import { BLOCKER_COPY, CHILD_LIMIT, CHILD_PAGE, deliveryGuards, deliveryRole } from "../lib/delivery.js";
 import { markdown, plain } from "../lib/markdown.js";
 import { user } from "../lib/session.js";
 import { markRead } from "../lib/reports.js";
+import { clearToast, focusToast, toastError, toastOk, useToastAnchor } from "../lib/toast.js";
 
 const props = defineProps({
   projectId: { type: String, required: true },
@@ -57,8 +57,12 @@ const entries = ref([]);
 const attachments = ref([]);
 const olderCursor = ref(null);
 const loadingOlder = ref(false);
+// A failure to read the duty. What a write here did, or why it failed, goes to the app's toast, drawn
+// beside the brief's form while this view is open.
 const error = ref("");
-const notice = ref("");
+const toastAnchor = useToastAnchor();
+let viewOpen = true;
+onUnmounted(() => (viewOpen = false));
 const loading = ref(true);
 const answer = ref("");
 const note = ref("");
@@ -67,8 +71,6 @@ const posting = ref(false);
 const editing = ref(false);
 const editButton = ref(null);
 const saveButton = ref(null);
-const saveError = ref("");
-const saveNotice = ref("");
 const KEEP_DELAY = "keep_delay";
 const MAX_BRIEF = 4000;
 const edit = ref({ title: "", brief: "", priority: "next", status: "queued" });
@@ -81,6 +83,9 @@ let relationsTouched = false;
 let relationsFor = null;
 let dutyRead = 0;
 let displayedRead = 0;
+// Notes added here that a read has not shown yet: a read that started before the note was posted
+// would otherwise drop it from the log, and this tab never hears its own write's echo.
+let pendingEntries = [];
 
 const flat = (doc) => ({ ...doc.data, key: String(doc.key) });
 
@@ -183,8 +188,11 @@ function applyDutyRead(read, apply) {
   apply();
 }
 
-async function load({ relations = true } = {}) {
+/** `complete`: resolve only once everything the page shows is read — the group and the files too —
+ *  for a write that waits to say it is done until the page shows what it did. */
+async function load({ relations = true, complete = false } = {}) {
   const read = ++dutyRead;
+  const rest = [];
   error.value = "";
   try {
     const [dutyRes, threadRes, boardRes, usageRes] = await Promise.all([
@@ -205,12 +213,24 @@ async function load({ relations = true } = {}) {
       boardRunner.value = boardRes.runner || null;
       boardRoster.value = boardRes.roster || null;
       duty.value = nextDuty;
+      // The log with the row it belongs to: a duty answered or sent back shows its new entry with
+      // its new status, not a round trip later.
+      const rows = (threadRes.documents || []).map(flat);
+      const shown = new Set(rows.map((r) => r.key));
+      pendingEntries = pendingEntries.filter((e) => !shown.has(e.key));
+      entries.value = [...pendingEntries, ...rows];
+      // A full page means there may be another. Only then is there anything to offer —
+      // a "show more" over rows already in memory hides them for no reason.
+      olderCursor.value = rows.length === PAGE ? threadRes.cursor || null : null;
+      // Only reset the edit form when it is not open: a live refresh landing mid-sentence
+      // must not overwrite what someone is typing.
+      if (duty.value && !editing.value) resetEdit();
     });
     readReport(nextDuty);
     // Read when asked, and whenever the duty's place in a group changed under the page.
     if (read === displayedRead && (relations || deliveryRole(nextDuty) !== relationsFor)) {
       relationsFor = deliveryRole(nextDuty);
-      loadRelations(nextDuty);
+      rest.push(loadRelations(nextDuty));
     }
     const ids = nextDuty?.source_note_ids || (nextDuty?.source_note_id ? [nextDuty.source_note_id] : []);
     const sources = [];
@@ -223,16 +243,9 @@ async function load({ relations = true } = {}) {
       // Only when the duty says there is something to list. The count is maintained with the
       // rows, so an empty duty costs nothing — and listing mints a signed URL per file, which
       // is not work to do on the chance that someone attached one.
-      loadAttachments(read);
-      const rows = (threadRes.documents || []).map(flat);
-      entries.value = rows;
-      // A full page means there may be another. Only then is there anything to offer —
-      // a "show more" over rows already in memory hides them for no reason.
-      olderCursor.value = rows.length === PAGE ? threadRes.cursor || null : null;
-      // Only reset the edit form when it is not open: a live refresh landing mid-sentence
-      // must not overwrite what someone is typing.
-      if (duty.value && !editing.value) resetEdit();
+      rest.push(loadAttachments(read));
     });
+    if (complete) await Promise.all(rest);
   } catch (err) {
     applyDutyRead(read, () => { error.value = err.message; });
   } finally {
@@ -317,12 +330,10 @@ function removedOn(at) {
 
 function startEdit() {
   resetEdit();
-  saveError.value = saveNotice.value = "";
   editing.value = true;
 }
 
 function cancelEdit() {
-  saveError.value = "";
   editing.value = false;
 }
 
@@ -371,7 +382,7 @@ function connect() {
 /** Re-read the duty after a write here, and tell the page behind the panel what it is now — even
  *  if the panel was closed meanwhile (see announceDutyWrite). */
 async function reloadChanged() {
-  await load();
+  await load({ complete: true });
   if (duty.value) announceDutyWrite("changed", duty.value);
 }
 
@@ -384,19 +395,23 @@ useDutyWrites({
 });
 
 /** Run a write, then reload — unless the write already told us everything that changed,
- *  in which case `reload: false` and the handler has updated what it needs to. */
-async function act(fn, message, { reload = true, feedback = { error, notice } } = {}) {
+ *  in which case `reload: false` and the handler has updated what it needs to.
+ *
+ *  In that order, and only then `after` (clear the form, close the editor) and the toast: the
+ *  page goes from what it was straight to what it is, never through the old row with the form
+ *  already gone or "Saved." over the old values. */
+async function act(fn, message, { reload = true, after, outlives = false } = {}) {
   posting.value = true;
-  error.value = "";
-  notice.value = "";
-  saveError.value = "";
-  saveNotice.value = "";
+  clearToast();
   try {
     await fn();
-    feedback.notice.value = message || "";
     if (reload) await reloadChanged();
+    after?.();
+    // An answer that lands after this view was closed or left says nothing over whatever is open now;
+    // the page behind has the change. Only a write that closes the view itself (a delete) speaks after.
+    if (message && (viewOpen || outlives)) toastOk(message);
   } catch (err) {
-    feedback.error.value = err.message;
+    if (viewOpen) toastError(err);
   } finally {
     posting.value = false;
   }
@@ -404,36 +419,35 @@ async function act(fn, message, { reload = true, feedback = { error, notice } } 
 
 const resolve = (text) =>
   act(
-    async () => {
-      await api("/duty/resolve", { duty_id: props.dutyId, resolution_text: text ?? answer.value, ...(duty.value.approval_required ? { approve: true } : {}) });
-      answer.value = "";
-    },
+    () => api("/duty/resolve", { duty_id: props.dutyId, resolution_text: text ?? answer.value, ...(duty.value.approval_required ? { approve: true } : {}) }),
     duty.value.approval_required ? "Approved. The duty is queued with your answer attached." : "Answered. The duty is back at the front of the queue with your answer attached.",
+    { after: () => { answer.value = ""; } },
   );
 
 /** Done was wrong. The note is required, and it is the whole point: it goes on the record
  *  and rides the row, so the next agent to claim this reads why it came back before it
  *  reads the brief. */
 const reopen = () =>
-  act(async () => {
-    await api("/duty/reopen", { duty_id: props.dutyId, note: sendBack.value });
-    sendBack.value = "";
-  }, "Back in the queue, at the front, with your note attached.");
+  act(
+    () => api("/duty/reopen", { duty_id: props.dutyId, note: sendBack.value }),
+    "Back in the queue, at the front, with your note attached.",
+    { after: () => { sendBack.value = ""; } },
+  );
 
 /** The owner leaves a failed child out of its parent's delivery. Only through the function's own route,
  *  which checks again that it never contributed; its link, reason and history stay. Like every write here
  *  it announces the re-read row, so a reply that lands after the panel was closed still updates the page
  *  behind it — and the same duty opened again — without touching anything typed there. */
 const excludeReason = ref("");
-const statusNote = ref(null);
 async function excludeChild() {
-  await act(async () => {
-    await api("/duty/child-exclude", { duty_id: props.dutyId, reason: excludeReason.value.trim() });
-    excludeReason.value = "";
-  }, "Excluded from the delivery. Its parent can deliver without it; the link, the reason and its history are kept.");
+  await act(
+    () => api("/duty/child-exclude", { duty_id: props.dutyId, reason: excludeReason.value.trim() }),
+    "Excluded from the delivery. Its parent can deliver without it; the link, the reason and its history are kept.",
+    { after: () => { excludeReason.value = ""; } },
+  );
   await nextTick();
   // The form is gone once it worked; its confirmation is where focus belongs, not the page's top.
-  if (document.activeElement === document.body) statusNote.value?.focus();
+  if (document.activeElement === document.body) await focusToast();
 }
 
 /** A person's own entry on the record. Not an answer to anything — a note goes on a duty
@@ -446,11 +460,14 @@ const addNote = () =>
   act(
     async () => {
       const res = await api("/duty/checkpoint", { duty_id: props.dutyId, kind: "note", message: note.value });
-      if (res.entry) entries.value = [{ ...res.entry, key: res.entry.id }, ...entries.value];
-      note.value = "";
+      if (res.entry) {
+        const entry = { ...res.entry, key: res.entry.id };
+        pendingEntries = [entry, ...pendingEntries];
+        entries.value = [entry, ...entries.value];
+      }
     },
     "Added to the log. An agent working on it now reads it before it can finish; the next one to pick it up starts with it.",
-    { reload: false },
+    { reload: false, after: () => { note.value = ""; } },
   );
 
 async function saveEdits() {
@@ -465,8 +482,13 @@ async function saveEdits() {
     }
     if (report !== originalReport) fields.report = report;
     await api("/duty/update", { duty_id: props.dutyId, ...fields, ...(priority === KEEP_DELAY ? {} : { priority }) });
-    editing.value = false;
-  }, "Saved.", { feedback: { error: saveError, notice: saveNotice } });
+  }, "Saved.", {
+    // Closed once the page has the saved row, so the read-only view never shows the old one.
+    after: () => {
+      editing.value = false;
+      resetEdit();
+    },
+  });
   await nextTick();
   // Disabling or replacing the submit button can drop keyboard focus during the save.
   if (document.activeElement === document.body) {
@@ -488,7 +510,8 @@ async function cancelDuty() {
 async function remove() {
   if (!confirm(`Delete "${duty.value.title}" and its thread? This cannot be undone.`)) return;
   const destination = duty.value.kind === "note" ? "notes" : "board";
-  // No reload: there is nothing left to read.
+  const title = duty.value.title;
+  // No reload: there is nothing left to read. The toast outlives the panel or page it closes.
   await act(
     async () => {
       await api("/duty/delete", { duty_id: props.dutyId });
@@ -496,8 +519,8 @@ async function remove() {
       announceDutyWrite("deleted", props.dutyId);
       emit("close");
     },
-    "",
-    { reload: false },
+    `Deleted “${title}”.`,
+    { reload: false, outlives: true },
   );
 }
 
@@ -506,10 +529,10 @@ watch(
   () => {
     loading.value = true;
     editing.value = false;
-    notice.value = answer.value = note.value = sendBack.value = excludeReason.value = "";
+    answer.value = note.value = sendBack.value = excludeReason.value = "";
+    pendingEntries = [];
     deliveryParent.value = deliveryChildren.value = null;
     relationsFor = null;
-    saveError.value = saveNotice.value = "";
     olderCursor.value = null;
     load();
     connect();
@@ -532,7 +555,6 @@ onUnmounted(() => {
     </p>
 
     <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
-    <p v-if="notice" ref="statusNote" class="notice" role="status" tabindex="-1">{{ notice }}</p>
 
     <p v-if="loading" class="muted" role="status">Loading…</p>
     <p v-else-if="!duty" class="empty">That duty does not exist, or is not on a board you own.</p>
@@ -657,7 +679,7 @@ onUnmounted(() => {
           </div>
           <p v-if="canDelete && guards?.remove" class="hint">Deleting: {{ guards.remove }}</p>
         </form>
-        <SaveFeedback :error="saveError" :message="saveNotice" />
+        <div ref="toastAnchor"></div>
         <div v-if="!editing" class="md" v-html="markdown(duty.brief)"></div>
       </div>
 

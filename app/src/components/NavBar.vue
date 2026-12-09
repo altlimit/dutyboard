@@ -40,9 +40,20 @@ const themeNext = computed(() => THEMES[(THEMES.findIndex((t) => t.key === theme
 const retargeted = isRetargeted();
 const backend = computed(() => config.baseUrl.replace(/^https?:\/\//, ""));
 
+// Signing out clears the session at once, before its request, and the page behind would draw itself
+// signed out — empty, failing — for as long as the sign-in page took to arrive. So that page is loaded
+// first; the move to it then finishes before anything is painted, and the request is not waited on.
+const leaving = ref(false);
 async function leave() {
-  await signOut();
-  router.push({ name: "signin" });
+  if (leaving.value) return;
+  leaving.value = true;
+  const loaders = router.resolve({ name: "signin" }).matched.flatMap((r) => Object.values(r.components || {}));
+  await Promise.all(loaders.map((c) => (typeof c === "function" ? c() : c))).catch(() => {});
+  const ended = signOut();
+  // Replaces the move the session's end starts, which would keep this page as `next` for whoever signs in.
+  await router.replace({ name: "signin" });
+  leaving.value = false;
+  await ended;
 }
 </script>
 
@@ -107,7 +118,7 @@ async function leave() {
 
       <template v-if="signedIn">
         <span class="muted small nowrap topbar__who">{{ who }}</span>
-        <button type="button" @click="leave">Sign out</button>
+        <button type="button" :aria-disabled="leaving || undefined" @click="leave">{{ leaving ? "Signing out…" : "Sign out" }}</button>
       </template>
     </div>
   </header>

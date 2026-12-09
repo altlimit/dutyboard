@@ -13,10 +13,10 @@
 // duty reads it and proposes changes to the charters and the rules, as drafts to accept here.
 import { computed, ref, watch } from "vue";
 import { api } from "../lib/altengine.js";
+import { useToast } from "../lib/toast.js";
 import { ago } from "../lib/duties.js";
 import { markdown } from "../lib/markdown.js";
 import { LEVELS, levelLabel, roleTraits } from "../lib/team.js";
-import SaveFeedback from "./SaveFeedback.vue";
 import DutyLink from "./DutyLink.vue";
 import SidePanel from "./SidePanel.vue";
 
@@ -32,8 +32,9 @@ const MAX_CHARTER = 6000;
 
 const roster = ref(null);
 const memory = ref(null);
-const error = ref("");
-const notice = ref("");
+// Actions report through the app's toast; a read that failed is said here, and never clears it.
+const { notice, error } = useToast();
+const loadError = ref("");
 const busy = ref(false);
 const unsupported = ref(false);
 
@@ -63,11 +64,10 @@ const wanted = computed(() => ({
   independent_review: settings.value.independent_review,
   sensitive_paths: typedPaths.value,
 }));
-const settingsChanged = computed(() => {
-  if (!roster.value) return false;
-  const have = roster.value.settings;
-  return Object.entries(wanted.value).some(([k, v]) => JSON.stringify(v) !== JSON.stringify(have[k] ?? (k === "sensitive_paths" ? [] : null)));
-});
+/** Whether the settings form asks for something other than `have`. */
+const differsFrom = (have) =>
+  Object.entries(wanted.value).some(([k, v]) => JSON.stringify(v) !== JSON.stringify(have[k] ?? (k === "sensitive_paths" ? [] : null)));
+const settingsChanged = computed(() => !!roster.value && differsFrom(roster.value.settings));
 const sentBacks = computed(() => [...((roster.value && roster.value.sent_backs) || [])].reverse());
 const memoryBy = computed(() => {
   const by = memory.value && memory.value.updated_by;
@@ -75,33 +75,64 @@ const memoryBy = computed(() => {
   return by.agent_id ? `${by.agent_id}${by.role ? ` as ${by.role}` : ""}` : by.name || "the owner";
 });
 
-async function load() {
-  error.value = "";
+// Reads overlap — a live tick lands while an action reads too — so each is numbered and only the
+// newest is taken; an older one waits for it instead.
+let reads = 0;
+let reading = null;
+/** The settings form as last read. A form that differs has unsaved edits, and a live read keeps them. */
+let settingsRead = null;
+const settingsForm = () => JSON.stringify([settings.value, sensitiveText.value]);
+/** Set by a settings save: the next read takes what the board has, edits or not. */
+let takeSettings = false;
+
+function load() {
+  reading = read(++reads);
+  return reading;
+}
+async function read(n) {
   try {
-    const [r, m] = await Promise.all([api("/board/roster", { project_id: props.projectId }), api("/board/memory", { project_id: props.projectId })]);
+    const [r, m, h] = await Promise.all([
+      api("/board/roster", { project_id: props.projectId }),
+      api("/board/memory", { project_id: props.projectId }),
+      // Open earlier versions follow too; one that cannot be read keeps what it shows.
+      history.value ? api("/board/memory/history", { project_id: props.projectId }).catch(() => null) : null,
+    ]);
+    if (n !== reads) return reading;
     roster.value = r;
     memory.value = m;
-    settings.value = { ...r.settings };
-    sensitiveText.value = (r.settings.sensitive_paths || []).join("\n");
-    if (history.value) loadHistory();
+    if (h) history.value = h.versions;
+    if (takeSettings || settingsRead === null || settingsForm() === settingsRead || !differsFrom(r.settings)) {
+      takeSettings = false;
+      settings.value = { ...r.settings };
+      sensitiveText.value = (r.settings.sensitive_paths || []).join("\n");
+      settingsRead = settingsForm();
+    }
     if (!chosenPreset.value) chosenPreset.value = r.suggested_preset || (r.presets[0] && r.presets[0].id) || "";
+    loadError.value = "";
     emit("draft", !!r.draft);
   } catch (err) {
+    if (n !== reads) return reading;
     // A DutyBoard from before teams existed has no such route: say so once rather than an error.
     if (err.status === 404) unsupported.value = true;
-    else error.value = err.message;
+    else loadError.value = err.message;
   }
 }
-watch(() => [props.projectId, props.tick], load, { immediate: true });
+watch(() => [props.projectId, props.tick], ([projectId], was) => {
+  // Another board's form is not edits to this one's.
+  if (!was || was[0] !== projectId) settingsRead = null;
+  load();
+}, { immediate: true });
 
-async function act(fn, message) {
+/** Run a write, read the board again, then `done` (closing its form) and say `message`. */
+async function act(fn, message, done) {
   busy.value = true;
   error.value = "";
   notice.value = "";
   try {
     await fn();
-    notice.value = message || "";
     await load();
+    if (done) done();
+    notice.value = message || "";
     return true;
   } catch (err) {
     error.value = err.message;
@@ -111,7 +142,7 @@ async function act(fn, message) {
   }
 }
 
-const set = (body, message) => act(() => api("/board/roster/set", { project_id: props.projectId, ...body }), message);
+const set = (body, message, done) => act(() => api("/board/roster/set", { project_id: props.projectId, ...body }), message, done);
 
 function usePreset() {
   const preset = presets.value.find((p) => p.id === chosenPreset.value);
@@ -144,7 +175,11 @@ async function requestDraft() {
 
 const acceptDraft = () => act(() => api("/board/roster/accept", { project_id: props.projectId }), "The drafted team is in force.");
 const discardDraft = () => set({ discard_draft: true }, "The draft was discarded.");
-const saveSettings = () => set({ settings: wanted.value }, "Saved.");
+const saveSettings = () =>
+  act(async () => {
+    await api("/board/roster/set", { project_id: props.projectId, settings: wanted.value });
+    takeSettings = true;
+  }, "Saved.");
 
 async function askRetro() {
   busy.value = true;
@@ -167,7 +202,7 @@ async function loadHistory() {
   try {
     history.value = (await api("/board/memory/history", { project_id: props.projectId })).versions;
   } catch (err) {
-    error.value = err.message;
+    loadError.value = err.message;
   }
 }
 const toggleHistory = (event) => {
@@ -183,23 +218,20 @@ const startEdit = (role, at) => (editing.value = { ...role, at });
 async function saveRole() {
   const { at, ...role } = editing.value;
   const next = roles.value.map((r, i) => (i === at ? role : r));
-  if (await set({ roles: next }, `${role.name} saved. Sessions that start from now on use it.`)) editing.value = null;
+  await set({ roles: next }, `${role.name} saved. Sessions that start from now on use it.`, () => (editing.value = null));
 }
 
-const saveMemory = async () => {
-  const ok = await act(
+const saveMemory = () =>
+  act(
     () => api("/board/memory/write", { project_id: props.projectId, body: memoryEdit.value, based_on: memory.value.version }),
     memoryEdit.value.trim() ? "The memory is saved." : "The memory is cleared.",
+    () => (memoryEdit.value = null),
   );
-  if (ok) memoryEdit.value = null;
-};
 </script>
 
 <template>
   <div class="stack">
-    <SaveFeedback :error="error" :message="notice" :active="!editing && memoryEdit === null">
-      <DutyLink v-if="draftDutyId || retroDutyId" :project-id="projectId" :duty-id="retroDutyId || draftDutyId">See the duty</DutyLink>
-    </SaveFeedback>
+    <p v-if="loadError" class="notice notice--error" role="alert">{{ loadError }}</p>
 
     <p v-if="unsupported" class="notice">
       This DutyBoard is older than teams. Upgrade it — run <code class="mono">dutyboard</code> on a machine and accept the upgrade — then reload.
@@ -315,6 +347,9 @@ const saveMemory = async () => {
             <button type="button" :aria-expanded="askingDraft" @click="askingDraft = !askingDraft">Have an agent draft one for this board</button>
             <button v-if="inForce" type="button" class="link" @click="turnOff">Turn the team off</button>
           </div>
+          <p v-if="draftDutyId" class="small" style="margin: 0">
+            Drafting a team: <DutyLink :project-id="projectId" :duty-id="draftDutyId">see the duty</DutyLink>
+          </p>
         </fieldset>
 
         <div v-if="inForce" class="stack team__settings">
@@ -336,7 +371,10 @@ const saveMemory = async () => {
               </li>
             </ul>
           </details>
-          <div v-if="isOwner"><button type="button" :disabled="busy" @click="askRetro">Look back now</button></div>
+          <div v-if="isOwner" class="row">
+            <button type="button" :disabled="busy" @click="askRetro">Look back now</button>
+            <span v-if="retroDutyId" class="small">Looking back: <DutyLink :project-id="projectId" :duty-id="retroDutyId">see the duty</DutyLink></span>
+          </div>
         </div>
 
         <form v-if="isOwner && askingDraft" class="stack" @submit.prevent="requestDraft">
@@ -390,11 +428,9 @@ const saveMemory = async () => {
 
       </section>
     </template>
-    <p v-else-if="!error" class="muted" role="status">Loading…</p>
+    <p v-else-if="!loadError" class="muted" role="status">Loading…</p>
 
     <SidePanel v-if="editing" :label="`Edit ${editing.name || 'role'}`" @close="editing = null">
-      <SaveFeedback :error="error" />
-      <p v-if="error" class="notice notice--error">{{ error }}</p>
     <form class="stack" @submit.prevent="saveRole">
       <div class="field">
         <label for="role-name">Name</label>
@@ -417,6 +453,8 @@ const saveMemory = async () => {
         <textarea id="role-charter" v-model="editing.charter" rows="14" :maxlength="MAX_CHARTER" required class="mono" />
         <p class="hint">{{ editing.charter.length }} of {{ MAX_CHARTER }} characters. Given to every session that works as this role.</p>
       </div>
+      <!-- Beside the submit as well as in the toast: the panel stays open to fix it. -->
+      <p v-if="error" class="notice notice--error">{{ error }}</p>
       <div class="row">
         <button class="primary" type="submit" :disabled="busy">Save role</button>
         <button type="button" @click="editing = null">Cancel</button>
@@ -424,14 +462,14 @@ const saveMemory = async () => {
     </form>
     </SidePanel>
     <SidePanel v-if="memoryEdit !== null" label="Edit the team's memory" @close="memoryEdit = null">
-      <SaveFeedback :error="error" />
-      <p v-if="error" class="notice notice--error">{{ error }}</p>
     <form class="stack" @submit.prevent="saveMemory">
       <div class="field">
         <label for="memory-edit">Memory, in markdown</label>
         <textarea id="memory-edit" v-model="memoryEdit" autofocus rows="14" :maxlength="memory.max_chars" class="mono" />
         <p class="hint">{{ memoryEdit.length }} of {{ memory.max_chars }} characters. Saving it empty clears it. Never put a secret here: every member and every session reads it.</p>
       </div>
+      <!-- Beside the submit as well as in the toast: the panel stays open to fix it. -->
+      <p v-if="error" class="notice notice--error">{{ error }}</p>
       <div class="row">
         <button class="primary" type="submit" :disabled="busy">Save memory</button>
         <button type="button" @click="memoryEdit = null">Cancel</button>

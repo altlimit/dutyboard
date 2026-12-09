@@ -5,6 +5,8 @@ const props = defineProps({
   message: { type: String, default: "" },
   error: { type: String, default: "" },
   active: { type: Boolean, default: true },
+  // Bumped for each new event, so the same words said twice are shown and announced twice.
+  seq: { type: Number, default: 0 },
 });
 const text = ref("");
 const failed = ref(false);
@@ -12,7 +14,8 @@ const container = ref(null);
 let returnFocus = null;
 
 function focusScope() {
-  return container.value?.closest('dialog, [role="tabpanel"], main');
+  // The app's toast sits directly in the page or a panel; the page's main region is its scope.
+  return container.value?.closest('dialog, [role="tabpanel"], main') || document.getElementById("main");
 }
 
 function usableControl(target, scope) {
@@ -49,7 +52,7 @@ function dismiss() {
 
 // Keep live regions mounted before inserting text, including identical repeat saves.
 // There is no timeout: people can read at their own pace and dismiss when ready.
-watch(() => [props.message, props.error, props.active], async (_, __, onCleanup) => {
+watch(() => [props.message, props.error, props.active, props.seq], async (_, __, onCleanup) => {
   let cancelled = false;
   onCleanup(() => { cancelled = true; });
   text.value = "";
@@ -63,8 +66,10 @@ watch(() => [props.message, props.error, props.active], async (_, __, onCleanup)
 <template>
   <div ref="container" class="save-feedback" :class="{ 'save-feedback--visible': text }">
     <div class="notice" :class="{ 'notice--error': failed }">
-      <div role="status" aria-atomic="true">{{ !failed ? text : '' }}</div>
-      <div role="alert" aria-atomic="true">{{ failed ? text : '' }}</div>
+      <!-- The live regions stay mounted so text put in them is announced; the role comes with the text,
+           so an empty toast — the app's is on every page — is never counted as a status or an alert. -->
+      <div aria-live="polite" aria-atomic="true" tabindex="-1" :role="text && !failed ? 'status' : undefined">{{ !failed ? text : '' }}</div>
+      <div aria-live="assertive" aria-atomic="true" tabindex="-1" :role="text && failed ? 'alert' : undefined">{{ failed ? text : '' }}</div>
       <slot v-if="text && !failed" />
     </div>
     <button v-if="text" type="button" aria-label="Dismiss notification" @click="dismiss">✕</button>

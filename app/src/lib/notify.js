@@ -74,11 +74,14 @@ export async function disablePush() {
   if (!pushSupported) return;
   const reg = await navigator.serviceWorker.getRegistration("./");
   const sub = reg && (await reg.pushManager.getSubscription());
+  let untold = null;
   if (sub) {
-    await api("/push/unsubscribe", { endpoint: sub.endpoint }).catch(() => {});
+    // The device is turned off whatever the server says; a server not told is said, not swallowed.
+    await api("/push/unsubscribe", { endpoint: sub.endpoint }).catch((err) => (untold = err));
     await sub.unsubscribe();
   }
   pushOn.value = false;
+  if (untold) throw new Error(`Push is off on this device, but the server could not be told: ${untold.message || String(untold)}`);
 }
 
 export const sendTest = () => api("/push/test");

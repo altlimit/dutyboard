@@ -18,7 +18,7 @@ const props = defineProps({
 });
 const emit = defineEmits(["close"]);
 
-const { notes, review, loading, loaded, readError, error, clearing, removing, load, clearLink, remove } = useBoardNotes(() => props.projectId);
+const { notes, review, loading, loaded, readError, clearing, removing, load, clearLink, remove } = useBoardNotes(() => props.projectId);
 const showForm = ref(false);
 const body = ref(null);
 const addButton = ref(null);
@@ -39,6 +39,7 @@ async function openForm() {
   await nextTick();
   document.getElementById("note-title")?.focus();
 }
+// The composer says how it went in the toast, and has this list read again before it returns true.
 async function add() {
   if (await props.composer.save()) showForm.value = false;
 }
@@ -49,9 +50,8 @@ async function add() {
     <template #bar><button ref="addButton" type="button" class="primary" @click="openForm">Add note</button></template>
     <div ref="body" class="stack" @focusin="focusin" @focusout="focusout">
       <p v-if="readError" class="notice notice--error" role="alert">{{ readError }} <button type="button" class="link" @click="load">Try again</button></p>
-      <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
-      <p v-if="composer.error.value && !showForm" class="notice notice--error" role="alert">Your note was not saved: {{ composer.error.value }} <button type="button" class="link" @click="openForm">Open the draft</button></p>
-      <p v-if="composer.warning.value" class="notice notice--warn" role="status">{{ composer.warning.value }}</p>
+      <!-- Why is in the toast; this is the way back to the draft. -->
+      <p v-if="composer.error.value && !showForm" class="notice notice--error">Your note was not saved. <button type="button" class="link" @click="openForm">Open the draft</button></p>
       <p v-if="composer.saving.value && !showForm" class="muted" role="status">Saving your note…</p>
       <p v-if="loading" class="muted" role="status">Loading notes…</p>
       <p v-else-if="loaded && !notes.length" class="muted">Your notes board is empty. Add an idea, reference or file to get started.</p>

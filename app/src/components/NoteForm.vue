@@ -6,7 +6,8 @@ import SidePanel from "./SidePanel.vue";
 defineProps({ composer: { type: Object, required: true } });
 defineEmits(["save", "cancel"]);
 // Text fields are read-only and buttons aria-disabled while saving: disabling the control in hand drops
-// keyboard focus to the page. A second submit is refused by the composer.
+// keyboard focus to the page. A second submit is refused by the composer. A failed save is said in
+// the toast, which is drawn in this panel.
 </script>
 
 <template>
@@ -18,7 +19,6 @@ defineEmits(["save", "cancel"]);
       <ul v-if="composer.files.value.length"><li v-for="(file, i) in composer.files.value" :key="i">{{ file.name }} <button type="button" class="link" @click="composer.saving.value || composer.files.value.splice(i, 1)" :aria-disabled="composer.saving.value || undefined">Remove</button></li></ul>
       <p class="hint">You can also paste files here. Saving a note does not start work.</p>
       <p v-if="composer.upload.value" role="status">Uploading {{ composer.upload.value }}…</p>
-      <p v-if="composer.error.value" class="notice notice--error" role="alert">{{ composer.error.value }}</p>
       <div class="row"><button class="primary" :aria-disabled="composer.saving.value || undefined" :disabled="!composer.title.value.trim() || (!composer.brief.value.trim() && !composer.files.value.length)">{{ composer.saving.value ? 'Saving…' : 'Save note' }}</button><button type="button" :aria-disabled="composer.saving.value || undefined" @click="composer.saving.value || $emit('cancel')">Cancel</button></div>
     </form>
   </SidePanel>

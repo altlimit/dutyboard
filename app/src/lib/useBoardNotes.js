@@ -4,15 +4,17 @@ import { onUnmounted, ref, toValue, watch } from "vue";
 import { api, putSigned } from "./altengine.js";
 import { pastedFiles } from "./paste.js";
 import { announceDutyWrite, useDutyWrites } from "./useDutyPanel.js";
+import { toastError, toastOk } from "./toast.js";
 
 const noteListeners = new Set();
 
 /**
  * A note was added to a board. Its own live event is this tab's echo and is ignored, and the form that
  * saved it may be closed by the time it lands, so every list of that board that is open hears of it here.
+ * Resolves once each of those lists has read the board again.
  */
 export function announceNotesWrite(projectId) {
-  for (const listener of noteListeners) listener(projectId);
+  return Promise.all([...noteListeners].map((listener) => listener(projectId)));
 }
 
 /**
@@ -20,7 +22,8 @@ export function announceNotesWrite(projectId) {
  * being dragged), so the read cannot pull one from under the pointer.
  *
  * Only the newest read counts: a read taken before a write that lands after it would bring a
- * deleted note back.
+ * deleted note back. For the same reason a page that writes a note's fields itself (moving one) calls
+ * `wrote()` once the write is done, and no read started before then is applied to the notes.
  */
 export function useBoardNotes(projectId, { canApply = () => true } = {}) {
   const notes = ref([]);
@@ -34,10 +37,19 @@ export function useBoardNotes(projectId, { canApply = () => true } = {}) {
   const removing = ref(new Set());
   let generation = 0;
   let reads = 0;
+  let staleUpTo = 0;
+  let newest = null;
 
-  async function load() {
+  /** Read the board's notes. Resolves once they are on screen — this read's, or a later one's that overtook it. */
+  function load() {
+    newest = read();
+    return newest;
+  }
+  const wrote = () => (staleUpTo = reads);
+
+  async function read() {
     const board = generation;
-    const read = ++reads;
+    const seq = ++reads;
     const id = toValue(projectId);
     try {
       const rows = [];
@@ -48,15 +60,16 @@ export function useBoardNotes(projectId, { canApply = () => true } = {}) {
         cursor = res.cursor;
         latest = res.review;
       } while (cursor);
-      if (board !== generation || read !== reads) return;
-      if (canApply()) notes.value = rows;
+      if (board !== generation) return;
+      if (seq !== reads) return newest;
+      if (canApply() && seq > staleUpTo) notes.value = rows;
       review.value = latest;
       loaded.value = true;
       readError.value = "";
     } catch (err) {
-      if (board === generation && read === reads) readError.value = err.message;
+      if (board === generation && seq === reads) readError.value = err.message;
     } finally {
-      if (board === generation && read === reads) loading.value = false;
+      if (board === generation && seq === reads) loading.value = false;
     }
   }
 
@@ -71,7 +84,7 @@ export function useBoardNotes(projectId, { canApply = () => true } = {}) {
     clearing.value = new Set();
     removing.value = new Set();
   }
-  const heard = (id) => { if (id === toValue(projectId)) load(); };
+  const heard = (id) => (id === toValue(projectId) ? load() : undefined);
   noteListeners.add(heard);
   onUnmounted(() => { generation++; noteListeners.delete(heard); });
   useDutyWrites({
@@ -87,12 +100,12 @@ export function useBoardNotes(projectId, { canApply = () => true } = {}) {
     if (clearing.value.has(note.id)) return;
     const board = generation;
     clearing.value.add(note.id);
-    error.value = "";
     try {
       await api("/note/clear", { note_id: note.id });
       if (board === generation) await load();
     } catch (err) {
-      if (board === generation) error.value = err.message;
+      // The toast, not the top of the list, which may be far from the card.
+      if (board === generation) toastError(`Could not clear the link of "${note.title}": ${err.message}`);
     } finally {
       clearing.value.delete(note.id);
     }
@@ -104,21 +117,21 @@ export function useBoardNotes(projectId, { canApply = () => true } = {}) {
     if (!confirm(`Delete "${note.title}" and its thread? This cannot be undone.`)) return false;
     const board = generation;
     removing.value.add(note.id);
-    error.value = "";
     try {
       await api("/duty/delete", { duty_id: note.id });
       // Every list drops it on hearing this, and reads again, which also discards any read begun before.
       announceDutyWrite("deleted", note.id);
+      toastOk("Note deleted.");
       return true;
     } catch (err) {
-      if (board === generation) error.value = `Could not delete "${note.title}": ${err.message}`;
+      if (board === generation) toastError(`Could not delete "${note.title}": ${err.message}`);
       return false;
     } finally {
       removing.value.delete(note.id);
     }
   }
 
-  return { notes, review, loading, loaded, readError, error, clearing, removing, load, reset, clearLink, remove };
+  return { notes, review, loading, loaded, readError, error, clearing, removing, load, wrote, reset, clearLink, remove };
 }
 
 /**
@@ -184,8 +197,10 @@ export function useNoteComposer(projectId) {
   }
 
   /**
-   * Saves the note, then each file against it. True once the note exists, with `warning` naming any file
-   * that failed to upload; false when it was not saved, the draft kept and `error` saying why.
+   * Saves the note, then each file against it, then waits for the board's open lists to read it, so a
+   * form closed on `true` closes onto a list that has the note. True once the note exists, with `warning`
+   * naming any file that failed to upload; false when it was not saved, the draft kept and `error`
+   * saying why. Either way the toast says so too: the form may have been closed while it saved.
    */
   async function save() {
     if (saving.value) return false;
@@ -204,12 +219,18 @@ export function useNoteComposer(projectId) {
           failed.push(`${file.name}: ${err.message}`);
         }
       }
+      await announceNotesWrite(id);
       reset();
-      if (failed.length) warning.value = `Note saved, but some files failed. Open the note to retry: ${failed.join("; ")}`;
-      announceNotesWrite(id);
+      if (failed.length) {
+        warning.value = `Note saved, but some files failed. Open the note to retry: ${failed.join("; ")}`;
+        toastError(warning.value);
+      } else {
+        toastOk("Note saved.");
+      }
       return true;
     } catch (err) {
       error.value = err.message;
+      toastError(`Your note was not saved: ${err.message}`);
       return false;
     } finally {
       saving.value = false;

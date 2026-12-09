@@ -12,6 +12,7 @@ import ProfileForm from "../components/ProfileForm.vue";
 import NewRepoFields from "../components/NewRepoFields.vue";
 import BoardTable from "../components/BoardTable.vue";
 import SidePanel from "../components/SidePanel.vue";
+import { clearToast, toastError } from "../lib/toast.js";
 
 const router = useRouter();
 const route = useRoute();
@@ -82,7 +83,7 @@ watch([name, slug], () => {
 });
 
 async function create() {
-  error.value = "";
+  clearToast();
   if (forRunner.value && !profileForm.value.validateRepos()) return;
   creating.value = true;
   try {
@@ -103,17 +104,19 @@ async function create() {
         repoError = err.message;
       });
     }
+    // Straight to where the next step is: putting it on a machine, or minting a token. The panel
+    // stays open, saying "Creating…", until that page (loaded on demand) is there to replace it.
+    const query = { created: forRunner.value ? "runner" : "token", ...(repoError ? { repo_error: repoError } : {}) };
+    await router.push({ name: "settings", params: { projectId: res.project_id }, query });
     name.value = "";
     slug.value = "";
     profile.value = profileDraft();
     creatingRepo.value = false;
     newRepo.value = newRepoDraft("", machines.value);
     showForm.value = false;
-    // Straight to where the next step is: putting it on a machine, or minting a token.
-    const query = { created: forRunner.value ? "runner" : "token", ...(repoError ? { repo_error: repoError } : {}) };
-    router.push({ name: "settings", params: { projectId: res.project_id }, query });
   } catch (err) {
-    error.value = err.message;
+    // Said in the toast, which is drawn in the panel: the form is long, and its top is far from Create.
+    toastError(err);
   } finally {
     creating.value = false;
   }
@@ -162,7 +165,6 @@ watch(
     <!-- In a panel over the page, like "Add duty": someone who already has boards came here to open
          one, and a form that opens in the page pushes what they came for down. -->
     <SidePanel v-if="showForm" label="New board" @close="showForm = false">
-    <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
     <form class="stack" @submit.prevent="create">
       <div class="field">
         <label for="b-name">Name</label>

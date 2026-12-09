@@ -13,6 +13,7 @@ import SidePanel from "../components/SidePanel.vue";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
 import { AGENTS, runnerLimited, runStateLabel, readinessStatus } from "../lib/runners.js";
 import { boardSecretEntries, machineSecrets } from "../lib/secrets.js";
+import { toastError, toastOk } from "../lib/toast.js";
 import { CONSOLE_VERSION, deployLink, differs, releaseStatus, serviceVersion } from "../lib/version.js";
 
 // Your machines: the computers running `dutyboard` for you, what each is working on, and the
@@ -21,9 +22,9 @@ import { CONSOLE_VERSION, deployLink, differs, releaseStatus, serviceVersion } f
 const machines = ref([]);
 const boards = ref([]);
 const loading = ref(true);
-const error = ref("");
+// Why the list could not be read. What an action did, or why it failed, goes to the toast instead.
+const loadError = ref("");
 const busy = ref(false);
-const notice = ref("");
 const setupFor = ref({}); // machine_id → { project_id, path }
 
 // Console and function are one product; machines have an independent release stream.
@@ -119,16 +120,37 @@ const unneeded = (m) => (m.links.length ? readiness(m).filter((it) => !it.needed
 
 // Installs and sign-ins asked for from here, followed until they finish: an open one shows on its
 // checklist line — the link to open, the code to enter, a field for what to paste back.
-const following = ref({}); // request_id → request
-const toolRequest = (m, key) =>
-  Object.values(following.value).find((r) => r.machine_id === m.machine_id && r.tool === key) ||
-  (m.requests || []).find((r) => r.tool === key && followed(r));
+// One that finishes stays here, marked, until a read of the machines shows what it changed.
+const following = ref({}); // request_id → request (+ finished_at, once done or failed)
+const isOpen = (r) => !!r && (r.status === "pending" || r.status === "running");
+const toolRequest = (m, key) => {
+  const mine = Object.values(following.value).filter((r) => r.machine_id === m.machine_id && r.tool === key);
+  return mine.find(isOpen) || mine[0] || (m.requests || []).find((r) => r.tool === key && followed(r));
+};
+/** What a finished request did, as its checklist line says it until it is dropped. */
+const finishedLabel = (r) => (r.status === "done" ? `Done: ${r.result}.` : r.result || "It did not work.");
+// A machine reports what a request changed on its next readiness check, a moment after the request
+// itself finishes: the line says Done until a read started that long after shows it.
+const SETTLE_MS = 2500;
+// A finished install or sign-in whose item still reads as to-do is held this long at most.
+const SETTLE_MAX_MS = 15_000;
+/** Whether a finished request can go, given a read of the machines that started at `startedAt`. */
+function settled(r, startedAt) {
+  const waited = startedAt - r.finished_at;
+  if (waited < SETTLE_MS) return false;
+  if (r.status !== "done" || waited >= SETTLE_MAX_MS) return true;
+  const m = machines.value.find((mm) => mm.machine_id === r.machine_id);
+  const item = m && readiness(m).find((it) => it.key === r.tool);
+  return !item || item.state !== "todo";
+}
+// request_id → how many times it was changed here; a poll that read it before a change does not undo it.
+const edits = {};
 /** What a request under way is doing, as its checklist line says it. */
 const workLabel = (r) => ({ install_tool: "Installing", mcp_secrets: "Storing them", board_secrets: "Storing them" })[r.kind] || "Signing in";
 /** Secrets sent from here are followed like an install or a sign-in, until the machine says they are stored. */
 function secretsRequested(m, request) {
   following.value = { ...following.value, [request.request_id]: request };
-  notice.value = `Sent to ${m.name}, encrypted. It says here when they are stored.`;
+  toastOk(`Sent to ${m.name}, encrypted. It says here when they are stored.`);
 }
 const pasted = ref({}); // request_id → value
 const openSetups = (m) => (m.requests || []).filter((r) => r.kind === "setup" || r.kind === "create_repo");
@@ -137,14 +159,12 @@ async function toolWork(m, it, kind) {
   const verb = kind === "install_tool" ? "Install" : it.key === "deploy_key" ? "Connect altengine for" : "Sign in to";
   if (kind === "install_tool" && !confirm(`Install ${it.label} on ${m.name}? It runs ${it.label}'s own installer there, as you.`)) return;
   busy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     const { request } = await api("/machine/request", { machine_id: m.machine_id, kind, tool: it.key });
     following.value = { ...following.value, [request.request_id]: request };
-    notice.value = `${verb} ${it.label}: asked ${m.name}.${kind === "sign_in" ? " The link to open shows here in a moment." : ""}`;
+    toastOk(`${verb} ${it.label}: asked ${m.name}.${kind === "sign_in" ? " The link to open shows here in a moment." : ""}`);
   } catch (err) {
-    error.value = err.message;
+    toastError(err);
   } finally {
     busy.value = false;
   }
@@ -154,43 +174,57 @@ async function sendInput(r) {
   const value = (pasted.value[r.request_id] || "").trim();
   if (!value) return;
   busy.value = true;
-  error.value = "";
   try {
     await api("/machine/request/input", { request_id: r.request_id, value });
     pasted.value = { ...pasted.value, [r.request_id]: "" };
-    following.value = { ...following.value, [r.request_id]: { ...r, prompt: { ...r.prompt, needs_input: false, message: "Sent — signing in…" } } };
+    const now = following.value[r.request_id] || r;
+    edits[r.request_id] = (edits[r.request_id] || 0) + 1;
+    following.value = { ...following.value, [r.request_id]: { ...now, prompt: { ...now.prompt, needs_input: false, message: "Sent — signing in…" } } };
   } catch (err) {
-    error.value = err.message;
+    toastError(err);
   } finally {
     busy.value = false;
   }
 }
 
+let polling = false;
 async function follow() {
-  const open = Object.values(following.value).filter((r) => r.status === "pending" || r.status === "running");
-  if (!open.length) return;
-  const next = { ...following.value };
-  let finished = false;
-  await Promise.all(
+  const open = Object.values(following.value).filter(isOpen);
+  if (!open.length || polling) return;
+  polling = true;
+  const read = await Promise.all(
     open.map(async (r) => {
+      const at = edits[r.request_id] || 0;
       try {
         const { request } = await api("/machine/request/get", { request_id: r.request_id });
-        // A value just sent is not shown as asked for again while the machine picks it up.
-        if (r.prompt && r.prompt.message === "Sent — signing in…" && request.prompt && request.prompt.needs_input) request.prompt = r.prompt;
-        next[r.request_id] = request;
-        if (request.status === "done" || request.status === "failed") {
-          finished = true;
-          if (request.status === "done") notice.value = `Done: ${request.result}.`;
-          else error.value = request.result || "It did not work.";
-          delete next[r.request_id];
-        }
+        return { id: r.request_id, at, request };
       } catch {
-        /* the next pass tries again */
+        return null; // the next pass tries again
       }
     }),
-  );
+  ).finally(() => (polling = false));
+  // Merged into the requests as they are now, not as they were when the reads went out: one changed
+  // here meanwhile (a code just sent) keeps that change until the next pass reads it again.
+  const next = { ...following.value };
+  let finished = false;
+  for (const got of read) {
+    if (!got) continue;
+    const { id, at, request } = got;
+    const now = next[id];
+    if (!now || !isOpen(now) || (edits[id] || 0) !== at) continue;
+    // A value just sent is not shown as asked for again while the machine picks it up.
+    if (now.prompt && now.prompt.message === "Sent — signing in…" && request.prompt && request.prompt.needs_input) request.prompt = now.prompt;
+    if (request.status === "done" || request.status === "failed") {
+      finished = true;
+      if (request.status === "done") toastOk(`Done: ${request.result}.`);
+      else toastError(request.result || "It did not work.");
+      next[id] = { ...request, finished_at: Date.now() };
+    } else {
+      next[id] = request;
+    }
+  }
   following.value = next;
-  if (finished) setTimeout(() => load({ quiet: true }), 2500);
+  if (finished) setTimeout(() => load({ quiet: true }), SETTLE_MS);
 }
 
 function checkAgain(m) {
@@ -207,39 +241,62 @@ function dropRun(dutyId) {
 const rereadRuns = () => load({ quiet: true });
 useDutyWrites({ changed: rereadRuns, deleted: dropRun });
 
-async function load({ quiet = false } = {}) {
+let loadSeq = 0;
+let latest = null;
+/** Read the machines and boards. Quiet keeps what is on screen until the answer replaces it. */
+function load(opts) {
+  latest = read(opts);
+  return latest;
+}
+async function read({ quiet = false } = {}) {
+  const seq = ++loadSeq;
+  const startedAt = Date.now();
   if (!quiet) loading.value = true;
-  error.value = "";
   try {
     const [m, b] = await Promise.all([api("/machines/list"), api("/projects/list")]);
+    // A read overtaken by a later one — the 10 s refresh by an action's — would put back what the
+    // action changed: wait for the later one instead.
+    if (seq !== loadSeq) return latest;
+    loadError.value = "";
     machines.value = m.machines || [];
     boards.value = [...(b.projects || []), ...(b.shared || [])];
     // An install or sign-in already under way — asked for in another tab, or before a reload — is
-    // followed like one asked for here.
-    const add = {};
-    for (const mm of machines.value) {
-      for (const r of mm.requests || []) {
-        if (followed(r) && !following.value[r.request_id]) add[r.request_id] = r;
+    // followed like one asked for here. One finished here goes once this read shows what it changed.
+    const next = { ...following.value };
+    let changed = false;
+    for (const [id, r] of Object.entries(next)) {
+      if (r.finished_at && settled(r, startedAt)) {
+        delete next[id];
+        changed = true;
       }
     }
-    if (Object.keys(add).length) following.value = { ...following.value, ...add };
+    for (const mm of machines.value) {
+      for (const r of mm.requests || []) {
+        if (followed(r) && !following.value[r.request_id]) {
+          next[r.request_id] = r;
+          changed = true;
+        }
+      }
+    }
+    if (changed) following.value = next;
   } catch (err) {
-    error.value = err.message;
+    if (seq === loadSeq) loadError.value = err.message;
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
+/** Run a write, then read what it changed — quietly: open tabs, drafts and focus stay — then say so. */
 async function act(fn, message) {
   busy.value = true;
-  error.value = "";
-  notice.value = "";
   try {
     await fn();
-    notice.value = message || "";
-    await load();
+    await load({ quiet: true });
+    if (message) toastOk(message);
+    return true;
   } catch (err) {
-    error.value = err.message;
+    toastError(err);
+    return false;
   } finally {
     busy.value = false;
   }
@@ -265,24 +322,35 @@ function unlink(m, link) {
   act(() => api("/machines/unlink", { machine_id: m.machine_id, project_id: link.project_id }), `${m.name} no longer works ${link.project_id}.`);
 }
 
-function requestSetup(m) {
-  const req = setupFor.value[m.machine_id] || {};
-  act(
-    () => api("/machine/request", { machine_id: m.machine_id, project_id: req.project_id }),
-    `Asked ${m.name} to work ${req.project_id}. If it is online it clones the repository and starts within a minute.`,
+async function requestSetup(m) {
+  const project = draft(m).project_id;
+  const ok = await act(
+    () => api("/machine/request", { machine_id: m.machine_id, project_id: project }),
+    `Asked ${m.name} to work ${project}. If it is online it clones the repository and starts within a minute.`,
   );
-  setupFor.value[m.machine_id] = {};
+  // A failed ask keeps the board chosen, to try again.
+  if (ok) setupFor.value = { ...setupFor.value, [m.machine_id]: { project_id: "", path: "" } };
+}
+
+/** A setting saved as it changes. Its field is bound one way, so it is set back to what is saved after. */
+async function saveSetting(m, field, value, el) {
+  await update(m, { [field]: value }, "Saved.");
+  const saved = machines.value.find((mm) => mm.machine_id === m.machine_id) || m;
+  el.value = saved[field];
 }
 
 const draft = (m) => (setupFor.value[m.machine_id] ||= { project_id: "", path: "" });
 const unlinkedBoards = (m) => boards.value.filter((b) => !m.links.some((l) => l.project_id === b.project_id));
 
+// Said on the button that copied, beside what was copied.
+const copied = ref("");
 async function copy(text) {
   try {
     await navigator.clipboard.writeText(text);
-    notice.value = "Copied.";
+    copied.value = text;
+    setTimeout(() => copied.value === text && (copied.value = ""), 1500);
   } catch {
-    /* selectable on screen anyway */
+    toastError("Could not copy — select it on screen instead.");
   }
 }
 
@@ -326,8 +394,7 @@ onUnmounted(() => {
       <button type="button" class="primary" @click="pairing = true">Pair a machine</button>
     </div>
 
-    <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
-    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <p v-if="loadError" class="notice notice--error" role="alert">{{ loadError }}</p>
     <p v-if="loading" class="muted" role="status">Loading…</p>
 
     <section v-else-if="!machines.length" class="panel stack" aria-labelledby="first-h">
@@ -413,24 +480,25 @@ onUnmounted(() => {
                   <p v-if="it.detail" class="small" style="margin: 0.1rem 0 0">{{ it.detail }}</p>
                   <p v-if="it.fix && it.state !== 'ok' && !toolRequest(m, it.key)" class="small" style="margin: 0.2rem 0 0">
                     On {{ m.name }}: <code class="mono">{{ it.fix }}</code>
-                    <button type="button" class="link small" @click="copy(it.fix)">Copy</button>
+                    <button type="button" class="link small" @click="copy(it.fix)">{{ copied === it.fix ? "Copied" : "Copy" }}</button>
                   </p>
                   <p v-else-if="it.fix && it.state === 'ok'" class="small muted" style="margin: 0.2rem 0 0">Worth doing: <code class="mono">{{ it.fix }}</code></p>
 
                   <div v-if="toolRequest(m, it.key)" class="ready__work stack">
                     <template v-for="r in [toolRequest(m, it.key)]" :key="r.request_id">
-                      <p class="small" style="margin: 0" role="status">
+                      <p v-if="r.finished_at" class="small" style="margin: 0" role="status">{{ finishedLabel(r) }}</p>
+                      <p v-else class="small" style="margin: 0" role="status">
                         {{ workLabel(r) }}…
                         <span class="muted">{{ r.status === "pending" ? `waiting for ${m.name} to start` : "" }}</span>
                       </p>
-                      <template v-if="r.prompt && r.prompt.url">
+                      <template v-if="!r.finished_at && r.prompt && r.prompt.url">
                         <p class="small" style="margin: 0">{{ r.prompt.message }}</p>
                         <p style="margin: 0">
                           <a :href="r.prompt.url" target="_blank" rel="noopener noreferrer" class="btn">{{ r.tool === "deploy_key" ? "Open altengine" : "Open the sign-in page" }}</a>
                         </p>
                         <p v-if="r.prompt.code" style="margin: 0">
                           Code: <code class="mono ready__code">{{ r.prompt.code }}</code>
-                          <button type="button" class="link small" @click="copy(r.prompt.code)">Copy</button>
+                          <button type="button" class="link small" @click="copy(r.prompt.code)">{{ copied === r.prompt.code ? "Copied" : "Copy" }}</button>
                         </p>
                         <form v-if="r.prompt.needs_input" class="row" @submit.prevent="sendInput(r)">
                           <label class="sr-only" :for="`paste-${r.request_id}`">{{ r.tool === "deploy_key" ? "Address the page ended on" : "Code from the sign-in page" }}</label>
@@ -549,8 +617,8 @@ onUnmounted(() => {
               :secrets="secretsOf(m).missing"
               :stored="secretsOf(m).stored"
               :board-secrets="secretsOf(m).board"
-              :storing="!!toolRequest(m, 'mcp_secrets')"
-              :storing-board="!!toolRequest(m, 'board_secrets')"
+              :storing="isOpen(toolRequest(m, 'mcp_secrets'))"
+              :storing-board="isOpen(toolRequest(m, 'board_secrets'))"
               :disabled="busy"
               @requested="secretsRequested(m, $event)"
             />
@@ -563,12 +631,20 @@ onUnmounted(() => {
           <section v-else :id="`mpanel-${m.machine_id}-settings`" role="tabpanel" :aria-labelledby="`mtab-${m.machine_id}-settings`" tabindex="0" class="stack">
             <div class="field">
               <label :for="`s-max-${m.machine_id}`">Sessions at once</label>
-              <input :id="`s-max-${m.machine_id}`" type="number" min="1" max="10" :value="m.max_sessions" @change="update(m, { max_sessions: Number($event.target.value) }, 'Saved.')" />
+              <input
+                :id="`s-max-${m.machine_id}`"
+                type="number"
+                min="1"
+                max="10"
+                :value="m.max_sessions"
+                :disabled="busy"
+                @change="saveSetting(m, 'max_sessions', Number($event.target.value), $event.target)"
+              />
               <p class="hint">Across every board. Claude's plan limits are shared, so more sessions use them up faster.</p>
             </div>
             <div class="field">
               <label :for="`s-remote-${m.machine_id}`">Setups asked for here</label>
-              <select :id="`s-remote-${m.machine_id}`" :value="m.remote_setup" @change="update(m, { remote_setup: $event.target.value }, 'Saved.')">
+              <select :id="`s-remote-${m.machine_id}`" :value="m.remote_setup" :disabled="busy" @change="saveSetting(m, 'remote_setup', $event.target.value, $event.target)">
                 <option value="auto">Happen automatically</option>
                 <option value="ask">Wait for someone at the machine</option>
               </select>
@@ -614,7 +690,7 @@ onUnmounted(() => {
         <p class="muted" style="margin: 0">Machine CLI versions are independent of the console and board.</p>
         <p style="margin: 0">
           API URL, for pairing a machine: <code class="mono">{{ config.api }}</code>
-          <button type="button" class="link small" @click="copy(config.api)">Copy</button>
+          <button type="button" class="link small" @click="copy(config.api)">{{ copied === config.api ? "Copied" : "Copy" }}</button>
         </p>
       </div>
     </details>

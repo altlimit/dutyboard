@@ -3,7 +3,9 @@ import { ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import NavBar from "./components/NavBar.vue";
 import UpdateNotice from "./components/UpdateNotice.vue";
+import SaveFeedback from "./components/SaveFeedback.vue";
 import { signedIn } from "./lib/session.js";
+import { clearStaleToast, toast, toastTarget } from "./lib/toast.js";
 
 const route = useRoute();
 const main = ref(null);
@@ -14,6 +16,8 @@ watch(
   () => route.path,
   () => main.value && main.value.focus(),
 );
+// Another page: an old result no longer describes it. One the navigating action just set stays.
+watch(() => route.fullPath, () => clearStaleToast());
 </script>
 
 <template>
@@ -24,4 +28,7 @@ watch(
     <!-- A duty's pending writes belong to this visit, even when they finish after navigation. -->
     <router-view :key="route.name === 'duty' ? route.path : undefined" />
   </main>
+  <Teleport :to="toastTarget">
+    <SaveFeedback :message="toast.message" :error="toast.error" :seq="toast.seq" />
+  </Teleport>
 </template>

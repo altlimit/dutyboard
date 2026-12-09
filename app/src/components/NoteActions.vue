@@ -27,7 +27,8 @@ async function load(append = false) {
 }
 async function clearLink() {
   clearing.value = true; error.value = "";
-  try { await api("/note/clear", { note_id: props.note.key }); emit("changed"); }
+  // Cleared here at once: the parent's re-read that reloads this lands later.
+  try { await api("/note/clear", { note_id: props.note.key }); linked.value = false; emit("changed"); }
   catch (err) { error.value = err.message; }
   finally { clearing.value = false; }
 }

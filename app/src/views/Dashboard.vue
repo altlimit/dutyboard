@@ -16,7 +16,7 @@ import DutyDrawer from "../components/DutyDrawer.vue";
 import ScheduleDrawer from "../components/ScheduleDrawer.vue";
 import { plainClick } from "../lib/clicks.js";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
-import { markAllRead, unreadReports, unreadTotal, useReportsRead } from "../lib/reports.js";
+import { markAllRead, unreadReports, unreadTotal, useReportsRead, useUnreadAfterReads } from "../lib/reports.js";
 import UnreadReports from "../components/UnreadReports.vue";
 
 /** Questions agents have asked, across every board, longest-waiting first. */
@@ -77,7 +77,9 @@ const reports = ref(null);
 const reportsError = ref("");
 const REPORTS_SHOWN = 8;
 let reportsRead = 0;
-const unreadCount = computed(() => unreadTotal(unread.value));
+// Less what was read here since the count, until it is counted again.
+const { counted: unreadNow, heard } = useUnreadAfterReads(unread, reports);
+const unreadCount = computed(() => unreadTotal(unreadNow.value));
 const unreadList = ref(null);
 
 /** The list, read again each time the counts are: it asks only the boards they say have any. */
@@ -95,7 +97,12 @@ async function loadReports() {
 }
 watch([unread, loading], loadReports);
 // A report read anywhere in this tab, in the panel or with a button, comes off the list and the count.
-useReportsRead({ changed: loadStatus });
+useReportsRead({
+  changed(read) {
+    heard(read);
+    loadStatus();
+  },
+});
 
 // A report opened in the panel is read, so the link that opened it can be gone by the time the panel
 // closes, and focus falls to the page. It goes to the report that took the link's place instead.
@@ -243,7 +250,7 @@ const runNote = (d) => noteFor(runs.value[d.key]);
               class="link small"
               :aria-disabled="markingAll || undefined"
               @click="readAll"
-            >Mark all read</button>
+            >{{ markingAll ? "Marking…" : "Mark all read" }}</button>
           </div>
           <p v-if="markAllError" class="notice notice--error" role="alert">{{ markAllError }}</p>
           <UnreadReports ref="unreadList" :reports="reports" :name-of="nameOf" :error="reportsError || unreadError" />

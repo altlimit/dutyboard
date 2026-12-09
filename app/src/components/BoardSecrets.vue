@@ -8,6 +8,7 @@
 // The MCP servers' secrets are listed below them with the rows the MCP servers tab uses.
 import { computed, ref } from "vue";
 import { api } from "../lib/altengine.js";
+import { toastError } from "../lib/toast.js";
 import {
   MAX_BOARD_SECRETS,
   MAX_SECRET_NOTE,
@@ -77,7 +78,6 @@ function requested(m, request) {
 const draft = ref({ name: "", as: "env", note: "" });
 const addError = ref("");
 const saving = ref(false);
-const saveError = ref("");
 
 const sameSecret = (a, b) => a.as === b.as && (a.note || "") === (b.note || "");
 const readBoard = () => api("/board/profile", { project_id: props.board });
@@ -85,33 +85,32 @@ const readBoard = () => api("/board/profile", { project_id: props.board });
 /**
  * Apply `change` to the board's secrets as they are now, and save that with the profile's `updated_at`,
  * so the function refuses it if someone else saved in between. `change(list)` answers `{ secrets }`, or
- * `{ error }` when it no longer applies — the page is then shown the board's list. Answers whether it saved.
+ * `{ error }` when it no longer applies — the page is then shown the board's list. A refusal goes to
+ * `failed`: beside the Add form for an add, the toast otherwise. `done` runs before the page says it saved.
  */
-async function save(change, { added = false, refused = (message) => (saveError.value = message) } = {}) {
+async function save(change, { added = false, failed = toastError, done } = {}) {
   saving.value = true;
-  saveError.value = "";
   try {
     const now = await readBoard();
     const secrets = (now.profile && now.profile.secrets) || [];
     const out = change(secrets);
     if (out.error) {
       emit("read", now);
-      refused(out.error);
-      return false;
+      failed(out.error);
+      return;
     }
     const behind = changedElsewhere(props.secrets, secrets, sameSecret);
     const view = await api("/projects/profile", { project_id: props.board, profile: { secrets: out.secrets }, updated_at: stampOf(now) });
+    if (done) done();
     emit("saved", view, { added, behind });
-    return true;
   } catch (err) {
     if (err.status !== 409) {
-      saveError.value = err.message;
-      return false;
+      failed(err.message);
+      return;
     }
     const now = await readBoard().catch(() => null);
     if (now) emit("read", now);
-    saveError.value = "Someone else changed this board's secrets at the same moment, so nothing was saved. The list shows what the board has now; make your change again.";
-    return false;
+    failed("Someone else changed this board's secrets at the same moment, so nothing was saved. The list shows what the board has now; make your change again.");
   } finally {
     saving.value = false;
   }
@@ -123,9 +122,11 @@ async function add() {
   addError.value = out.error || "";
   if (out.error) return;
   const typed = { ...draft.value };
-  if (await save((secrets) => addBoardSecret(secrets, typed), { added: true, refused: (message) => (addError.value = message) })) {
-    draft.value = { name: "", as: typed.as, note: "" };
-  }
+  await save((secrets) => addBoardSecret(secrets, typed), {
+    added: true,
+    failed: (message) => (addError.value = message),
+    done: () => (draft.value = { name: "", as: typed.as, note: "" }),
+  });
 }
 
 async function remove(s) {
@@ -150,8 +151,6 @@ const example = computed(() => (props.secrets[0] ? props.secrets[0].name : "NPM_
         names; each machine that works it keeps the values, sent there encrypted for that machine alone.
         <template v-if="!owner">Only the owner names them; you set their values on machines of your own.</template>
       </p>
-
-      <p v-if="saveError" class="notice notice--error small" role="alert" style="margin: 0">{{ saveError }}</p>
 
       <template v-if="secrets.length">
         <p v-if="!machines.length" class="small muted" style="margin: 0">

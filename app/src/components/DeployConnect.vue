@@ -90,28 +90,36 @@ async function sendInput(r) {
 async function follow() {
   const open = Object.values(following.value).filter((r) => r.status === "pending" || r.status === "running");
   if (!open.length) return;
-  const next = { ...following.value };
-  let finished = false;
+  const updates = {};
+  const failed = [];
+  const done = [];
   await Promise.all(
     open.map(async (r) => {
       try {
         const { request } = await api("/machine/request/get", { request_id: r.request_id });
         if (r.prompt && r.prompt.message === SENT && request.prompt && request.prompt.needs_input) request.prompt = r.prompt;
-        next[r.request_id] = request;
-        if (request.status === "done" || request.status === "failed") {
-          finished = true;
-          if (request.status === "done") notice.value = `Done: ${request.result}.`;
-          else error.value = request.result || "It did not work.";
-          delete next[r.request_id];
-        }
+        if (request.status === "failed") failed.push(request);
+        else updates[r.request_id] = request;
+        if (request.status === "done") done.push(request);
       } catch {
         /* the next pass tries again */
       }
     }),
   );
+  // Onto the list as it is now, not as it was when this pass began: another pass may have changed it.
+  const next = { ...following.value, ...updates };
+  for (const r of failed) delete next[r.request_id];
   following.value = next;
-  // Its checklist line changes once it has checked itself again.
-  if (finished) setTimeout(load, 2500);
+  if (failed.length) error.value = failed[failed.length - 1].result || "It did not work.";
+  if (!done.length) return;
+  // Its checklist line changes once it has checked itself again. Until the machines are read again a
+  // finished request stays in its row: dropped sooner, the row would say "not connected" for a moment.
+  await new Promise((resolve) => setTimeout(resolve, 2500));
+  await load();
+  const rest = { ...following.value };
+  for (const r of done) delete rest[r.request_id];
+  following.value = rest;
+  notice.value = `Done: ${done[done.length - 1].result}.`;
 }
 
 let timer = null;
@@ -146,9 +154,10 @@ onUnmounted(() => clearInterval(timer));
           <div v-if="requestOf(m)" class="ready__work stack">
             <template v-for="r in [requestOf(m)]" :key="r.request_id">
               <p class="small" style="margin: 0" role="status">
-                Connecting… <span class="muted">{{ r.status === "pending" ? `waiting for ${m.name} to start` : "" }}</span>
+                {{ r.status === "done" ? "Connected — checking it…" : "Connecting…" }}
+                <span class="muted">{{ r.status === "pending" ? `waiting for ${m.name} to start` : "" }}</span>
               </p>
-              <template v-if="r.prompt && r.prompt.url">
+              <template v-if="r.prompt && r.prompt.url && r.status !== 'done'">
                 <p class="small" style="margin: 0">{{ r.prompt.message }}</p>
                 <p style="margin: 0">
                   <a :href="r.prompt.url" target="_blank" rel="noopener noreferrer" class="btn">Open altengine</a>

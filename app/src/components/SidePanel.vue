@@ -5,6 +5,7 @@
 // A native modal dialog: focus stays inside while it is open, Escape or a click outside closes it,
 // and whatever opened it gets focus back.
 import { onBeforeUnmount, onMounted, onUnmounted, ref } from "vue";
+import { panelClosed, panelOpened } from "../lib/toast.js";
 
 const props = defineProps({
   label: { type: String, required: true },
@@ -18,9 +19,14 @@ let openingPanel = null;
 onMounted(() => {
   openingPanel = document.activeElement?.closest("dialog.side");
   dialog.value.showModal();
+  // The app's toast is drawn in the innermost open panel: outside it, the modal makes it inert.
+  panelOpened(dialog.value);
 });
 // Close while still attached so the browser removes the modal and restores its opener's focus.
-onBeforeUnmount(() => dialog.value.close());
+onBeforeUnmount(() => {
+  panelClosed(dialog.value);
+  dialog.value.close();
+});
 onUnmounted(() => {
   // With no surviving opener, focus can fall to BODY when the child leaves the DOM.
   if (openingPanel?.open && document.activeElement === document.body) {

@@ -12,7 +12,7 @@ import { boardColor, waitingBehind } from "../lib/team.js";
 import { provideOfficeQuestions } from "../lib/officeQuestions.js";
 import { useBoards } from "../lib/useBoards.js";
 import { useDutyPanel, useDutyWrites } from "../lib/useDutyPanel.js";
-import { unreadReports, unreadTotal, useReportsRead } from "../lib/reports.js";
+import { unreadReports, unreadTotal, useReportsRead, useUnreadAfterReads } from "../lib/reports.js";
 import OfficeBuilding from "../components/OfficeBuilding.vue";
 import OfficeDisplay from "../components/OfficeDisplay.vue";
 import OfficeRoom from "../components/OfficeRoom.vue";
@@ -133,7 +133,9 @@ const reports = ref(null);
 const reportsError = ref("");
 const REPORTS_SHOWN = 8;
 let reportsRead = 0;
-const unreadCount = computed(() => unreadTotal(unread.value));
+// Less what was read here since the count, until it is counted again.
+const { counted: unreadNow, heard } = useUnreadAfterReads(unread, reports);
+const unreadCount = computed(() => unreadTotal(unreadNow.value));
 const unreadList = ref(null);
 
 /** The list, read again each time the counts are, as on the Dashboard: it asks only the boards they
@@ -153,7 +155,12 @@ async function loadReports() {
 watch([unread, loading], loadReports);
 // A report read anywhere in this tab, in the panel or with a button, is counted again, and the list
 // follows the count.
-useReportsRead({ changed: loadUnread });
+useReportsRead({
+  changed(read) {
+    heard(read);
+    loadUnread();
+  },
+});
 
 // A report opened in the panel is read, so the link that opened it can be gone by the time the panel
 // closes, and focus falls to the page. It goes to the report that took the link's place instead.
@@ -203,8 +210,7 @@ function onEvent(frame) {
 }
 /** A duty deleted or changed in the panel. Its live event is this tab's echo and never arrives, so read again here. */
 function rereadDuties() {
-  loadStatus();
-  loadOffice();
+  return Promise.all([loadStatus(), loadOffice()]);
 }
 useDutyWrites({ changed: rereadDuties, deleted: rereadDuties, answered: rereadDuties });
 function watchLive() {
@@ -247,7 +253,7 @@ onUnmounted(() => {
           </p>
           <div class="row">
             <button v-if="officeLoaded" type="button" @click="enter">Full screen</button>
-            <QuickDuty ref="quick" :boards="officeBoards" @added="loadOffice" />
+            <QuickDuty ref="quick" :boards="officeBoards" @added="rereadDuties" />
           </div>
         </div>
         <p v-if="!officeLoaded" class="muted" role="status">Opening the office…</p>

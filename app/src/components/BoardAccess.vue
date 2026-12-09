@@ -1,7 +1,7 @@
 <script setup>
-import SaveFeedback from "./SaveFeedback.vue";
 import { computed, ref, watch } from "vue";
 import { api } from "../lib/altengine.js";
+import { useToast } from "../lib/toast.js";
 const props = defineProps({ projectId: { type: String, required: true }, owner: Boolean });
 const incoming = ref([]);
 const outgoing = ref([]);
@@ -10,8 +10,9 @@ const source = ref("");
 const level = ref("read");
 const busy = ref(false);
 const loading = ref(false);
-const error = ref("");
-const notice = ref("");
+// Changes report through the app's toast; a failed read is said here and leaves the toast alone.
+const { notice, error } = useToast();
+const loadError = ref("");
 const levels = [
   { key: "read", label: "READ — duties, notes, files, rules and schedules" },
   { key: "write", label: "WRITE — read and file duties" },
@@ -22,7 +23,7 @@ let generation = 0;
 async function load() {
   const current = ++generation;
   loading.value = true;
-  error.value = "";
+  loadError.value = "";
   try {
     const links = await api("/board/access/list", { project_id: props.projectId });
     if (current !== generation) return;
@@ -39,28 +40,35 @@ async function load() {
     } while (cursor);
     boards.value = [...new Map(all.map(b => [b.project_id, b])).values()];
     if (!choices.value.some(b => b.project_id === source.value)) source.value = choices.value[0]?.project_id || "";
-  } catch (err) { if (current === generation) error.value = err.message; }
+  } catch (err) { if (current === generation) loadError.value = err.message; }
   finally { if (current === generation) loading.value = false; }
 }
-watch(() => props.projectId, () => { notice.value = ""; source.value = ""; load(); }, { immediate: true });
-async function change(sourceID, nextLevel) {
+watch(() => props.projectId, () => { source.value = ""; load(); }, { immediate: true });
+/** `select` is a link's level control, bound one way: put back by hand when the change is refused. */
+async function change(sourceID, nextLevel, select) {
+  const was = incoming.value.find(l => l.source_project_id === sourceID)?.level;
   busy.value = true;
   error.value = notice.value = "";
   try {
     await api(nextLevel ? "/board/access/set" : "/board/access/remove", {
       project_id: props.projectId, source_project_id: sourceID, ...(nextLevel ? { level: nextLevel } : {}),
     });
-    notice.value = nextLevel ? `Saved: ${sourceID} → ${props.projectId}, ${nextLevel.toUpperCase()}. Reverse access needs a separate link.` : "Access removed. Further requests through this link are refused.";
-    await load();
-  } catch (err) { error.value = err.message; }
-  finally { busy.value = false; }
+  } catch (err) {
+    if (select && was) select.value = was;
+    error.value = err.message;
+    busy.value = false;
+    return;
+  }
+  await load();
+  notice.value = nextLevel ? `Saved: ${sourceID} → ${props.projectId}, ${nextLevel.toUpperCase()}. Reverse access needs a separate link.` : "Access removed. Further requests through this link are refused.";
+  busy.value = false;
 }
 const canOpen = id => boards.value.some(b => b.project_id === id);
 </script>
 
 <template>
   <div class="stack">
-    <SaveFeedback :error="error" :message="notice" />
+    <p v-if="loadError" class="notice notice--error" role="alert">{{ loadError }}</p>
     <section class="panel stack" aria-labelledby="access-in-h">
       <div class="panel__head">
         <h2 id="access-in-h">Boards that can access this board</h2>
@@ -95,7 +103,7 @@ const canOpen = id => boards.value.some(b => b.project_id === id);
             <p v-if="!link.active" class="hint">Inactive: the grantor no longer has the required board access.</p>
           </div>
           <div class="row">
-            <select v-if="owner" :value="link.level" :aria-label="`Access for ${link.source_name || link.source_project_id}`" :disabled="busy" @change="change(link.source_project_id, $event.target.value)">
+            <select v-if="owner" :value="link.level" :aria-label="`Access for ${link.source_name || link.source_project_id}`" :disabled="busy" @change="change(link.source_project_id, $event.target.value, $event.target)">
               <option v-for="l in levels" :key="l.key" :value="l.key">{{ l.key.toUpperCase() }}</option>
             </select>
             <span v-else class="badge">{{ link.level.toUpperCase() }}</span>

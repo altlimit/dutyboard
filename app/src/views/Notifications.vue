@@ -2,7 +2,7 @@
 // Being told when a duty needs you, and choosing to be told when a report is ready. See lib/notify.js
 // for the two ways it arrives.
 import { nextTick, onMounted, ref } from "vue";
-import SaveFeedback from "../components/SaveFeedback.vue";
+import { useToast } from "../lib/toast.js";
 import {
   disablePush,
   enablePush,
@@ -19,8 +19,8 @@ import {
 } from "../lib/notify.js";
 
 const busy = ref(false);
-const error = ref("");
-const notice = ref("");
+// What a button did is said in the app's toast, beside wherever it was pressed.
+const { notice, error } = useToast();
 
 async function run(fn, done) {
   busy.value = true;
@@ -49,8 +49,6 @@ const test = () =>
 const reports = ref(null);
 const wanted = ref(false);
 const settingError = ref("");
-const saveError = ref("");
-const saved = ref("");
 const reportsBox = ref(null);
 let saving = false;
 
@@ -74,17 +72,17 @@ async function loadSetting({ focus = false } = {}) {
 async function saveReports() {
   if (saving) return;
   saving = true;
-  saveError.value = saved.value = "";
+  error.value = notice.value = "";
   try {
     while (wanted.value !== reports.value) {
       const next = wanted.value;
       await saveReportSetting(next);
       reports.value = next;
     }
-    saved.value = reports.value ? "Saved. You will be told when a report is ready." : "Saved. You will not be told about reports.";
+    notice.value = reports.value ? "Saved. You will be told when a report is ready." : "Saved. You will not be told about reports.";
   } catch (err) {
     wanted.value = reports.value;
-    saveError.value = `Not saved: ${err.message || String(err)}`;
+    error.value = `Not saved: ${err.message || String(err)}`;
   } finally {
     saving = false;
   }
@@ -107,7 +105,6 @@ onMounted(() => {
       </p>
     </div>
 
-    <SaveFeedback :error="saveError" :message="saved" />
     <section class="panel stack" aria-labelledby="told-h">
       <h2 id="told-h" style="margin: 0">What you are told about</h2>
       <label class="choice">
@@ -137,9 +134,6 @@ onMounted(() => {
       </p>
       <p v-else-if="reports === null" class="small muted" role="status" style="margin: 0">Reading your choice…</p>
     </section>
-
-    <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
-    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
 
     <p v-if="!supported" class="notice notice--warn">This browser cannot show notifications.</p>
 

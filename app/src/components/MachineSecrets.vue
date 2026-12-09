@@ -102,14 +102,16 @@ async function send() {
   if (!ready.length || refused.value) return;
   sending.value = true;
   error.value = "";
+  const mcp = ready.filter((s) => !s.as);
+  const board = ready.filter((s) => s.as);
+  let mcpSent = false;
   try {
-    const mcp = ready.filter((s) => !s.as);
-    const board = ready.filter((s) => s.as);
     // Each set of rows leaves this page's memory as soon as it is on its way, even if the other is refused.
     if (mcp.length) {
       const payload = mcp.map((s) => ({ board: s.board, server: s.server, name: s.name, value: secretValue(s, valueOf(s), schemes.value[keyOf(s)] ?? DEFAULT_SCHEME) }));
       emit("requested", await sendSecrets(api, props.machine, payload));
       closeRows(mcp);
+      mcpSent = true;
     }
     if (board.length) {
       const payload = board.map((s) => ({ board: s.board, name: s.name, value: boardSecretValue(s.as, valueOf(s)) }));
@@ -117,7 +119,10 @@ async function send() {
       closeRows(board);
     }
   } catch (err) {
-    error.value = err.message;
+    // Half of a Send can go: say which, beside the rows still open to send again.
+    error.value = mcpSent && board.length
+      ? `The MCP server secrets are on their way to ${props.machine.name}; the board secrets were not sent: ${err.message}`
+      : err.message;
   } finally {
     sending.value = false;
   }
@@ -137,8 +142,6 @@ async function send() {
       Someone at {{ machine.name }} accepts what is sent by running <code class="mono">dutyboard</code> there.
     </p>
     <p v-if="storing || storingBoard" class="small" role="status" style="margin: 0">Storing them on {{ machine.name }}…</p>
-    <p v-if="error" class="notice notice--error small" role="alert" style="margin: 0">{{ error }}</p>
-
     <section v-for="g in groups" :key="`${g.board}/${g.server}`" class="secretgroup" :aria-labelledby="`sg-${machine.machine_id}-${g.board}-${g.server}`">
       <h3 :id="`sg-${machine.machine_id}-${g.board}-${g.server}`" class="secretgroup__head">
         <template v-if="g.server">{{ g.board }} — MCP server <span class="mono">{{ g.server }}</span></template>
@@ -169,6 +172,7 @@ async function send() {
       </ul>
     </section>
 
+    <p v-if="error" class="notice notice--error small" role="alert" style="margin: 0">{{ error }}</p>
     <div v-if="anyOpen" class="row">
       <button class="primary" type="submit" :disabled="sending || refused || !filled.some((s) => !lockedRow(s))">
         {{ sending ? "Encrypting…" : `Send ${filled.length || ""} to ${machine.name}` }}

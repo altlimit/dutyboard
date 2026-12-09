@@ -22,9 +22,12 @@ const props = defineProps({
   machines: { type: Array, default: undefined },
   idPrefix: { type: String, default: "d" },
   heading: { type: String, default: "Add a duty" },
+  onAdded: { type: Function, default: undefined },
 });
-// `added` carries the new duty and any files that did not make it onto it.
-const emit = defineEmits(["added", "cancel"]);
+// `@added` gets the new duty and any files that did not make it onto it. A page that shows the duty
+// returns the promise of reading it: the form keeps its draft and stays up until the duty is in
+// view, so it never closes onto a page without it.
+const emit = defineEmits(["cancel"]);
 
 const board = ref(props.projectId || (props.boards[0] && props.boards[0].project_id) || "");
 watch(() => props.projectId, (id) => id && (board.value = id));
@@ -169,10 +172,14 @@ async function add() {
     // From here the duty EXISTS. A file that fails does not un-create it — rolling back work someone
     // has written because a screenshot timed out would lose the part that mattered.
     const failed = files.value.length ? await attachAll(created.duty_id, files.value) : [];
-    const title = draft.value.title;
+    try {
+      await props.onAdded?.({ duty_id: created.duty_id, project_id: projectId, title: draft.value.title, board: boardName.value, failed });
+    } catch {
+      // The duty exists either way. Keeping the draft would invite filing it twice; the page that
+      // failed to read it again reports that itself.
+    }
     draft.value = blankDraft();
     files.value = [];
-    emit("added", { duty_id: created.duty_id, project_id: projectId, title, board: boardName.value, failed });
   } catch (err) {
     error.value = err.message;
   } finally {

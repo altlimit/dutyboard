@@ -36,7 +36,7 @@ defineExpose({ focusEmpty, focusOpened: () => list.value?.focusOpened() });
         class="link small"
         :aria-disabled="markingAll || undefined"
         @click="emit('read-all')"
-      >Mark all read</button>
+      >{{ markingAll ? "Marking…" : "Mark all read" }}</button>
     </div>
     <p v-if="markAllError" class="notice notice--error" role="alert">{{ markAllError }}</p>
     <UnreadReports ref="list" :reports="reports" :error="error" />

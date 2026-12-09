@@ -178,7 +178,7 @@ watch(() => JSON.stringify(props.machine.agent_options), (value) => {
       </div>
       <div class="row">
         <button type="button" :disabled="!canAdd" @click="add">Add combination</button>
-        <button type="button" class="btn--primary" :disabled="editing >= 0 || (!dirty && machine.agent_options != null)" @click="save">Save availability</button>
+        <button type="button" class="btn--primary" :disabled="disabled || editing >= 0 || (!dirty && machine.agent_options != null)" @click="save">Save availability</button>
       </div>
     </fieldset>
   </section>

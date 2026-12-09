@@ -9,15 +9,16 @@ import { useDutyPanel } from "../lib/useDutyPanel.js";
 import { useBoardNotes, useNoteComposer, useNoteFocus } from "../lib/useBoardNotes.js";
 import { api, subscribeLive } from "../lib/altengine.js";
 import { notesReviewEvery, statusLabel } from "../lib/duties.js";
+import { toastError, toastOk } from "../lib/toast.js";
 
 const props = defineProps({ projectId: { type: String, required: true } });
 const board = ref(null), isOwner = ref(false);
-const notice = ref(""), busy = ref(false);
+const busy = ref(false);
 const showForm = ref(false);
 const dragging = ref(null), moving = ref(new Set());
 const scroller = ref(null), addButton = ref(null);
 let socket, timer, generation = 0;
-const { notes, review, loading, loaded, readError, error, clearing, removing, load, reset, clearLink, remove } =
+const { notes, review, loading, loaded, readError, error, clearing, removing, load, wrote, reset, clearLink, remove } =
   useBoardNotes(() => props.projectId, { canApply: () => !dragging.value && !moving.value.size });
 const composer = useNoteComposer(() => props.projectId);
 const { focusin, focusout } = useNoteFocus(scroller, addButton, () => [notes.value, removing.value.size, clearing.value.size]);
@@ -45,7 +46,7 @@ watch(() => props.projectId, async () => {
   socket?.close(); clearTimeout(timer);
   reset(); composer.reset();
   board.value = null; isOwner.value = false;
-  notice.value = ""; showForm.value = false;
+  showForm.value = false;
   dragging.value = null; moving.value = new Set();
   await load();
   try {
@@ -58,17 +59,17 @@ watch(() => props.projectId, async () => {
 }, { immediate: true });
 onUnmounted(() => { generation++; socket?.close(); clearTimeout(timer); });
 
+// The composer says how it went in the toast, and has the board read again before it returns true.
 async function add() {
-  error.value = notice.value = "";
   if (await composer.save()) showForm.value = false;
 }
 async function suggest() {
-  busy.value = true; error.value = notice.value = "";
+  busy.value = true;
   try {
     await api("/note/process", { project_id: props.projectId });
-    notice.value = "Review requested. An agent will consider notes without linked suggestions together; suggested duties will wait in Needs you for approval.";
     await load();
-  } catch (err) { error.value = err.message; }
+    toastOk("Review requested. An agent will consider notes without linked suggestions together; suggested duties will wait in Needs you for approval.");
+  } catch (err) { toastError(err); }
   finally { busy.value = false; }
 }
 function startDrag(event, n, i) {
@@ -84,10 +85,11 @@ function drag(event, n) {
 }
 async function savePosition(n, before) {
   const current = generation;
-  moving.value.add(n.id); error.value = "";
+  moving.value.add(n.id);
   try { await api("/note/move", { note_id: n.id, ...n.note_position }); }
-  catch (err) { if (current === generation) { n.note_position = before; error.value = `Could not save this position: ${err.message}`; } }
-  finally { if (current === generation) { moving.value.delete(n.id); refreshSoon(); } }
+  catch (err) { if (current === generation) { n.note_position = before; toastError(`Could not save this position: ${err.message}`); } }
+  // A read begun before the move landed carries the old position: only reads from here on are applied.
+  finally { if (current === generation) { wrote(); moving.value.delete(n.id); refreshSoon(); } }
 }
 function drop(event, n, cancel = false) {
   const d = dragging.value;
@@ -122,8 +124,6 @@ function nudge(event, n, i) {
     <p v-if="notes.length && !review" class="hint">{{ eligible.length ? `${eligible.length} ${eligible.length === 1 ? 'note ready' : 'notes ready'} for suggestions.` : 'All notes have linked suggestions. Add a note or clear a link to suggest again.' }}</p>
     <p v-if="notes.length && review" class="notice"><DutyLink :project-id="projectId" :duty-id="review.id">{{ review.title }}</DutyLink> · {{ statusLabel(review.status) }}. Notes added now will be included in the next review.</p>
     <p v-if="error || readError" class="notice notice--error" role="alert">{{ error || readError }}</p>
-    <p v-if="composer.warning.value" class="notice notice--warn" role="status">{{ composer.warning.value }}</p>
-    <p v-if="notes.length && notice && review" class="notice" role="status">{{ notice }}</p>
     <NoteForm v-if="showForm" :composer="composer" @save="add" @cancel="showForm = false" />
     <DutyDrawer v-if="reading" :key="reading.dutyId" :project-id="reading.projectId" :duty-id="reading.dutyId" @close="closeDuty" />
     <p v-if="loading" role="status">Loading notes…</p>

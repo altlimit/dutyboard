@@ -39,7 +39,23 @@ export function useBoardReports(board, { limit }) {
     // A count that failed beside a list that did not is out of date: the list is what is known now.
     else if (list.status === "fulfilled") count.value = null;
   }
-  useReportsRead({ changed: load });
+  /** A report read in this tab comes off the list and the count at once; the read it starts brings what
+   *  is true. "Mark all read" empties them in `readAll`, which knows whether the board is still this one. */
+  function heard(read) {
+    if (!read?.reportIds) return;
+    const ids = new Set(read.reportIds);
+    const kept = (reports.value || []).filter((r) => !ids.has(r.report_id));
+    const gone = (reports.value?.length ?? 0) - kept.length;
+    if (!gone) return;
+    reports.value = kept;
+    if (count.value !== null) count.value = Math.max(0, count.value - gone);
+  }
+  useReportsRead({
+    changed(read) {
+      heard(read);
+      return load();
+    },
+  });
 
   /** For a page whose board changed or went away: answers still on their way are dropped. */
   function reset() {
