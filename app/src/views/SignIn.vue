@@ -1,18 +1,31 @@
 <script setup>
 import { computed, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
-import { authConfig, signIn, signUp, passwordlessStart, passwordlessVerify } from "../lib/altengine.js";
+import {
+  authConfig,
+  emailVerifyConfirm,
+  emailVerifyStart,
+  passkeySignIn,
+  passwordlessStart,
+  passwordlessVerify,
+  signIn,
+  signUp,
+  verifyMfa,
+} from "../lib/altengine.js";
+import { passkeyFailure, passkeysSupported } from "../lib/webauthn.js";
 import { config } from "../config.js";
 
 const route = useRoute();
 const router = useRouter();
 
-const mode = ref("signin"); // signin | signup | code
+const mode = ref("signin"); // signin | signup | code (emailed sign-in code) | verify (confirm email) | mfa (2FA code)
 const cfg = ref(null);
 const email = ref("");
 const password = ref("");
 const name = ref("");
 const code = ref("");
+// The 2FA challenge a first factor came back with: it stands for that factor, for a few minutes.
+const mfaToken = ref("");
 const busy = ref(false);
 const error = ref("");
 const status = ref("");
@@ -29,6 +42,7 @@ const status = ref("");
  */
 const canSignUp = computed(() => !cfg.value || cfg.value.allow_signup !== false);
 const canEmailCode = computed(() => !!(cfg.value && cfg.value.methods && cfg.value.methods.passwordless));
+const canPasskey = computed(() => !!(cfg.value && cfg.value.methods && cfg.value.methods.passkeys) && passkeysSupported());
 
 /**
  * A sign-in code carried in the link, verified without anyone typing anything.
@@ -52,11 +66,13 @@ async function trySignInLink() {
   busy.value = true;
   status.value = `Signing you in as ${who}…`;
   try {
-    await passwordlessVerify(who, code);
+    const res = await passwordlessVerify(who, code);
     // Drop the code from the URL before navigating: it is spent, and a spent credential in
     // the address bar is something someone will paste to a colleague and be confused by.
-    router.replace({ name: "signin", query: {} });
-    go();
+    // `next` stays: the 2FA step below may still be between here and it.
+    await router.replace({ name: "signin", query: route.query.next ? { next: route.query.next } : {} });
+    status.value = "";
+    finish(res);
     return true;
   } catch (err) {
     status.value = "";
@@ -101,18 +117,78 @@ async function run(fn) {
   }
 }
 
+/** A first factor passed: either that signed you in, or the account's 2FA code is next. */
+function finish(res) {
+  if (!res.mfaRequired) return go();
+  mfaToken.value = res.mfaToken;
+  code.value = "";
+  mode.value = "mfa";
+}
+
+/** Ask for the email-confirmation code, and say where it went. */
+async function sendVerifyCode() {
+  await emailVerifyStart(email.value);
+  code.value = "";
+  mode.value = "verify";
+  status.value = `We emailed a code to ${email.value}. Enter it to confirm the address and sign in.`;
+}
+
 const doSignIn = () =>
   run(async () => {
-    const res = await signIn(email.value, password.value);
-    if (res.mfaRequired) throw new Error("This account has two-factor enabled, which this console does not handle yet.");
-    go();
+    let res;
+    try {
+      res = await signIn(email.value, password.value);
+    } catch (err) {
+      // The password was right; the address is what is still unproven. Not a dead end.
+      if (err.code === "EMAIL_UNVERIFIED") return sendVerifyCode();
+      throw err;
+    }
+    finish(res);
   });
 
 const doSignUp = () =>
   run(async () => {
-    await signUp({ email: email.value, name: name.value, password: password.value });
+    const res = await signUp({ email: email.value, name: name.value, password: password.value });
+    if (!res.verificationRequired) return go();
+    code.value = "";
+    mode.value = "verify";
+    status.value = `Account created. We emailed a code to ${email.value} — enter it to confirm the address and sign in.`;
+  });
+
+const doVerifyEmail = () =>
+  run(async () => {
+    status.value = "";
+    finish(await emailVerifyConfirm(email.value, code.value));
+  });
+
+const doResendVerify = () => run(sendVerifyCode);
+
+const doMfa = () =>
+  run(async () => {
+    status.value = "";
+    await verifyMfa(mfaToken.value, code.value);
     go();
   });
+
+const doPasskey = () =>
+  run(async () => {
+    try {
+      await passkeySignIn(email.value);
+    } catch (err) {
+      // The browser's own errors are DOMExceptions; the API's are ApiErrors with readable messages.
+      throw new Error(err instanceof DOMException ? passkeyFailure(err, "used") : err.message);
+    }
+    go();
+  });
+
+/** Back to the first step, dropping a challenge or code that belonged to the one just left. */
+function restart() {
+  mfaToken.value = "";
+  code.value = "";
+  status.value = "";
+  error.value = "";
+  mode.value = "signin";
+}
 
 const doStartCode = () =>
   run(async () => {
@@ -124,9 +200,8 @@ const doStartCode = () =>
 
 const doVerifyCode = () =>
   run(async () => {
-    const res = await passwordlessVerify(email.value, code.value);
-    if (res.mfaRequired) throw new Error("This account has two-factor enabled, which this console does not handle yet.");
-    go();
+    status.value = "";
+    finish(await passwordlessVerify(email.value, code.value));
   });
 </script>
 
@@ -164,6 +239,10 @@ const doVerifyCode = () =>
           Email me a code
         </button>
       </div>
+      <div v-if="canPasskey" class="row">
+        <button type="button" :disabled="busy" @click="doPasskey">Sign in with a passkey</button>
+        <span class="hint">No password needed if you added one from your account page.</span>
+      </div>
       <p v-if="!canSignUp" class="hint" style="margin: 0">
         This altengine is not accepting new accounts. If yours was set up for you, sign in with
         the email address it was created with — <strong>Email me a code</strong> works without a
@@ -189,6 +268,33 @@ const doVerifyCode = () =>
       <div class="row">
         <button class="primary" type="submit" :disabled="busy">{{ busy ? "Creating…" : "Create account" }}</button>
         <button type="button" class="link" @click="mode = 'signin'">I already have one</button>
+      </div>
+    </form>
+
+    <form v-else-if="mode === 'verify'" class="panel stack" @submit.prevent="doVerifyEmail">
+      <h2>Confirm your email</h2>
+      <div class="field">
+        <label for="verify-code">Code from the email</label>
+        <input id="verify-code" v-model="code" inputmode="numeric" autocomplete="one-time-code" required />
+        <p class="hint">Sent to {{ email }}. Codes expire after a few minutes.</p>
+      </div>
+      <div class="row">
+        <button class="primary" type="submit" :disabled="busy">{{ busy ? "Checking…" : "Confirm and sign in" }}</button>
+        <button type="button" class="link" :disabled="busy" @click="doResendVerify">Send a new code</button>
+        <button type="button" class="link" @click="restart">Back</button>
+      </div>
+    </form>
+
+    <form v-else-if="mode === 'mfa'" class="panel stack" @submit.prevent="doMfa">
+      <h2>Two-step sign-in</h2>
+      <div class="field">
+        <label for="mfa-code">Code from your authenticator app</label>
+        <input id="mfa-code" v-model="code" inputmode="numeric" autocomplete="one-time-code" required autofocus />
+        <p class="hint">The six digits it shows for DutyBoard right now.</p>
+      </div>
+      <div class="row">
+        <button class="primary" type="submit" :disabled="busy">{{ busy ? "Checking…" : "Sign in" }}</button>
+        <button type="button" class="link" @click="restart">Start over</button>
       </div>
     </form>
 

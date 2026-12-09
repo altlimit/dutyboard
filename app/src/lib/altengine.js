@@ -15,6 +15,7 @@
 
 import { config } from "../config.js";
 import { socketTarget } from "./livesocket.js";
+import { assertionJSON, createOptions, registrationJSON, requestOptions } from "./webauthn.js";
 
 const seg = (s) => encodeURIComponent(String(s));
 
@@ -127,8 +128,12 @@ async function raw(method, url, { body, bearer, headers, signal } = {}) {
  * left behind is dead, but `isSignedIn()` only asks whether one exists, so the app went on
  * believing it was signed in and failed every call with a different confusing message, with
  * no way out but finding the sign-out button. Clearing notifies, and the app navigates.
+ *
+ * `retry: false` is for a call that sends a 2FA code. The auth API answers a wrong code with
+ * the same 401 as a dead token, and retrying it would spend a refresh token and count the one
+ * wrong guess twice against the account's lockout. Such a call refreshes first instead.
  */
-async function authed(method, url, opts = {}) {
+async function authed(method, url, { retry = true, ...opts } = {}) {
   if (!session.idToken) throw new ApiError({ code: "UNAUTHENTICATED", message: "sign in first", status: 401 });
   // Ask for a new token before the old one dies rather than after. A page opening a board fires
   // several calls at once; letting them all discover the expiry themselves means several
@@ -137,7 +142,7 @@ async function authed(method, url, opts = {}) {
   try {
     return await raw(method, url, { ...opts, bearer: session.idToken });
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401 && session.refreshToken) {
+    if (retry && err instanceof ApiError && err.status === 401 && session.refreshToken) {
       const had = session.idToken;
       try {
         await refresh();
@@ -195,18 +200,77 @@ function applyTokens(t) {
   return session.user;
 }
 
-export async function signUp(fields) {
-  return applyTokens(await raw("POST", `${authBase()}/signup`, { body: fields }));
-}
-
-export async function signIn(identifier, password) {
-  const t = await raw("POST", `${authBase()}/signin`, { body: { identifier, password } });
+/**
+ * What a first factor came back with: a session, or a 2FA challenge to finish at verifyMfa.
+ * Every way in goes through here, so none of them can sign someone in past their second factor.
+ */
+function signedInOrChallenge(t) {
   if (t.mfa_required) return { mfaRequired: true, mfaToken: t.mfa_token };
   return { user: applyTokens(t) };
 }
 
+/** Create an account. Where the instance requires a verified email it answers with no session:
+ *  `verificationRequired`, and a code is on its way to finish at emailVerifyConfirm. */
+export async function signUp(fields) {
+  const t = await raw("POST", `${authBase()}/signup`, { body: fields });
+  if (t.verification_required) return { verificationRequired: true };
+  return { user: applyTokens(t) };
+}
+
+/** Sign in with a password. An account whose email is not confirmed yet is refused with the
+ *  code EMAIL_UNVERIFIED — safe to act on, since the password was already right. */
+export async function signIn(identifier, password) {
+  return signedInOrChallenge(await raw("POST", `${authBase()}/signin`, { body: { identifier, password } }));
+}
+
 export const verifyMfa = async (mfaToken, code) =>
   applyTokens(await raw("POST", `${authBase()}/2fa/verify`, { body: { mfa_token: mfaToken, code } }));
+
+/** (Re)send the email-confirmation code. Always resolves: never says whether the account exists. */
+export const emailVerifyStart = (identifier) => raw("POST", `${authBase()}/email/verify/start`, { body: { identifier } });
+
+/** Confirm the email with its code, which also signs in — or asks for the 2FA code first. */
+export async function emailVerifyConfirm(identifier, code) {
+  return signedInOrChallenge(await raw("POST", `${authBase()}/email/verify/confirm`, { body: { identifier, code } }));
+}
+
+/**
+ * Sign in with a passkey. With an identifier the browser offers that account's passkeys; without
+ * one, any passkey it holds for this site. A passkey is a whole sign-in by itself: no 2FA step.
+ */
+export async function passkeySignIn(identifier = "") {
+  const start = await raw("POST", `${authBase()}/passkey/login/start`, { body: identifier ? { identifier } : {} });
+  const cred = await navigator.credentials.get({ publicKey: requestOptions(start.options) });
+  if (!cred) throw new DOMException("no passkey chosen", "NotAllowedError");
+  const t = await raw("POST", `${authBase()}/passkey/login/finish`, { body: { response: assertionJSON(cred), state: start.state } });
+  return { user: applyTokens(t) };
+}
+
+// --- the signed-in account's own security ------------------------------------
+
+/** The account as the auth instance has it now — `totpEnabled`, `emailVerified` — not as it was
+ *  when this session's token was minted. */
+export const me = async () => (await authed("GET", `${authBase()}/me`)).user;
+
+/** Stage a 2FA secret. Returns `{ secret, otpauth_uri }`, shown once; 2FA is on only after totpConfirm. */
+export const totpStart = () => authed("POST", `${authBase()}/2fa/totp/start`, { body: {} });
+export const totpConfirm = (code) => authed("POST", `${authBase()}/2fa/totp/confirm`, { body: { code }, retry: false });
+export const totpDisable = (code) => authed("POST", `${authBase()}/2fa/totp/disable`, { body: { code }, retry: false });
+
+export const passkeyList = async () => (await authed("GET", `${authBase()}/passkeys`)).passkeys || [];
+export const passkeyRemove = (credId) => authed("DELETE", `${authBase()}/passkeys/${seg(credId)}`);
+
+/**
+ * Add a passkey for this browser or device. On an account with 2FA on, a passkey would sign in
+ * without the second factor, so adding one takes a current code — refused as TOTP_REQUIRED
+ * without it.
+ */
+export async function passkeyAdd(totpCode = "") {
+  const start = await authed("POST", `${authBase()}/passkey/register/start`, { body: totpCode ? { totp_code: totpCode } : {}, retry: false });
+  const cred = await navigator.credentials.create({ publicKey: createOptions(start.options) });
+  if (!cred) throw new DOMException("no passkey made", "NotAllowedError");
+  return authed("POST", `${authBase()}/passkey/register/finish`, { body: { response: registrationJSON(cred), state: start.state }, retry: false });
+}
 
 /** Start passwordless sign-in. Always resolves — the server never reveals whether the
  *  account exists. */
@@ -214,9 +278,7 @@ export const passwordlessStart = (identifier) =>
   raw("POST", `${authBase()}/passwordless/start`, { body: { identifier } });
 
 export async function passwordlessVerify(identifier, code) {
-  const t = await raw("POST", `${authBase()}/passwordless/verify`, { body: { identifier, code } });
-  if (t.mfa_required) return { mfaRequired: true, mfaToken: t.mfa_token };
-  return { user: applyTokens(t) };
+  return signedInOrChallenge(await raw("POST", `${authBase()}/passwordless/verify`, { body: { identifier, code } }));
 }
 
 /**

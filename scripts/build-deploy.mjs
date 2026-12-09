@@ -122,7 +122,17 @@ const manifest = {
       config: {
         // Read-only row rules for the console: every write goes through the function.
         access: { "datastore:${datastore}": access },
-        settings: { allowedOrigins: ["${console:origin}"] },
+        // Two-step sign-in and passkeys are each person's to turn on from the console's account page;
+        // these only make them available. Email verification is required of everyone: an account
+        // that signs up with a password confirms its address before it gets a session. Turning it on
+        // for an existing deployment marks the accounts already there as confirmed, so nobody is
+        // locked out by an upgrade.
+        settings: {
+          allowedOrigins: ["${console:origin}"],
+          totpEnabled: true,
+          passkeysEnabled: true,
+          requireEmailVerification: true,
+        },
       },
       // Only for a new deployment: the first person to sign up becomes its first owner. An owner who
       // closes sign-up later keeps it closed through every upgrade.
