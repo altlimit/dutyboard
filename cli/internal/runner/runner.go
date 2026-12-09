@@ -210,7 +210,10 @@ type Outcome struct {
 	// Limited is the agent's plan limit, hit; ResetsAt is when it lifts (zero when not said).
 	Limited  bool
 	ResetsAt time.Time
-	Result   string
+	// SessionNotFound means Resume was requested for a SessionID the agent no longer has (e.g. a
+	// previous attempt failed before writing its conversation, or the local store was cleared).
+	SessionNotFound bool
+	Result          string
 	IsError  bool
 	Cost     float64
 	Usage    Usage

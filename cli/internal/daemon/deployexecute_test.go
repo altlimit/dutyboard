@@ -325,3 +325,74 @@ func TestLaunchTakesTheLandingFenceFromTheClaim(t *testing.T) {
 		})
 	}
 }
+
+// When a stored Claude session id has no conversation on disk (for example after an earlier
+// invocation failed before Claude started), execute immediately starts a fresh conversation instead
+// of retrying --resume with the missing id until attempts are exhausted.
+func TestExecuteStartsFreshConversationWhenResumeTargetMissing(t *testing.T) {
+	f := newExecuteFixture(t)
+	missingID := "980c98c4-47ab-4e91-a5a6-1c5d97a38ec3"
+	spec := f.d.specFor(f.ctx, f.run.Board, f.run.DutyID, f.d.view(f.run.Board))
+	wtPath, _, err := f.d.wt.Ensure(f.ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := state.RunRecord{
+		Board:          f.run.Board,
+		Agent:          f.run.Agent,
+		Worktree:       wtPath,
+		Session:        missingID,
+		ExecutionAgent: "claude-code",
+	}
+	if err := state.SaveRunRecord(f.run.DutyID, &rec); err != nil {
+		t.Fatal(err)
+	}
+
+	callsFile := filepath.Join(f.dir, "calls.log")
+	script := `#!/bin/sh
+if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit 0; fi
+mode=""
+sid=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --resume) mode="resume"; sid="$2"; shift 2 ;;
+    --session-id) mode="new"; sid="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s %s\n' "$mode" "$sid" >> "` + callsFile + `"
+if [ "$mode" = "resume" ] && [ "$sid" = "` + missingID + `" ]; then
+  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"%s","errors":["No conversation found with session ID: %s"],"startup_failure_reason":"resume_target_not_found"}\n' "$sid" "$sid"
+  printf 'No conversation found with session ID: %s\n' "$sid" >&2
+  exit 1
+fi
+: > "` + f.dir + `/started"
+while [ ! -e "` + f.dir + `/end" ]; do sleep 0.02; done
+rm -f "` + f.dir + `/started" "` + f.dir + `/end"
+`
+	agent := filepath.Join(f.dir, "claude")
+	if err := os.WriteFile(agent, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.execute()
+	f.board.move("done")
+	f.end()
+
+	b, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("calls = %q; want 2 (failed resume then fresh session)", lines)
+	}
+	if lines[0] != "resume "+missingID {
+		t.Fatalf("first call = %q; want resume %s", lines[0], missingID)
+	}
+	if !strings.HasPrefix(lines[1], "new ") || lines[1] == "new "+missingID {
+		t.Fatalf("second call = %q; want new <fresh-uuid>", lines[1])
+	}
+	if strings.Contains(f.log.String(), "attempt 1 of") {
+		t.Fatalf("recovering from a missing resume target must not burn an attempt:\n%s", f.log.String())
+	}
+}

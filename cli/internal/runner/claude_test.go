@@ -314,6 +314,24 @@ printf '{"type":"result","session_id":"s1","result":"ok"}\n'
 	}
 }
 
+func TestClaudeResumeTargetNotFound(t *testing.T) {
+	line := `{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"980c98c4-47ab-4e91-a5a6-1c5d97a38ec3","errors":["No conversation found with session ID: 980c98c4-47ab-4e91-a5a6-1c5d97a38ec3"],"startup_failure_reason":"resume_target_not_found"}`
+	var out Outcome
+	readClaudeEvent([]byte(line), &out)
+	if !out.SessionNotFound || !out.IsError {
+		t.Fatalf("resume_target_not_found should mark SessionNotFound: %+v", out)
+	}
+	if !strings.Contains(out.Result, "No conversation found with session ID") {
+		t.Fatalf("errors array should populate Result when result is empty: %q", out.Result)
+	}
+
+	var normal Outcome
+	readClaudeEvent([]byte(`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"tool failed"}`), &normal)
+	if normal.SessionNotFound {
+		t.Fatalf("an ordinary error must not mark SessionNotFound: %+v", normal)
+	}
+}
+
 func TestClaudeResultUsageParsing(t *testing.T) {
 	var out Outcome
 	readClaudeEvent([]byte(`{"type":"result","session_id":"s1","result":"ok","total_cost_usd":0.42,"usage":{"input_tokens":1000,"cache_read_input_tokens":800,"cache_creation_input_tokens":150,"output_tokens":250}}`), &out)

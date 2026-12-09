@@ -665,6 +665,20 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 				duty, resume = fresh, true
 				continue
 			}
+			if resume && outcome.SessionNotFound && !run.byBoard.Load() {
+				d.log.Printf("%s: session %s was not found for %q; starting a fresh conversation", run.Board, rec.Session, fresh.Title)
+				rec.Session = newSessionID()
+				_ = state.SaveRunRecord(run.DutyID, &rec)
+				fresh.Notes = duty.Notes
+				duty, resume, continuing = fresh, false, true
+				continue
+			}
+			nextResume := resume || outcome.Session != ""
+			if !nextResume {
+				// The agent never started a conversation under this id; clear it so a restart or
+				// retry does not pass --resume for a session that was never created.
+				rec.Session = ""
+			}
 			rec.Attempts++
 			_ = state.SaveRunRecord(run.DutyID, &rec)
 			why := run.describe(outcome)
@@ -685,7 +699,10 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			case <-time.After(time.Duration(rec.Attempts) * retryDelay()):
 			}
 			fresh.Notes = duty.Notes // a claim hands them over; a read of the duty does not
-			duty, resume = fresh, true
+			if rec.Session == "" {
+				rec.Session = newSessionID()
+			}
+			duty, resume = fresh, nextResume
 		default: // needs_decision, blocked, queued: the session parked it or handed it on, or a person moved it
 			if fresh.Role != "" && fresh.Role != rec.Role {
 				d.log.Printf("%s: %q was handed from %s to %s", run.Board, clip(run.mask(run.Title), 60), rec.Role, fresh.Role)

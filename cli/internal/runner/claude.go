@@ -105,7 +105,11 @@ func (c Claude) Run(ctx context.Context, j Job) Outcome {
 	}
 	j.Env = claudeEnv(j.Env)
 	j.Sandbox = j.Sandbox.with(claudeState(j)...)
-	return runProcess(ctx, j, claudeBinary(), args, strings.NewReader(j.Prompt), &claudeStream{dir: j.Dir, last: time.Now(), mask: j.maskText})
+	out := runProcess(ctx, j, claudeBinary(), args, strings.NewReader(j.Prompt), &claudeStream{dir: j.Dir, last: time.Now(), mask: j.maskText})
+	if j.Resume && !out.SessionNotFound && out.Err != nil && strings.Contains(out.Err.Error(), "No conversation found with session ID") {
+		out.SessionNotFound = true
+	}
+	return out
 }
 
 // claudeState is what Claude Code writes as it works: its conversations, settings and refreshed
@@ -361,11 +365,13 @@ func (s *claudeStream) Read(line []byte, out *Outcome) string {
 
 func readClaudeEvent(line []byte, out *Outcome) {
 	var ev struct {
-		Type         string  `json:"type"`
-		SessionID    string  `json:"session_id"`
-		Result       string  `json:"result"`
-		IsError      bool    `json:"is_error"`
-		TotalCostUSD float64 `json:"total_cost_usd"`
+		Type                 string   `json:"type"`
+		SessionID            string   `json:"session_id"`
+		Result               string   `json:"result"`
+		Errors               []string `json:"errors"`
+		StartupFailureReason string   `json:"startup_failure_reason"`
+		IsError              bool     `json:"is_error"`
+		TotalCostUSD         float64  `json:"total_cost_usd"`
 		Usage        *struct {
 			InputTokens              int64 `json:"input_tokens"`
 			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
@@ -397,6 +403,12 @@ func readClaudeEvent(line []byte, out *Outcome) {
 		}
 	case "result":
 		out.Result, out.IsError, out.Cost = ev.Result, ev.IsError, ev.TotalCostUSD
+		if out.Result == "" && len(ev.Errors) > 0 {
+			out.Result = strings.Join(ev.Errors, "; ")
+		}
+		if ev.StartupFailureReason == "resume_target_not_found" || strings.Contains(out.Result, "No conversation found with session ID") {
+			out.SessionNotFound = true
+		}
 		if ev.Usage != nil {
 			out.Usage = Usage{
 				InputTokens:       ev.Usage.InputTokens,
