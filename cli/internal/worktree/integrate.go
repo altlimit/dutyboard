@@ -43,6 +43,8 @@ type Result struct {
 	Conflicts []string `json:"conflicts,omitempty"`
 	// TestOutput is the tail of a failing test run.
 	TestOutput string `json:"test_output,omitempty"`
+	// ClosedPR is the pull request of the duty's branch an integration with nothing to land closed.
+	ClosedPR string `json:"closed_pr,omitempty"`
 }
 
 // Lock serialises integration on one board: two duties rebasing and pushing to the same branch at
@@ -190,6 +192,9 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		if ahead == "0" || head == baseHead {
 			return &Result{OK: true, Mode: mode, NoOp: true, Message: "nothing to integrate: no commits on this duty"}, nil
 		}
+		if o.Grouped == nil && changesNothing(ctx, path, base) {
+			return &Result{OK: true, Mode: mode, NoOp: true, Message: "nothing to integrate: " + cancelOut}, nil
+		}
 		if failed := m.groupedTest(ctx, s, path, mode, o); failed != nil {
 			return failed, nil
 		}
@@ -209,7 +214,11 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		}
 	}
 	if ahead, _ := git(ctx, path, "rev-list", "--count", target+"..HEAD"); ahead == "0" {
-		return &Result{OK: true, Mode: mode, NoOp: true, Message: "nothing to integrate: no commits on this duty that " + target + " does not already have"}, nil
+		return m.nothingToIntegrate(ctx, s, mode, o, "nothing to integrate: no commits on this duty that "+target+" does not already have"), nil
+	}
+	// Commits that cancel out — a fix and its revert, a probe taken out again — change nothing either.
+	if o.Grouped == nil && changesNothing(ctx, path, target) {
+		return m.nothingToIntegrate(ctx, s, mode, o, "nothing to integrate: "+cancelOut), nil
 	}
 
 	if mode == ModePR {
@@ -315,6 +324,59 @@ func holdsWork(ctx context.Context, path, commit string) bool {
 	}
 	tree, err := git(ctx, path, "rev-parse", commit+"^{tree}")
 	return err == nil && strings.SplitN(merged, "\n", 2)[0] == tree
+}
+
+const cancelOut = "this duty's commits cancel out, so it changes nothing"
+
+// changesNothing is a branch whose commits, together, leave the tree where it was when it left base:
+// what a pull request of it would show is empty.
+func changesNothing(ctx context.Context, path, base string) bool {
+	fork, err := git(ctx, path, "merge-base", base, "HEAD")
+	if err != nil || fork == "" {
+		return false
+	}
+	was, err1 := git(ctx, path, "rev-parse", fork+"^{tree}")
+	is, err2 := git(ctx, path, "rev-parse", "HEAD^{tree}")
+	return err1 == nil && err2 == nil && was == is
+}
+
+// nothingToIntegrate is a duty that ends with no change. On a board that delivers by pull request, the
+// pull request an earlier integration opened from its branch no longer says what the duty decided, so
+// it is closed rather than left to be merged.
+func (m *Manager) nothingToIntegrate(ctx context.Context, s Spec, mode Mode, o IntegrateOptions, message string) *Result {
+	res := &Result{OK: true, Mode: mode, NoOp: true, Message: message}
+	if mode != ModePR || o.Grouped != nil {
+		return res
+	}
+	if url := m.closeOwnPR(ctx, s); url != "" {
+		res.ClosedPR = url
+		res.Message += "; closed its earlier pull request " + url + ", which no longer matched"
+	}
+	return res
+}
+
+// closeOwnPR closes the open pull request from the duty's own branch, if there is one, and answers its
+// URL. Only a pull request whose branch is the duty's is ever closed; without gh, nothing is.
+func (m *Manager) closeOwnPR(ctx context.Context, s Spec) string {
+	var open []ghPR
+	if err := ghJSON(ctx, s.Repo, &open, "pr", "list", "--state", "open", "--head", s.Branch(), "--json", prFields); err != nil {
+		if !errors.Is(err, ErrNoGH) {
+			m.logf("looking for an open pull request of %s: %v", s.Branch(), err)
+		}
+		return ""
+	}
+	for _, g := range open {
+		if g.HeadRefName != s.Branch() || g.Cross {
+			continue
+		}
+		if err := ghJSON(ctx, s.Repo, nil, "pr", "close", fmt.Sprint(g.Number), "--comment",
+			"DutyBoard duty "+s.DutyID+" finished with no changes, so this pull request no longer applies."); err != nil {
+			m.logf("closing pull request #%d of %s: %v", g.Number, s.Branch(), err)
+			return ""
+		}
+		return g.URL
+	}
+	return ""
 }
 
 func (m *Manager) openPR(ctx context.Context, s Spec, path, remote, base, head string, o IntegrateOptions) (*Result, error) {

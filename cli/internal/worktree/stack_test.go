@@ -25,7 +25,6 @@ func stackFixture(t *testing.T) (ctx context.Context, m *Manager, a, b Spec, rem
 	return ctx, m, a, b, remote, must(t, ctx, pathA, "rev-parse", "HEAD")
 }
 
-
 func TestRestackStartsAFreshDutyFromTheOtherPullRequest(t *testing.T) {
 	ctx, m, _, b, _, aHead := stackFixture(t)
 	path, _, err := m.Ensure(ctx, b)

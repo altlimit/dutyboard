@@ -58,6 +58,9 @@ func ghJSON(ctx context.Context, dir string, out any, args ...string) error {
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1")
 	b, err := cmd.Output()
+	if err == nil && out == nil {
+		return nil
+	}
 	if err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && len(exit.Stderr) > 0 {

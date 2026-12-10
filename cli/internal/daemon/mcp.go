@@ -45,7 +45,7 @@ var localTools = []map[string]any{
 		"title": "Land this duty's commits",
 		"description": "Integrate the work committed on this duty's branch: rebase it onto the main branch, run the project's tests, and push — or open a pull request, if the board works that way. " +
 			"Commit first; uncommitted changes are refused. If it reports conflicts, resolve them, `git add` them, `git rebase --continue`, and call it again. " +
-			"If it reports failing tests, fix them, commit, and call it again. duty_complete is refused until this succeeds; a duty with no commits integrates as a no-op. " +
+			"If it reports failing tests, fix them, commit, and call it again. duty_complete is refused until this succeeds; a duty with no commits, or commits that cancel out, integrates as a no-op (and its earlier pull request, if any, is closed). " +
 			"On a board with several repositories it lands the main one, then every one you opened, in the board's order, stopping at the first that does not land; call it again once that one is fixed, and what already landed is skipped.",
 		"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 	},
