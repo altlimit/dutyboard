@@ -68,6 +68,7 @@ jobs:
       # And what the console draws from it: the record, its ranking and the office.
       - run: node scripts/team-ui-check.mjs
       - run: node scripts/blocked-retry-check.mjs
+      - run: node scripts/retry-check.mjs
       - run: node scripts/budget-check.mjs
       - run: node scripts/dashboard-check.mjs
       - run: node scripts/delayed-check.mjs

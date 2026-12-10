@@ -693,9 +693,9 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 			d.log.Printf("%s: the session stopped without finishing %q (%s), attempt %d of %d", run.Board, fresh.Title, why, rec.Attempts, maxAttempts)
 			if rec.Attempts >= maxAttempts {
 				d.attachLog(dctx, run, logPath)
-				d.park(dctx, run, v, fmt.Sprintf(
+				d.giveBack(dctx, run, v, fmt.Sprintf(
 					"The runner on this machine started %d sessions on this duty and each stopped before finishing it (last: %s). "+
-						"The latest session log is attached. What should change before it is tried again?", rec.Attempts, why))
+						"The latest session log is attached.", rec.Attempts, why))
 				return
 			}
 			run.set("waiting", fmt.Sprintf("retrying (%s)", why))
@@ -1142,6 +1142,21 @@ func sameVar(a, b string) bool {
 func (d *Daemon) park(ctx context.Context, run *Run, v board.BoardView, message string) {
 	if err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "question", run.mask(message), "needs_decision", true); err != nil {
 		d.log.Printf("parking %s: %v", run.DutyID, err)
+	}
+	records, _ := state.RunRecords()
+	d.afterPark(ctx, run, records[run.DutyID])
+}
+
+// giveBack hands a duty whose sessions keep stopping short back to the queue, to be tried again after a
+// wait — here or on another machine, since this one may be what is wrong. The board asks a person
+// instead once the duty has been given back as often as it allows. A board too old to take a duty
+// back, or one that refuses, has it parked for a person, as it was before.
+func (d *Daemon) giveBack(ctx context.Context, run *Run, v board.BoardView, message string) {
+	err := d.api.Checkpoint(ctx, run.Board, run.DutyID, run.Agent, "checkpoint", run.mask(message), "queued", false)
+	if err != nil {
+		d.log.Printf("giving %s back to the queue: %v; asking a person instead", run.DutyID, err)
+		d.park(ctx, run, v, message+" What should change before it is tried again?")
+		return
 	}
 	records, _ := state.RunRecords()
 	d.afterPark(ctx, run, records[run.DutyID])

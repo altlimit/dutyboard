@@ -74,6 +74,13 @@ export const STATUSES = ["note", "queued", "active", "needs_decision", "blocked"
 export const STANDARD_PRIORITIES = ["immediate_blocker", "next", "backlog"];
 export const PRIORITIES = [...STANDARD_PRIORITIES, "delayed"];
 export const MAX_DELAY_SECONDS = 31536000;
+/**
+ * How long a duty a machine could not finish waits in the queue before it is tried again, by round.
+ * A machine gives a duty back this way when its sessions keep stopping short (`set_status: "queued"`
+ * on a checkpoint); once every round here is spent, the next give-back asks a person instead, so a
+ * duty that fails every time stops spending. A person's answer starts the count again.
+ */
+export const RETRY_DELAYS_MS = Object.freeze([15 * 60 * 1000, 60 * 60 * 1000]);
 const MAX_BRIEF = 4000;
 
 // Only filing new work may introduce a deadline. Existing deadlines can only be removed.
@@ -2717,11 +2724,30 @@ export async function checkpointDuty(ctx, body) {
     // decision log would stop meaning what it says.
     throw forbidden("agents cannot post a 'resolution' — use /duty/resolve as a human");
   }
-  const message = prose(body.message, "message", { required: true, max: 4000 });
+  let message = prose(body.message, "message", { required: true, max: 4000 });
   const options = suggestedOptions(body.suggested_options);
-  const setStatus = body.set_status
-    ? oneOf(body.set_status, "set_status", ["needs_decision", "blocked", "active"])
+  let setStatus = body.set_status
+    ? oneOf(body.set_status, "set_status", ["needs_decision", "blocked", "active", "queued"])
     : null;
+  // Back to the queue is a machine giving up the duty it holds, for now: it waits a while and is
+  // tried again — here or on another machine — until the rounds run out and a person is asked.
+  let retryAt = null;
+  let entryKind = kind;
+  if (setStatus === "queued") {
+    if (ctx.caller.kind !== "agent" || !ctx.caller.machineId) throw forbidden("only a machine gives a duty back to the queue to be tried again");
+    if (duty.status !== "active" || !agentId || duty.assigned_agent_id !== agentId) {
+      throw conflict(`duty '${duty.key}' is not one you are holding`, { status: duty.status, assigned_agent_id: duty.assigned_agent_id || null });
+    }
+    const round = duty.retry_rounds || 0;
+    if (round < RETRY_DELAYS_MS.length) {
+      retryAt = now + RETRY_DELAYS_MS[round];
+      message += ` It goes back to the queue and is tried again in ${Math.round(RETRY_DELAYS_MS[round] / 60000)} minutes.`;
+    } else {
+      setStatus = "needs_decision";
+      entryKind = "question";
+      message += ` It has gone back to the queue ${round} times already. What should change before it is tried again?`;
+    }
+  }
   const humanNote = ctx.caller.kind === "human" && kind === "note";
   // A session stopping as its duty is cancelled can still get a last call in. That must not bring
   // the duty back: only a person takes a duty out of a terminal state.
@@ -2738,7 +2764,7 @@ export async function checkpointDuty(ctx, body) {
     project_id: project.key,
     owner_uid: project.owner_uid,
     ...authorOf(ctx.caller, agentId),
-    kind,
+    kind: entryKind,
     message,
     metadata: options.length ? { suggested_options: options } : null,
     created_at: humanNote ? Math.max(now, (duty.notes_seen_at || 0) + 1) : now,
@@ -2769,12 +2795,19 @@ export async function checkpointDuty(ctx, body) {
     // Leaving `active` releases the holder slot, in the same write that changes the status.
     const next = { ...stripMeta(duty), ...(setStatus === "active" ? { ...NOT_WAITING, blocked_by: null } : PARKED), status: setStatus, updated_at: now };
     if (setStatus === "blocked") next.parked_at = now;
+    if (retryAt) {
+      // Open to every machine once it is due: the one that gave it back may be what is wrong.
+      next.eligible_at = retryAt;
+      next.delay_seconds = (retryAt - now) / 1000;
+      next.retry_rounds = (duty.retry_rounds || 0) + 1;
+      next.affinity = null;
+    }
     if (setStatus !== "active") {
       next.holder = null;
       next.lane = null;
       // A daemon parking this keeps it for the machine that has the worktree (see claimBlocker).
       // Only a machine can ask, and only for itself; everyone else's park leaves it open to all.
-      if (body.affinity === true && ctx.caller.machineId) next.affinity = machineAffinity(ctx, now);
+      if (body.affinity === true && ctx.caller.machineId && !retryAt) next.affinity = machineAffinity(ctx, now);
     }
     if (setStatus === "needs_decision") {
       next.last_question = options.length ? `${message} Options: ${options.join(" / ")}` : message;
@@ -4505,6 +4538,10 @@ export async function resolveDuty(ctx, body) {
       // Asked whether a duty over its time limit should go on: the answer grants the same allowance again.
       ...(duty.budget_asked_ms ? { budget_extra_ms: (duty.budget_extra_ms || 0) + duty.budget_asked_ms, budget_asked_ms: 0 } : {}),
       resolved_at: now,
+      // A person has said what should change: the duty gets its retries again, and does not sit out
+      // the wait a retry put on it.
+      retry_rounds: 0,
+      ...(duty.retry_rounds && !duty.approval_required ? { eligible_at: null, delay_seconds: null } : {}),
       holder: null,
       lane: null,
       updated_at: now,

@@ -380,8 +380,14 @@ func (d *Daemon) callTool(ctx context.Context, s *session, msg rpc) (json.RawMes
 		p.Arguments["delivery_protocol"] = board.DeliveryProtocol
 		// A session parking its duty keeps it for this machine, where its worktree is.
 		if p.Name == "duty_checkpoint" {
-			if st, _ := p.Arguments["set_status"].(string); st == "needs_decision" || st == "blocked" {
+			st, _ := p.Arguments["set_status"].(string)
+			if st == "needs_decision" || st == "blocked" {
 				p.Arguments["affinity"] = true
+			}
+			// Back to the queue is the daemon's call, after sessions keep stopping short: a session
+			// that cannot go on stops, or asks a person.
+			if st == "queued" {
+				return toolText(msg.ID, `set_status "queued" is not a session's to set: to ask a person, use "needs_decision"; otherwise stop, and the runner tries again`, true), nil
 			}
 		}
 		// What the board takes only from the machine is said by the machine, never passed through.
