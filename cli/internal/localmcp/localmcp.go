@@ -106,8 +106,10 @@ const BridgeEnv = "DUTYBOARD_BRIDGE"
 
 // sessionOps are what a session's own commands ask, which they may with its run token alone: they are
 // given the bridge's address, never its secret. Each answers only for the live session holding that
-// token, and nothing for a token no session holds.
-var sessionOps = map[string]bool{"notes": true, "secrets": true}
+// token, and nothing for a token no session holds. mcp is the session's own `dutyboard mcp`: the
+// daemon answers it as the session the token names (Handler.MCP, MCPProxy), never as an interactive
+// session, which needs the secret.
+var sessionOps = map[string]bool{"notes": true, "secrets": true, "mcp": true}
 
 // permitted reports whether a request may be answered: one with the bridge's secret, which this user's
 // own `dutyboard` reads from the daemon's home, or a session's own, with its run token.
@@ -502,6 +504,13 @@ func ServeStdioServer(ctx context.Context, server string, in io.Reader, out io.W
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	w := bufio.NewWriter(out)
+	// A session the daemon started reaches that daemon at the address it was given, not whichever
+	// daemon run/daemon.json names: it is not told the daemon's home, so that file is the default
+	// home's, and another daemon's there answers no run token of this one.
+	dial := Dial
+	if runToken != "" {
+		dial = DialSession
+	}
 	var client *Client
 	for sc.Scan() {
 		if ctx.Err() != nil {
@@ -519,13 +528,27 @@ func ServeStdioServer(ctx context.Context, server string, in io.Reader, out io.W
 		notification := len(head.ID) == 0 || string(head.ID) == "null"
 
 		if client == nil {
-			client, _ = Dial()
+			client, _ = dial()
 		}
+		req := request{Op: "mcp", RunToken: runToken, Cwd: cwd, Server: server, Message: line}
 		var reply json.RawMessage
 		var failure string
+		var res *response
+		var err error
+		if client != nil {
+			res, err = client.do(req)
+			// A daemon older than this dutyboard answers mcp only with its secret: ask it the old way.
+			if err == nil && res.Error == "refused" && client.ep.Secret == "" {
+				client.Close()
+				dial = Dial
+				if client, _ = dial(); client != nil {
+					res, err = client.do(req)
+				}
+			}
+		}
 		if client == nil {
 			failure = ErrNotRunning.Error()
-		} else if res, err := client.do(request{Op: "mcp", RunToken: runToken, Cwd: cwd, Server: server, Message: line}); err != nil {
+		} else if err != nil {
 			failure = err.Error()
 			client = nil
 		} else if res.Error != "" {

@@ -162,9 +162,10 @@ func TestHookOfASessionAnOlderDaemonStarted(t *testing.T) {
 	}
 }
 
-// Without the bridge's secret, a run token asks only what a session's own commands ask. Stopping the
-// daemon, reloading it, accepting a setup or speaking MCP as an interactive session all need the secret,
-// which is in the daemon's home and not in any session's environment.
+// Without the bridge's secret, a run token asks only what a session's own commands ask, MCP included,
+// which the daemon answers as that session. Stopping the daemon, reloading it, accepting a setup or
+// speaking MCP as an interactive session all need the secret, which is in the daemon's home and not in
+// any session's environment.
 func TestARunTokenAloneAsksOnlyWhatASessionMay(t *testing.T) {
 	asked := &atomic.Int32{}
 	addr := serve(t, fakeDaemon{asked: asked, notes: map[string]string{"tok": "note"}})
@@ -186,25 +187,36 @@ func TestARunTokenAloneAsksOnlyWhatASessionMay(t *testing.T) {
 		}
 		return strings.TrimSpace(string(line))
 	}
-	for _, op := range []string{"stop", "reload", "accept", "mcp", "ping"} {
-		if got := ask(map[string]any{"op": op, "run_token": "tok", "message": map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}}); got != `{"error":"refused"}` {
+	message := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+	for _, op := range []string{"stop", "reload", "accept", "ping"} {
+		if got := ask(map[string]any{"op": op, "run_token": "tok", "message": message}); got != `{"error":"refused"}` {
 			t.Errorf("%s with only a run token was answered: %s", op, got)
 		}
+	}
+	for _, op := range []string{"stop", "reload", "accept", "mcp", "ping"} {
 		if got := ask(map[string]any{"op": op, "secret": "a guess", "run_token": "tok"}); got != `{"error":"refused"}` {
 			t.Errorf("%s with a wrong secret was answered: %s", op, got)
 		}
 	}
-	if got := ask(map[string]any{"op": "mcp", "server": "shop", "run_token": "tok", "message": map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}}); got != `{"error":"refused"}` {
-		t.Errorf("proxied mcp with only a run token was answered: %s", got)
-	}
-	if got := ask(map[string]any{"op": "notes"}); got != `{"error":"refused"}` {
-		t.Errorf("notes with neither a secret nor a run token was answered: %s", got)
+	for _, op := range []string{"notes", "mcp"} {
+		if got := ask(map[string]any{"op": op, "cwd": "/", "message": message}); got != `{"error":"refused"}` {
+			t.Errorf("%s with neither a secret nor a run token was answered: %s", op, got)
+		}
 	}
 	if n := asked.Load(); n != 0 {
 		t.Fatalf("%d refused requests reached the daemon", n)
 	}
 	if got := ask(map[string]any{"op": "notes", "run_token": "tok"}); got != `{"reply":"note"}` {
 		t.Errorf("a session's own notes were not answered: %s", got)
+	}
+	if got := ask(map[string]any{"op": "mcp", "run_token": "tok", "message": message}); got != `{}` {
+		t.Errorf("a session's own MCP was not answered: %s", got)
+	}
+	if got := ask(map[string]any{"op": "mcp", "server": "shop", "run_token": "tok", "message": message}); got != `{}` {
+		t.Errorf("a session's own proxied MCP was not answered: %s", got)
+	}
+	if n := asked.Load(); n != 2 {
+		t.Fatalf("a session's own MCP reached the daemon %d times, want 2", n)
 	}
 }
 
@@ -339,6 +351,72 @@ func TestServeStdioServerRoutesToMCPProxy(t *testing.T) {
 	}
 	if gotToken != "tok-123" || gotServer != "altlimit-shop" {
 		t.Fatalf("routed token=%q server=%q", gotToken, gotServer)
+	}
+	if strings.TrimSpace(out.String()) != `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}` {
+		t.Fatalf("stdout = %q", out.String())
+	}
+}
+
+// A session's `dutyboard mcp` reaches the daemon that started it, at the address it was given, even
+// when the default home's run/daemon.json names another daemon: one that knows no run token of this one.
+func TestServeStdioServerReachesTheSessionsOwnDaemon(t *testing.T) {
+	var reached atomic.Int32
+	own := serve(t, fakeDaemon{proxy: func(runToken, server string, msg json.RawMessage) (json.RawMessage, error) {
+		reached.Add(1)
+		return json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"own":true}}`), nil
+	}})
+	// The home the session sees has another daemon's endpoint in it.
+	serve(t, fakeDaemon{proxy: func(string, string, json.RawMessage) (json.RawMessage, error) {
+		return nil, errors.New("this session is not one the daemon is running")
+	}})
+	t.Setenv(BridgeEnv, own)
+	t.Setenv("DUTYBOARD_RUN_TOKEN", "tok")
+	if c, err := Dial(); err != nil || c.ep.Addr == own {
+		t.Fatalf("the session's home should name the other daemon: %v", err)
+	} else {
+		c.Close()
+	}
+
+	var out bytes.Buffer
+	in := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+	if err := ServeStdioServer(context.Background(), "shop", in, &out); err != nil {
+		t.Fatal(err)
+	}
+	if reached.Load() != 1 || strings.TrimSpace(out.String()) != `{"jsonrpc":"2.0","id":1,"result":{"own":true}}` {
+		t.Fatalf("reached own daemon %d times; stdout = %q", reached.Load(), out.String())
+	}
+}
+
+// A daemon older than run-token MCP refuses it without the secret: the session's `dutyboard mcp` then
+// asks the old way, with the secret in run/daemon.json, as it did before.
+func TestServeStdioServerAsksAnOlderDaemonWithItsSecret(t *testing.T) {
+	serve(t, fakeDaemon{proxy: func(runToken, server string, msg json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`), nil
+	}})
+	// The bridge address answers as an older daemon does: anything without the secret is refused.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = bufio.NewReader(c).ReadBytes('\n')
+			_, _ = c.Write([]byte(`{"error":"refused"}` + "\n"))
+			c.Close()
+		}
+	}()
+	t.Setenv(BridgeEnv, ln.Addr().String())
+	t.Setenv("DUTYBOARD_RUN_TOKEN", "tok")
+
+	var out bytes.Buffer
+	in := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+	if err := ServeStdioServer(context.Background(), "shop", in, &out); err != nil {
+		t.Fatal(err)
 	}
 	if strings.TrimSpace(out.String()) != `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}` {
 		t.Fatalf("stdout = %q", out.String())
