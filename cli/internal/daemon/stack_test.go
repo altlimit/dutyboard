@@ -88,6 +88,11 @@ func ghPR(n int, branch, base, head, state string) map[string]any {
 // open pull request #7.
 func stackFixture(t *testing.T) (d *Daemon, run *Run, b *stackBoard, gh, remote, clone, aHead string) {
 	t.Helper()
+	// Moving a stack rebases, which commits. The daemon refuses a machine with no commit author, so
+	// this test machine has one, whatever the CI runner's git is configured with.
+	for _, kv := range [][2]string{{"GIT_AUTHOR_NAME", "t"}, {"GIT_AUTHOR_EMAIL", "t@example.com"}, {"GIT_COMMITTER_NAME", "t"}, {"GIT_COMMITTER_EMAIL", "t@example.com"}} {
+		t.Setenv(kv[0], kv[1])
+	}
 	gh = fakeGH(t)
 	b = &stackBoard{}
 	srv := httptest.NewServer(b)
