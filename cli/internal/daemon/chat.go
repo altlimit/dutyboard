@@ -2,11 +2,13 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,8 +32,13 @@ const (
 	maxChatTurns = 2
 	// chatTimeout ends a turn that runs this long. The board stops counting a turn after 40 minutes.
 	chatTimeout = 30 * time.Minute
-	// chatActivityEvery is how often the person is told what the agent is doing.
-	chatActivityEvery = 3 * time.Second
+	// chatActivityEvery is how often the agent's new steps are sent to the person's tabs.
+	chatActivityEvery = time.Second
+	// chatHeartbeatEvery is how often a quiet turn still asks whether it was stopped or steered, for a
+	// live event that went astray.
+	chatHeartbeatEvery = 10 * time.Second
+	// maxTrail is the most steps a turn keeps.
+	maxTrail = 200
 )
 
 // unconfinedAgents have no read-only mode of their own: without the machine's sandbox, only the
@@ -48,9 +55,11 @@ type chatRun struct {
 	steerWaiting atomic.Bool
 	// deleted is the chat having been deleted: its folder goes once the turn ends.
 	deleted atomic.Bool
+	trail   chatTrail
 	mu      sync.Mutex
 	turn    string
-	dir     string // the chat's folder, where the person's files are put for the agent
+	dir     string   // the chat's folder, where the person's files are put for the agent
+	shared  []string // file_id of each file the agent shared this turn (chat_share), for its answer
 }
 
 func (c *chatRun) turnID() string {
@@ -61,8 +70,14 @@ func (c *chatRun) turnID() string {
 
 func (c *chatRun) setTurn(t string) {
 	c.mu.Lock()
-	c.turn = t
+	c.turn, c.shared = t, nil
 	c.mu.Unlock()
+}
+
+func (c *chatRun) sharedFiles() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.shared)
 }
 
 func (c *chatRun) stop() {
@@ -130,6 +145,65 @@ func (d *Daemon) chatDeleted(id string) {
 		return
 	}
 	d.removeChatFolder(id)
+}
+
+// chatMoved lets go of a chat that went on with an agent on another machine. The chat was idle when
+// it moved, so there is no turn here to stop; one that runs anyway keeps its folder, for the sweep.
+func (d *Daemon) chatMoved(id string) {
+	d.mu.Lock()
+	_, running := d.chats[id]
+	d.mu.Unlock()
+	if !running {
+		d.removeChatFolder(id)
+	}
+}
+
+// maxKnownChats is how many chat folders one sweep asks the board about: its limit for one call.
+const maxKnownChats = 100
+
+// sweepChatFolders removes the folders of chats that are no longer this machine's — deleted, or moved
+// to another, while this machine was off or missed the event. Hourly, like sweepFinished.
+func (d *Daemon) sweepChatFolders(ctx context.Context) {
+	d.mu.Lock()
+	due := time.Since(d.chatsSwept) >= sweepEvery
+	if due {
+		d.chatsSwept = time.Now()
+	}
+	d.mu.Unlock()
+	if !due || d.api == nil {
+		return
+	}
+	entries, err := os.ReadDir(filepath.Join(ProjectsRoot(d.opt.Config), "_chats"))
+	if err != nil {
+		return
+	}
+	var ids []string
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "chat_") {
+			ids = append(ids, e.Name())
+		}
+	}
+	for len(ids) > 0 {
+		part := ids[:min(len(ids), maxKnownChats)]
+		ids = ids[len(part):]
+		known, err := d.api.KnownChats(ctx, part)
+		if err != nil {
+			d.log.Printf("checking chat folders: %v", err)
+			return // the next sweep asks again
+		}
+		keep := map[string]bool{}
+		for _, id := range known {
+			keep[id] = true
+		}
+		for _, id := range part {
+			d.mu.Lock()
+			_, running := d.chats[id]
+			d.mu.Unlock()
+			if !keep[id] && !running {
+				d.removeChatFolder(id)
+			}
+		}
+	}
 }
 
 func (d *Daemon) removeChatFolder(id string) {
@@ -209,7 +283,7 @@ func (d *Daemon) answerChat(dctx, rctx context.Context, c *chatRun) {
 	reply := func(text, session string, failed bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := d.api.ReplyChat(ctx, c.ID, turn.TurnID, text, session, failed); err != nil {
+		if err := d.api.ReplyChat(ctx, c.ID, turn.TurnID, text, session, failed, c.trail.final(text), c.sharedFiles()); err != nil {
 			d.log.Printf("chat %s: replying: %v", c.ID, err)
 		}
 	}
@@ -246,6 +320,10 @@ func (d *Daemon) answerChat(dctx, rctx context.Context, c *chatRun) {
 	c.dir = dir // read by the bridge, for files sent mid-turn
 	c.mu.Unlock()
 	fetchChatFiles(rctx, dir, turn.Pending)
+	if turn.Session == "" {
+		// A session starting here — the chat's first, or one switched to this agent — gets the earlier files too.
+		fetchChatFiles(rctx, dir, turn.Recent)
+	}
 	folders := d.chatFolders(turn.Boards)
 	system := chatInstructions(turn, machine, dir, folders)
 	d.log.Printf("chat %s: answering %s with %s", c.ID, turn.Person, optionName(turn.Option))
@@ -259,6 +337,8 @@ func (d *Daemon) answerChat(dctx, rctx context.Context, c *chatRun) {
 	if sandboxed {
 		job.Sandbox = d.sessionSandbox(job)
 	}
+	flushed := d.sendTrail(rctx, c, turn.TurnID)
+	defer flushed()
 	outcome := agent.Run(rctx, job)
 	if outcome.SessionNotFound && resume && !c.stopped.Load() {
 		// The conversation is gone from this machine: start it again with what the chat said so far.
@@ -322,8 +402,6 @@ func (d *Daemon) chatJob(c *chatRun, turn *board.ChatTurn, dir, system, task, se
 			addDirs = append(addDirs, f)
 		}
 	}
-	var sentAt time.Time
-	var sending atomic.Bool
 	return runner.Job{
 		Dir: dir, Prompt: task, Instructions: system, SessionID: session, Resume: resume,
 		Name:  "DutyBoard chat",
@@ -341,28 +419,101 @@ func (d *Daemon) chatJob(c *chatRun, turn *board.ChatTurn, dir, system, task, se
 		}},
 		// The boards' folders, to read. A chat changes no project: without the machine's sandbox, the
 		// agent's own read-only mode keeps it to reading (runner.Access.ReadOnly).
-		AddDirs: addDirs,
-		Access:  runner.Access{ReadOnly: true},
-		Inherit: d.withoutHome(os.Environ()),
-		Env:     d.withoutHome(append(d.tools.SessionEnv(d.hidden), "DUTYBOARD_RUN_TOKEN="+c.Token, localmcp.BridgeEnv+"="+d.bridge)),
-		OnActivity: func(line string) {
-			if time.Since(sentAt) < chatActivityEvery || !sending.CompareAndSwap(false, true) {
+		AddDirs:    addDirs,
+		Access:     runner.Access{ReadOnly: true},
+		Inherit:    d.withoutHome(os.Environ()),
+		Env:        d.withoutHome(append(d.tools.SessionEnv(d.hidden), "DUTYBOARD_RUN_TOKEN="+c.Token, localmcp.BridgeEnv+"="+d.bridge)),
+		OnActivity: func(line string) { c.trail.add("tool", line) },
+		OnText:     func(kind, text string) { c.trail.add(kind, text) },
+	}
+}
+
+// chatTrail is what the agent did on its way to an answer, as it happens: what was sent to the person
+// so far, and what was not yet.
+type chatTrail struct {
+	mu    sync.Mutex
+	steps []board.ChatStep
+	sent  int
+}
+
+func (t *chatTrail) add(kind, text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if n := len(t.steps); n > 0 && t.steps[n-1].Kind == kind && t.steps[n-1].Text == text {
+		return // the same step said twice in a row
+	}
+	t.steps = append(t.steps, board.ChatStep{Kind: kind, Text: text, At: time.Now().UnixMilli()})
+	if over := len(t.steps) - maxTrail; over > 0 {
+		t.steps = append([]board.ChatStep(nil), t.steps[over:]...)
+		t.sent = max(0, t.sent-over)
+	}
+}
+
+// unsent takes the steps not sent yet.
+func (t *chatTrail) unsent() []board.ChatStep {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := append([]board.ChatStep(nil), t.steps[t.sent:]...)
+	t.sent = len(t.steps)
+	return out
+}
+
+// final is the trail kept with the answer: without the answer itself, which the agent also wrote as
+// its last text.
+func (t *chatTrail) final(answer string) []board.ChatStep {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	steps := t.steps
+	if n := len(steps); n > 0 && steps[n-1].Kind == "text" && strings.TrimSpace(steps[n-1].Text) == strings.TrimSpace(answer) {
+		steps = steps[:n-1]
+	}
+	return append([]board.ChatStep{}, steps...)
+}
+
+// sendTrail sends the turn's new steps to the person every chatActivityEvery, and asks every
+// chatHeartbeatEvery when there are none, until the returned stop is called.
+func (d *Daemon) sendTrail(ctx context.Context, c *chatRun, turnID string) (stop func()) {
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		tick := time.NewTicker(chatActivityEvery)
+		defer tick.Stop()
+		var asked time.Time
+		for {
+			select {
+			case <-done:
 				return
+			case <-ctx.Done():
+				return
+			case <-tick.C:
 			}
-			sentAt = time.Now()
-			go func() {
-				defer sending.Store(false)
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				stopping, steer, err := d.api.ChatActivity(ctx, c.ID, turn.TurnID, line)
-				if err == nil && stopping {
-					c.stop()
-				}
-				if err == nil && steer {
-					c.steerWaiting.Store(true) // a live event that went astray
-				}
-			}()
-		},
+			steps := c.trail.unsent()
+			if len(steps) == 0 && time.Since(asked) < chatHeartbeatEvery {
+				continue
+			}
+			asked = time.Now()
+			cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			stopping, steer, err := d.api.ChatActivity(cctx, c.ID, turnID, steps)
+			cancel()
+			if err != nil {
+				continue
+			}
+			if stopping {
+				c.stop()
+			}
+			if steer {
+				c.steerWaiting.Store(true) // a live event that went astray
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-finished
 	}
 }
 
@@ -416,12 +567,18 @@ func chatTask(turn *board.ChatTurn, fresh bool) string {
 					who = "You"
 				case "card":
 					who = "You (a card)"
+				case "note":
+					who = "Note"
 				}
 				text := m.Text
 				if len(m.Files) > 0 {
 					names := make([]string, len(m.Files))
 					for i, f := range m.Files {
-						names[i] = f.Name + " (file_id " + f.FileID + ")"
+						where := f.Name
+						if f.Path != "" {
+							where = f.Path
+						}
+						names[i] = where + " (file_id " + f.FileID + ")"
 					}
 					text = strings.TrimSpace(text + " [attached: " + strings.Join(names, ", ") + "]")
 				}
@@ -454,6 +611,51 @@ func chatTask(turn *board.ChatTurn, fresh bool) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// shareChatFile answers chat_share: a file from the chat's own folder, put in the chat for the answer.
+// Only the folder's own files — nothing a link in it points to outside.
+func (d *Daemon) shareChatFile(ctx context.Context, c *chatRun, id json.RawMessage, args map[string]any) json.RawMessage {
+	c.mu.Lock()
+	dir, turn := c.dir, c.turn
+	c.mu.Unlock()
+	rel, _ := args["path"].(string)
+	if dir == "" || strings.TrimSpace(rel) == "" {
+		return toolText(id, "path is the file's path in your folder", true)
+	}
+	path := rel
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err == nil {
+		path, err = filepath.EvalSymlinks(filepath.Clean(path))
+	}
+	if err != nil || !within(path, realDir) {
+		return toolText(id, fmt.Sprintf("%s is not a file in your folder, %s", rel, dir), true)
+	}
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return toolText(id, fmt.Sprintf("%s is not a file in your folder, %s", rel, dir), true)
+	}
+	if st.Size() > board.AttachmentLimit {
+		return toolText(id, fmt.Sprintf("%s is %s: the limit is %s", rel, sizeText(st.Size()), sizeText(board.AttachmentLimit)), true)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return toolText(id, "reading "+rel+": "+err.Error(), true)
+	}
+	name := filepath.Base(path)
+	fileID, err := d.api.ShareChatFile(ctx, c.ID, turn, name, data)
+	if err != nil {
+		return toolText(id, "sharing "+name+": "+err.Error(), true)
+	}
+	c.mu.Lock()
+	if c.turn == turn {
+		c.shared = append(c.shared, fileID)
+	}
+	c.mu.Unlock()
+	return toolText(id, fmt.Sprintf("Shared %s (file_id %s): it shows on your answer.", name, fileID), false)
 }
 
 // maxChatFileBytes is the most this machine fetches of one file: the board's own limit.
@@ -510,7 +712,10 @@ func fetchChatFile(ctx context.Context, dir string, f *board.ChatFile) (string, 
 	}
 	name := chatFileName(f.Name)
 	path := filepath.Join(folder, name)
-	if _, err := os.Stat(path); err == nil {
+	if st, err := os.Stat(path); err == nil && f.Size > 0 && st.Size() == f.Size {
+		// Fetched before, for an earlier turn or session of this chat.
+		return filepath.ToSlash(filepath.Join("files", name)), nil
+	} else if err == nil {
 		ext := filepath.Ext(name)
 		id := f.FileID
 		if len(id) > 6 {

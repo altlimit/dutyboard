@@ -379,7 +379,7 @@ async function main() {
     }, 60_000);
     check("the daemon says it answers chats, and its agents are offered for them", !!chatMachine, chatMachine);
     const chatOption = chatMachine.options.find((o) => o.agent === "claude-code") || chatMachine.options[0];
-    const opened = await call("/chats/send", { machine_id: paired.machine_id, option: chatOption, text: "What is on my boards? [file] [propose]" }, human);
+    const opened = await call("/chats/send", { machine_id: paired.machine_id, option: chatOption, text: "What is on my boards? [file] [propose] [share]" }, human);
     const chatId = opened.chat.chat_id;
     const answered = await until("the chat answered", async () => {
       const c = await readChat(chatId);
@@ -389,13 +389,32 @@ async function main() {
     const chatEvent = events(log).find((e) => e.event === "chat");
     check(
       "a chat is answered by the machine's agent, in the chat's own folder",
-      answered?.last?.role === "agent" && /^Answered: What is on my boards\? \[file\] \[propose\] — 1 board/.test(answered.last.text) && !!chatEvent?.cwd?.endsWith(join("_chats", chatId)),
+      answered?.last?.role === "agent" && /^Answered: What is on my boards\? \[file\] \[propose\] \[share\] — 1 board/.test(answered.last.text) && !!chatEvent?.cwd?.endsWith(join("_chats", chatId)),
       { answered, cwd: chatEvent?.cwd },
     );
     check(
       "its tools are the chat's: it reads the board and files a duty, and cannot cancel one",
       chatEvent?.boards?.[0]?.project_id === boardId && !!chatEvent.filed?.duty_id && chatEvent.cancelRefused && !chatEvent.tools.includes("duty_claim"),
       chatEvent,
+    );
+    // What the agent did on its way, kept on the answer; and the file it made, shared on it.
+    const firstAnswer = await fetch(`${BASE}/v1/datastore/${process.env.DUTYBOARD_DATASTORE || "dutyboard"}/ns/_default/col/chat_messages/query`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${human}` },
+      body: JSON.stringify({ where: [{ field: "chat_id", op: "=", value: chatId }], order: [{ field: "seq", dir: "desc" }], limit: 10 }),
+    }).then((res) => res.json()).then((r) => (r.documents || []).map((d) => d.data).find((m) => m.role === "agent") || {});
+    const kinds = (firstAnswer.steps || []).map((st) => st.k);
+    check(
+      "the answer keeps the steps that led to it: thinking, what it said, the tools it used",
+      kinds.includes("thinking") && kinds.includes("text") && kinds.includes("tool") && firstAnswer.steps.some((st) => st.t === "Let me look at the boards."),
+      firstAnswer.steps,
+    );
+    const sharedFile = firstAnswer.files?.find((f) => f.name === "summary.md");
+    const sharedUrl = sharedFile ? await call("/chats/file", { file_id: sharedFile.file_id }, human) : null;
+    check(
+      "a file the agent made in its folder is shared on its answer; one outside is refused",
+      !chatEvent?.shared?.error && chatEvent?.shared?.outsideRefused && !!sharedUrl?.url && (await fetch(sharedUrl.url).then((r) => r.text())) === "# Summary\n",
+      { shared: chatEvent?.shared, files: firstAnswer.files },
     );
     const chatDuty = chatEvent?.filed?.duty_id ? await get(chatEvent.filed.duty_id) : null;
     check("the duty it filed is the person's, through the chat", /via chat$/.test(chatDuty?.created_by_name || ""), chatDuty);

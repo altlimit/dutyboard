@@ -47,6 +47,7 @@ export const startChat = (machineId, option, text, boardId = "", fileIds = []) =
   api("/chats/send", { machine_id: machineId, option, text, ...(boardId ? { board_id: boardId } : {}), ...(fileIds.length ? { file_ids: fileIds } : {}) });
 export const sendChat = (chatId, text, fileIds = []) => api("/chats/send", { chat_id: chatId, text, ...(fileIds.length ? { file_ids: fileIds } : {}) });
 export const stopChat = (chatId) => api("/chats/stop", { chat_id: chatId });
+export const switchChat = (chatId, machineId, option) => api("/chats/switch", { chat_id: chatId, machine_id: machineId, option });
 export const renameChat = (chatId, title) => api("/chats/rename", { chat_id: chatId, title });
 export const deleteChat = (chatId) => api("/chats/delete", { chat_id: chatId });
 export const approveCard = (chatId, cardId, approve) => api("/chats/approve", { chat_id: chatId, card_id: cardId, approve });

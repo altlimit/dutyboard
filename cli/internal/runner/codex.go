@@ -406,6 +406,25 @@ func (s *codexStream) Read(line []byte, out *Outcome) string {
 	return ""
 }
 
+// Text is Codex's reasoning, as it completes each piece: its thinking, for a chat's trail.
+func (s *codexStream) Text(line []byte) (string, string) {
+	var ev struct {
+		Type string         `json:"type"`
+		Item map[string]any `json:"item"`
+	}
+	if json.Unmarshal(line, &ev) != nil || ev.Type != "item.completed" || kind(ev.Item) != "reasoning" {
+		return "", ""
+	}
+	text, _ := ev.Item["text"].(string)
+	if strings.TrimSpace(text) == "" {
+		return "", ""
+	}
+	if s.mask != nil {
+		text = s.mask(text)
+	}
+	return "thinking", strings.TrimSpace(text)
+}
+
 // kind is an item's type with case and underscores taken out: Codex spells them both ways.
 func kind(item map[string]any) string {
 	t, _ := item["type"].(string)

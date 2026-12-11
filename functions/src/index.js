@@ -69,7 +69,7 @@ import {
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster } from "./roster.js";
 import { getMemory, writeMemory, memoryHistory } from "./memory.js";
 import { handleMcp, callLinkedBoard } from "./mcp.js";
-import { chatAgents, sendChat, stopChat, approveCard, attachChatFile, chatFileUrl, removeChatFile, attachFileToDuty, sweepStagedChatFiles, renameChat, deleteChat, claimChat, chatActivity, steerChat, replyChat, chatCaller } from "./chats.js";
+import { chatAgents, sendChat, stopChat, switchChat, knownChats, shareChatFile, approveCard, attachChatFile, chatFileUrl, removeChatFile, attachFileToDuty, sweepStagedChatFiles, renameChat, deleteChat, claimChat, chatActivity, steerChat, replyChat, chatCaller } from "./chats.js";
 import { addMember, listMembers, removeMember, setMemberAgents, syncAccess } from "./members.js";
 import { reindexBoard, searchConfigured, searchDuties } from "./searching.js";
 import { getProfile, updateProfile, proposeProfile, getRules, setRules, acceptRules, submitRules } from "./profile.js";
@@ -286,6 +286,7 @@ const ROUTES = {
   "/chats/rename": renameChat,
   "/chats/delete": deleteChat,
   "/chats/approve": approveCard,
+  "/chats/switch": switchChat,
   "/chats/attach": attachChatFile,
   "/chats/file": chatFileUrl,
   "/chats/file/remove": removeChatFile,
@@ -294,6 +295,8 @@ const ROUTES = {
   "/machine/chat/activity": chatActivity,
   "/machine/chat/steer": steerChat,
   "/machine/chat/reply": replyChat,
+  "/machine/chats/known": knownChats,
+  "/machine/chat/share": shareChatFile,
 };
 
 /**

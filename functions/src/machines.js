@@ -112,6 +112,7 @@ const machineView = (m, { online = null, links = [], requests = [], readiness = 
   // so a value typed there reaches the machine without this server ever being able to read it.
   seal_key: m.seal_key || "",
   remote_setup: m.remote_setup || "auto",
+  chats_shared: m.chats_shared !== false,
   workspace_root: m.workspace_root || "",
   created_at: m.created_at,
   last_seen_at: m.last_seen_at || null,
@@ -386,7 +387,7 @@ export async function listMachines(ctx) {
   };
 }
 
-/** `POST /machines/update` — `{ machine_id, name?, paused?, max_sessions?, remote_setup?, workspace_root? }`. */
+/** `POST /machines/update` — `{ machine_id, name?, paused?, max_sessions?, remote_setup?, workspace_root?, chats_shared? }`. */
 export async function updateMachine(ctx, body) {
   const row = await ownMachine(ctx, body);
   const next = { ...stripMeta(row) };
@@ -395,6 +396,8 @@ export async function updateMachine(ctx, body) {
   if (body.max_sessions != null) next.max_sessions = intIn(body.max_sessions, "max_sessions", 1, 10, 3);
   if (body.remote_setup != null) next.remote_setup = oneOf(body.remote_setup, "remote_setup", REMOTE_SETUP);
   if (body.workspace_root != null) next.workspace_root = str(body.workspace_root, "workspace_root", { max: 300 });
+  // Whether people on its boards may chat with its agents (docs/design/chats.md); its owner always may.
+  if (body.chats_shared != null) next.chats_shared = body.chats_shared === true;
   if (Object.hasOwn(body, "agent_options")) {
     if (olderRelease(row.cli_version, "2.27.0")) throw badRequest("update this machine to dutyboard 2.27.0 or later before configuring agent availability");
     next.agent_options = agentOptions(body.agent_options, "agent_options", { toggles: true });

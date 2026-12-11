@@ -705,13 +705,20 @@ const CHAT_TOOLS = new Map([
   }), { file_ids: { type: "array", items: { type: "string" }, description: "file_id of the person's chat files to attach." } }),
   {
     name: "chat_attach", title: "Attach the chat's files to a duty",
-    description: "Attach files the person sent in this chat (file_id from their message) to a duty on a board this chat reaches.",
+    description: "Attach files of this chat (file_id from a message, or one you shared) to a duty on a board this chat reaches.",
     inputSchema: {
       type: "object",
       properties: { duty_id: s("Duty id."), file_ids: { type: "array", items: { type: "string" }, description: "file_id of each." } },
       required: ["duty_id", "file_ids"],
     },
     handler: (ctx, args) => chatFilesToDuty(ctx, args.duty_id, args.file_ids),
+  },
+  {
+    name: "chat_share", title: "Share a file you made with the person",
+    description: "Share a file from your own folder: it shows on your answer, and chat_attach can put it on a duty. Returns its file_id.",
+    inputSchema: { type: "object", properties: { path: s("Its path, in your folder.") }, required: ["path"] },
+    // The machine answers this one, from the file on its disk; one that does not cannot share.
+    handler: () => { throw badRequest("this machine's dutyboard cannot share files yet — update it"); },
   },
   {
     name: "chat_propose", title: "Propose a change for the person to approve",

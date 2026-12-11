@@ -99,11 +99,16 @@ func (c *Client) AttachFile(ctx context.Context, board, dutyID, agentID, name st
 	}, &minted); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, minted.UploadURL, bytes.NewReader(data))
+	return putUpload(ctx, minted.UploadURL, minted.RequiredHeaders, name, contentType, data)
+}
+
+// putUpload sends a file's bytes to the signed URL the board minted for them.
+func putUpload(ctx context.Context, url string, headers map[string]string, name, contentType string, data []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
-	for k, v := range minted.RequiredHeaders {
+	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
 	if req.Header.Get("content-type") == "" {

@@ -35,7 +35,7 @@
     "unread for one person (`uid`), so only that person reads it — not the board's owner, and not",
     "its other members. The rows hold ids only; the duty behind one is read through `duties`.",
     "",
-    "`chats` and `chat_messages` are a person's own conversations with agents (docs/design/chats.md):",
+    "`chats`, `chat_messages` and `chat_trails` (what the agent is doing in a turn) are a person's own conversations with agents (docs/design/chats.md):",
     "read by that person alone, never by a board's other members, so their rule has one branch."
   ],
   "datastore:dutyboard": {
@@ -209,6 +209,19 @@
           }
         },
         "chat_messages": {
+          "read": {
+            "any": [
+              [
+                {
+                  "field": "owner_uid",
+                  "op": "=",
+                  "value": "$auth.uid"
+                }
+              ]
+            ]
+          }
+        },
+        "chat_trails": {
           "read": {
             "any": [
               [

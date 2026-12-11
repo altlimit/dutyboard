@@ -226,6 +226,16 @@ func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMess
 		if msg.Method == "tools/call" && s.chat.stopped.Load() && len(msg.ID) > 0 && string(msg.ID) != "null" {
 			return toolText(msg.ID, "this chat turn was stopped: stop now", true), nil
 		}
+		if msg.Method == "tools/call" {
+			var p struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			}
+			// A file to share is on this machine's disk, so this machine answers for it.
+			if json.Unmarshal(msg.Params, &p) == nil && p.Name == "chat_share" {
+				return d.withSteer(ctx, s.chat, d.shareChatFile(ctx, s.chat, msg.ID, p.Arguments)), nil
+			}
+		}
 		reply, err := d.api.ChatMCP(ctx, s.chat.ID, decoded)
 		if err != nil || msg.Method != "tools/call" {
 			return reply, err

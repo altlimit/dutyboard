@@ -30,6 +30,7 @@ import {
   sendChat,
   startChat,
   stopChat,
+  switchChat,
 } from "../lib/chats.js";
 
 const props = defineProps({ chatId: { type: String, default: "" } });
@@ -43,7 +44,10 @@ const chat = ref(null);
 const messages = ref([]);
 const olderCursor = ref(null);
 const loadingChat = ref(false);
-const activity = ref("");
+// The running turn's trail: each step the agent takes before it answers, live (docs/design/chats.md).
+const trail = ref([]);
+const trailTurn = ref("");
+const trailBox = ref(null);
 const draft = ref("");
 const sending = ref(false);
 const now = ref(Date.now());
@@ -119,7 +123,22 @@ async function loadChat({ scroll = true } = {}) {
     olderCursor.value = page.cursor;
     loadDuties();
     loadPreviews();
-    if (!busy.value) activity.value = "";
+    if (!busy.value) {
+      trail.value = [];
+      trailTurn.value = "";
+    } else if (!trail.value.length) {
+      // A tab opened mid-turn: what the agent did so far.
+      getDocs("chat_trails", [id])
+        .then((res) => {
+          const doc = (res.documents || [])[0];
+          if (doc && doc.data.turn_id === chat.value?.turn_id && !trail.value.length) {
+            trail.value = doc.data.steps || [];
+            trailTurn.value = doc.data.turn_id;
+            scrollTrail();
+          }
+        })
+        .catch(() => {});
+    }
   } catch (err) {
     if (mine === read) error.value = err.message || String(err);
   } finally {
@@ -331,6 +350,37 @@ async function stop() {
   }
 }
 
+// Going on with another agent, here or on another machine: the conversation is the chat's, so the new
+// agent reads it from the start.
+const switching = ref(false);
+const switchMachineId = ref("");
+const switchKey = ref("");
+const switchMachine = computed(() => (machines.value || []).find((m) => m.machine_id === switchMachineId.value) || null);
+const switchOptions = computed(() => (switchMachine.value ? switchMachine.value.options : []));
+const switchOption = computed(() => switchOptions.value.find((o) => optionOf(o) === switchKey.value) || null);
+const switchSame = computed(() => !!chat.value && switchMachineId.value === chat.value.machine_id && !!switchOption.value && optionOf(switchOption.value) === optionOf(chat.value.option || {}));
+watch(switchOptions, (list) => {
+  if (!list.some((o) => optionOf(o) === switchKey.value)) switchKey.value = list.length ? optionOf(list[0]) : "";
+});
+
+async function openSwitch() {
+  switching.value = true;
+  switchMachineId.value = chat.value.machine_id;
+  switchKey.value = optionOf(chat.value.option || {});
+  if (!machines.value) await loadMachines();
+}
+
+async function doSwitch() {
+  if (!switchOption.value || switchSame.value) return;
+  try {
+    await switchChat(chat.value.key, switchMachineId.value, switchOption.value);
+    switching.value = false;
+    await Promise.all([loadChat(), loadList()]);
+  } catch (err) {
+    error.value = err.message || String(err);
+  }
+}
+
 async function rename() {
   const title = window.prompt("Rename this chat", chat.value.title || "");
   if (title == null || !title.trim()) return;
@@ -370,7 +420,14 @@ onMounted(() => {
     const data = frame && frame.data;
     if (!data || !data.chat_id) return;
     if (data.t === "chat_activity") {
-      if (chat.value && data.chat_id === chat.value.key) activity.value = data.line || "";
+      if (chat.value && data.chat_id === chat.value.key) {
+        if (data.turn_id && data.turn_id !== trailTurn.value) {
+          trail.value = [];
+          trailTurn.value = data.turn_id;
+        }
+        trail.value = [...trail.value, ...(data.steps || (data.line ? [{ k: "tool", t: data.line, at: Date.now() }] : []))].slice(-200);
+        scrollTrail();
+      }
       return;
     }
     if (data.t !== "chat") return;
@@ -392,15 +449,25 @@ onBeforeUnmount(() => {
 watch(
   () => props.chatId,
   async () => {
-    activity.value = "";
+    trail.value = [];
+    trailTurn.value = "";
     await loadChat();
     composer.value?.focus();
   },
 );
 
+async function scrollTrail() {
+  await nextTick();
+  if (trailBox.value) trailBox.value.scrollTop = trailBox.value.scrollHeight;
+  if (transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight;
+}
+const STEP_ICONS = { tool: "›", text: "✎", thinking: "💭" };
+
 const when = (at) => (at ? new Date(at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "");
-const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${c.last.text}` : "");
-const author = (m) => (m.steer ? "You, while it worked" : ({ user: "You", agent: "Agent", card: "Agent", error: "Not answered" })[m.role] || m.role);
+// The list shows the last message as plain text: markdown's marks, not their meaning, would show there.
+const plain = (t) => String(t || "").replace(/\*\*|__|`/g, "").replace(/^\s*(#+|>)\s*/gm, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${plain(c.last.text)}` : "");
+const author = (m) => (m.steer ? "You, while it worked" : ({ user: "You", agent: "Agent", card: "Agent", error: "Not answered", note: "Chat" })[m.role] || m.role);
 const STATE_LABELS = { pending: "Waiting for you", running: "Running…", approved: "Approved", declined: "Declined", failed: "Approved — it failed" };
 /** A proposal's fields, as the card lists them: long text set apart. */
 const fields = (card) =>
@@ -490,16 +557,49 @@ const fields = (card) =>
             </p>
           </div>
           <div class="row">
+            <button type="button" :disabled="busy" :title="busy ? 'Wait for the answer, or stop it' : ''" @click="switching ? (switching = false) : openSwitch()">Switch agent</button>
             <button type="button" @click="rename">Rename</button>
             <button type="button" class="danger" @click="remove()">Delete</button>
           </div>
         </header>
+        <form v-if="switching" class="row chats-pick chats-switch" @submit.prevent="doSwitch">
+          <p v-if="machinesError" class="notice notice--error">{{ machinesError }}</p>
+          <template v-else-if="machines">
+            <label class="field">
+              <span>Machine</span>
+              <select v-model="switchMachineId">
+                <option v-for="m in machines" :key="m.machine_id" :value="m.machine_id" :disabled="!m.chats || !m.options.length">
+                  {{ m.name }}{{ m.mine ? " (yours)" : ` (${m.owner_name || "someone else"}'s)` }}{{ m.online === false ? " — offline" : "" }}{{ !m.chats ? " — update it to chat" : "" }}
+                </option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Agent</span>
+              <select v-model="switchKey" :disabled="!switchOptions.length">
+                <option v-for="o in switchOptions" :key="optionOf(o)" :value="optionOf(o)">{{ optionLabel(o) }}</option>
+              </select>
+            </label>
+            <button type="submit" class="primary" :disabled="busy || !switchOption || switchSame">Switch</button>
+            <button type="button" @click="switching = false">Cancel</button>
+            <span class="muted small">The new agent reads this conversation and its files from the start.</span>
+          </template>
+        </form>
 
         <div ref="transcript" class="chats-transcript">
           <button v-if="olderCursor" type="button" class="link" @click="loadOlder">Earlier messages</button>
           <article v-for="m in messages" :key="m.key" class="chats-msg" :class="[`chats-msg--${m.role}`, m.card && `chats-card--${m.card.state || m.card.kind}`]">
             <div class="muted small">{{ author(m) }} · {{ when(m.at) }}</div>
-            <div v-if="m.role === 'agent'" class="md" v-html="markdown(m.text)"></div>
+            <details v-if="m.steps && m.steps.length" class="chats-done-steps">
+              <summary class="muted small">{{ m.steps.length }} step{{ m.steps.length === 1 ? "" : "s" }} before this answer</summary>
+              <ol class="chats-steps">
+                <li v-for="(st, i) in m.steps" :key="i" :class="`chats-step--${st.k}`">
+                  <span class="chats-step-icon" aria-hidden="true">{{ STEP_ICONS[st.k] || "›" }}</span>
+                  <span v-if="st.k === 'tool'">{{ st.t }}</span>
+                  <div v-else class="md" v-html="markdown(st.t)"></div>
+                </li>
+              </ol>
+            </details>
+            <div v-if="m.role === 'agent' || (m.role === 'user' && m.text)" class="md" v-html="markdown(m.text)"></div>
             <!-- A duty the agent filed: where it stands now. -->
             <div v-else-if="m.card && m.card.kind === 'duty'" class="chats-card">
               <div class="row">
@@ -561,9 +661,16 @@ const fields = (card) =>
             </ul>
           </article>
           <p v-if="state === 'queued'" class="muted small">Waiting for {{ chat.machine_name }} to pick it up…</p>
-          <p v-else-if="state === 'running'" class="muted small">
-            Working<template v-if="chat.stopping"> — stopping</template>…<template v-if="activity"> {{ activity }}</template>
-          </p>
+          <div v-else-if="state === 'running'" class="chats-working">
+            <div class="muted small">Working<template v-if="chat.stopping"> — stopping</template>…</div>
+            <ol v-if="trail.length" ref="trailBox" class="chats-steps chats-steps--live" aria-live="polite">
+              <li v-for="(st, i) in trail" :key="i" :class="`chats-step--${st.k}`">
+                <span class="chats-step-icon" aria-hidden="true">{{ STEP_ICONS[st.k] || "›" }}</span>
+                <span v-if="st.k === 'tool'">{{ st.t }}</span>
+                <div v-else class="md" v-html="markdown(st.t)"></div>
+              </li>
+            </ol>
+          </div>
           <p v-else-if="state === 'lapsed'" class="notice notice--warn">{{ chat.machine_name }} did not answer. Send it again when it is online.</p>
         </div>
       </template>
@@ -674,6 +781,8 @@ const fields = (card) =>
 .chats-msg { display: grid; gap: 0.25rem; padding: 0.6rem 0.8rem; border-radius: 8px; border: 1px solid var(--border); }
 .chats-msg--user { background: var(--surface-2); margin-left: 15%; }
 .chats-msg--agent { background: var(--surface); margin-right: 5%; }
+.chats-msg--note { background: none; text-align: center; color: var(--text-dim); padding-block: 0.25rem; }
+.chats-switch { align-items: flex-end; flex-wrap: wrap; padding: 0.5rem 0; }
 .chats-msg--error { background: var(--warn-soft); border-left: 3px solid var(--warn); }
 .chats-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
 .chats-msg--card { background: var(--surface); margin-right: 5%; border-left: 3px solid var(--accent); }
@@ -689,6 +798,15 @@ const fields = (card) =>
 .chats-fields dd { margin: 0; overflow-wrap: anywhere; }
 .chats-long { margin: 0; max-height: 12rem; overflow: auto; white-space: pre-wrap; font: inherit; background: var(--surface-2); padding: 0.4rem 0.5rem; border-radius: 6px; }
 .chats-focus { gap: 0.75rem; align-items: baseline; margin: 0; }
+.chats-working { display: grid; gap: 0.35rem; }
+.chats-steps { list-style: none; margin: 0; padding: 0.4rem 0.6rem; display: grid; gap: 0.3rem; border-left: 2px solid var(--border-strong); font-size: 0.9em; }
+.chats-steps--live { max-height: 16rem; overflow-y: auto; }
+.chats-steps li { display: grid; grid-template-columns: 1.2rem minmax(0, 1fr); gap: 0.3rem; color: var(--text-dim); overflow-wrap: anywhere; }
+.chats-steps .md > :first-child { margin-top: 0; }
+.chats-steps .md > :last-child { margin-bottom: 0; }
+.chats-step--thinking { font-style: italic; }
+.chats-step--text { color: var(--text); }
+.chats-done-steps summary { cursor: pointer; }
 .chats-composer { display: grid; gap: 0.5rem; border-radius: 8px; }
 .chats-composer--drop { outline: 2px dashed var(--accent); outline-offset: 4px; }
 .chats-staged, .chats-files { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.4rem; }

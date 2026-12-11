@@ -3603,6 +3603,18 @@ async function main() {
   const chatMcp = (body) => call("/chat/mcp", { jsonrpc: "2.0", id: 1, ...body }, mkey, { expectStatus: true, headers: { "x-dutyboard-chat": chatId } });
   const chatTools = ((await chatMcp({ method: "tools/list" })).json.result?.tools || []).map((t) => t.name);
   check("a chat's tools read and file, and change nothing else", chatTools.includes("duty_enqueue") && chatTools.includes("chat_boards") && !chatTools.includes("duty_cancel") && !chatTools.includes("duty_complete"), chatTools);
+  check("a chat shares files its agent made", chatTools.includes("chat_share") && chatTools.includes("chat_attach"), chatTools);
+  // The steps on the way to an answer: kept for a tab opened mid-turn, and for no one else.
+  await call("/machine/chat/activity", { chat_id: chatId, turn_id: chatClaim.turn_id, steps: [{ k: "thinking", t: "Looking at the board" }, { k: "tool", t: "chat_boards" }] }, mkey);
+  const trail = await dsGet("chat_trails", chatId, human);
+  check("a turn's steps are kept while it runs", trail.turn_id === chatClaim.turn_id && trail.steps?.length === 2 && trail.steps[0].k === "thinking", trail);
+  const trailOther = await dsGet("chat_trails", chatId, other.id_token);
+  check("and only the chat's person reads them", !trailOther.turn_id, trailOther);
+  // A file the agent made: the machine reserves it, PUTs it, and names it on the answer.
+  const agentBytes = Buffer.from("x,y\n1,2\n");
+  const agentShare = await call("/machine/chat/share", { chat_id: chatId, turn_id: chatClaim.turn_id, name: "sum.csv", content_type: "text/csv", size: agentBytes.length }, mkey);
+  const agentPut = await fetch(agentShare.upload_url, { method: "PUT", headers: agentShare.required_headers, body: agentBytes });
+  check("an agent's file goes straight to storage", agentPut.status === 200 || agentPut.status === 204, agentPut.status);
   const chatFiled = await chatMcp({ method: "tools/call", params: { name: "duty_enqueue", arguments: { project_id: projectId, title: "From a chat", brief: "Filed by the chat smoke." } } });
   const chatDutyId = chatFiled.json.result?.structuredContent?.duty_id;
   // A duty filed with the chat's file shares it: deleting the chat later leaves it on the duty.
@@ -3625,8 +3637,15 @@ async function main() {
   const steerTaken = await call("/machine/chat/steer", { chat_id: chatId, turn_id: chatClaim.turn_id }, mkey);
   const steerAgain = await call("/machine/chat/steer", { chat_id: chatId, turn_id: chatClaim.turn_id }, mkey);
   check("a message mid-turn steers the running turn, shown once", steered.steered && steered.chat.status === "running" && steerTaken.messages?.map((m) => m.text).join() === "keep it short" && steerAgain.messages?.length === 0, { steered, steerTaken, steerAgain });
-  const replied = await call("/machine/chat/reply", { chat_id: chatId, turn_id: chatClaim.turn_id, text: "One duty.", session: "smoke-session" }, mkey);
+  const replied = await call("/machine/chat/reply", { chat_id: chatId, turn_id: chatClaim.turn_id, text: "One duty.", session: "smoke-session", file_ids: [agentShare.file_id], steps: trail.steps }, mkey);
   check("a turn that saw every message is not followed by another", replied.again === false, replied);
+  const answer = (await dsQuery("chat_messages", { where: [{ field: "chat_id", op: "=", value: chatId }], order: [{ field: "seq", dir: "desc" }], limit: 1 }, human)).docs[0]?.data || {};
+  check("the answer carries its steps and the agent's file", answer.role === "agent" && answer.steps?.length === 2 && answer.files?.[0]?.name === "sum.csv", answer);
+  const agentFile = await call("/chats/file", { file_id: agentShare.file_id }, human);
+  check("the person opens the agent's file", (await fetch(agentFile.url).then((r) => r.text())) === "x,y\n1,2\n", agentFile);
+  check("the steps leave the trail with the answer", !(await dsGet("chat_trails", chatId, human)).turn_id);
+  const knownChats = await call("/machine/chats/known", { chat_ids: [chatId, "chat_nope"] }, mkey);
+  check("a machine learns which chat folders are still its own", knownChats.chat_ids?.join() === chatId, knownChats);
   const approved = await call("/chats/approve", { chat_id: chatId, card_id: retitleCard, approve: true }, human, { expectStatus: true });
   check("the person's approval runs the change as them", approved.json?.card?.state === "approved" && (await call("/duty/get", { duty_id: chatDutyId }, human)).duty?.title === "Retitled from a chat", approved);
   const approvedAgain = await call("/chats/approve", { chat_id: chatId, card_id: retitleCard, approve: true }, human, { expectStatus: true });
@@ -3634,6 +3653,17 @@ async function main() {
   if (chatDutyId) await call("/duty/delete", { duty_id: chatDutyId, confirm: chatDutyId }, human);
   const closed = await chatMcp({ method: "tools/list" });
   check("a chat's tools close with its turn", closed.status === 409, closed);
+  // Going on with another agent: the conversation stays, the new agent starts its own session.
+  await call("/machine/readiness", { items: [{ key: "chats", label: "Chats", state: "ok" }, { key: "claude-code", label: "Claude Code", state: "ok" }, { key: "codex", label: "Codex", state: "ok" }] }, mkey);
+  const codexOption = (await call("/chats/agents", {}, human)).machines.find((m) => m.machine_id === paired.machine_id)?.options.find((o) => o.agent === "codex");
+  const switched = await call("/chats/switch", { chat_id: chatId, machine_id: paired.machine_id, option: codexOption }, human, { expectStatus: true });
+  const switchedRow = await dsGet("chats", chatId, human);
+  check("a chat switches to another agent, which starts its own session", switched.json?.chat?.option?.agent === "codex" && switchedRow.session === "", { switched, switchedRow });
+  // A machine's owner can keep its agents to themselves.
+  await call("/machines/update", { machine_id: paired.machine_id, chats_shared: false }, human);
+  const keptToOwner = (await call("/machines/list", {}, human)).machines?.find((m) => m.machine_id === paired.machine_id);
+  check("a machine's chats can be kept to its owner", keptToOwner?.chats_shared === false, keptToOwner);
+  await call("/machines/update", { machine_id: paired.machine_id, chats_shared: true }, human);
 
   // --- every endpoint, against a caller who owns none of it ----------------
   //
@@ -3777,6 +3807,7 @@ async function main() {
     "/chats/rename": () => ({ chat_id: chatId, title: "mine now" }),
     "/chats/delete": () => ({ chat_id: chatId }),
     "/chats/approve": () => ({ chat_id: chatId, card_id: pendingCard, approve: true }),
+    "/chats/switch": () => ({ chat_id: chatId, machine_id: paired.machine_id, option: codexOption }),
     "/chats/attach": () => ({ chat_id: chatId, name: "mine.txt", size: 3 }),
     "/chats/file": () => ({ file_id: chatFileId }),
     "/chats/file/remove": () => ({ file_id: chatFileId }),
@@ -3785,6 +3816,9 @@ async function main() {
     "/machine/chat/activity": () => ({ chat_id: chatId, turn_id: "turn_nope", line: "x" }),
     "/machine/chat/steer": () => ({ chat_id: chatId, turn_id: "turn_nope" }),
     "/machine/chat/reply": () => ({ chat_id: chatId, turn_id: "turn_nope", text: "x" }),
+    "/machine/chat/share": () => ({ chat_id: chatId, turn_id: "turn_nope", name: "x.txt", size: 1 }),
+    // Answers only which of the named chats are the calling machine's: another's learns nothing.
+    "/machine/chats/known": null,
     "/chat/mcp": () => ({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     // Public by design: a daemon starting a pairing has no credential to check yet.
     "/connect/start": null,
@@ -3850,7 +3884,7 @@ async function main() {
   const survived = await call("/board/open", { project_id: projectId }, human, { expectStatus: true });
   check("the board survived every probe", survived.status === 200, survived.status);
   const chatAfter = await call("/chats/rename", { chat_id: chatId, title: "Smoke chat" }, human, { expectStatus: true });
-  check("the chat survived every probe", chatAfter.status === 200 && chatAfter.json.chat.messages === 8 && chatAfter.json.chat.open_cards === 1, chatAfter);
+  check("the chat survived every probe", chatAfter.status === 200 && chatAfter.json.chat.messages === 9 && chatAfter.json.chat.open_cards === 1, chatAfter);
   const declined = await call("/chats/approve", { chat_id: chatId, card_id: pendingCard, approve: false }, human, { expectStatus: true });
   check("a declined card runs nothing", declined.json?.card?.state === "declined", declined);
   const fileBefore = await call("/chats/file", { file_id: chatFileId }, human, { expectStatus: true });

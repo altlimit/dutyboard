@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { chatAgents, sendChat, stopChat, approveCard, renameChat, deleteChat, claimChat, chatActivity, steerChat, replyChat, chatCaller, queuedChats, TURN_MS } from "../functions/src/chats.js";
 import { handleMcp } from "../functions/src/mcp.js";
-import { attachChatFile, chatFileUrl, removeChatFile, attachFileToDuty, sweepStagedChatFiles } from "../functions/src/chats.js";
+import { attachChatFile, chatFileUrl, removeChatFile, attachFileToDuty, sweepStagedChatFiles, switchChat, knownChats, shareChatFile } from "../functions/src/chats.js";
 import { deleteAttachment, sweepAttachmentPage, sweepReleasedBlobs } from "../functions/src/attachments.js";
 import { testStore } from "./test-store.mjs";
 
@@ -197,9 +197,26 @@ await sendChat(ctx(member), { chat_id: id, text: "once more" });
 
 // Losing the board takes the machine away from the chat.
 await store.delete("memberships", ["alpha:member"]);
-await assert.rejects(() => claimChat(ctx(machine("studio")), { chat_id: id }), /no longer shares/);
+await assert.rejects(() => claimChat(ctx(machine("studio")), { chat_id: id }), /no longer share/);
+assert.equal(table("chats").get(id).last.role, "error", "the chat says why");
 await assert.rejects(() => sendChat(ctx(member), { chat_id: id, text: "hello?" }), /no longer share/);
 await store.putOne("memberships", "alpha:member", { uid: "member", project_id: "alpha" });
+
+// --- a machine's owner turns off chats from other people --------------------------------------
+{
+  const queued = await sendChat(ctx(member), { machine_id: "studio", option: options[0], text: "Before the switch" });
+  const studioKey = [...table("machines").entries()].find(([, m]) => m.machine_id === "studio")[0];
+  await store.putOne("machines", studioKey, { ...table("machines").get(studioKey), chats_shared: false });
+  assert.ok(!(await chatAgents(ctx(member))).machines.some((m) => m.machine_id === "studio"), "not offered to others");
+  await assert.rejects(() => sendChat(ctx(member), { machine_id: "studio", option: options[0], text: "hi" }), /turned off chats/);
+  await assert.rejects(() => claimChat(ctx(machine("studio")), { chat_id: queued.chat.chat_id }), /turned off chats/, "a turn queued before is refused");
+  const said = table("chats").get(queued.chat.chat_id);
+  assert.equal(said.status, "idle");
+  assert.match(said.last.text, /turned off chats from other people/, "and the chat says why");
+  assert.ok((await chatAgents(ctx(owner))).machines.some((m) => m.machine_id === "studio"), "its owner still chats on it");
+  await store.putOne("machines", studioKey, { ...table("machines").get(studioKey), chats_shared: true });
+  await deleteChat(ctx(member), { chat_id: queued.chat.chat_id });
+}
 
 // --- a chat about one board -----------------------------------------------------------------
 await assert.rejects(() => sendChat(ctx(owner), { machine_id: "studio", option: options[0], board_id: "gamma", text: "hi" }), /does not reach/);
@@ -353,6 +370,58 @@ await assert.rejects(() => sendChat(ctx(owner), { machine_id: "studio", option: 
   assert.equal(await sweepStagedChatFiles(ctx(owner), Date.now() + 25 * 60 * 60 * 1000), 1);
   assert.equal(await sweepReleasedBlobs(ctx(owner), Date.now() + 27 * 60 * 60 * 1000), 1);
   assert.ok(!blobs.has(staleBlob));
+}
+
+// --- files the agent shares, and going on with another agent ----------------------------------
+{
+  await store.putOne("machines", "k-den", { machine_id: "den", owner_uid: "owner", owner_name: "Owner", name: "den", agent_prefix: "m-den", agent_options: options });
+  await store.putOne("machine_readiness", "den", ready);
+  const started = await sendChat(ctx(owner), { machine_id: "studio", option: options[0], text: "Sum up Alpha in a file" });
+  const cid = started.chat.chat_id;
+  await assert.rejects(() => switchChat(ctx(owner), { chat_id: cid, machine_id: "den", option: options[0] }), /still answering/, "not mid-turn");
+  const t1 = await claimChat(ctx(machine("studio")), { chat_id: cid });
+  const share = (who, name, turn = t1.turn_id) => shareChatFile(ctx(machine(who)), { chat_id: cid, turn_id: turn, name, content_type: "text/csv", size: 9 });
+  await assert.rejects(() => share("den", "x.csv"), /not found/, "only the chat's machine shares into it");
+  await assert.rejects(() => share("studio", "x.csv", "turn_other"), /no longer/);
+  const report = await share("studio", "report.csv");
+  blobs.add(table("chat_files").get(report.file_id).blob_id);
+  const half = await share("studio", "half.csv"); // never uploaded
+  await replyChat(ctx(machine("studio")), { chat_id: cid, turn_id: t1.turn_id, text: "Here it is.", session: "s1", file_ids: [report.file_id, half.file_id, "cf-not-this-chats"] });
+  const answer = [...table("chat_messages").values()].find((m) => m.chat_id === cid && m.role === "agent");
+  assert.deepEqual(answer.files.map((f) => f.name), ["report.csv"], "on the answer: what it shared and finished uploading");
+  assert.equal((await chatFileUrl(ctx(owner), { file_id: report.file_id })).name, "report.csv", "the person's, like the files they send");
+  await assert.rejects(() => chatFileUrl(ctx(member), { file_id: report.file_id }), /not found/);
+
+  assert.deepEqual((await knownChats(ctx(machine("studio")), { chat_ids: [cid, "chat_gone"] })).chat_ids, [cid], "a machine keeps only its chats' folders");
+  await assert.rejects(() => knownChats(ctx(owner), { chat_ids: [] }), /machine/i);
+
+  await assert.rejects(() => switchChat(ctx(member), { chat_id: cid, machine_id: "den", option: options[0] }), /not found/, "only the chat's person");
+  await assert.rejects(() => switchChat(ctx(owner), { chat_id: cid, machine_id: "old", option: options[0] }), /cannot chat yet/);
+  await assert.rejects(() => switchChat(ctx(owner), { chat_id: cid, machine_id: "den", option: { agent: "codex" } }), /does not offer/);
+  await assert.rejects(() => switchChat(ctx(owner), { chat_id: cid, machine_id: "nowhere", option: options[0] }), /not found/);
+  published.length = 0;
+  const moved = await switchChat(ctx(owner), { chat_id: cid, machine_id: "den", option: options[1] });
+  assert.equal(moved.chat.machine_id, "den");
+  assert.equal(table("chats").get(cid).session, "", "the new agent starts its own session");
+  assert.ok(published.some((p) => p.channel === "machine.studio" && p.payload.t === "chat_moved" && p.payload.chat_id === cid), "the old machine lets go");
+  assert.deepEqual((await knownChats(ctx(machine("studio")), { chat_ids: [cid] })).chat_ids, []);
+  const notes = () => [...table("chat_messages").values()].filter((m) => m.chat_id === cid && m.role === "note");
+  assert.match(notes()[0].text, /cursor on den/, "the conversation says so");
+  await switchChat(ctx(owner), { chat_id: cid, machine_id: "den", option: options[1] });
+  assert.equal(notes().length, 1, "the same agent again changes nothing");
+
+  published.length = 0;
+  await sendChat(ctx(owner), { chat_id: cid, text: "Go on" });
+  assert.ok(published.some((p) => p.channel === "machine.den" && p.payload.t === "chat"), "the new machine is woken");
+  await assert.rejects(() => claimChat(ctx(machine("studio")), { chat_id: cid }), /not found/);
+  const t2 = await claimChat(ctx(machine("den")), { chat_id: cid });
+  assert.equal(t2.session, "");
+  assert.deepEqual(t2.option, options[1]);
+  assert.ok(t2.recent.find((m) => m.role === "agent").files[0].url, "a session starting here fetches the earlier files");
+  assert.deepEqual(t2.pending.map((m) => m.text), ["Go on"]);
+  await replyChat(ctx(machine("den")), { chat_id: cid, turn_id: t2.turn_id, text: "Going on.", session: "s2" });
+  await deleteChat(ctx(owner), { chat_id: cid });
+  assert.ok(![...table("chat_files").values()].some((f) => f.chat_id === cid), "its shared files go with it");
 }
 
 // --- rename and delete ----------------------------------------------------------------------

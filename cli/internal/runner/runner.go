@@ -106,6 +106,9 @@ type Job struct {
 	// OnActivity receives a short line each time the agent starts something: "Editing
 	// src/ui/pause.gd", "Running `npm test`". Called from the reading goroutine; keep it cheap.
 	OnActivity func(string)
+	// OnText receives what the agent writes as it goes — "text" between its steps, and "thinking" where
+	// the agent shows it — for a chat's live trail. Agents that do not stream it say nothing.
+	OnText func(kind, text string)
 	// SecretMasker supplies the current run's matcher before diagnostics and activity are shortened.
 	SecretMasker func() *redact.Masker
 }
@@ -236,6 +239,11 @@ type stream interface {
 	Read(line []byte, out *Outcome) (activity string)
 }
 
+// texter is a stream that can also say what the agent wrote on a line: its text, or its thinking.
+type texter interface {
+	Text(line []byte) (kind, text string)
+}
+
 // runProcess runs an agent's command in the job's worktree until it exits, the job times out or the
 // context ends, feeding each line of its output to s. Shared by every agent: what differs between
 // them is the command and the reading, not keeping a process and its children in hand.
@@ -306,6 +314,11 @@ func runProcess(ctx context.Context, j Job, bin string, args []string, stdin io.
 		}
 		if a := s.Read(line, &out); a != "" && j.OnActivity != nil {
 			j.OnActivity(a)
+		}
+		if t, ok := s.(texter); ok && j.OnText != nil {
+			if kind, text := t.Text(line); text != "" {
+				j.OnText(kind, text)
+			}
 		}
 	}
 	err = cmd.Wait()

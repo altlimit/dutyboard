@@ -114,6 +114,7 @@ type Daemon struct {
 	eligibility  eligibilityWake // owned by Run/tick, never session goroutines
 	sweepDue     bool
 	sweptAt      time.Time
+	chatsSwept   time.Time // sweepChatFolders
 	// moveDue asks for the worktrees still in the daemon's home to be moved out (moveWorktrees); movedAt
 	// is when that was last tried, and movesWaiting how many waited then for what works in them.
 	moveDue      bool
@@ -512,6 +513,8 @@ func (d *Daemon) onEvent(ev live.Event) {
 			d.steerChat(ev.Str("chat_id"))
 		case "chat_deleted":
 			d.chatDeleted(ev.Str("chat_id"))
+		case "chat_moved":
+			d.chatMoved(ev.Str("chat_id"))
 		default: // setup, pause, resume, config
 			d.wake()
 		}
@@ -638,6 +641,7 @@ func (d *Daemon) tick(ctx context.Context) error {
 	// database and the board does not.
 	d.syncZones(ctx, p.Boards)
 	d.sweepFinished(ctx)
+	d.sweepChatFolders(ctx)
 	if p.Paused {
 		return nil
 	}

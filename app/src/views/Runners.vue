@@ -649,6 +649,18 @@ onUnmounted(() => {
                 <option value="ask">Wait for someone at the machine</option>
               </select>
             </div>
+            <div class="field">
+              <label class="row" style="gap: 0.5rem">
+                <input
+                  type="checkbox"
+                  :checked="m.chats_shared"
+                  :disabled="busy"
+                  @change="update(m, { chats_shared: $event.target.checked }, $event.target.checked ? `People on ${m.name}'s boards can chat with its agents.` : `Only you chat with ${m.name}'s agents now.`)"
+                />
+                People on its boards can chat with its agents
+              </label>
+              <p class="hint">Off, only you can. A chat reads the boards it shares with this machine and their files here, and you can read those conversations on this machine.</p>
+            </div>
             <p class="small muted" style="margin: 0">Agents run under <span class="mono">{{ m.agent_prefix }}/…</span></p>
             <div class="machine__danger stack">
               <p class="small" style="margin: 0">Revoking stops {{ m.name }} at once and forgets every board. Running <code class="mono">dutyboard</code> there again pairs it as a new machine.</p>

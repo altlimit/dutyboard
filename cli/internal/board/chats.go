@@ -1,13 +1,16 @@
 package board
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // Chats (docs/design/chats.md): a person talking with an agent on this machine, outside any duty. The
 // board queues a turn and wakes the machine; the machine claims it, runs the agent, and replies.
 
 // ChatMessage is one message of a chat.
 type ChatMessage struct {
-	Role string `json:"role"` // user, agent, error, or card (a duty the agent filed, a change it proposed)
+	Role string `json:"role"` // user, agent, error, card (a duty the agent filed, a change it proposed), or note (the chat switched agents)
 	Text string `json:"text"`
 	Seq  int    `json:"seq"`
 	At   int64  `json:"at"`
@@ -71,13 +74,24 @@ func (c *Client) ClaimChat(ctx context.Context, chatID string) (*ChatTurn, error
 
 // ChatActivity tells the person what the agent is doing now, and answers whether they asked it to stop,
 // and whether they wrote something the session has not been shown (steer).
-func (c *Client) ChatActivity(ctx context.Context, chatID, turnID, line string) (stopping, steer bool, err error) {
+func (c *Client) ChatActivity(ctx context.Context, chatID, turnID string, steps []ChatStep) (stopping, steer bool, err error) {
 	var out struct {
 		Stopping bool `json:"stopping"`
 		Steer    bool `json:"steer"`
 	}
-	err = c.Call(ctx, "/machine/chat/activity", "", map[string]any{"chat_id": chatID, "turn_id": turnID, "line": line}, &out)
+	if steps == nil {
+		steps = []ChatStep{}
+	}
+	err = c.Call(ctx, "/machine/chat/activity", "", map[string]any{"chat_id": chatID, "turn_id": turnID, "steps": steps}, &out)
 	return out.Stopping, out.Steer, err
+}
+
+// ChatStep is one thing the agent did on its way to an answer: a tool it started, what it wrote
+// between steps, or its thinking.
+type ChatStep struct {
+	Kind string `json:"k"` // tool, text or thinking
+	Text string `json:"t"`
+	At   int64  `json:"at"`
 }
 
 // ChatSteer takes what the person wrote while the turn runs, which the board then counts as shown.
@@ -91,8 +105,34 @@ func (c *Client) ChatSteer(ctx context.Context, chatID, turnID string) ([]ChatMe
 
 // ReplyChat ends a turn with the agent's answer, or with why there is none (failed), and keeps the
 // conversation the next turn resumes.
-func (c *Client) ReplyChat(ctx context.Context, chatID, turnID, text, session string, failed bool) error {
-	return c.Call(ctx, "/machine/chat/reply", "", map[string]any{"chat_id": chatID, "turn_id": turnID, "text": text, "session": session, "failed": failed}, nil)
+func (c *Client) ReplyChat(ctx context.Context, chatID, turnID, text, session string, failed bool, steps []ChatStep, fileIDs []string) error {
+	return c.Call(ctx, "/machine/chat/reply", "", map[string]any{"chat_id": chatID, "turn_id": turnID, "text": text, "session": session, "failed": failed, "steps": steps, "file_ids": fileIDs}, nil)
+}
+
+// ShareChatFile puts a file the chat's agent made in the chat, for its answer: its file_id.
+func (c *Client) ShareChatFile(ctx context.Context, chatID, turnID, name string, data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("%s is empty", name)
+	}
+	contentType := contentTypeOf(name, data)
+	var minted struct {
+		FileID          string            `json:"file_id"`
+		UploadURL       string            `json:"upload_url"`
+		RequiredHeaders map[string]string `json:"required_headers"`
+	}
+	if err := c.Call(ctx, "/machine/chat/share", "", map[string]any{"chat_id": chatID, "turn_id": turnID, "name": name, "content_type": contentType, "size": len(data)}, &minted); err != nil {
+		return "", err
+	}
+	return minted.FileID, putUpload(ctx, minted.UploadURL, minted.RequiredHeaders, name, contentType, data)
+}
+
+// KnownChats answers which of these chats are still this machine's: the folders of the rest can go.
+func (c *Client) KnownChats(ctx context.Context, ids []string) ([]string, error) {
+	var out struct {
+		ChatIDs []string `json:"chat_ids"`
+	}
+	err := c.Call(ctx, "/machine/chats/known", "", map[string]any{"chat_ids": ids}, &out)
+	return out.ChatIDs, err
 }
 
 // ChatMCP forwards one JSON-RPC message from a chat's session to the chat's tools, which act as its

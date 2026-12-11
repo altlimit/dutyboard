@@ -45,9 +45,14 @@ its sessions can. That is no wider than a duty a member files today. The console
 chat runs on and that its owner can see the conversation, because the agent keeps its transcript
 there.
 
+A machine's owner can keep its agents to themselves: **People on its boards can chat with its agents**
+on the Machines page (`chats_shared`, on by default). Off, `/chats/agents` offers it to nobody else,
+`/chats/send` refuses, and a turn already queued is refused at the claim with a message in the chat
+saying why. The owner always chats on their own machine.
+
 ## Data
 
-Both collections are written only by the function. The console reads them with
+These collections are written only by the function. The console reads `chats`, `chat_messages` and `chat_trails` with
 `owner_uid = $auth.uid` (backend/access.json).
 
 `chats/<chat_id>`
@@ -65,9 +70,13 @@ Both collections are written only by the function. The console reads them with
 | `rev`, `rev_locks` | the revision guard (row-write.js); every status change goes through it |
 | `created_at`, `updated_at` | |
 
-`chat_messages/<ulid>`: `owner_uid`, `chat_id`, `role` (`user` · `agent` · `error` · `card`), `text`,
-`seq` (its place in the chat, from the chat's `count`), `at`; `steer: true` on a message sent while a
-turn ran; `card` on a card (below).
+`chat_messages/<ulid>`: `owner_uid`, `chat_id`, `role` (`user` · `agent` · `error` · `card` · `note`),
+`text`, `seq` (its place in the chat, from the chat's `count`), `at`; `steer: true` on a message sent
+while a turn ran; `card` on a card (below); `steps` on an answer (below); `files` on a message that
+carries some. A `note` says the chat switched agents.
+
+`chat_trails/<chat_id>`: the running turn's steps, `{ turn_id, steps, dropped }`, the last 60. A tab
+opened mid-turn reads it; the reply moves the steps onto the answer and deletes it.
 
 The chat row also keeps:
 
@@ -94,7 +103,16 @@ The message keeps `files: [{ file_id, name, content_type, size }]`. Read through
 mints a short-lived URL for the owner; 200 files per chat, 50 MB each.
 
 The machine fetches a turn's files (the claim and `/machine/chat/steer` carry a URL for each) into
-`_chats/<chat_id>/files/`, and the prompt lists each one's path and `file_id`.
+`_chats/<chat_id>/files/`, and the prompt lists each one's path and `file_id`. A session starting
+fresh — the chat's first, or one switched to another agent — gets the earlier messages' files too; one
+already in the folder at the same size is not fetched again.
+
+**From the agent.** `chat_share { path }` shares a file the agent made in its own folder. The machine
+answers the tool, not the function: it resolves the path (links included) and refuses anything outside
+`_chats/<chat_id>`, reserves the file with `/machine/chat/share` (the chat's and the person's from the
+start, `by_agent`, with the turn), PUTs the bytes, and names it on the answer (`file_ids` on the
+reply, which keeps only this turn's agent files that finished uploading). It answers the `file_id`, so
+`chat_attach` can put it on a duty.
 
 **Shared with a duty.** The chat's tools attach its files to a duty — `file_ids` on `duty_enqueue`, or
 `chat_attach` — and so does the person, from a file in the transcript onto a duty the chat filed
@@ -133,8 +151,8 @@ console  ──/chats/send──▶ function: message saved, chat queued (rev gu
 daemon   ──/machine/chat/claim──▶ chat running; answers the new messages, session, option, boards
 daemon   runs the agent in <projects root>/_chats/<chat_id>, resuming `session`
 agent    ──MCP──▶ daemon bridge ──/chat/mcp──▶ function, as the person, chat tools only
-daemon   ──/machine/chat/activity──▶ function publishes the line on the person's channel (nothing stored)
-daemon   ──/machine/chat/reply──▶ agent message saved, chat idle, `session` kept
+daemon   ──/machine/chat/activity──▶ new steps: kept in chat_trails, published on the person's channel
+daemon   ──/machine/chat/reply──▶ agent message saved with its steps and files, chat idle, `session` kept
 ```
 
 - One turn at a time per chat. A message sent while a turn is `queued` joins it. One sent while it is
@@ -158,6 +176,20 @@ daemon   ──/machine/chat/reply──▶ agent message saved, chat idle, `ses
   last one, then their new messages. A resumed session gets only those.
 - If resuming fails because the machine no longer has the conversation, the daemon starts a new session
   with the last 20 messages as the opening context.
+- **Steps.** What the agent does on its way to an answer: each tool it starts, what it writes between
+  them, and its thinking where the agent shows it (Claude Code's thinking blocks, Codex's reasoning
+  items), masked like the activity line. The runner hands them to the daemon (`Job.OnText`,
+  `OnActivity`), which sends the new ones each second (`steps` on `/machine/chat/activity`, and a
+  heartbeat every 10 s when there are none, for `stopping` and `steer`). The reply carries them all,
+  less a last text that is the answer itself.
+- **Switching agents.** `/chats/switch { chat_id, machine_id, option }`, while the chat is idle, under
+  the same checks as starting a chat there. The conversation is the chat's (its messages, here), so
+  the chat keeps them: the row takes the new machine and option, `session` is cleared, and a `note`
+  message says so. The next turn starts a fresh session with the last 20 messages and their files.
+  When the machine changed, the old one is told (`{t:"chat_moved"}`) and removes the chat's folder.
+- **Folders a machine missed.** Hourly, the daemon asks `/machine/chats/known` which of the chats under
+  `_chats/` are still its own and removes the rest, apart from one whose turn runs there: a chat
+  deleted or moved while it was off.
 
 ## The chat's tools
 
@@ -198,9 +230,9 @@ agent's own state. The board's folders on this machine for the reachable boards 
 
 - **Chats** in the top navigation (`#/chats`, `#/chats/:chatId`): your conversations, newest first; the
   open one's transcript; a composer with the agent picker (machine · agent · model · effort) for a new
-  chat. A chat keeps its agent; a different agent is a new chat.
-- Replies arrive on your channel; while a turn runs, its latest activity line shows under the
-  transcript.
+  chat. **Switch agent** in the header goes on with another agent, on this machine or another.
+- Messages and answers render as markdown. Replies arrive on your channel; while a turn runs, its steps
+  show live under the transcript, and each answer keeps them folded ("N steps before this answer").
 - On someone else's machine, the chat says so: "Runs on Sam's machine *studio*. Its owner can read this
   conversation there."
 - Cards in the transcript: a filed duty with its live status and link; a proposal with its fields,
@@ -220,18 +252,19 @@ agent's own state. The board's folders on this machine for the reachable boards 
    status and links, a duty's link back to its chat, **Ask about this board**, steering a running turn,
    removing a deleted chat's folder. Files on messages, shared with duties, deleted when nothing names
    them.
-3. Streaming partial replies; moving a chat to another machine; a machine owner's switch to refuse
-   other people's chats.
+3. Done. Live steps (tools, text, thinking) kept on each answer; switching a chat's agent or machine;
+   a machine owner's switch to keep chats to themselves; files the agent shares; folders a machine
+   missed removed by its hourly sweep.
 
 ## Gaps
 
 - The agent's transcript lives on the machine. Deleting a chat deletes its rows, not the transcript
   on the machine (the agent's own state, which the daemon does not manage).
-- A machine offline when a chat is deleted keeps its folder: nothing tells it later.
-- The agent cannot attach a file it made itself; it attaches only the person's.
+- The answer itself arrives whole: what the agent writes between tools shows as steps, but the final
+  text is not streamed token by token.
 - An approval whose function run dies between taking the card and recording the outcome leaves the
   card `running`; the duty or schedule shows whether it happened.
 - Codex, Cursor and Antigravity read steering only in their next DutyBoard tool's reply; one that calls
-  none hears it in the follow-up turn.
-- Activity lines are not stored: a tab opened mid-turn shows "working" without the last line until
-  the next one arrives.
+  none hears it in the follow-up turn. Their CLIs run a turn with no hook to add a message to, as
+  Claude Code's `dutyboard hook` does.
+- Cursor and Antigravity steps are the tools they use: their text and thinking are not read yet.

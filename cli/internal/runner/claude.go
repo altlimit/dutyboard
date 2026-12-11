@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -375,6 +376,46 @@ func (s *claudeStream) Read(line []byte, out *Outcome) string {
 		return "Thinking"
 	}
 	return ""
+}
+
+// Text is what the assistant wrote on this line: its text, or its thinking (the last block of each).
+func (s *claudeStream) Text(line []byte) (string, string) {
+	if !bytes.Contains(line, []byte(`"assistant"`)) {
+		return "", ""
+	}
+	var ev struct {
+		Type    string `json:"type"`
+		Message struct {
+			Content []struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	if json.Unmarshal(line, &ev) != nil || ev.Type != "assistant" {
+		return "", ""
+	}
+	kind, text := "", ""
+	for _, c := range ev.Message.Content {
+		switch {
+		case c.Type == "text" && strings.TrimSpace(c.Text) != "":
+			kind, text = "text", c.Text
+		case c.Type == "thinking" && strings.TrimSpace(c.Thinking) != "":
+			kind, text = "thinking", c.Thinking
+		}
+	}
+	if text == "" {
+		return "", ""
+	}
+	return kind, s.maskText(strings.TrimSpace(text))
+}
+
+func (s *claudeStream) maskText(t string) string {
+	if s.mask == nil {
+		return t
+	}
+	return s.mask(t)
 }
 
 func readClaudeEvent(line []byte, out *Outcome) {

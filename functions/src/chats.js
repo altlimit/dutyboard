@@ -140,6 +140,28 @@ export async function attachChatFile(ctx, body) {
   };
 }
 
+/**
+ * `POST /machine/chat/share` — `{ chat_id, turn_id, name, content_type, size }`. A file the agent made,
+ * shared from its folder (the `chat_share` tool, which the machine answers): the chat's from the
+ * start, the person's like those they send, and on the answer that names it (`replyChat`).
+ */
+export async function shareChatFile(ctx, body) {
+  const { chat } = await machineChat(ctx, body);
+  if (!sameTurn(chat, body) || chat.status !== "running") throw conflict("this turn is no longer the chat's");
+  const target = requireBlob(ctx);
+  const name = str(body.name, "name", { required: true, max: 200 });
+  const contentType = str(body.content_type, "content_type", { max: 120, fallback: "application/octet-stream" }) || "application/octet-stream";
+  const size = Number(body.size);
+  if (!Number.isFinite(size) || size <= 0) throw badRequest("'size' must be the file's size in bytes");
+  if (size > MAX_BYTES) throw badRequest(`'${name}' is ${(size / 1048576).toFixed(1)}MB — the limit is ${MAX_BYTES / 1048576}MB`);
+  const held = await ctx.store.countAtMost("chat_files", [{ field: "owner_uid", op: "=", value: chat.owner_uid }, { field: "chat_id", op: "=", value: chat.key }], MAX_CHAT_FILES);
+  if (held >= MAX_CHAT_FILES) throw conflict(`this chat holds ${MAX_CHAT_FILES} files`);
+  const stored = await ctx.env.blob.uploadUrl(target, { name, size, contentType, public: false, meta: { chat_owner: chat.owner_uid } });
+  const key = fileId();
+  await ctx.store.putOne("chat_files", key, { owner_uid: chat.owner_uid, chat_id: chat.key, blob_id: stored.id, name, content_type: contentType, size, by_agent: true, turn_id: chat.turn_id, created_at: Date.now() });
+  return { file_id: key, upload_url: stored.upload_url, method: "PUT", required_headers: stored.required_headers || { "content-type": contentType }, expires_at: stored.expires_at, size };
+}
+
 /** `POST /chats/file` — `{ file_id }`. A short-lived URL to one of your files. */
 export async function chatFileUrl(ctx, body) {
   const caller = requireHuman(ctx.caller);
@@ -386,6 +408,10 @@ function chatOptions(machine, facts, uid) {
   return enabled.filter((o) => own || facts.sandboxed || !UNCONFINED.has(o.agent));
 }
 
+/** Whether `uid` may chat on `machine` at all: theirs, or one whose owner shares its agents for chats. */
+const openTo = (machine, uid) => machine.owner_uid === uid || machine.chats_shared !== false;
+const CLOSED = "its owner has turned off chats from other people";
+
 const sameOption = (a, b) => a.agent === b.agent && (a.model || "") === (b.model || "") && (a.effort || "") === (b.effort || "");
 
 // --- the console's routes --------------------------------------------------------------------
@@ -429,7 +455,7 @@ export async function chatAgents(ctx) {
       options: chatOptions(m, facts, caller.uid),
       boards: reach.slice(0, MAX_REACH).map((id) => boards.get(id)),
     };
-  }).filter((m) => m.mine || m.boards.length);
+  }).filter((m) => m.mine || (m.boards.length && openTo(byId.get(m.machine_id), caller.uid)));
   machines.sort((a, b) => Number(b.mine) - Number(a.mine) || a.name.localeCompare(b.name));
   return { machines };
 }
@@ -472,6 +498,7 @@ export async function sendChat(ctx, body) {
   if (!machine) throw notFound(key ? "this chat's machine was removed — start a chat on another" : "that machine was not found");
   const [reach, report] = await Promise.all([chatReach(ctx, caller.uid, machine), ctx.store.get("machine_readiness", machine.machine_id)]);
   if (machine.owner_uid !== caller.uid && !reach.size) throw notFound(key ? "you no longer share a board with this chat's machine" : "that machine was not found");
+  if (!openTo(machine, caller.uid)) throw forbidden(`${machine.name}: ${CLOSED}`);
   const facts = readinessFacts(report);
   if (!facts.chats) throw conflict(`${machine.name} runs a dutyboard that cannot chat yet — update it`);
 
@@ -598,6 +625,52 @@ export async function approveCard(ctx, body) {
   return { card: { card_id: cardId, ...outcome } };
 }
 
+/**
+ * `POST /chats/switch` — `{ chat_id, machine_id, option }`. The chat goes on with another agent, on this
+ * machine or another. The conversation is the chat's own (its messages, here), so the new agent starts
+ * a session of its own from them; the old machine lets go of the chat's folder.
+ */
+export async function switchChat(ctx, body) {
+  const caller = requireHuman(ctx.caller);
+  const chat = await ownChat(ctx, caller, body.chat_id);
+  const machine = await machineById(ctx, str(body.machine_id, "machine_id", { required: true, max: 40 }));
+  if (!machine) throw notFound("that machine was not found");
+  const [reach, report] = await Promise.all([chatReach(ctx, caller.uid, machine), ctx.store.get("machine_readiness", machine.machine_id)]);
+  if (machine.owner_uid !== caller.uid && !reach.size) throw notFound("that machine was not found");
+  if (!openTo(machine, caller.uid)) throw forbidden(`${machine.name}: ${CLOSED}`);
+  const facts = readinessFacts(report);
+  if (!facts.chats) throw conflict(`${machine.name} runs a dutyboard that cannot chat yet — update it`);
+  const option = body.option && typeof body.option === "object" ? { agent: str(body.option.agent, "option.agent", { required: true, max: 40 }), model: str(body.option.model, "option.model", { max: 120 }), effort: str(body.option.effort, "option.effort", { max: 40 }) } : null;
+  if (!option || !chatOptions(machine, facts, caller.uid).some((o) => sameOption(o, option))) throw badRequest(`${machine.name} does not offer that agent for chats`);
+  const now = Date.now();
+  const moved = machine.machine_id !== chat.machine_id;
+  const written = await writeChat(ctx, chat.key, (row) => {
+    if (turnLive(row, now)) throw conflict("the agent is still answering — wait for it, or stop it");
+    if (row.machine_id === machine.machine_id && sameOption(row.option, option)) return null;
+    const seq = (row.count || 0) + 1;
+    const text = `Switched to ${[option.agent, option.model, option.effort].filter(Boolean).join(" · ")} on ${machine.name}.`;
+    return {
+      set: {
+        machine_id: machine.machine_id,
+        machine_name: machine.name || "",
+        machine_owner_uid: machine.owner_uid,
+        machine_owner_name: machine.owner_name || "",
+        option,
+        session: "",
+        status: "idle",
+        turn_id: "",
+        focus_board: reach.has(row.focus_board) ? row.focus_board : "",
+        count: seq,
+        updated_at: now,
+      },
+      ops: [putOp("chat_messages", ulid(now), { owner_uid: row.owner_uid, chat_id: chat.key, role: "note", text, seq, at: now })],
+    };
+  });
+  if (written && moved) await publishMachine(ctx, chat.machine_id, { t: "chat_moved", chat_id: chat.key });
+  await publishUser(ctx, caller.uid, { t: "chat", chat_id: chat.key, status: "idle" });
+  return { chat: chatView(written || chat) };
+}
+
 /** `POST /chats/rename` — `{ chat_id, title }`. */
 export async function renameChat(ctx, body) {
   const caller = requireHuman(ctx.caller);
@@ -632,6 +705,7 @@ export async function deleteChat(ctx, body) {
     await ctx.store.transaction([...rows.map((r) => deleteOp("chat_files", r.key)), ...releaseBlobOps(rows.map((r) => r.blob_id))]);
     if (rows.length < 100) break;
   }
+  await ctx.store.delete(TRAILS, [chat.key]);
   await writeChat(ctx, chat.key, () => ({ remove: true }));
   // The machine stops a turn in flight and removes the chat's folder.
   await publishMachine(ctx, chat.machine_id, { t: "chat_deleted", chat_id: chat.key });
@@ -652,6 +726,19 @@ async function machineChat(ctx, body) {
 
 const sameTurn = (chat, body) => !!chat.turn_id && chat.turn_id === str(body.turn_id, "turn_id", { required: true, max: 40 });
 
+/**
+ * `POST /machine/chats/known` — `{ chat_ids }`. Which of these chats are still on the calling machine:
+ * it removes the folders of the rest — deleted, or moved to another machine, while it was off.
+ */
+export async function knownChats(ctx, body) {
+  const caller = requireMachine(ctx.caller);
+  if (!Array.isArray(body.chat_ids) || body.chat_ids.length > MAX_KNOWN) throw badRequest(`'chat_ids' is a list of at most ${MAX_KNOWN} chat ids`);
+  const ids = [...new Set(body.chat_ids.map((id) => str(id, "chat_ids[]", { required: true, max: 40 })))];
+  const rows = ids.length ? await ctx.store.getMany("chats", ids) : new Map();
+  return { chat_ids: ids.filter((id) => rows.get(id)?.machine_id === caller.machineId) };
+}
+const MAX_KNOWN = 100;
+
 /** Queued chats on this machine, for its poll: what a live event that went astray would have said. */
 export async function queuedChats(ctx, machineId) {
   const { rows } = await ctx.store.query("chats", {
@@ -670,9 +757,22 @@ export async function queuedChats(ctx, machineId) {
 export async function claimChat(ctx, body) {
   const { caller, chat } = await machineChat(ctx, body);
   const reach = await chatReach(ctx, chat.owner_uid, caller.machineRow);
-  if (caller.machineRow.owner_uid !== chat.owner_uid && !reach.size) {
-    await writeChat(ctx, chat.key, (row) => (row.status === "queued" ? { set: { status: "idle", turn_id: "", updated_at: Date.now() } } : null));
-    throw forbidden("the person no longer shares a board with this machine");
+  const refusal = caller.machineRow.owner_uid !== chat.owner_uid && !reach.size ? "you no longer share a board with this machine"
+    : !openTo(caller.machineRow, chat.owner_uid) ? CLOSED : "";
+  if (refusal) {
+    // The turn ends here, and the chat says why: the person sees it rather than a turn that never comes.
+    const now = Date.now();
+    await writeChat(ctx, chat.key, (row) => {
+      if (row.status !== "queued") return null;
+      const seq = (row.count || 0) + 1;
+      const text = `${caller.machineRow.name || "This machine"} did not answer: ${refusal}.`;
+      return {
+        set: { status: "idle", turn_id: "", count: seq, last: { role: "error", text: clip(text, 200) }, updated_at: now },
+        ops: [putOp("chat_messages", ulid(now), { owner_uid: row.owner_uid, chat_id: chat.key, role: "error", text, seq, at: now })],
+      };
+    });
+    await publishUser(ctx, chat.owner_uid, { t: "chat", chat_id: chat.key, status: "idle" });
+    throw forbidden(refusal);
   }
   const now = Date.now();
   let decisions = [];
@@ -704,7 +804,8 @@ export async function claimChat(ctx, body) {
     person: written.owner_name || "",
     own: written.machine_owner_uid === written.owner_uid,
     pending: await withFileUrls(ctx, recent.filter((m) => m.role === "user" && m.seq > seen && m.seq <= shown)),
-    recent,
+    // A session starting here — a chat's first, or one switched to this agent — fetches the earlier files too.
+    recent: written.session ? recent : await withFileUrls(ctx, recent),
     decisions,
     focus: reach.has(chat.focus_board) ? chat.focus_board : "",
     boards: [...reach.values()].sort((a, b) => Number(b.project_id === chat.focus_board) - Number(a.project_id === chat.focus_board)),
@@ -716,8 +817,37 @@ export async function claimChat(ctx, body) {
 export async function chatActivity(ctx, body) {
   const { chat } = await machineChat(ctx, body);
   if (!sameTurn(chat, body) || chat.status !== "running") return { ok: false };
-  await publishUser(ctx, chat.owner_uid, { t: "chat_activity", chat_id: chat.key, line: clip(str(body.line, "line", { max: 600 }), 280) });
+  // The steps since the last call — or, from an older dutyboard, one line — added to the turn's trail
+  // (`chat_trails`, which a tab opened mid-turn reads) and sent to the person's open tabs.
+  const steps = body.steps != null ? trailSteps(body.steps) : [{ k: "tool", t: clip(str(body.line, "line", { max: 600 }), 280), at: Date.now() }];
+  if (steps.length) {
+    const trail = await ctx.store.get(TRAILS, chat.key);
+    const kept = trail && trail.turn_id === chat.turn_id ? trail.steps || [] : [];
+    const all = [...kept, ...steps];
+    await ctx.store.putOne(TRAILS, chat.key, { owner_uid: chat.owner_uid, chat_id: chat.key, turn_id: chat.turn_id, steps: all.slice(-MAX_STEPS), dropped: (trail && trail.turn_id === chat.turn_id ? trail.dropped || 0 : 0) + Math.max(0, all.length - MAX_STEPS), updated_at: Date.now() });
+    await publishUser(ctx, chat.owner_uid, { t: "chat_activity", chat_id: chat.key, turn_id: chat.turn_id, steps });
+  }
   return { ok: true, stopping: !!chat.stopping, steer: (chat.last_user_seq || 0) > (chat.seen_seq || 0) };
+}
+
+// --- the live trail ---------------------------------------------------------------------------
+//
+// What the agent does before it answers — each tool it starts, what it writes between them, its
+// thinking where the agent shows it — arrives as steps while the turn runs. They are kept on
+// `chat_trails/<chat_id>` for the turn (the person's tabs read it there and hear each batch on their
+// channel), then on the answer itself, where the console folds them away.
+
+const TRAILS = "chat_trails";
+const MAX_STEPS = 60;
+const STEP_KINDS = new Set(["tool", "text", "thinking"]);
+
+/** Steps as a machine sent them, checked and clipped: `{ k, t, at }`. */
+function trailSteps(value) {
+  if (!Array.isArray(value)) throw badRequest("'steps' must be a list");
+  return value.slice(-MAX_STEPS).flatMap((step) => {
+    if (!step || typeof step !== "object" || !STEP_KINDS.has(step.k) || typeof step.t !== "string" || !step.t.trim()) return [];
+    return [{ k: step.k, t: clip(step.t.trim(), step.k === "tool" ? 300 : 2000), at: Number.isFinite(step.at) ? step.at : Date.now() }];
+  });
 }
 
 /**
@@ -751,6 +881,15 @@ export async function replyChat(ctx, body) {
   const failed = body.failed === true;
   const text = str(body.text, "text", { max: MAX_AGENT_CHARS }).trim() || (failed ? "The agent stopped without answering." : "(no answer)");
   const session = str(body.session, "session", { max: 200 });
+  const steps = body.steps != null ? trailSteps(body.steps) : [];
+  // Files the agent shared this turn (`shareChatFile`) and finished uploading go on the answer.
+  const ids = Array.isArray(body.file_ids) ? [...new Set(body.file_ids.map(String))].slice(0, MAX_FILES_PER_MESSAGE) : [];
+  const found = ids.length ? await ctx.store.getMany("chat_files", ids) : new Map();
+  const files = [];
+  for (const id of ids) {
+    const f = found.get(id);
+    if (f && f.chat_id === chat.key && f.by_agent && f.turn_id === chat.turn_id && (await blobUrl(ctx, f.blob_id))) files.push(fileView({ ...f, key: id }));
+  }
   const now = Date.now();
   let again = false;
   const written = await writeChat(ctx, chat.key, (row) => {
@@ -762,10 +901,13 @@ export async function replyChat(ctx, body) {
     const next = again ? { status: "queued", turn_id: "turn_" + ulid(now), turn_at: now } : { status: "idle", turn_id: "" };
     return {
       set: { ...next, stopping: false, turn_reach: [], ...(session ? { session } : {}), count: seq, last: { role: failed ? "error" : "agent", text: clip(text, 200) }, updated_at: now },
-      ops: [putOp("chat_messages", ulid(now), { owner_uid: row.owner_uid, chat_id: chat.key, role: failed ? "error" : "agent", text, seq, at: now })],
+      ops: [
+        putOp("chat_messages", ulid(now), { owner_uid: row.owner_uid, chat_id: chat.key, role: failed ? "error" : "agent", text, seq, at: now, ...(steps.length ? { steps } : {}), ...(files.length ? { files } : {}) }),
+      ],
     };
   });
   if (!written) throw notFound(`chat '${chat.key}' not found`);
+  await ctx.store.delete(TRAILS, [chat.key]); // its steps are on the answer now
   if (again) await publishMachine(ctx, chat.machine_id, { t: "chat", chat_id: chat.key });
   await publishUser(ctx, chat.owner_uid, { t: "chat", chat_id: chat.key, status: again ? "queued" : "idle" });
   return { ok: true, again };

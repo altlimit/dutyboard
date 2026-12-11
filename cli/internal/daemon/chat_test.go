@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -156,6 +158,100 @@ func TestChatDeleted(t *testing.T) {
 	}
 }
 
+// The hourly sweep removes the folders of chats the board says are no longer this machine's, but not
+// one whose turn runs here; a chat moved away while idle lets go of its folder at once.
+func TestSweepChatFolders(t *testing.T) {
+	root := t.TempDir()
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ChatIDs []string `json:"chat_ids"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		asked = append(asked, body.ChatIDs...)
+		_ = json.NewEncoder(w).Encode(map[string]any{"chat_ids": []string{"chat_kept"}})
+	}))
+	defer srv.Close()
+	d := &Daemon{opt: Options{Config: &state.Config{ProjectsRoot: root}}, api: board.New(srv.URL, "key"), log: log.New(io.Discard, "", 0), chats: map[string]*chatRun{}, chatTokens: map[string]*chatRun{}}
+	for _, id := range []string{"chat_kept", "chat_gone", "chat_busy", "chat_moved", "notachat"} {
+		if err := os.MkdirAll(filepath.Join(root, "_chats", id), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.chats["chat_busy"] = &chatRun{ID: "chat_busy"}
+	d.chatMoved("chat_moved")
+	d.sweepChatFolders(context.Background())
+	for id, want := range map[string]bool{"chat_kept": true, "chat_gone": false, "chat_busy": true, "chat_moved": false, "notachat": true} {
+		_, err := os.Stat(filepath.Join(root, "_chats", id))
+		if (err == nil) != want {
+			t.Errorf("%s kept: %v, want %v", id, err == nil, want)
+		}
+	}
+	if len(asked) != 3 {
+		t.Errorf("asked about %v; want the three chat folders", asked)
+	}
+	asked = nil
+	d.sweepChatFolders(context.Background())
+	if asked != nil {
+		t.Error("not again within the hour")
+	}
+}
+
+// The agent shares files from its own folder only: they are uploaded, and named on its answer.
+func TestShareChatFile(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "_chats", "chat_1")
+	outside := filepath.Join(root, "secret.txt")
+	for path, body := range map[string]string{filepath.Join(dir, "out", "report.csv"): "a,b\n1,2\n", outside: "nope"} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linked := os.Symlink(outside, filepath.Join(dir, "link.txt")) == nil
+	var put []byte
+	var asked map[string]any
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			put, _ = io.ReadAll(r.Body)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&asked)
+		_ = json.NewEncoder(w).Encode(map[string]any{"file_id": "cf_1", "upload_url": srv.URL + "/upload"})
+	}))
+	defer srv.Close()
+	d := &Daemon{api: board.New(srv.URL, "key"), log: log.New(io.Discard, "", 0)}
+	c := &chatRun{ID: "chat_1", dir: dir}
+	c.setTurn("turn_1")
+	text := func(reply json.RawMessage) string { return string(reply) }
+
+	got := text(d.shareChatFile(context.Background(), c, json.RawMessage("1"), map[string]any{"path": "out/report.csv"}))
+	if !strings.Contains(got, "file_id cf_1") || string(put) != "a,b\n1,2\n" || asked["name"] != "report.csv" || asked["turn_id"] != "turn_1" {
+		t.Fatalf("shared: %s; uploaded %q; asked %v", got, put, asked)
+	}
+	if ids := c.sharedFiles(); len(ids) != 1 || ids[0] != "cf_1" {
+		t.Errorf("on the answer: %v", ids)
+	}
+	put = nil
+	for _, p := range []string{"../../secret.txt", outside, "missing.txt", "out"} {
+		if got := text(d.shareChatFile(context.Background(), c, json.RawMessage("1"), map[string]any{"path": p})); !strings.Contains(got, "is not a file in your folder") || put != nil {
+			t.Errorf("%s: %s", p, got)
+		}
+	}
+	if linked {
+		if got := text(d.shareChatFile(context.Background(), c, json.RawMessage("1"), map[string]any{"path": "link.txt"})); !strings.Contains(got, "is not a file in your folder") || put != nil {
+			t.Errorf("a link out of the folder: %s", got)
+		}
+	}
+	c.setTurn("turn_2")
+	if ids := c.sharedFiles(); len(ids) != 0 {
+		t.Errorf("a new turn starts with none: %v", ids)
+	}
+}
+
 func TestChatFiles(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/missing" {
@@ -187,5 +283,31 @@ func TestChatFiles(t *testing.T) {
 	}
 	if chatFileName(`a<b>:c|d?.txt`) != "a_b__c_d_.txt" || chatFileName("..") != "file" {
 		t.Error("names are made safe on every system")
+	}
+}
+
+func TestChatTrail(t *testing.T) {
+	var tr chatTrail
+	tr.add("text", "Let me look.")
+	tr.add("tool", "Reading README.md")
+	tr.add("tool", "Reading README.md") // said twice
+	tr.add("tool", "  ")
+	if got := tr.unsent(); len(got) != 2 || got[1].Text != "Reading README.md" {
+		t.Fatalf("unsent: %+v", got)
+	}
+	if got := tr.unsent(); len(got) != 0 {
+		t.Fatalf("sent once: %+v", got)
+	}
+	tr.add("thinking", "It is the parser.")
+	tr.add("text", "The parser drops quotes.")
+	final := tr.final(" The parser drops quotes. ")
+	if len(final) != 3 || final[2].Kind != "thinking" {
+		t.Errorf("the answer is not kept twice: %+v", final)
+	}
+	for i := 0; i < maxTrail+10; i++ {
+		tr.add("tool", fmt.Sprintf("step %d", i))
+	}
+	if len(tr.steps) != maxTrail || tr.sent < 0 {
+		t.Errorf("capped at %d, got %d", maxTrail, len(tr.steps))
 	}
 }

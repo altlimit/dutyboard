@@ -273,8 +273,20 @@ if (/You are chatting with/.test(instructions)) {
       if (/wrote while you are answering/.test(extra)) steered = extra;
     }
   }
+  // What a session thinks and says on its way to an answer: the person sees it as steps.
+  say({ type: "assistant", message: { content: [{ type: "thinking", thinking: "They want the boards: read them first." }] } });
+  say({ type: "assistant", message: { content: [{ type: "text", text: "Let me look at the boards." }] } });
+  say({ type: "assistant", message: { content: [{ type: "tool_use", name: "mcp__dutyboard__chat_boards", input: {} }] } });
   const boards = await tool("chat_boards");
   const reached = boards.data?.boards || [];
+  // [share]: write a file in its own folder and share it with the person; a file outside is refused.
+  let shared = null;
+  if (/\[share\]/.test(prompt)) {
+    writeFileSync(join(process.cwd(), "summary.md"), "# Summary\n");
+    const ok = await tool("chat_share", { path: "summary.md" });
+    const outside = await tool("chat_share", { path: "../../secret" });
+    shared = { text: ok.text, error: ok.isError, outsideRefused: outside.isError };
+  }
   const filed = /\[file\]/.test(prompt)
     ? await tool("duty_enqueue", { project_id: reached[0]?.project_id, title: "From the chat", brief: "Filed by the runner smoke's chat.", priority: "delayed", delay_seconds: 3600, agent_id: "someone/1" })
     : null;
@@ -297,7 +309,7 @@ if (/You are chatting with/.test(instructions)) {
   record({
     event: "chat", resumed, session, tools, cwd: process.cwd(), prompt: prompt.trim(), folder, repoWrite, sandboxProbe: writeOutside(),
     boards: reached, filed: filed?.data || null, filedError: filed?.isError ? filed.text : null, cancelRefused: cancel.isError,
-    steered, proposed: proposed?.data || null,
+    steered, proposed: proposed?.data || null, shared,
     // The files the person attached, as the prompt lists them, and what is in each.
     files: [...prompt.matchAll(/^\s*- (files\/\S+) — /gm)].map((m) => ({ path: m[1], text: (() => { try { return readFileSync(join(process.cwd(), m[1]), "utf8"); } catch (err) { return err.code; } })() })), proposeError: proposed?.isError ? proposed.text : null,
     decided: (prompt.match(/^- (approved|declined|failed): .*$/gm) || []),
