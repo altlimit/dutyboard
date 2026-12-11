@@ -207,6 +207,9 @@ func (h *Host) Start() {
 		switch {
 		case errors.Is(err, daemon.ErrRevoked), key == "":
 			h.set(Unpaired, Revoked)
+		case errors.Is(err, daemon.ErrRunning):
+			// Another dutyboard started in the moment before its bridge answered Running.
+			h.set(External, "")
 		case err != nil:
 			h.set(Failed, err.Error())
 		case paused:

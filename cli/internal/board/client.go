@@ -606,10 +606,48 @@ type Run struct {
 // ReportState replaces what this machine says it is doing on a board, what — if anything — stops it
 // working the board at all, and what the board's owner should fix that does not.
 func (c *Client) ReportState(ctx context.Context, projectID string, runs []Run, problem, notice string) error {
-	if runs == nil {
-		runs = []Run{}
+	fitted := make([]Run, len(runs))
+	for i, r := range runs {
+		r.Detail, r.Fallback = fitState(r.Detail), fitState(r.Fallback)
+		fitted[i] = r
 	}
-	return c.Call(ctx, "/machine/state", "", map[string]any{"project_id": projectID, "runs": runs, "problem": problem, "notice": notice}, nil)
+	return c.Call(ctx, "/machine/state", "", map[string]any{"project_id": projectID, "runs": fitted, "problem": fitState(problem), "notice": fitState(notice)}, nil)
+}
+
+// stateMax is the most /machine/state takes in a detail, fallback, problem or notice, counted as
+// JavaScript counts a string's length. A session's last words can be longer, and one over the limit
+// refused the whole report, every run on the board in it.
+const stateMax = 300
+
+// fitState trims s as the board does and shortens it to stateMax, ending it with "…" when cut.
+func fitState(s string) string {
+	s = strings.TrimSpace(s)
+	if utf16Len(s) <= stateMax {
+		return s
+	}
+	n := 0
+	for i, r := range s {
+		w := 1
+		if r > 0xFFFF {
+			w = 2
+		}
+		if n+w > stateMax-1 {
+			return strings.TrimRight(s[:i], " \t\r\n") + "…"
+		}
+		n += w
+	}
+	return s
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n++
+		if r > 0xFFFF {
+			n++
+		}
+	}
+	return n
 }
 
 // ReportReadiness replaces what this machine says duties need from it: items is the readiness

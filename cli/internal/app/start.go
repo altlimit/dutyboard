@@ -120,7 +120,15 @@ func Start(ctx context.Context, u *ui.UI, f Flags) error {
 		u.Say("Your board: %s", cfg.Console)
 	}
 	u.Say("Working. Ctrl+C stops it; the duties it holds are resumed next time.")
-	return d.Run(ctx)
+	err = d.Run(ctx)
+	if errors.Is(err, daemon.ErrRunning) {
+		// Another start won the race to it, as cron's can beside a restart's: that one works the boards.
+		if u.Interactive {
+			u.OK("dutyboard is already running on this machine")
+		}
+		return nil
+	}
+	return err
 }
 
 // installService sets the daemon to start by itself and starts it, saying anything left to do.

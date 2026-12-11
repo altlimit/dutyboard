@@ -220,6 +220,13 @@ func (w logWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// ErrRunning is another daemon running for this home, so this one did not start.
+var ErrRunning = state.ErrDaemonRunning
+
+// lockWait is how long a starting daemon waits for one that is stopping: shutdown gives its sessions
+// 20s to end.
+const lockWait = 45 * time.Second
+
 // ErrRevoked is this machine's key, revoked in the console.
 var ErrRevoked = errors.New("this machine was revoked in the console — run `dutyboard` again to pair it")
 
@@ -230,6 +237,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.ctx = ctx
 	defer cancel()
 	defer d.eligibility.stop()
+
+	// Before anything else: the bridge, which is what `dutyboard` asks to see one running, opens only
+	// once this has started, after a refresh and a tool check that take seconds.
+	lock, err := state.LockDaemon(ctx, lockWait)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 
 	if err := d.refresh(ctx); err != nil {
 		if board.IsStatus(err, 401) {
