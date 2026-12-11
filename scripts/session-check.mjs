@@ -218,24 +218,6 @@ server.answer = (url, init) =>
 await mod.verifyMfa("mfa-1", "654321");
 check("the code finishes it", mod.isSignedIn());
 
-console.log("an address this deployment does not let in");
-mod = await signedIn();
-server.answer = (url) =>
-  url.endsWith("/me/access")
-    ? reply(403, { error: { code: "DOMAIN_NOT_ALLOWED", message: "This DutyBoard only lets in addresses at acme.com" } })
-    : url.endsWith("/signout")
-      ? reply(200, {})
-      : null;
-const access = await mod.ensureAccess();
-check("is refused, with the reason", access && /acme\.com/.test(access.refused), access);
-check("and signed out", !mod.isSignedIn());
-check("and the sign-in page can say why, once", /acme\.com/.test(mod.takeRefusal()) && mod.takeRefusal() === "");
-
-console.log("any other failure of the access check");
-mod = await signedIn();
-server.answer = (url) => (url.endsWith("/me/access") ? reply(500, { error: { code: "INTERNAL", message: "boom" } }) : null);
-check("draws the page anyway, signed in", (await mod.ensureAccess()) === null && mod.isSignedIn());
-
 await rm(dir, { recursive: true, force: true });
 console.log(failed ? `\n✗ ${failed} failed` : "\n✔ all session checks passed");
 process.exit(failed ? 1 : 0);

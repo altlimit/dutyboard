@@ -128,9 +128,9 @@ const manifest = {
         // password keeps it, unused. Verification stays required, for the day an owner turns
         // passwords back on: an account that signs up with one must confirm its address first.
         //
-        // Who may get in by email domain is the deployment owner's list (settings/sign_in), held by
-        // the function: the auth instance's own allowedEmailDomains checks sign-up only, and the
-        // function has no way to set it.
+        // Who may sign up by email domain is the auth instance's allowedEmailDomains, which the
+        // deployment's owner sets in the altengine console. It is left out here on purpose: a deploy
+        // link cannot ask for it, and naming it would reset the owner's list on every upgrade.
         //
         // Two-step sign-in and passkeys are OFF, and said so rather than left out: a manifest only
         // changes the settings it names, and v2.83–v2.84 of this manifest turned both on. A passkey

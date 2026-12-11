@@ -32,7 +32,6 @@
 import { badRequest, conflict, forbidden, notFound, str } from "./http.js";
 import { memberKey, requireHuman, resolveProject } from "./identity.js";
 import { unlinkPersonFromBoard } from "./machines.js";
-import { allowedEmail, readPolicy } from "./domains.js";
 
 /** People on one board besides its owner. */
 export const MAX_MEMBERS = 25;
@@ -80,20 +79,6 @@ async function writeBoardsClaim(ctx, uid) {
     await ctx.env.auth.setClaims(authTarget(ctx), uid, { ...claims, boards: want });
   }
   return want;
-}
-
-/**
- * Take away the board reads a person's claim grants, keeping their other claims and the
- * membership rows. For someone the deployment no longer lets in: their token can still be
- * refreshed at the auth instance, so the claim is what has to go. `syncAccess` writes it back
- * from the rows if they are let in again. Takes the user as listUsers gave it, so a sweep costs
- * one write per person it changes.
- */
-export async function clearBoardsClaim(ctx, user) {
-  const claims = (user.claims && typeof user.claims === "object" ? user.claims : {}) || {};
-  if (sameList(claims.boards, claimValue([]))) return false;
-  await ctx.env.auth.setClaims(authTarget(ctx), user.uid, { ...claims, boards: claimValue([]) });
-  return true;
 }
 
 /**
@@ -161,11 +146,6 @@ export async function addMember(ctx, body) {
     throw notFound(`no account uses '${email}' — they need one before they can be added to a board`);
   }
   if (user.uid === project.owner_uid) throw badRequest("that is the board's owner, who is already on it");
-  // Someone the deployment does not let in would be a member who can never open the board.
-  const { allowed_domains } = await readPolicy(ctx.store);
-  if (!allowedEmail(email, allowed_domains)) {
-    throw badRequest(`'${email}' cannot sign in to this DutyBoard: it only lets in addresses at ${allowed_domains.join(", ")}`);
-  }
 
   const key = memberKey(project.key, user.uid);
   const existing = await ctx.store.get("memberships", key);

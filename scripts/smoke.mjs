@@ -3720,11 +3720,6 @@ async function main() {
     "/projects/create": null,
     "/projects/list": null,
     "/me/access": null,
-    // Who may sign in: the same for every person here, and anyone signed in may read it.
-    "/deployment/signin": null,
-    // The deployment's owner only (its first account). The domain is one no probe's own address is
-    // at, so even a caller who were the owner is refused rather than locking the emulator to it.
-    "/deployment/signin/set": () => ({ allowed_domains: ["outsider-probe.invalid"] }),
     // Notifications act on the caller too: their own channel, key, and devices. Turning off a device
     // that is not yours answers ok and removes nothing, which is checked above.
     "/live/me": null,

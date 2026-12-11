@@ -5,18 +5,17 @@ import {
   authConfig,
   emailVerifyConfirm,
   emailVerifyStart,
-  ensureAccess,
   passwordlessStart,
   passwordlessVerify,
   signUp,
-  takeRefusal,
   verifyMfa,
 } from "../lib/altengine.js";
 import { config } from "../config.js";
 
 // DutyBoard signs people in with a code emailed to them, and nothing else: no password is asked
-// for or shown anywhere. Owning the inbox is the credential, which is also what lets a deployment
-// be limited to one company's addresses (Who can sign in, from the name in the top bar).
+// for or shown anywhere. Owning the inbox is the credential, which is also what makes the auth
+// instance's allowedEmailDomains — set by the deployment's owner in the altengine console — mean
+// something: nobody can sign up as an address they cannot read.
 
 const route = useRoute();
 const router = useRouter();
@@ -92,9 +91,6 @@ async function trySignInLink() {
 }
 
 onMounted(async () => {
-  // Sent here because this deployment does not let that address in: say so first.
-  const refused = takeRefusal();
-  if (refused) error.value = refused;
   try {
     cfg.value = await authConfig();
     // A link straight to the sign-up form on an instance that is closed would otherwise
@@ -112,16 +108,7 @@ onMounted(async () => {
   }
 });
 
-/** Signed in: on to the page asked for — unless this deployment does not let this address in. */
-async function go() {
-  const access = await ensureAccess();
-  if (access && access.refused) {
-    restart();
-    error.value = takeRefusal() || access.refused;
-    return;
-  }
-  router.push(route.query.next || { name: "dashboard" });
-}
+const go = () => router.push(route.query.next || { name: "dashboard" });
 
 async function run(fn) {
   busy.value = true;

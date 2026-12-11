@@ -349,35 +349,17 @@ export const api = (path, body = {}, { signal } = {}) =>
 let accessChecked = null;
 
 export function ensureAccess({ force = false } = {}) {
-  if (!session.idToken) return Promise.resolve(null);
+  if (!session.idToken) return Promise.resolve();
   if (accessChecked && !force) return accessChecked;
   accessChecked = (async () => {
     try {
       const res = await api("/me/access");
       if (res && res.refresh && session.refreshToken) await refresh();
-    } catch (err) {
-      // The one failure that IS a reason: this deployment does not let this address in. Signed in
-      // at the auth instance or not, there is nothing here for them, so the session ends and the
-      // sign-in page says why.
-      if (err instanceof ApiError && err.code === "DOMAIN_NOT_ALLOWED") {
-        refusal = err.message;
-        await signOut();
-        return { refused: err.message };
-      }
-      /* otherwise see above — an enhancement to reads, never a reason the page fails to draw */
+    } catch {
+      /* see above — an enhancement to reads, never a reason the page fails to draw */
     }
-    return null;
   })();
   return accessChecked;
-}
-
-let refusal = "";
-
-/** Why the last session was ended by ensureAccess, once: for the sign-in page to show. */
-export function takeRefusal() {
-  const r = refusal;
-  refusal = "";
-  return r;
 }
 
 /**

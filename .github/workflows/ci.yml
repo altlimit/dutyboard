@@ -49,7 +49,6 @@ jobs:
       - run: node scripts/cron-check.mjs
       # The console's session: a single-use refresh token, spent by several calls at once.
       - run: node scripts/session-check.mjs
-      - run: node scripts/signin-policy-check.mjs
       # What agents write, rendered in the console: reports read as reports, and nothing in the
       # text becomes markup the renderer did not build.
       - run: node scripts/markdown-check.mjs
