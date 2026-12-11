@@ -2449,6 +2449,8 @@ export async function enqueueDuty(ctx, body, internal = {}) {
     // name is the nearest thing to a who.
     created_by: ctx.caller.kind === "human" ? ctx.caller.uid : null,
     created_by_name: ctx.caller.kind === "human" ? ctx.caller.name : submit ? ctx.caller.tokenName || null : internal.from ? internal.from.created_by_name : null,
+    // Filed by a person's chat (chats.md): the console links back to it, for them.
+    ...(ctx.caller.chat ? { chat_id: ctx.caller.chat } : {}),
     // The token that filed it, by its hash: who a submit token may see, and whose webhook hears
     // about every move it makes.
     filed_by_token: ctx.caller.tokenKey || null,

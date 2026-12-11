@@ -69,7 +69,7 @@ import {
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster } from "./roster.js";
 import { getMemory, writeMemory, memoryHistory } from "./memory.js";
 import { handleMcp, callLinkedBoard } from "./mcp.js";
-import { chatAgents, sendChat, stopChat, renameChat, deleteChat, claimChat, chatActivity, replyChat, chatCaller } from "./chats.js";
+import { chatAgents, sendChat, stopChat, approveCard, renameChat, deleteChat, claimChat, chatActivity, steerChat, replyChat, chatCaller } from "./chats.js";
 import { addMember, listMembers, removeMember, setMemberAgents, syncAccess } from "./members.js";
 import { reindexBoard, searchConfigured, searchDuties } from "./searching.js";
 import { getProfile, updateProfile, proposeProfile, getRules, setRules, acceptRules, submitRules } from "./profile.js";
@@ -285,8 +285,10 @@ const ROUTES = {
   "/chats/stop": stopChat,
   "/chats/rename": renameChat,
   "/chats/delete": deleteChat,
+  "/chats/approve": approveCard,
   "/machine/chat/claim": claimChat,
   "/machine/chat/activity": chatActivity,
+  "/machine/chat/steer": steerChat,
   "/machine/chat/reply": replyChat,
 };
 

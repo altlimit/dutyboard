@@ -226,7 +226,12 @@ func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMess
 		if msg.Method == "tools/call" && s.chat.stopped.Load() && len(msg.ID) > 0 && string(msg.ID) != "null" {
 			return toolText(msg.ID, "this chat turn was stopped: stop now", true), nil
 		}
-		return d.api.ChatMCP(ctx, s.chat.ID, decoded)
+		reply, err := d.api.ChatMCP(ctx, s.chat.ID, decoded)
+		if err != nil || msg.Method != "tools/call" {
+			return reply, err
+		}
+		// What the person wrote since the session last looked is heard now, not after the answer.
+		return d.withSteer(ctx, s.chat, reply), nil
 	}
 
 	switch msg.Method {

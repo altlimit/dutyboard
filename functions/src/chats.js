@@ -9,8 +9,8 @@
 // Every change of a chat's row goes through `writeChat`, under its revision guard (row-write.js): a
 // send, a claim, a reply and a stop can meet, and the row says which turn is in flight.
 
-import { badRequest, conflict, forbidden, notFound, unavailable, str, clip } from "./http.js";
-import { requireHuman, requireMachine } from "./identity.js";
+import { HttpError, badRequest, conflict, forbidden, notFound, unavailable, str, clip } from "./http.js";
+import { projectOfDuty, requireHuman, requireMachine, resolveProject } from "./identity.js";
 import { guardInPlace, guardedDelete, guardedPut, lostRace, rowRev } from "./row-write.js";
 import { isUniqueViolation, putOp, stripMeta } from "./store.js";
 import { ulid } from "./ids.js";
@@ -18,6 +18,9 @@ import { enabledAgentOptions } from "./profile.js";
 import { machinesPresent, publishMachine } from "./live.js";
 import { boardsOf } from "./members.js";
 import { publishUser } from "./notify.js";
+import { cancelDuty, deleteDuty, reopenDuty, updateDuty } from "./duties.js";
+import { writeMemory } from "./memory.js";
+import { createSchedule, deleteSchedule, updateSchedule } from "./schedules.js";
 
 export const CHAT_LOCKS = "chat_writes";
 const CHAT = { locks: CHAT_LOCKS, projectOf: () => "" };
@@ -62,6 +65,8 @@ export function chatView(chat, now = Date.now()) {
     // A turn that stopped counting without a reply: the console says so rather than "working" forever.
     lapsed: !turnLive(chat, now) && (chat.status === "queued" || chat.status === "running"),
     last: chat.last || null,
+    focus_board: chat.focus_board || "",
+    open_cards: (chat.open_cards || []).length,
     messages: chat.count || 0,
     created_at: chat.created_at,
     updated_at: chat.updated_at,
@@ -69,6 +74,97 @@ export function chatView(chat, now = Date.now()) {
 }
 
 const messageView = (m) => ({ message_id: m.key, role: m.role, text: m.text, seq: m.seq, at: m.at });
+
+// --- cards -----------------------------------------------------------------------------------
+//
+// A card is a chat message (`role: "card"`) the agent leaves through a tool rather than in its
+// answer: a duty it filed (`kind: "duty"`), or a change it proposes (`kind: "propose"`) that only
+// the person's click makes. The chat row lists the proposals still waiting (`open_cards`): taking
+// one off that list, under the row's revision guard, is what lets a click act exactly once.
+
+/** What a chat may propose, each run by the console's own route as the person who approves it. */
+const PROPOSALS = {
+  duty_cancel: { duty: true, keys: ["duty_id", "reason"], run: (ctx, b) => cancelDuty(ctx, b) },
+  duty_reopen: { duty: true, keys: ["duty_id", "note"], run: (ctx, b) => reopenDuty(ctx, b) },
+  duty_update: { duty: true, keys: ["duty_id", "title", "brief", "priority"], run: (ctx, b) => updateDuty(ctx, b) },
+  duty_delete: { duty: true, keys: ["duty_id"], run: (ctx, b) => deleteDuty(ctx, b) },
+  schedule_create: { keys: ["title", "brief", "cron", "priority", "expire_after_days", "check", "report"], run: (ctx, b) => createSchedule(ctx, b) },
+  schedule_update: { keys: ["schedule_id", "title", "brief", "cron", "priority", "enabled", "expire_after_days", "check", "report"], run: (ctx, b) => updateSchedule(ctx, b) },
+  schedule_delete: { keys: ["schedule_id"], run: (ctx, b) => deleteSchedule(ctx, b) },
+  memory_write: { keys: ["body", "based_on"], run: (ctx, b) => writeMemory(ctx, b) },
+};
+export const PROPOSAL_ACTIONS = Object.keys(PROPOSALS);
+/** Proposals waiting in one chat, and decisions kept for its next turn. */
+const MAX_OPEN_CARDS = 20;
+const MAX_CARD_ARGS = 48_000;
+
+/** A card in the chat: its message, and the chat's count moved past it. `more` adds to the row's change. */
+async function addCard(ctx, chatKey, text, card, more = () => ({})) {
+  const now = Date.now();
+  const id = ulid(now);
+  const written = await writeChat(ctx, chatKey, (row) => {
+    if ((row.count || 0) >= MAX_MESSAGES) throw conflict(`this chat has ${MAX_MESSAGES} messages — the person starts another`);
+    const seq = (row.count || 0) + 1;
+    return {
+      set: { count: seq, updated_at: now, ...more(row, id) },
+      ops: [putOp("chat_messages", id, { owner_uid: row.owner_uid, chat_id: chatKey, role: "card", text, card, seq, at: now })],
+    };
+  });
+  if (!written) throw notFound(`chat '${chatKey}' not found`);
+  await publishUser(ctx, written.owner_uid, { t: "chat", chat_id: chatKey, status: written.status });
+  return id;
+}
+
+/** After a chat files a duty: a card for it in the transcript. Best-effort — the duty is filed either way. */
+export async function cardForDuty(ctx, filed, body) {
+  if (!ctx.caller.chat || !filed || !filed.duty_id) return;
+  try {
+    const title = clip(String(body.title || ""), 200);
+    await addCard(ctx, ctx.caller.chat, title || filed.duty_id, { kind: "duty", duty_id: filed.duty_id, project_id: String(body.project_id || "") });
+  } catch (err) {
+    console.log("chat duty card failed (ignored):", err && err.message);
+  }
+}
+
+/**
+ * The `chat_propose` tool: a change the person approves. Checked as far as it can be now — the board
+ * is one this chat reaches, the duty is on it — and run only when they click, as them.
+ */
+export async function proposeChange(ctx, body) {
+  if (!ctx.caller.chat) throw forbidden("only a chat proposes changes");
+  const action = str(body.action, "action", { required: true, max: 40 });
+  const spec = PROPOSALS[action];
+  if (!spec) throw badRequest(`'action' is one of ${PROPOSAL_ACTIONS.join(", ")}`);
+  const project = await resolveProject(ctx.caller, body.project_id, ctx.store);
+  const given = body.args && typeof body.args === "object" && !Array.isArray(body.args) ? body.args : {};
+  const args = Object.fromEntries(spec.keys.filter((k) => Object.hasOwn(given, k)).map((k) => [k, given[k]]));
+  if (JSON.stringify(args).length > MAX_CARD_ARGS) throw badRequest(`'args' is over ${MAX_CARD_ARGS} characters`);
+  let duty = null;
+  if (spec.duty) {
+    const id = str(args.duty_id, "args.duty_id", { required: true, max: 64 });
+    duty = await ctx.store.get("duties", id);
+    if (!duty) throw notFound(`duty '${id}' not found`);
+    await projectOfDuty(ctx.caller, duty, ctx.store);
+    if (duty.project_id !== project.key) throw badRequest(`duty '${id}' is not on board '${project.key}'`);
+  }
+  const summary = str(body.summary, "summary", { required: true, max: 300 }).trim();
+  if (!summary) throw badRequest("'summary' is empty");
+  const card = {
+    kind: "propose",
+    action,
+    project_id: project.key,
+    project_name: project.name || project.key,
+    ...(duty ? { duty_title: clip(duty.title || "", 200) } : {}),
+    args,
+    state: "pending",
+  };
+  const id = await addCard(ctx, ctx.caller.chat, summary, card, (row, cardId) => {
+    const open = row.open_cards || [];
+    if (open.length >= MAX_OPEN_CARDS) throw conflict(`${MAX_OPEN_CARDS} proposals already wait for the person in this chat — let them decide first`);
+    return { open_cards: [...open, cardId] };
+  });
+  return { card_id: id, state: "pending", next: "The person approves or declines it on a card in the chat; their decision comes with their next message." };
+}
 
 /**
  * Change chat `key`'s row: `change(row)` answers `{ set, ops }` or null, from the row as it is now
@@ -238,6 +334,8 @@ export async function sendChat(ctx, body) {
     const option = body.option && typeof body.option === "object" ? { agent: str(body.option.agent, "option.agent", { required: true, max: 40 }), model: str(body.option.model, "option.model", { max: 120 }), effort: str(body.option.effort, "option.effort", { max: 40 }) } : null;
     if (!option) throw badRequest("'option' is required for a new chat: one of the machine's agent options");
     if (!chatOptions(machine, facts, caller.uid).some((o) => sameOption(o, option))) throw badRequest(`${machine.name} does not offer that agent for chats`);
+    const focus = str(body.board_id, "board_id", { max: 64 });
+    if (focus && !reach.has(focus)) throw badRequest(`a chat on ${machine.name} does not reach board '${focus}'`);
     const count = await ctx.store.countAtMost("chats", [{ field: "owner_uid", op: "=", value: caller.uid }], MAX_CHATS);
     if (count >= MAX_CHATS) throw conflict(`you have ${MAX_CHATS} chats — delete some first`);
     key = chatId();
@@ -249,6 +347,7 @@ export async function sendChat(ctx, body) {
       machine_owner_uid: machine.owner_uid,
       machine_owner_name: machine.owner_name || "",
       option,
+      focus_board: focus || "",
       title: clip(text.replace(/\s+/g, " "), 80),
       session: "",
       status: "idle",
@@ -256,6 +355,8 @@ export async function sendChat(ctx, body) {
       turn_at: 0,
       count: 0,
       last: null,
+      open_cards: [],
+      decisions: [],
       rev: 0,
       created_at: now,
       updated_at: now,
@@ -263,19 +364,25 @@ export async function sendChat(ctx, body) {
   }
 
   const turn = "turn_" + ulid(now);
+  // A message while the agent is answering steers that turn rather than waiting for the next: the
+  // machine is told, and shows it to the session at its next step (`steerChat`).
+  let steering = false;
   const written = await writeChat(ctx, key, (chat) => {
-    if (turnLive(chat, Date.now())) throw conflict("the agent is still answering — wait for it, or stop it");
+    steering = turnLive(chat, Date.now());
     if ((chat.count || 0) >= MAX_MESSAGES) throw conflict(`this chat has ${MAX_MESSAGES} messages — start another`);
     const seq = (chat.count || 0) + 1;
+    const set = { count: seq, last_user_seq: seq, last: { role: "user", text: clip(text, 200) }, updated_at: now };
     return {
-      set: { status: "queued", turn_id: turn, turn_at: now, count: seq, last: { role: "user", text: clip(text, 200) }, updated_at: now },
-      ops: [putOp("chat_messages", ulid(now), { owner_uid: caller.uid, chat_id: key, role: "user", text, seq, at: now })],
+      set: steering ? set : { ...set, status: "queued", turn_id: turn, turn_at: now },
+      ops: [putOp("chat_messages", ulid(now), { owner_uid: caller.uid, chat_id: key, role: "user", text, seq, at: now, ...(steering ? { steer: true } : {}) })],
     };
   });
   if (!written) throw notFound(`chat '${key}' not found`);
-  await publishMachine(ctx, machine.machine_id, { t: "chat", chat_id: key });
-  await publishUser(ctx, caller.uid, { t: "chat", chat_id: key, status: "queued" });
-  return { chat: chatView(written), machine_online: (await machinesPresent(ctx, [machine.machine_id])).get(machine.machine_id) ?? null };
+  // A turn not yet claimed takes the message with the rest; a running one is told of it.
+  if (!steering) await publishMachine(ctx, machine.machine_id, { t: "chat", chat_id: key });
+  else if (written.status === "running") await publishMachine(ctx, machine.machine_id, { t: "chat_steer", chat_id: key });
+  await publishUser(ctx, caller.uid, { t: "chat", chat_id: key, status: chatView(written).status });
+  return { chat: chatView(written), steered: steering, machine_online: (await machinesPresent(ctx, [machine.machine_id])).get(machine.machine_id) ?? null };
 }
 
 /** `POST /chats/stop` — `{ chat_id }`. Stops the turn in flight; the machine answers that it stopped. */
@@ -293,6 +400,53 @@ export async function stopChat(ctx, body) {
   if (chat.status !== "idle") await publishMachine(ctx, chat.machine_id, { t: "chat_stop", chat_id: chat.key, turn_id: chat.turn_id });
   await publishUser(ctx, caller.uid, { t: "chat", chat_id: chat.key, status: written ? chatView(written).status : "idle" });
   return { chat: chatView(written || chat) };
+}
+
+/**
+ * `POST /chats/approve` — `{ chat_id, card_id, approve }`. Decides a proposal: approved, it runs now as
+ * the caller, through the same route the console would use, on the card's board only; declined, it
+ * runs nothing. Either way the chat's next turn hears of it.
+ */
+export async function approveCard(ctx, body) {
+  const caller = requireHuman(ctx.caller);
+  const chat = await ownChat(ctx, caller, body.chat_id);
+  const cardId = str(body.card_id, "card_id", { required: true, max: 40 });
+  if (typeof body.approve !== "boolean") throw badRequest("'approve' must be true or false");
+  const message = await ctx.store.get("chat_messages", cardId);
+  const card = message && message.chat_id === chat.key && message.owner_uid === caller.uid && message.role === "card" ? message.card : null;
+  if (!card || card.kind !== "propose") throw notFound(`card '${cardId}' not found`);
+  const spec = PROPOSALS[card.action];
+  const now = Date.now();
+  const decided = (state, extra = {}) => ({ ...stripMeta(message), card: { ...card, state, decided_at: now, decided_by: caller.name || "", ...extra } });
+  // Taken off the open list under the row's guard: of two clicks, one decides, the other finds it gone.
+  const taken = await writeChat(ctx, chat.key, (row) => {
+    if (!(row.open_cards || []).includes(cardId)) return null;
+    return {
+      set: { open_cards: row.open_cards.filter((c) => c !== cardId), updated_at: now },
+      ops: [putOp("chat_messages", cardId, decided(body.approve && spec ? "running" : "declined"))],
+    };
+  });
+  if (!taken) throw conflict("this card was already decided");
+  let outcome = { state: "declined" };
+  if (body.approve && spec) {
+    // As the caller, on the card's board alone — whatever else they may reach (identity.js `reach`).
+    const asked = ctx.caller;
+    ctx.caller = { ...caller, reach: new Set([card.project_id]) };
+    try {
+      const result = await spec.run(ctx, { ...card.args, project_id: card.project_id });
+      outcome = { state: "approved", result: clip(JSON.stringify(result ?? {}), 600) };
+    } catch (err) {
+      if (!(err instanceof HttpError)) console.log("chat proposal failed:", card.action, err && err.stack);
+      outcome = { state: "failed", error: err instanceof HttpError ? clip(err.message, 600) : "internal error" };
+    } finally {
+      ctx.caller = asked;
+    }
+    await ctx.store.putOne("chat_messages", cardId, decided(outcome.state, outcome.error ? { error: outcome.error } : {}));
+  }
+  const note = { card_id: cardId, summary: clip(message.text || "", 300), action: card.action, project_id: card.project_id, ...outcome };
+  await writeChat(ctx, chat.key, (row) => ({ set: { decisions: [...(row.decisions || []), note].slice(-MAX_OPEN_CARDS) } }));
+  await publishUser(ctx, caller.uid, { t: "chat", chat_id: chat.key, status: chatView(taken).status });
+  return { card: { card_id: cardId, ...outcome } };
 }
 
 /** `POST /chats/rename` — `{ chat_id, title }`. */
@@ -320,7 +474,8 @@ export async function deleteChat(ctx, body) {
     if (rows.length < 200) break;
   }
   await writeChat(ctx, chat.key, () => ({ remove: true }));
-  if (turnLive(chat)) await publishMachine(ctx, chat.machine_id, { t: "chat_stop", chat_id: chat.key, turn_id: chat.turn_id });
+  // The machine stops a turn in flight and removes the chat's folder.
+  await publishMachine(ctx, chat.machine_id, { t: "chat_deleted", chat_id: chat.key });
   await publishUser(ctx, caller.uid, { t: "chat", chat_id: chat.key, status: "deleted" });
   return { ok: true };
 }
@@ -361,9 +516,15 @@ export async function claimChat(ctx, body) {
     throw forbidden("the person no longer shares a board with this machine");
   }
   const now = Date.now();
+  let decisions = [];
+  let seen = null;
   const written = await writeChat(ctx, chat.key, (row) => {
     if (row.status !== "queued" || !turnLive(row, now)) throw conflict("this chat has no turn waiting");
-    return { set: { status: "running", turn_at: now, stopping: false, turn_reach: [...reach.keys()], updated_at: now } };
+    decisions = row.decisions || [];
+    seen = row.seen_seq ?? null;
+    // The person's decisions on cards since the last turn go to this one, once; so do their messages
+    // the agent has not been shown (`seen_seq`), steering included.
+    return { set: { status: "running", turn_at: now, stopping: false, turn_reach: [...reach.keys()], decisions: [], seen_seq: row.last_user_seq || row.count || 0, updated_at: now } };
   });
   if (!written) throw notFound(`chat '${chat.key}' not found`);
   const { rows } = await ctx.store.query("chat_messages", {
@@ -372,7 +533,9 @@ export async function claimChat(ctx, body) {
     limit: HISTORY,
   });
   const recent = rows.reverse().map(messageView);
-  const lastAgent = recent.findLastIndex((m) => m.role === "agent");
+  const shown = written.seen_seq || 0;
+  // A row from before `seen_seq`: what follows the agent's last answer is new.
+  if (seen === null) seen = recent.findLast((m) => m.role === "agent" || m.role === "error")?.seq || 0;
   await publishUser(ctx, chat.owner_uid, { t: "chat", chat_id: chat.key, status: "running" });
   return {
     chat_id: chat.key,
@@ -381,9 +544,11 @@ export async function claimChat(ctx, body) {
     option: written.option,
     person: written.owner_name || "",
     own: written.machine_owner_uid === written.owner_uid,
-    pending: recent.slice(lastAgent + 1).filter((m) => m.role === "user"),
+    pending: recent.filter((m) => m.role === "user" && m.seq > seen && m.seq <= shown),
     recent,
-    boards: [...reach.values()],
+    decisions,
+    focus: reach.has(chat.focus_board) ? chat.focus_board : "",
+    boards: [...reach.values()].sort((a, b) => Number(b.project_id === chat.focus_board) - Number(a.project_id === chat.focus_board)),
   };
 }
 
@@ -393,7 +558,28 @@ export async function chatActivity(ctx, body) {
   const { chat } = await machineChat(ctx, body);
   if (!sameTurn(chat, body) || chat.status !== "running") return { ok: false };
   await publishUser(ctx, chat.owner_uid, { t: "chat_activity", chat_id: chat.key, line: clip(str(body.line, "line", { max: 600 }), 280) });
-  return { ok: true, stopping: !!chat.stopping };
+  return { ok: true, stopping: !!chat.stopping, steer: (chat.last_user_seq || 0) > (chat.seen_seq || 0) };
+}
+
+/**
+ * `POST /machine/chat/steer` — `{ chat_id, turn_id }`. The person's messages since the running turn
+ * was last shown them, which it is now: what the session reads at its next step.
+ */
+export async function steerChat(ctx, body) {
+  const { chat } = await machineChat(ctx, body);
+  let from = 0;
+  const written = await writeChat(ctx, chat.key, (row) => {
+    if (!sameTurn(row, body) || row.status !== "running") throw conflict("this turn is no longer the chat's");
+    from = row.seen_seq || 0;
+    return (row.last_user_seq || 0) > from ? { set: { seen_seq: row.last_user_seq } } : null;
+  });
+  if (!written) return { messages: [] };
+  const { rows } = await ctx.store.query("chat_messages", {
+    where: [{ field: "owner_uid", op: "=", value: chat.owner_uid }, { field: "chat_id", op: "=", value: chat.key }],
+    order: [{ field: "seq", dir: "desc" }],
+    limit: HISTORY,
+  });
+  return { messages: rows.reverse().filter((m) => m.role === "user" && m.seq > from && m.seq <= written.seen_seq).map(messageView) };
 }
 
 /**
@@ -407,17 +593,23 @@ export async function replyChat(ctx, body) {
   const text = str(body.text, "text", { max: MAX_AGENT_CHARS }).trim() || (failed ? "The agent stopped without answering." : "(no answer)");
   const session = str(body.session, "session", { max: 200 });
   const now = Date.now();
+  let again = false;
   const written = await writeChat(ctx, chat.key, (row) => {
     if (!sameTurn(row, body) || row.status !== "running") throw conflict("this turn is no longer the chat's");
     const seq = (row.count || 0) + 1;
+    // Steering the session never saw — sent after its last step — is answered by a turn of its own,
+    // unless the person stopped this one.
+    again = !row.stopping && (row.last_user_seq || 0) > (row.seen_seq || 0);
+    const next = again ? { status: "queued", turn_id: "turn_" + ulid(now), turn_at: now } : { status: "idle", turn_id: "" };
     return {
-      set: { status: "idle", turn_id: "", stopping: false, turn_reach: [], ...(session ? { session } : {}), count: seq, last: { role: failed ? "error" : "agent", text: clip(text, 200) }, updated_at: now },
+      set: { ...next, stopping: false, turn_reach: [], ...(session ? { session } : {}), count: seq, last: { role: failed ? "error" : "agent", text: clip(text, 200) }, updated_at: now },
       ops: [putOp("chat_messages", ulid(now), { owner_uid: row.owner_uid, chat_id: chat.key, role: failed ? "error" : "agent", text, seq, at: now })],
     };
   });
   if (!written) throw notFound(`chat '${chat.key}' not found`);
-  await publishUser(ctx, chat.owner_uid, { t: "chat", chat_id: chat.key, status: "idle" });
-  return { ok: true };
+  if (again) await publishMachine(ctx, chat.machine_id, { t: "chat", chat_id: chat.key });
+  await publishUser(ctx, chat.owner_uid, { t: "chat", chat_id: chat.key, status: again ? "queued" : "idle" });
+  return { ok: true, again };
 }
 
 /**

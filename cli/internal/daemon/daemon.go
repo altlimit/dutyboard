@@ -508,6 +508,10 @@ func (d *Daemon) onEvent(ev live.Event) {
 			d.takeChat(ctx, ev.Str("chat_id"))
 		case "chat_stop":
 			d.stopChat(ev.Str("chat_id"))
+		case "chat_steer":
+			d.steerChat(ev.Str("chat_id"))
+		case "chat_deleted":
+			d.chatDeleted(ev.Str("chat_id"))
 		default: // setup, pause, resume, config
 			d.wake()
 		}

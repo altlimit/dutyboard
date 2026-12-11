@@ -3584,12 +3584,12 @@ async function main() {
   check("a person can chat on their own machine, with its boards", !!chatMachine && chatMachine.chats && chatMachine.options.length > 0 && chatMachine.boards.some((b) => b.project_id === projectId), chatList);
   const chatSent = await call("/chats/send", { machine_id: paired.machine_id, option: chatMachine.options[0], text: "What is on this board?" }, human);
   const chatId = chatSent.chat.chat_id;
-  const busy = await call("/chats/send", { chat_id: chatId, text: "and?" }, human, { expectStatus: true });
-  check("a chat takes one turn at a time", busy.status === 409, busy);
+  const joined = await call("/chats/send", { chat_id: chatId, text: "and?" }, human);
+  check("a message before the machine takes the turn joins it", joined.steered === true && joined.chat.status === "queued", joined);
   const chatPoll = await call("/machine/poll", {}, mkey);
   check("the machine's poll finds the chat waiting", (chatPoll.chats || []).includes(chatId), chatPoll.chats);
   const chatClaim = await call("/machine/chat/claim", { chat_id: chatId }, mkey);
-  check("a claimed turn carries the new message and the boards", chatClaim.pending.length === 1 && chatClaim.boards.some((b) => b.project_id === projectId), chatClaim);
+  check("a claimed turn carries the new messages and the boards", chatClaim.pending.length === 2 && chatClaim.boards.some((b) => b.project_id === projectId), chatClaim);
   const chatMcp = (body) => call("/chat/mcp", { jsonrpc: "2.0", id: 1, ...body }, mkey, { expectStatus: true, headers: { "x-dutyboard-chat": chatId } });
   const chatTools = ((await chatMcp({ method: "tools/list" })).json.result?.tools || []).map((t) => t.name);
   check("a chat's tools read and file, and change nothing else", chatTools.includes("duty_enqueue") && chatTools.includes("chat_boards") && !chatTools.includes("duty_cancel") && !chatTools.includes("duty_complete"), chatTools);
@@ -3597,8 +3597,26 @@ async function main() {
   const chatDutyId = chatFiled.json.result?.structuredContent?.duty_id;
   const chatDuty = chatDutyId && (await call("/duty/get", { duty_id: chatDutyId }, human));
   check("a chat files a duty in its person's name", !!chatDuty && /via chat$/.test(chatDuty.duty?.created_by_name || ""), chatDuty || chatFiled.json);
+  const chatDutyRow = chatDutyId ? await dsGet("duties", chatDutyId, human) : {};
+  check("the duty links back to its chat, as the console reads it", chatDutyRow.chat_id === chatId, chatDutyRow);
+  // Changes to what is on a board are proposals: cards the person decides, run as them.
+  const chatPropose = async (action, args, summary) => (await chatMcp({ method: "tools/call", params: { name: "chat_propose", arguments: { project_id: projectId, action, args, summary } } })).json.result;
+  const retitle = await chatPropose("duty_update", { duty_id: chatDutyId, title: "Retitled from a chat" }, "Retitle it");
+  const retitleCard = retitle?.structuredContent?.card_id;
+  const pendingCard = (await chatPropose("duty_cancel", { duty_id: chatDutyId, reason: "smoke" }, "Cancel it"))?.structuredContent?.card_id;
+  check("a chat proposes changes, and nothing runs yet", !!retitleCard && !!pendingCard && (await call("/duty/get", { duty_id: chatDutyId }, human)).duty?.title === "From a chat", retitle);
+  // Steering: a message while the turn runs reaches it, once.
+  const steered = await call("/chats/send", { chat_id: chatId, text: "keep it short" }, human);
+  const steerTaken = await call("/machine/chat/steer", { chat_id: chatId, turn_id: chatClaim.turn_id }, mkey);
+  const steerAgain = await call("/machine/chat/steer", { chat_id: chatId, turn_id: chatClaim.turn_id }, mkey);
+  check("a message mid-turn steers the running turn, shown once", steered.steered && steered.chat.status === "running" && steerTaken.messages?.map((m) => m.text).join() === "keep it short" && steerAgain.messages?.length === 0, { steered, steerTaken, steerAgain });
+  const replied = await call("/machine/chat/reply", { chat_id: chatId, turn_id: chatClaim.turn_id, text: "One duty.", session: "smoke-session" }, mkey);
+  check("a turn that saw every message is not followed by another", replied.again === false, replied);
+  const approved = await call("/chats/approve", { chat_id: chatId, card_id: retitleCard, approve: true }, human, { expectStatus: true });
+  check("the person's approval runs the change as them", approved.json?.card?.state === "approved" && (await call("/duty/get", { duty_id: chatDutyId }, human)).duty?.title === "Retitled from a chat", approved);
+  const approvedAgain = await call("/chats/approve", { chat_id: chatId, card_id: retitleCard, approve: true }, human, { expectStatus: true });
+  check("a card acts once", approvedAgain.status === 409, approvedAgain);
   if (chatDutyId) await call("/duty/delete", { duty_id: chatDutyId, confirm: chatDutyId }, human);
-  await call("/machine/chat/reply", { chat_id: chatId, turn_id: chatClaim.turn_id, text: "One duty.", session: "smoke-session" }, mkey);
   const closed = await chatMcp({ method: "tools/list" });
   check("a chat's tools close with its turn", closed.status === 409, closed);
 
@@ -3743,8 +3761,10 @@ async function main() {
     "/chats/stop": () => ({ chat_id: chatId }),
     "/chats/rename": () => ({ chat_id: chatId, title: "mine now" }),
     "/chats/delete": () => ({ chat_id: chatId }),
+    "/chats/approve": () => ({ chat_id: chatId, card_id: pendingCard, approve: true }),
     "/machine/chat/claim": () => ({ chat_id: chatId }),
     "/machine/chat/activity": () => ({ chat_id: chatId, turn_id: "turn_nope", line: "x" }),
+    "/machine/chat/steer": () => ({ chat_id: chatId, turn_id: "turn_nope" }),
     "/machine/chat/reply": () => ({ chat_id: chatId, turn_id: "turn_nope", text: "x" }),
     "/chat/mcp": () => ({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     // Public by design: a daemon starting a pairing has no credential to check yet.
@@ -3811,7 +3831,9 @@ async function main() {
   const survived = await call("/board/open", { project_id: projectId }, human, { expectStatus: true });
   check("the board survived every probe", survived.status === 200, survived.status);
   const chatAfter = await call("/chats/rename", { chat_id: chatId, title: "Smoke chat" }, human, { expectStatus: true });
-  check("the chat survived every probe", chatAfter.status === 200 && chatAfter.json.chat.messages === 2, chatAfter);
+  check("the chat survived every probe", chatAfter.status === 200 && chatAfter.json.chat.messages === 7 && chatAfter.json.chat.open_cards === 1, chatAfter);
+  const declined = await call("/chats/approve", { chat_id: chatId, card_id: pendingCard, approve: false }, human, { expectStatus: true });
+  check("a declined card runs nothing", declined.json?.card?.state === "declined", declined);
   await call("/chats/delete", { chat_id: chatId }, human);
 
   await call("/projects/delete", { project_id: otherProject, confirm: otherProject }, other.id_token);

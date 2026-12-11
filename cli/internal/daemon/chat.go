@@ -42,8 +42,18 @@ type chatRun struct {
 	Token   string // what its session's DutyBoard tools are known by at the bridge
 	cancel  context.CancelFunc
 	stopped atomic.Bool
+	// steerWaiting is the person having written while the turn runs, not yet shown to the session.
+	steerWaiting atomic.Bool
+	// deleted is the chat having been deleted: its folder goes once the turn ends.
+	deleted atomic.Bool
 	mu      sync.Mutex
 	turn    string
+}
+
+func (c *chatRun) turnID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.turn
 }
 
 func (c *chatRun) setTurn(t string) {
@@ -83,6 +93,9 @@ func (d *Daemon) takeChat(ctx context.Context, id string) {
 		delete(d.chats, id)
 		delete(d.chatTokens, c.Token)
 		d.mu.Unlock()
+		if c.deleted.Load() {
+			d.removeChatFolder(id)
+		}
 		if ctx.Err() == nil {
 			d.wake() // another chat may be waiting for the slot
 		}
@@ -98,6 +111,73 @@ func (d *Daemon) stopChat(id string) {
 		d.log.Printf("chat %s: stopped from the console", id)
 		c.stop()
 	}
+}
+
+// chatDeleted stops a deleted chat's turn, if one runs, and removes its folder: now, or when the turn
+// has ended.
+func (d *Daemon) chatDeleted(id string) {
+	d.mu.Lock()
+	c := d.chats[id]
+	if c != nil {
+		c.deleted.Store(true)
+	}
+	d.mu.Unlock()
+	if c != nil {
+		c.stop()
+		return
+	}
+	d.removeChatFolder(id)
+}
+
+func (d *Daemon) removeChatFolder(id string) {
+	if !strings.HasPrefix(id, "chat_") || strings.ContainsAny(id, `/\.`) {
+		return
+	}
+	if err := os.RemoveAll(filepath.Join(ProjectsRoot(d.opt.Config), "_chats", id)); err != nil {
+		d.log.Printf("chat %s: removing its folder: %v", id, err)
+	}
+}
+
+// steerChat marks that the person wrote to the chat's running turn: its session reads it at its next step.
+func (d *Daemon) steerChat(id string) {
+	d.mu.Lock()
+	c := d.chats[id]
+	d.mu.Unlock()
+	if c != nil {
+		c.steerWaiting.Store(true)
+	}
+}
+
+// takeSteer is what the person wrote since the session last looked, as it is to read it; "" when
+// nothing, or when the board cannot say — it is kept for the next step then.
+func (d *Daemon) takeSteer(ctx context.Context, c *chatRun) string {
+	if c == nil || d.api == nil || !c.steerWaiting.Swap(false) {
+		return ""
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	msgs, err := d.api.ChatSteer(cctx, c.ID, c.turnID())
+	if err != nil {
+		if !board.IsStatus(err, 409) && !board.IsStatus(err, 404) {
+			c.steerWaiting.Store(true)
+		}
+		return ""
+	}
+	return steerText(msgs)
+}
+
+// steerText is the person's messages during a turn, as the session reads them.
+func steerText(msgs []board.ChatMessage) string {
+	if len(msgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("The person wrote while you are answering:\n")
+	for _, m := range msgs {
+		b.WriteString("- " + strings.ReplaceAll(strings.TrimSpace(m.Text), "\n", "\n  ") + "\n")
+	}
+	b.WriteString("Take it into account from here on, and answer it in this reply.")
+	return b.String()
 }
 
 func (d *Daemon) chatSession(token string) *chatRun {
@@ -237,6 +317,8 @@ func (d *Daemon) chatJob(c *chatRun, turn *board.ChatTurn, dir, system, task, se
 		Mark:       "DUTYBOARD_RUN_TOKEN=" + c.Token,
 		Timeout:    chatTimeout,
 		SessionDir: state.Path("run", "sessions", c.Token),
+		// What the person writes mid-turn reaches the session after its next tool, or before it stops.
+		Hook: []string{d.exe, "hook"},
 		// Only the DutyBoard server, through the bridge, where the token says which chat it is.
 		MCPServers: []runner.MCPServer{{
 			Name: "dutyboard", Command: d.exe, Args: []string{"mcp"},
@@ -258,8 +340,12 @@ func (d *Daemon) chatJob(c *chatRun, turn *board.ChatTurn, dir, system, task, se
 				defer sending.Store(false)
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				if stopping, err := d.api.ChatActivity(ctx, c.ID, turn.TurnID, line); err == nil && stopping {
+				stopping, steer, err := d.api.ChatActivity(ctx, c.ID, turn.TurnID, line)
+				if err == nil && stopping {
 					c.stop()
+				}
+				if err == nil && steer {
+					c.steerWaiting.Store(true) // a live event that went astray
 				}
 			}()
 		},
@@ -274,6 +360,9 @@ func chatInstructions(turn *board.ChatTurn, machine, dir string, folders map[str
 		person = "a person"
 	}
 	fmt.Fprintf(&b, "You are chatting with %s through DutyBoard, on the machine %q. This is a conversation, not a duty: answer what they ask.\n\n", person, machine)
+	if turn.Focus != "" {
+		fmt.Fprintf(&b, "They started this chat about the board %s.\n\n", turn.Focus)
+	}
 	if len(turn.Boards) > 0 {
 		b.WriteString("Their boards you can reach (DutyBoard tools take the project_id):\n")
 		for _, bd := range turn.Boards {
@@ -308,13 +397,27 @@ func chatTask(turn *board.ChatTurn, fresh bool) string {
 			b.WriteString("Earlier in this conversation:\n\n")
 			for _, m := range earlier {
 				who := "Them"
-				if m.Role == "agent" {
+				switch m.Role {
+				case "agent":
 					who = "You"
+				case "card":
+					who = "You (a card)"
 				}
 				fmt.Fprintf(&b, "**%s:** %s\n\n", who, m.Text)
 			}
 			b.WriteString("Now they say:\n\n")
 		}
+	}
+	if len(turn.Decisions) > 0 {
+		b.WriteString("They decided on your proposals:\n")
+		for _, d := range turn.Decisions {
+			fmt.Fprintf(&b, "- %s: %s", d.State, d.Summary)
+			if d.Error != "" {
+				fmt.Fprintf(&b, " (%s)", d.Error)
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("\n")
 	}
 	for i, m := range turn.Pending {
 		if i > 0 {

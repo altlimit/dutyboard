@@ -65,11 +65,32 @@ Both collections are written only by the function. The console reads them with
 | `rev`, `rev_locks` | the revision guard (row-write.js); every status change goes through it |
 | `created_at`, `updated_at` | |
 
-`chat_messages/<ulid>`: `owner_uid`, `chat_id`, `role` (`user` · `agent` · `error`), `text`, `seq` (its
-place in the chat, from the chat's `count`), `at`.
+`chat_messages/<ulid>`: `owner_uid`, `chat_id`, `role` (`user` · `agent` · `error` · `card`), `text`,
+`seq` (its place in the chat, from the chat's `count`), `at`; `steer: true` on a message sent while a
+turn ran; `card` on a card (below).
 
-The chat row also keeps `count` (messages so far), `stopping` (a stop was asked while the machine runs
-the turn) and `turn_reach` (the boards the running turn reaches, worked out when the machine claims it).
+The chat row also keeps:
+
+| Field | |
+| --- | --- |
+| `count` | messages so far |
+| `stopping` | a stop was asked while the machine runs the turn |
+| `turn_reach` | the boards the running turn reaches, worked out when the machine claims it |
+| `last_user_seq`, `seen_seq` | the person's latest message, and the latest the agent has been shown: a claim shows the turn everything between them, as does `/machine/chat/steer` mid-turn |
+| `open_cards` | proposal cards waiting for the person, at most 20 |
+| `decisions` | what the person did with proposals since the last turn, handed to the next claim once |
+| `focus_board` | the board a chat was started about (**Ask about this board**) |
+
+### Cards
+
+A card is a message the agent leaves through a tool rather than in its answer:
+
+- `{ kind: "duty", duty_id, project_id }`, after `duty_enqueue`. The console shows the duty's live
+  status (reading it as the person can, kept current from the board's channel). The duty keeps
+  `chat_id`, and its page links back to the chat for the person who filed it.
+- `{ kind: "propose", action, project_id, project_name, args, state }`, from `chat_propose`. Nothing
+  runs until the person decides. `state` is `pending`, then `declined`, or `running` and then
+  `approved` / `failed` (with `error`).
 
 Indexes: `chats (owner_uid, updated_at desc)`; `chats (machine_id, status)`;
 `chat_messages (owner_uid, chat_id, seq desc)`; `chat_writes (replaces)`, unique, for the revision guard.
@@ -88,8 +109,14 @@ daemon   ──/machine/chat/activity──▶ function publishes the line on th
 daemon   ──/machine/chat/reply──▶ agent message saved, chat idle, `session` kept
 ```
 
-- One turn at a time per chat. `/chats/send` on a chat that is `queued` or `running` is refused; the
-  console disables sending meanwhile and offers **Stop**.
+- One turn at a time per chat. A message sent while a turn is `queued` joins it. One sent while it is
+  `running` steers it: the machine is told (`{t:"chat_steer"}`, and `steer` in the activity answer for a
+  missed event), and the session reads it at its next step — Claude Code through `dutyboard hook` after
+  any tool and before it stops (as live notes on a duty, `Job.Hook`), every agent in the reply to its
+  next DutyBoard tool. A turn that ends before showing it is followed by one that answers it, unless
+  the person stopped the turn.
+- `/chats/delete` removes the chat and its messages and publishes `{t:"chat_deleted"}`: the machine
+  stops a turn in flight and removes `_chats/<chat_id>` once the turn has ended.
 - `/chats/stop` publishes `{t:"chat_stop"}`; the daemon cancels the session and replies with an error
   message saying it was stopped. A turn whose machine never answers (offline, killed) stops counting
   after 40 minutes: the chat reads as idle again and the next send starts a new turn.
@@ -98,8 +125,9 @@ daemon   ──/machine/chat/reply──▶ agent message saved, chat idle, `ses
   others so the console can say to update them. A paused machine answers each turn that it is paused.
 - At most two chat turns run on a machine at once, apart from its duty slots: a chat never takes a
   duty's place.
-- The first message of a session is preceded by who the person is and which boards the chat reaches.
-  A resumed session gets only the new messages.
+- The first message of a session is preceded by who the person is and which boards the chat reaches,
+  the board it is about first. Every turn starts with the person's decisions on proposals since the
+  last one, then their new messages. A resumed session gets only those.
 - If resuming fails because the machine no longer has the conversation, the daemon starts a new session
   with the last 20 messages as the opening context.
 
@@ -119,7 +147,7 @@ calls it with the machine key and `x-dutyboard-chat: <chat_id>`; the function ch
 | Find | `chat_boards` (the reachable boards: id, name, role, whether this machine has their repository and where) |
 | Read | `duty_list`, `duty_get`, `duty_thread`, `duty_search`, `duty_attachments`, `note_list`, `board_memory`, `board_profile`, `board_rules`, `board_roster`, `duty_schedule_list` |
 | Add | `duty_enqueue`, `note_add` (a note from the person, through the console's `createNote`) |
-| Approve card (phase 2) | `chat_propose` for cancel, reopen, update, delete, schedule changes, memory writes |
+| Propose | `chat_propose`: `duty_cancel`, `duty_reopen`, `duty_update` (title, brief, priority), `duty_delete`, `schedule_create` / `_update` / `_delete`, `memory_write`. Checked when proposed (a board the chat reaches; the duty on it), kept to the action's own fields, and run on approval by the console's own handler as the person — their rights, not the chat's — on the card's board alone (`reach`). Approving takes the card off `open_cards` under the row's revision guard, so a card acts once. |
 
 Instructions are short and live in one place (`CHAT_INSTRUCTIONS` in mcp.js): you are talking with a
 person, read before answering, changes to a project are duties, file one only when asked, and give its
@@ -147,14 +175,20 @@ agent's own state. The board's folders on this machine for the reachable boards 
   transcript.
 - On someone else's machine, the chat says so: "Runs on Sam's machine *studio*. Its owner can read this
   conversation there."
-- Phase 2: **Ask about this board** on a board, which opens a new chat with that board named first.
+- Cards in the transcript: a filed duty with its live status and link; a proposal with its fields,
+  **Approve** (confirmed, then run as you) and **Decline**, and afterwards who decided and how it went.
+- While the agent answers, the composer stays open: what you send steers it.
+- **Ask about this board** on a board opens a new chat (`#/chats?board=<id>`) on the machines that
+  reach it, about that board.
+- Delete from the chat's header or from the list.
 
 ## Phases
 
-1. Collections, routes, the daemon's chat turns, the chat MCP server with read and add tools, the Chats
-   page. Outsider and cross-tenant cases in `scripts/smoke.mjs` for every route.
-2. Approve cards (`chat_propose`, `/chats/approve`), action cards for filed duties with their live
-   status and links, a duty's `via: chat` link back, **Ask about this board**.
+1. Done. Collections, routes, the daemon's chat turns, the chat MCP server with read and add tools, the
+   Chats page. Outsider and cross-tenant cases in `scripts/smoke.mjs` for every route.
+2. Done. Approve cards (`chat_propose`, `/chats/approve`), cards for filed duties with their live
+   status and links, a duty's link back to its chat, **Ask about this board**, steering a running turn,
+   removing a deleted chat's folder.
 3. Streaming partial replies; moving a chat to another machine; a machine owner's switch to refuse
    other people's chats.
 
@@ -162,5 +196,10 @@ agent's own state. The board's folders on this machine for the reachable boards 
 
 - The agent's transcript lives on the machine. Deleting a chat deletes its rows, not the transcript
   on the machine (the agent's own state, which the daemon does not manage).
+- A machine offline when a chat is deleted keeps its folder: nothing tells it later.
+- An approval whose function run dies between taking the card and recording the outcome leaves the
+  card `running`; the duty or schedule shows whether it happened.
+- Codex, Cursor and Antigravity read steering only in their next DutyBoard tool's reply; one that calls
+  none hears it in the follow-up turn.
 - Activity lines are not stored: a tab opened mid-turn shows "working" without the last line until
   the next one arrives.

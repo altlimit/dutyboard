@@ -32,7 +32,7 @@ import { VERSION } from "./version.js";
 import { DELIVERY_GUIDANCE } from "./delivery.js";
 
 import { BOARD_OPERATIONS, linkedBoards, callWithBoardAccess } from "./board-access.js";
-import { chatBoards } from "./chats.js";
+import { PROPOSAL_ACTIONS, cardForDuty, chatBoards, proposeChange } from "./chats.js";
 
 const PROTOCOL_VERSION = "2025-06-18";
 const SERVER_INFO = { name: "dutyboard", title: "DutyBoard", version: VERSION };
@@ -671,7 +671,7 @@ const SUBMIT_HIDDEN_FIELDS = new Set(["agent_id", "spawned_by", "delivery_parent
  * the chat reaches, so each takes the board it is about. Reading, filing a duty and leaving a note —
  * nothing that changes or removes work already on a board.
  */
-const CHAT_INSTRUCTIONS = `You are talking with a person, not working a duty. Answer from what you find: read the boards (chat_boards first) and the repository folders you were given before answering. You cannot change a project: its changes are duties. File one with duty_enqueue only when the person asks for it — a self-contained brief with done criteria — and give its duty_id. note_add leaves a note for later instead.`;
+const CHAT_INSTRUCTIONS = `You are talking with a person, not working a duty. Answer from what you find: read the boards (chat_boards first) and the repository folders you were given before answering. You cannot change a project: its changes are duties. File one with duty_enqueue only when the person asks for it — a self-contained brief with done criteria — and give its duty_id. note_add leaves a note for later. To change or remove what is already on a board, chat_propose it: the person approves it on a card.`;
 const CHAT_HIDDEN_FIELDS = new Set(["agent_id", "spawned_by", "delivery_parent_id", "source_note_ids", "role", "reserved_for", "project_id"]);
 const boardArg = s("Board id from chat_boards.");
 function forChat(name, { board = true, ...over } = {}) {
@@ -695,7 +695,27 @@ const CHAT_TOOLS = new Map([
   forChat("duty_enqueue", {
     title: "File a duty",
     description: "File a duty on a board in the person's name, when they ask for it. Self-contained brief and done criteria; 'delayed' + delay_seconds for a one-time follow-up; stable external_ref.",
+    handler: async (ctx, args) => {
+      const filed = await enqueueDuty(ctx, args);
+      await cardForDuty(ctx, filed, args);
+      return filed;
+    },
   }),
+  {
+    name: "chat_propose", title: "Propose a change for the person to approve",
+    description: "Put an approve card in the chat for a change to what is on a board; it runs as the person when they approve it. Returns at once; their decision comes with their next message. args by action: duty_cancel {duty_id, reason} · duty_reopen {duty_id, note} · duty_update {duty_id, title?, brief?, priority?} · duty_delete {duty_id} · schedule_create {title, brief, cron, priority?} · schedule_update {schedule_id, title?, brief?, cron?, priority?, enabled?} · schedule_delete {schedule_id} · memory_write {body, based_on} (the whole memory).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        project_id: boardArg,
+        action: s("What to do.", { enum: PROPOSAL_ACTIONS }),
+        args: { type: "object", description: "The action's fields." },
+        summary: s("One line the person reads on the card."),
+      },
+      required: ["project_id", "action", "args", "summary"],
+    },
+    handler: proposeChange,
+  },
   forChat("note_add", {
     title: "Leave a note",
     description: "Leave a note on a board's Notes in the person's name: an idea or finding for later. A note runs nothing.",

@@ -2,12 +2,17 @@ package daemon
 
 import (
 	"errors"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
+	"github.com/altlimit/dutyboard/cli/internal/state"
 )
 
 func TestChatTask(t *testing.T) {
@@ -32,6 +37,18 @@ func TestChatTask(t *testing.T) {
 	}
 	if strings.Contains(fresh, "Stopped.") {
 		t.Error("errors are the board's, not the conversation's")
+	}
+	decided := &board.ChatTurn{
+		Pending:   turn.Pending[:1],
+		Recent:    []board.ChatMessage{{Role: "card", Text: "Cancel 'Add export'", Seq: 3}, turn.Pending[0]},
+		Decisions: []board.ChatDecision{{Summary: "Cancel 'Add export'", State: "declined"}, {Summary: "Rewrite the memory", State: "failed", Error: "only the owner"}},
+	}
+	got := chatTask(decided, false)
+	if want := "They decided on your proposals:\n- declined: Cancel 'Add export'\n- failed: Rewrite the memory (only the owner)\n\nAnd Beta?"; got != want {
+		t.Errorf("a turn is told what the person decided before what they say:\n%q\nwant\n%q", got, want)
+	}
+	if fresh := chatTask(decided, true); !strings.Contains(fresh, "**You (a card):** Cancel 'Add export'") {
+		t.Errorf("a card is the agent's own, in the history: %q", fresh)
 	}
 	first := &board.ChatTurn{Pending: turn.Pending[:1], Recent: turn.Pending[:1]}
 	if got := chatTask(first, true); got != "And Beta?" {
@@ -70,6 +87,13 @@ func TestChatInstructions(t *testing.T) {
 			t.Errorf("missing %q in %q", want, got)
 		}
 	}
+	if strings.Contains(got, "started this chat about") {
+		t.Error("no board named when the chat is about none")
+	}
+	turn.Focus = "beta"
+	if got := chatInstructions(turn, "studio", "/p/_chats/chat_1", nil); !strings.Contains(got, "started this chat about the board beta") {
+		t.Errorf("the board a chat is about is named: %q", got)
+	}
 }
 
 // A chat's session reaches the chat's tools by its token, and nothing a duty session has.
@@ -83,5 +107,48 @@ func TestChatSessionAtTheBridge(t *testing.T) {
 	}
 	if _, err := d.sessionFor("other", "/anywhere"); err == nil {
 		t.Fatal("an unknown token is refused")
+	}
+}
+
+func TestSteerText(t *testing.T) {
+	if steerText(nil) != "" {
+		t.Error("nothing written, nothing said")
+	}
+	got := steerText([]board.ChatMessage{{Role: "user", Text: "Keep it short."}, {Role: "user", Text: "Line one\nline two"}})
+	for _, want := range []string{"wrote while you are answering", "- Keep it short.\n", "- Line one\n  line two\n", "answer it in this reply"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+}
+
+// A deleted chat's folder goes: at once when no turn runs, after the turn when one does.
+func TestChatDeleted(t *testing.T) {
+	root := t.TempDir()
+	d := &Daemon{opt: Options{Config: &state.Config{ProjectsRoot: root}}, log: log.New(io.Discard, "", 0), chats: map[string]*chatRun{}, chatTokens: map[string]*chatRun{}}
+	idle, busy := filepath.Join(root, "_chats", "chat_1"), filepath.Join(root, "_chats", "chat_2")
+	for _, dir := range []string{idle, busy} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.chatDeleted("chat_1")
+	if _, err := os.Stat(idle); !os.IsNotExist(err) {
+		t.Errorf("an idle chat's folder is removed: %v", err)
+	}
+	stopped := false
+	c := &chatRun{ID: "chat_2", cancel: func() { stopped = true }}
+	d.chats["chat_2"] = c
+	d.chatDeleted("chat_2")
+	if !stopped || !c.deleted.Load() {
+		t.Error("a running turn is stopped, and marked to have its folder removed")
+	}
+	if _, err := os.Stat(busy); err != nil {
+		t.Errorf("not while the agent may still be in it: %v", err)
+	}
+	d.chatDeleted("../x")
+	d.removeChatFolder("chat_..")
+	if _, err := os.Stat(root); err != nil {
+		t.Error("an id that is not a chat's removes nothing")
 	}
 }

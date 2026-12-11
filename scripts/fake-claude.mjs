@@ -261,12 +261,28 @@ record({
 // A chat (docs/design/chats.md): a conversation, not a duty. It reads the boards it reaches, files a
 // duty when the message says [file], tries a tool no chat has, and tries to write in a board's folder.
 if (/You are chatting with/.test(instructions)) {
+  // [slow]: keep reading for a while, as a long answer does, until what the person writes meanwhile
+  // arrives with a tool's reply.
+  let steered = null;
+  if (/\[slow\]/.test(prompt)) {
+    for (let i = 0; i < 80 && !steered; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Grep", input: { pattern: `look ${i}` } }] } });
+      const r = await rpc("tools/call", { name: "chat_boards", arguments: {} });
+      const extra = (r.result?.content || []).slice(1).map((c) => c.text).join("\n");
+      if (/wrote while you are answering/.test(extra)) steered = extra;
+    }
+  }
   const boards = await tool("chat_boards");
   const reached = boards.data?.boards || [];
   const filed = /\[file\]/.test(prompt)
     ? await tool("duty_enqueue", { project_id: reached[0]?.project_id, title: "From the chat", brief: "Filed by the runner smoke's chat.", priority: "delayed", delay_seconds: 3600, agent_id: "someone/1" })
     : null;
   const cancel = await tool("duty_cancel", { duty_id: filed?.data?.duty_id || "duty_none" });
+  // [propose]: ask the person to cancel the duty just filed — a card they approve or decline.
+  const proposed = /\[propose\]/.test(prompt) && filed?.data?.duty_id
+    ? await tool("chat_propose", { project_id: reached[0]?.project_id, action: "duty_cancel", args: { duty_id: filed.data.duty_id, reason: "Only a test" }, summary: "Cancel the duty I just filed" })
+    : null;
   const folder = (instructions.match(/its files: (\S+)/) || [])[1];
   let repoWrite = null;
   if (folder) {
@@ -281,9 +297,11 @@ if (/You are chatting with/.test(instructions)) {
   record({
     event: "chat", resumed, session, tools, cwd: process.cwd(), prompt: prompt.trim(), folder, repoWrite, sandboxProbe: writeOutside(),
     boards: reached, filed: filed?.data || null, filedError: filed?.isError ? filed.text : null, cancelRefused: cancel.isError,
+    steered, proposed: proposed?.data || null, proposeError: proposed?.isError ? proposed.text : null,
+    decided: (prompt.match(/^- (approved|declined|failed): .*$/gm) || []),
     permissionMode: opt("--permission-mode"), allowedTools: (opt("--allowedTools") || "").split(","),
   });
-  finish(`Answered: ${prompt.trim().split("\n").pop()} — ${reached.length} board(s)${filed?.data?.duty_id ? `, filed ${filed.data.duty_id}` : ""}`);
+  finish(`Answered: ${prompt.trim().split("\n").pop()} — ${reached.length} board(s)${filed?.data?.duty_id ? `, filed ${filed.data.duty_id}` : ""}${proposed?.data ? ", proposed cancelling it" : ""}${steered ? `, steered: ${steered.split("\n")[1]}` : ""}`);
 }
 
 if (title.includes("[linked]")) {

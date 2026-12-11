@@ -2,7 +2,7 @@
 // Chats (docs/design/chats.md): who may chat on which machine, a turn from send to reply, and what a
 // chat's tools reach — offline, against the in-memory store.
 import assert from "node:assert/strict";
-import { chatAgents, sendChat, stopChat, renameChat, deleteChat, claimChat, chatActivity, replyChat, chatCaller, queuedChats, TURN_MS } from "../functions/src/chats.js";
+import { chatAgents, sendChat, stopChat, approveCard, renameChat, deleteChat, claimChat, chatActivity, steerChat, replyChat, chatCaller, queuedChats, TURN_MS } from "../functions/src/chats.js";
 import { handleMcp } from "../functions/src/mcp.js";
 import { testStore } from "./test-store.mjs";
 
@@ -68,7 +68,6 @@ assert.equal(sent.chat.mine, false);
 assert.ok(published.some((p) => p.channel === "machine.studio" && p.payload.t === "chat" && p.payload.chat_id === id), "the machine is woken");
 assert.ok(published.some((p) => p.channel === "user.member" && p.payload.chat_id === id), "the person's tabs hear it");
 assert.deepEqual(await queuedChats(ctx(machine("studio")), "studio"), [id], "a poll finds it");
-await assert.rejects(() => sendChat(ctx(member), { chat_id: id, text: "and?" }), /still answering/, "one turn at a time");
 await assert.rejects(() => sendChat(ctx(stranger), { chat_id: id, text: "mine now" }), /not found/);
 await assert.rejects(() => stopChat(ctx(owner), { chat_id: id }), /not found/, "a chat is its person's alone, not the machine owner's");
 await assert.rejects(() => claimChat(ctx(machine("laptop")), { chat_id: id }), /not found/, "another machine cannot take it");
@@ -114,6 +113,30 @@ assert.ok(hidden.isError && /not found/.test(hidden.content[0].text), "a duty on
 const cancel = await mcp(id, machine("studio"), "tools/call", { name: "duty_cancel", arguments: { duty_id: duty.key } });
 assert.ok(!cancel, "duty_cancel is no chat tool") ;
 
+// A duty the chat files is a card in it, and links back to it.
+assert.equal(duty.chat_id, id);
+const dutyCard = [...table("chat_messages").values()].find((m) => m.chat_id === id && m.role === "card");
+assert.equal(dutyCard.card.kind, "duty");
+assert.equal(dutyCard.card.duty_id, duty.key);
+
+// --- proposals: the chat proposes, the person decides ---------------------------------------
+const propose = (args) => mcp(id, machine("studio"), "tools/call", { name: "chat_propose", arguments: args });
+const p1 = await propose({ project_id: "alpha", action: "duty_cancel", args: { duty_id: duty.key, reason: "Not needed", agent_id: "m-studio/1" }, summary: "Cancel 'Add export'" });
+assert.ok(!p1.isError, JSON.stringify(p1));
+const cancelCard = p1.structuredContent.card_id;
+assert.deepEqual(table("chat_messages").get(cancelCard).card.args, { duty_id: duty.key, reason: "Not needed" }, "only the action's own fields are kept");
+assert.equal(table("chat_messages").get(cancelCard).card.state, "pending");
+assert.equal(table("duties").get(duty.key).status, "queued", "a proposal runs nothing");
+const offBoard = await propose({ project_id: "beta", action: "schedule_delete", args: { schedule_id: "s" }, summary: "x" });
+assert.ok(offBoard.isError && /does not reach/.test(offBoard.content[0].text), "a board out of reach takes no proposal");
+const wrongBoard = await propose({ project_id: "alpha", action: "duty_delete", args: { duty_id: "beta-duty" }, summary: "x" });
+assert.ok(wrongBoard.isError && /not found/.test(wrongBoard.content[0].text), "nor a duty on one");
+const unknown = await propose({ project_id: "alpha", action: "board_delete", args: {}, summary: "x" });
+assert.ok(unknown.isError);
+const memoryCard = (await propose({ project_id: "alpha", action: "memory_write", args: { body: "Notes", based_on: 0 }, summary: "Rewrite the memory" })).structuredContent.card_id;
+const retitleCard = (await propose({ project_id: "alpha", action: "duty_update", args: { duty_id: duty.key, title: "Add CSV export", status: "done" }, summary: "Retitle it" })).structuredContent.card_id;
+assert.deepEqual(table("chats").get(id).open_cards, [cancelCard, memoryCard, retitleCard]);
+
 // --- the end of a turn ----------------------------------------------------------------------
 assert.equal((await chatActivity(ctx(machine("studio")), { chat_id: id, turn_id: claim.turn_id, line: "Reading duties" })).ok, true);
 assert.ok(published.some((p) => p.channel === "user.member" && p.payload.t === "chat_activity"));
@@ -123,14 +146,31 @@ await assert.rejects(() => chatCaller(ctx(machine("studio")), id), /not running/
 let row = table("chats").get(id);
 assert.equal(row.status, "idle");
 assert.equal(row.session, "sess-1");
-assert.equal(row.count, 2);
+assert.equal(row.count, 6, "the question, a duty card, three proposals, the answer");
 
-// The next turn resumes the conversation, with only what is new.
+// The person decides, as themselves, on the card's board.
+const decide = (who, card, approve) => approveCard(ctx(who), { chat_id: id, card_id: card, approve });
+await assert.rejects(() => decide(owner, retitleCard, true), /not found/, "the machine's owner decides nothing in your chat");
+await assert.rejects(() => decide(member, dutyCard.key, true), /not found/, "a duty card is no proposal");
+assert.equal((await decide(member, retitleCard, true)).card.state, "approved");
+assert.equal(table("duties").get(duty.key).title, "Add CSV export");
+assert.equal(table("duties").get(duty.key).status, "queued", "a field the action does not name is dropped");
+await assert.rejects(() => decide(member, retitleCard, true), /already decided/, "a card acts once");
+const memory = await decide(member, memoryCard, true);
+assert.equal(memory.card.state, "failed", "with the person's own rights: a member does not write the memory");
+assert.equal(table("chat_messages").get(memoryCard).card.state, "failed");
+assert.equal((await decide(member, cancelCard, false)).card.state, "declined");
+assert.equal(table("duties").get(duty.key).status, "queued");
+assert.deepEqual(table("chats").get(id).open_cards, []);
+
+// The next turn resumes the conversation, with only what is new — and what was decided.
 await sendChat(ctx(member), { chat_id: id, text: "Thanks — and Beta?" });
 const second = await claimChat(ctx(machine("studio")), { chat_id: id });
 assert.equal(second.session, "sess-1");
 assert.deepEqual(second.pending.map((m) => m.text), ["Thanks — and Beta?"]);
-assert.equal(second.recent.length, 3);
+assert.equal(second.recent.length, 7);
+assert.deepEqual(second.decisions.map((d) => [d.action, d.state]), [["duty_update", "approved"], ["memory_write", "failed"], ["duty_cancel", "declined"]]);
+assert.deepEqual(table("chats").get(id).decisions, [], "told once");
 
 // Stopping a running turn waits for the machine; a lapsed one frees the chat by itself.
 const stopped = await stopChat(ctx(member), { chat_id: id });
@@ -150,6 +190,70 @@ await store.delete("memberships", ["alpha:member"]);
 await assert.rejects(() => claimChat(ctx(machine("studio")), { chat_id: id }), /no longer shares/);
 await assert.rejects(() => sendChat(ctx(member), { chat_id: id, text: "hello?" }), /no longer share/);
 await store.putOne("memberships", "alpha:member", { uid: "member", project_id: "alpha" });
+
+// --- a chat about one board -----------------------------------------------------------------
+await assert.rejects(() => sendChat(ctx(owner), { machine_id: "studio", option: options[0], board_id: "gamma", text: "hi" }), /does not reach/);
+{
+  const about = await sendChat(ctx(owner), { machine_id: "studio", option: options[0], board_id: "beta", text: "What is Beta for?" });
+  assert.equal(about.chat.focus_board, "beta");
+  const aboutId = about.chat.chat_id;
+  // A second message before the machine takes the turn joins it.
+  const joined = await sendChat(ctx(owner), { chat_id: aboutId, text: "And who works it?" });
+  assert.equal(joined.steered, true);
+  assert.equal(joined.chat.status, "queued");
+  const turn = await claimChat(ctx(machine("studio")), { chat_id: aboutId });
+  assert.equal(turn.focus, "beta");
+  assert.equal(turn.boards[0].project_id, "beta", "the board it is about comes first");
+  assert.deepEqual(turn.pending.map((m) => m.text), ["What is Beta for?", "And who works it?"]);
+
+  // --- steering: a message while the agent answers reaches that turn ---------------------
+  published.length = 0;
+  const steer = await sendChat(ctx(owner), { chat_id: aboutId, text: "Keep it short." });
+  assert.equal(steer.steered, true);
+  assert.equal(steer.chat.status, "running", "the turn goes on");
+  assert.ok(published.some((p) => p.channel === "machine.studio" && p.payload.t === "chat_steer"), "the machine is told");
+  assert.ok(!published.some((p) => p.channel === "machine.studio" && p.payload.t === "chat"), "no second turn is queued for it");
+  assert.equal((await chatActivity(ctx(machine("studio")), { chat_id: aboutId, turn_id: turn.turn_id, line: "x" })).steer, true, "the activity answer says so too");
+  await assert.rejects(() => steerChat(ctx(machine("studio")), { chat_id: aboutId, turn_id: "turn_other" }), /no longer/);
+  assert.deepEqual((await steerChat(ctx(machine("studio")), { chat_id: aboutId, turn_id: turn.turn_id })).messages.map((m) => m.text), ["Keep it short."]);
+  assert.deepEqual((await steerChat(ctx(machine("studio")), { chat_id: aboutId, turn_id: turn.turn_id })).messages, [], "shown once");
+  assert.equal((await chatActivity(ctx(machine("studio")), { chat_id: aboutId, turn_id: turn.turn_id, line: "x" })).steer, false);
+  assert.equal(table("chat_messages").get([...table("chat_messages").keys()].find((k) => table("chat_messages").get(k).text === "Keep it short.")).steer, true);
+
+  // Steering the session never saw gets a turn of its own when this one ends.
+  await sendChat(ctx(owner), { chat_id: aboutId, text: "Also: list its machines." });
+  const ended = await replyChat(ctx(machine("studio")), { chat_id: aboutId, turn_id: turn.turn_id, text: "Beta is the billing service.", session: "s-about" });
+  assert.equal(ended.again, true);
+  assert.equal(table("chats").get(aboutId).status, "queued");
+  const next = await claimChat(ctx(machine("studio")), { chat_id: aboutId });
+  assert.deepEqual(next.pending.map((m) => m.text), ["Also: list its machines."], "only what it has not been shown");
+  assert.equal(next.session, "s-about");
+
+  // A stopped turn is not followed by another; what it missed waits for the next message.
+  await sendChat(ctx(owner), { chat_id: aboutId, text: "Never mind that." });
+  await stopChat(ctx(owner), { chat_id: aboutId });
+  assert.equal((await replyChat(ctx(machine("studio")), { chat_id: aboutId, turn_id: next.turn_id, text: "Stopped.", failed: true })).again, false);
+  assert.equal(table("chats").get(aboutId).status, "idle");
+  await sendChat(ctx(owner), { chat_id: aboutId, text: "OK, go on." });
+  assert.deepEqual((await claimChat(ctx(machine("studio")), { chat_id: aboutId })).pending.map((m) => m.text), ["Never mind that.", "OK, go on."]);
+
+  // A chat from before the row counted what its agent was shown: what follows the last answer is new.
+  await replyChat(ctx(machine("studio")), { chat_id: aboutId, turn_id: table("chats").get(aboutId).turn_id, text: "Going on." });
+  const legacy = { ...table("chats").get(aboutId) };
+  delete legacy.seen_seq;
+  delete legacy.last_user_seq;
+  await store.putOne("chats", aboutId, legacy);
+  await sendChat(ctx(owner), { chat_id: aboutId, text: "Last one." });
+  const old = { ...table("chats").get(aboutId) };
+  delete old.seen_seq;
+  await store.putOne("chats", aboutId, old);
+  assert.deepEqual((await claimChat(ctx(machine("studio")), { chat_id: aboutId })).pending.map((m) => m.text), ["Last one."]);
+
+  // Deleting a chat tells its machine, which removes the chat's folder.
+  published.length = 0;
+  await deleteChat(ctx(owner), { chat_id: aboutId });
+  assert.ok(published.some((p) => p.channel === "machine.studio" && p.payload.t === "chat_deleted" && p.payload.chat_id === aboutId));
+}
 
 // --- rename and delete ----------------------------------------------------------------------
 assert.equal((await renameChat(ctx(member), { chat_id: id, title: "Alpha questions" })).chat.title, "Alpha questions");

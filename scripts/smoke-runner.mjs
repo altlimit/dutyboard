@@ -379,16 +379,17 @@ async function main() {
     }, 60_000);
     check("the daemon says it answers chats, and its agents are offered for them", !!chatMachine, chatMachine);
     const chatOption = chatMachine.options.find((o) => o.agent === "claude-code") || chatMachine.options[0];
-    const opened = await call("/chats/send", { machine_id: paired.machine_id, option: chatOption, text: "What is on my boards? [file]" }, human);
+    const opened = await call("/chats/send", { machine_id: paired.machine_id, option: chatOption, text: "What is on my boards? [file] [propose]" }, human);
     const chatId = opened.chat.chat_id;
     const answered = await until("the chat answered", async () => {
       const c = await readChat(chatId);
-      return c && c.status === "idle" && c.count === 2 && c;
+      // The question, the duty's card, the proposal's card, the answer.
+      return c && c.status === "idle" && c.count === 4 && c;
     }, 90_000);
     const chatEvent = events(log).find((e) => e.event === "chat");
     check(
       "a chat is answered by the machine's agent, in the chat's own folder",
-      answered?.last?.role === "agent" && /^Answered: What is on my boards\? \[file\] — 1 board/.test(answered.last.text) && !!chatEvent?.cwd?.endsWith(join("_chats", chatId)),
+      answered?.last?.role === "agent" && /^Answered: What is on my boards\? \[file\] \[propose\] — 1 board/.test(answered.last.text) && !!chatEvent?.cwd?.endsWith(join("_chats", chatId)),
       { answered, cwd: chatEvent?.cwd },
     );
     check(
@@ -398,7 +399,9 @@ async function main() {
     );
     const chatDuty = chatEvent?.filed?.duty_id ? await get(chatEvent.filed.duty_id) : null;
     check("the duty it filed is the person's, through the chat", /via chat$/.test(chatDuty?.created_by_name || ""), chatDuty);
-    if (chatDuty) await call("/duty/cancel", { duty_id: chatEvent.filed.duty_id }, human);
+    check("it proposed cancelling it, and nothing ran yet", !!chatEvent?.proposed?.card_id && answered.open_cards?.[0] === chatEvent.proposed.card_id && chatDuty?.status === "queued", { proposed: chatEvent?.proposed, error: chatEvent?.proposeError });
+    const decided = chatEvent?.proposed ? await call("/chats/approve", { chat_id: chatId, card_id: chatEvent.proposed.card_id, approve: true }, human) : null;
+    check("approved, the cancel runs as the person", decided?.card?.state === "approved" && (await get(chatEvent.filed.duty_id)).status === "failed", decided);
     if (sandboxed) {
       // Sessions may write the temporary folder, where this test keeps the board's folder: there the probe
       // outside every folder a session may write says it, as it does for a duty above.
@@ -418,15 +421,32 @@ async function main() {
     await call("/chats/send", { chat_id: chatId, text: "And again?" }, human);
     await until("the chat's second answer", async () => {
       const c = await readChat(chatId);
-      return c && c.status === "idle" && c.count === 4 && c;
+      return c && c.status === "idle" && c.count === 6 && c;
     }, 90_000);
     const chatEvents = events(log).filter((e) => e.event === "chat");
     check(
       "the next message resumes the same conversation, with only what is new",
-      chatEvents.length === 2 && chatEvents[1].resumed && chatEvents[1].session === chatEvents[0].session && chatEvents[1].prompt === "And again?",
+      chatEvents.length === 2 && chatEvents[1].resumed && chatEvents[1].session === chatEvents[0].session && chatEvents[1].prompt.endsWith("\n\nAnd again?"),
       chatEvents.map((e) => ({ resumed: e.resumed, session: e.session, prompt: e.prompt })),
     );
+    check("and it hears what the person decided", JSON.stringify(chatEvents[1]?.decided) === JSON.stringify(["- approved: Cancel the duty I just filed"]), chatEvents[1]?.decided);
+    // Steering: what the person writes while the agent answers reaches that answer, not a turn after it.
+    await call("/chats/send", { chat_id: chatId, text: "Take your time. [slow]" }, human);
+    await until("the slow turn running", async () => (await readChat(chatId))?.status === "running", 60_000);
+    const steering = await call("/chats/send", { chat_id: chatId, text: "Mention the README." }, human);
+    const steeredAnswer = await until("the steered answer", async () => {
+      const c = await readChat(chatId);
+      return c && c.status === "idle" && c.count >= 9 && c;
+    }, 90_000);
+    check(
+      "a message sent mid-turn steers the running answer, with no turn after it",
+      steering.steered && steeredAnswer?.count === 9 && /steered: - Mention the README\./.test(steeredAnswer.last?.text || ""),
+      { steering, last: steeredAnswer?.last, count: steeredAnswer?.count },
+    );
     await call("/chats/delete", { chat_id: chatId }, human);
+    const chatFolder = chatEvent?.cwd;
+    const folderGone = !!chatFolder && (await until("the chat's folder removed", async () => !existsSync(chatFolder), 20_000));
+    check("deleting a chat removes its folder on the machine", folderGone, chatFolder);
 
     // --- a work duty -------------------------------------------------------------
     const done = await until("hello done", async () => {

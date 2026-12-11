@@ -34,8 +34,11 @@ var finishing = map[string]bool{"duty_complete": true, "duty_fail": true, "duty_
 // hook never gets in a session's way.
 func (d *Daemon) Notes(ctx context.Context, runToken string) string {
 	d.mu.Lock()
-	run := d.tokens[runToken]
+	run, chat := d.tokens[runToken], d.chatTokens[runToken]
 	d.mu.Unlock()
+	if chat != nil {
+		return d.takeSteer(ctx, chat) // a chat's session: what the person wrote mid-turn
+	}
 	return d.takeNotes(ctx, run)
 }
 
@@ -105,7 +108,21 @@ func notesText(notes []board.Note) string {
 // withNotes adds the run's new notes, if any, to a tool's reply. A reply that carries no content (an
 // error from the board, say) is passed on as it is and the notes wait for the next one.
 func (d *Daemon) withNotes(ctx context.Context, run *Run, tool string, reply json.RawMessage) json.RawMessage {
-	if run == nil || finishing[tool] || len(reply) == 0 {
+	if run == nil || finishing[tool] {
+		return reply
+	}
+	return withText(reply, func() string { return d.takeNotes(ctx, run) })
+}
+
+// withSteer adds what the person wrote mid-turn, if anything, to the reply of a chat's tool.
+func (d *Daemon) withSteer(ctx context.Context, c *chatRun, reply json.RawMessage) json.RawMessage {
+	return withText(reply, func() string { return d.takeSteer(ctx, c) })
+}
+
+// withText is a tool's reply with take's text added to its content. take is asked only when the reply
+// has content to add to, so what it takes is never lost on a reply that cannot carry it.
+func withText(reply json.RawMessage, take func() string) json.RawMessage {
+	if len(reply) == 0 {
 		return reply
 	}
 	var msg map[string]json.RawMessage
@@ -120,7 +137,7 @@ func (d *Daemon) withNotes(ctx context.Context, run *Run, tool string, reply jso
 	if !ok {
 		return reply
 	}
-	text := d.takeNotes(ctx, run)
+	text := take()
 	if text == "" {
 		return reply
 	}

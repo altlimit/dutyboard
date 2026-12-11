@@ -43,8 +43,26 @@ export async function chatMessages(chatId, cursor) {
 }
 
 export const chatAgents = () => api("/chats/agents");
-export const startChat = (machineId, option, text) => api("/chats/send", { machine_id: machineId, option, text });
+export const startChat = (machineId, option, text, boardId = "") =>
+  api("/chats/send", { machine_id: machineId, option, text, ...(boardId ? { board_id: boardId } : {}) });
 export const sendChat = (chatId, text) => api("/chats/send", { chat_id: chatId, text });
 export const stopChat = (chatId) => api("/chats/stop", { chat_id: chatId });
 export const renameChat = (chatId, title) => api("/chats/rename", { chat_id: chatId, title });
 export const deleteChat = (chatId) => api("/chats/delete", { chat_id: chatId });
+export const approveCard = (chatId, cardId, approve) => api("/chats/approve", { chat_id: chatId, card_id: cardId, approve });
+
+/** What a proposal card asks for, in words. */
+export const ACTION_LABELS = {
+  duty_cancel: "Cancel a duty",
+  duty_reopen: "Reopen a duty",
+  duty_update: "Edit a duty",
+  duty_delete: "Delete a duty",
+  schedule_create: "Add a recurring duty",
+  schedule_update: "Change a recurring duty",
+  schedule_delete: "Delete a recurring duty",
+  memory_write: "Rewrite the board's memory",
+};
+
+/** The duties a page of messages shows cards for, by id. */
+export const cardDuty = (m) => (m.role === "card" && m.card ? m.card.duty_id || (m.card.args && m.card.args.duty_id) || "" : "");
+export const cardDutyIds = (messages) => [...new Set(messages.map(cardDuty).filter(Boolean))];

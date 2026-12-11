@@ -621,6 +621,7 @@ onUnmounted(() => {
       <div class="row board-actions">
         <FinishedSearchBox v-if="searchable" ref="searchBox" v-model="searchQuery" :searching="searching" @search="runSearch" />
         <button type="button" @click="loadAll">Refresh</button>
+        <router-link class="btn" :to="{ name: 'chats', query: { board: projectId } }" title="Start a chat with an agent about this board">Ask about this board</router-link>
         <button class="primary" type="button" @click="openAdd">Add duty</button>
       </div>
     </div>

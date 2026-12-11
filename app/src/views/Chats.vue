@@ -3,11 +3,16 @@
 // outside any duty. The agent reads the boards the chat reaches and their files, and files duties when
 // you ask; it changes no project itself.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { useRouter } from "vue-router";
-import { api, subscribeLive } from "../lib/altengine.js";
+import { useRoute, useRouter } from "vue-router";
+import { api, getDocs, subscribeLive } from "../lib/altengine.js";
+import { statusLabel } from "../lib/duties.js";
 import { markdown } from "../lib/markdown.js";
 import { useToast } from "../lib/toast.js";
 import {
+  ACTION_LABELS,
+  approveCard,
+  cardDuty,
+  cardDutyIds,
   chatAgents,
   chatMessages,
   chatState,
@@ -23,6 +28,7 @@ import {
 
 const props = defineProps({ chatId: { type: String, default: "" } });
 const router = useRouter();
+const route = useRoute();
 const { error, notice } = useToast();
 
 const chats = ref([]);
@@ -43,7 +49,15 @@ const machines = ref(null);
 const machinesError = ref("");
 const machineId = ref("");
 const optionKey = ref("");
-const machine = computed(() => (machines.value || []).find((m) => m.machine_id === machineId.value) || null);
+// "Ask about this board" opens a new chat with `?board=<id>`: only machines whose chats reach it.
+const focus = computed(() => (!props.chatId && typeof route.query.board === "string" ? route.query.board : ""));
+const reaches = (m) => !focus.value || m.boards.some((b) => b.project_id === focus.value);
+const offered = computed(() => (machines.value || []).filter(reaches));
+const focusName = computed(() => {
+  for (const m of machines.value || []) for (const b of m.boards) if (b.project_id === focus.value) return b.name;
+  return focus.value;
+});
+const machine = computed(() => offered.value.find((m) => m.machine_id === machineId.value) || null);
 const options = computed(() => (machine.value ? machine.value.options : []));
 const optionOf = (o) => JSON.stringify([o.agent, o.model || "", o.effort || ""]);
 const option = computed(() => options.value.find((o) => optionOf(o) === optionKey.value) || null);
@@ -65,12 +79,17 @@ async function loadMachines() {
   machinesError.value = "";
   try {
     machines.value = (await chatAgents()).machines;
-    const usable = machines.value.filter((m) => m.chats && m.options.length);
-    if (!machine.value && usable.length) machineId.value = usable[0].machine_id;
+    pickMachine();
   } catch (err) {
     machinesError.value = err.message || String(err);
   }
 }
+
+function pickMachine() {
+  const usable = offered.value.filter((m) => m.chats && m.options.length);
+  if (!machine.value && usable.length) machineId.value = usable[0].machine_id;
+}
+watch(focus, pickMachine);
 
 watch(options, (list) => {
   if (!list.some((o) => optionOf(o) === optionKey.value)) optionKey.value = list.length ? optionOf(list[0]) : "";
@@ -92,6 +111,7 @@ async function loadChat({ scroll = true } = {}) {
     chat.value = row;
     messages.value = page.rows.slice().reverse();
     olderCursor.value = page.cursor;
+    loadDuties();
     if (!busy.value) activity.value = "";
   } catch (err) {
     if (mine === read) error.value = err.message || String(err);
@@ -109,6 +129,64 @@ async function loadOlder() {
   const page = await chatMessages(chat.value.key, olderCursor.value);
   messages.value = [...page.rows.slice().reverse(), ...messages.value];
   olderCursor.value = page.cursor;
+  loadDuties();
+}
+
+// The duties the chat's cards are about, read as you can see them, and kept current from their boards.
+const duties = ref({});
+let dutiesRead = 0;
+async function loadDuties() {
+  const ids = cardDutyIds(messages.value);
+  const mine = ++dutiesRead;
+  if (!ids.length) {
+    duties.value = {};
+    watchBoards([]);
+    return;
+  }
+  try {
+    const res = await getDocs("duties", ids);
+    if (mine !== dutiesRead) return;
+    const found = {};
+    for (const d of res.documents || []) found[String(d.key)] = { ...d.data, key: String(d.key) };
+    duties.value = found;
+    watchBoards(Object.values(found).map((d) => d.project_id));
+  } catch {
+    // Cards still show what they say; only the live status is missing.
+  }
+}
+
+let boardsLive = null;
+let watched = "";
+let dutiesSoon = null;
+function watchBoards(projectIds) {
+  const ids = [...new Set(projectIds.filter(Boolean))].sort().slice(0, 20);
+  if (ids.join() === watched) return;
+  watched = ids.join();
+  if (boardsLive) boardsLive.close();
+  boardsLive = null;
+  if (!ids.length) return;
+  boardsLive = subscribeLive({ mintWith: () => api("/live/boards", { project_ids: ids }) }, (frame) => {
+    const id = frame && frame.data && frame.data.duty_id;
+    if (!id || !cardDutyIds(messages.value).includes(id)) return;
+    clearTimeout(dutiesSoon);
+    dutiesSoon = setTimeout(loadDuties, 400);
+  });
+}
+
+const deciding = ref("");
+async function decide(m, approve) {
+  if (approve === false || window.confirm(`${ACTION_LABELS[m.card.action] || m.card.action} on ${m.card.project_name}: ${m.text}\n\nThis runs now, as you.`)) {
+    deciding.value = m.key;
+    try {
+      const res = await approveCard(chat.value.key, m.key, approve);
+      if (res.card.state === "failed") error.value = `Not done: ${res.card.error}`;
+      await loadChat({ scroll: false });
+    } catch (err) {
+      error.value = err.message || String(err);
+    } finally {
+      deciding.value = "";
+    }
+  }
 }
 
 async function send() {
@@ -118,12 +196,13 @@ async function send() {
   error.value = notice.value = "";
   try {
     if (chat.value) {
-      await sendChat(chat.value.key, text);
+      const res = await sendChat(chat.value.key, text);
       draft.value = "";
+      if (res.steered && state.value === "running") notice.value = "Sent to the agent at work: it reads it at its next step.";
       await loadChat();
     } else {
       if (!machine.value || !option.value) throw new Error("choose a machine and an agent first");
-      const res = await startChat(machine.value.machine_id, option.value, text);
+      const res = await startChat(machine.value.machine_id, option.value, text, focus.value);
       draft.value = "";
       if (res.machine_online === false) notice.value = `${machine.value.name} is offline: it answers when it is back.`;
       await router.push({ name: "chat", params: { chatId: res.chat.chat_id } });
@@ -164,12 +243,13 @@ async function rename() {
   }
 }
 
-async function remove() {
-  if (!window.confirm(`Delete "${chat.value.title || "this chat"}" and all its messages?`)) return;
+async function remove(target = chat.value) {
+  if (!window.confirm(`Delete "${target.title || "this chat"}" and all its messages?`)) return;
   try {
-    await deleteChat(chat.value.key);
+    await deleteChat(target.key);
     notice.value = "Chat deleted.";
-    await router.push({ name: "chats" });
+    chats.value = chats.value.filter((c) => c.key !== target.key);
+    if (props.chatId === target.key) await router.push({ name: "chats" });
     loadList();
   } catch (err) {
     error.value = err.message || String(err);
@@ -205,6 +285,8 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   if (live) live.close();
+  if (boardsLive) boardsLive.close();
+  clearTimeout(dutiesSoon);
   clearInterval(ticker);
 });
 
@@ -219,6 +301,13 @@ watch(
 
 const when = (at) => (at ? new Date(at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "");
 const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${c.last.text}` : "");
+const author = (m) => (m.steer ? "You, while it worked" : ({ user: "You", agent: "Agent", card: "Agent", error: "Not answered" })[m.role] || m.role);
+const STATE_LABELS = { pending: "Waiting for you", running: "Running…", approved: "Approved", declined: "Declined", failed: "Approved — it failed" };
+/** A proposal's fields, as the card lists them: long text set apart. */
+const fields = (card) =>
+  Object.entries(card.args || {})
+    .filter(([k]) => k !== "duty_id")
+    .map(([k, v]) => ({ k: k.replace(/_/g, " "), v: typeof v === "string" ? v : JSON.stringify(v), long: typeof v === "string" && (v.length > 120 || v.includes("\n")) }));
 </script>
 
 <template>
@@ -230,7 +319,8 @@ const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${c.la
       </div>
       <p v-if="listError" class="notice notice--error">{{ listError }}</p>
       <ul class="chats-items">
-        <li v-for="c in chats" :key="c.key">
+        <li v-for="c in chats" :key="c.key" class="chats-li">
+          <button type="button" class="chats-del" :aria-label="`Delete ${c.title || 'chat'}`" title="Delete" @click="remove(c)">×</button>
           <router-link class="chats-item" :class="{ 'chats-item--open': c.key === chatId }" :to="{ name: 'chat', params: { chatId: c.key } }">
             <span class="chats-item-title">{{ c.title || "Untitled chat" }}</span>
             <span class="muted small chats-item-meta">
@@ -255,16 +345,23 @@ const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${c.la
               project still goes through a duty.
             </p>
           </div>
+          <p v-if="focus" class="row chats-focus">
+            <span>About the board <strong>{{ focusName }}</strong></span>
+            <router-link class="small" :to="{ name: 'chats' }">Any board</router-link>
+          </p>
           <p v-if="machinesError" class="notice notice--error">{{ machinesError }}</p>
+          <p v-else-if="machines && focus && !offered.length" class="empty">
+            No machine you can chat on works this board.
+          </p>
           <p v-else-if="machines && !machines.length" class="empty">
             No machine to chat on: pair one on <router-link :to="{ name: 'runners' }">Machines</router-link>, or join a board a
             machine works.
           </p>
-          <div v-else-if="machines" class="row chats-pick">
+          <div v-else-if="machines && offered.length" class="row chats-pick">
             <label class="field">
               <span>Machine</span>
               <select v-model="machineId">
-                <option v-for="m in machines" :key="m.machine_id" :value="m.machine_id" :disabled="!m.chats || !m.options.length">
+                <option v-for="m in offered" :key="m.machine_id" :value="m.machine_id" :disabled="!m.chats || !m.options.length">
                   {{ m.name }}{{ m.mine ? " (yours)" : ` (${m.owner_name || "someone else"}'s)` }}{{ m.online === false ? " — offline" : "" }}{{ !m.chats ? " — update it to chat" : "" }}
                 </option>
               </select>
@@ -295,15 +392,60 @@ const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${c.la
           </div>
           <div class="row">
             <button type="button" @click="rename">Rename</button>
-            <button type="button" class="danger" @click="remove">Delete</button>
+            <button type="button" class="danger" @click="remove()">Delete</button>
           </div>
         </header>
 
         <div ref="transcript" class="chats-transcript">
           <button v-if="olderCursor" type="button" class="link" @click="loadOlder">Earlier messages</button>
-          <article v-for="m in messages" :key="m.key" class="chats-msg" :class="`chats-msg--${m.role}`">
-            <div class="muted small">{{ m.role === "user" ? "You" : m.role === "agent" ? "Agent" : "Not answered" }} · {{ when(m.at) }}</div>
+          <article v-for="m in messages" :key="m.key" class="chats-msg" :class="[`chats-msg--${m.role}`, m.card && `chats-card--${m.card.state || m.card.kind}`]">
+            <div class="muted small">{{ author(m) }} · {{ when(m.at) }}</div>
             <div v-if="m.role === 'agent'" class="md" v-html="markdown(m.text)"></div>
+            <!-- A duty the agent filed: where it stands now. -->
+            <div v-else-if="m.card && m.card.kind === 'duty'" class="chats-card">
+              <div class="row">
+                <strong>Filed a duty</strong>
+                <span v-if="duties[m.card.duty_id]" class="badge" :class="`badge--${duties[m.card.duty_id].status}`">{{ statusLabel(duties[m.card.duty_id].status) }}</span>
+                <span v-else class="muted small">removed or out of your sight</span>
+              </div>
+              <router-link
+                v-if="duties[m.card.duty_id]"
+                :to="{ name: 'duty', params: { projectId: duties[m.card.duty_id].project_id, dutyId: m.card.duty_id } }"
+              >{{ duties[m.card.duty_id].title || m.text }}</router-link>
+              <span v-else>{{ m.text }}</span>
+            </div>
+            <!-- A change the agent proposes: nothing happens until you approve it. -->
+            <div v-else-if="m.card && m.card.kind === 'propose'" class="chats-card">
+              <div class="row">
+                <strong>{{ ACTION_LABELS[m.card.action] || m.card.action }}</strong>
+                <span class="muted small">on {{ m.card.project_name }}</span>
+                <span class="spacer"></span>
+                <span class="small" :class="m.card.state === 'pending' ? '' : 'muted'">{{ STATE_LABELS[m.card.state] || m.card.state }}</span>
+              </div>
+              <div>{{ m.text }}</div>
+              <div v-if="cardDuty(m)" class="small">
+                Duty:
+                <router-link
+                  v-if="duties[cardDuty(m)]"
+                  :to="{ name: 'duty', params: { projectId: m.card.project_id, dutyId: cardDuty(m) } }"
+                >{{ duties[cardDuty(m)].title }}</router-link>
+                <span v-else>{{ m.card.duty_title || cardDuty(m) }}</span>
+                <span v-if="duties[cardDuty(m)]" class="badge" :class="`badge--${duties[cardDuty(m)].status}`">{{ statusLabel(duties[cardDuty(m)].status) }}</span>
+              </div>
+              <dl v-if="fields(m.card).length" class="chats-fields small">
+                <template v-for="f in fields(m.card)" :key="f.k">
+                  <dt>{{ f.k }}</dt>
+                  <dd><pre v-if="f.long" class="chats-long">{{ f.v }}</pre><template v-else>{{ f.v }}</template></dd>
+                </template>
+              </dl>
+              <p v-if="m.card.error" class="notice notice--error small" style="margin: 0">{{ m.card.error }}</p>
+              <div v-if="m.card.state === 'pending'" class="row">
+                <button type="button" class="primary" :disabled="!!deciding" @click="decide(m, true)">Approve</button>
+                <button type="button" :disabled="!!deciding" @click="decide(m, false)">Decline</button>
+                <span class="muted small">It runs as you, on {{ m.card.project_name }} only.</span>
+              </div>
+              <div v-else-if="m.card.decided_by" class="muted small">{{ m.card.decided_by }} · {{ when(m.card.decided_at) }}</div>
+            </div>
             <div v-else class="chats-plain">{{ m.text }}</div>
           </article>
           <p v-if="state === 'queued'" class="muted small">Waiting for {{ chat.machine_name }} to pick it up…</p>
@@ -324,15 +466,15 @@ const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${c.la
           ref="composer"
           v-model="draft"
           rows="3"
-          :placeholder="chat ? 'Reply…' : 'What would you like to know?'"
+          :placeholder="busy ? 'Steer it: add to what it is doing…' : chat ? 'Reply…' : 'What would you like to know?'"
           :disabled="sending"
           @keydown="onKey"
         ></textarea>
         <div class="row">
-          <span class="muted small">Enter sends · Shift+Enter for a new line</span>
+          <span class="muted small">{{ busy ? "It reads what you send now at its next step" : "Enter sends · Shift+Enter for a new line" }}</span>
           <span class="spacer"></span>
           <button v-if="busy" type="button" @click="stop">Stop</button>
-          <button type="submit" class="primary" :disabled="sending || busy || !draft.trim() || (!chat && !option)">Send</button>
+          <button type="submit" class="primary" :disabled="sending || !draft.trim() || (!chat && !option)">{{ busy ? "Send now" : "Send" }}</button>
         </div>
       </form>
     </section>
@@ -362,6 +504,22 @@ const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${c.la
   text-decoration: none;
 }
 .chats-item:hover { background: var(--surface-2); }
+.chats-li { position: relative; }
+.chats-li .chats-item { padding-right: 2rem; }
+.chats-del {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
+  min-height: 0;
+  padding: 0.05rem 0.45rem;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  opacity: 0;
+}
+.chats-li:hover .chats-del, .chats-del:focus-visible { opacity: 1; }
+.chats-del:hover { color: var(--danger); }
+@media (hover: none) { .chats-del { opacity: 1; } }
 .chats-item--open { border-color: var(--accent); background: var(--accent-soft); }
 .chats-item-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chats-item-last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -388,6 +546,19 @@ const preview = (c) => (c.last ? `${c.last.role === "user" ? "You: " : ""}${c.la
 .chats-msg--agent { background: var(--surface); margin-right: 5%; }
 .chats-msg--error { background: var(--warn-soft); border-left: 3px solid var(--warn); }
 .chats-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chats-msg--card { background: var(--surface); margin-right: 5%; border-left: 3px solid var(--accent); }
+.chats-card--pending { border-left-color: var(--warn); background: var(--warn-soft); }
+.chats-card--declined, .chats-card--running { border-left-color: var(--border-strong); }
+.chats-card--failed { border-left-color: var(--danger); }
+.chats-card--approved { border-left-color: var(--ok); }
+.chats-card { display: grid; gap: 0.4rem; min-width: 0; }
+.chats-card a + .badge { margin-left: 0.4rem; }
+.chats-card .row { gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+.chats-fields { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.2rem 0.75rem; margin: 0; }
+.chats-fields dt { color: var(--text-dim); }
+.chats-fields dd { margin: 0; overflow-wrap: anywhere; }
+.chats-long { margin: 0; max-height: 12rem; overflow: auto; white-space: pre-wrap; font: inherit; background: var(--surface-2); padding: 0.4rem 0.5rem; border-radius: 6px; }
+.chats-focus { gap: 0.75rem; align-items: baseline; margin: 0; }
 .chats-composer { display: grid; gap: 0.5rem; }
 .chats-composer textarea { width: 100%; resize: vertical; font: inherit; }
 </style>

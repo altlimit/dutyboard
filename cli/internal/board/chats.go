@@ -7,7 +7,7 @@ import "context"
 
 // ChatMessage is one message of a chat.
 type ChatMessage struct {
-	Role string `json:"role"` // user, agent or error
+	Role string `json:"role"` // user, agent, error, or card (a duty the agent filed, a change it proposed)
 	Text string `json:"text"`
 	Seq  int    `json:"seq"`
 	At   int64  `json:"at"`
@@ -34,7 +34,20 @@ type ChatTurn struct {
 	// for a conversation that has to start again.
 	Pending []ChatMessage `json:"pending"`
 	Recent  []ChatMessage `json:"recent"`
-	Boards  []ChatBoard   `json:"boards"`
+	// Decisions are the person's answers to the agent's proposals since the last turn.
+	Decisions []ChatDecision `json:"decisions"`
+	// Focus is the board the chat was started about, if any; it is first in Boards.
+	Focus  string      `json:"focus"`
+	Boards []ChatBoard `json:"boards"`
+}
+
+// ChatDecision is what the person did with a proposal card.
+type ChatDecision struct {
+	Summary   string `json:"summary"`
+	Action    string `json:"action"`
+	ProjectID string `json:"project_id"`
+	State     string `json:"state"` // approved, declined or failed
+	Error     string `json:"error"`
 }
 
 // ClaimChat takes a chat's waiting turn.
@@ -43,13 +56,24 @@ func (c *Client) ClaimChat(ctx context.Context, chatID string) (*ChatTurn, error
 	return &t, c.Call(ctx, "/machine/chat/claim", "", map[string]any{"chat_id": chatID}, &t)
 }
 
-// ChatActivity tells the person what the agent is doing now, and answers whether they asked it to stop.
-func (c *Client) ChatActivity(ctx context.Context, chatID, turnID, line string) (stopping bool, err error) {
+// ChatActivity tells the person what the agent is doing now, and answers whether they asked it to stop,
+// and whether they wrote something the session has not been shown (steer).
+func (c *Client) ChatActivity(ctx context.Context, chatID, turnID, line string) (stopping, steer bool, err error) {
 	var out struct {
 		Stopping bool `json:"stopping"`
+		Steer    bool `json:"steer"`
 	}
 	err = c.Call(ctx, "/machine/chat/activity", "", map[string]any{"chat_id": chatID, "turn_id": turnID, "line": line}, &out)
-	return out.Stopping, err
+	return out.Stopping, out.Steer, err
+}
+
+// ChatSteer takes what the person wrote while the turn runs, which the board then counts as shown.
+func (c *Client) ChatSteer(ctx context.Context, chatID, turnID string) ([]ChatMessage, error) {
+	var out struct {
+		Messages []ChatMessage `json:"messages"`
+	}
+	err := c.Call(ctx, "/machine/chat/steer", "", map[string]any{"chat_id": chatID, "turn_id": turnID}, &out)
+	return out.Messages, err
 }
 
 // ReplyChat ends a turn with the agent's answer, or with why there is none (failed), and keeps the
