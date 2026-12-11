@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -146,16 +147,23 @@ func TestAFailedTestSaysHowTheBaseCameIn(t *testing.T) {
 	}
 }
 
-// gitOnlyPath is a PATH with git and no gh. Windows keeps git in a folder of its own; elsewhere it is
-// the system's, without gh where gh is installed apart from it.
+// gitOnlyPath is a PATH with git and no gh. Windows keeps git in a folder of its own, and the sh it
+// runs hooks, local fetches and the test command with in another; elsewhere both are the system's,
+// without gh where gh is installed apart from it.
 func gitOnlyPath(t *testing.T) string {
 	t.Helper()
 	if runtime.GOOS != "windows" {
 		return "/usr/bin:/bin"
 	}
-	git, err := exec.LookPath("git")
-	if err != nil {
-		t.Fatal(err)
+	var dirs []string
+	for _, tool := range []string{"git", "sh"} {
+		found, err := exec.LookPath(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dir := filepath.Dir(found); !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
 	}
-	return filepath.Dir(git)
+	return strings.Join(dirs, string(os.PathListSeparator))
 }

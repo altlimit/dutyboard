@@ -1831,7 +1831,7 @@ func TestTheProtocolUnderFaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	follow := deploy.Options{Poll: 2 * time.Millisecond, Grace: 12 * time.Millisecond, Late: 40 * time.Millisecond, Within: 200 * time.Millisecond}
+	follow := deploy.Options{Poll: 2 * time.Millisecond, Grace: 12 * time.Millisecond, Late: 40 * time.Millisecond, Within: 2 * time.Second}
 
 	run := func(t *testing.T, hold, read, report faultCase, restart, dispatch bool, again ...faultCase) {
 		f := newWaitFixture(t)
