@@ -11,6 +11,19 @@ type ChatMessage struct {
 	Text string `json:"text"`
 	Seq  int    `json:"seq"`
 	At   int64  `json:"at"`
+	// Files are what the person attached; URL is set on those the agent is to read now.
+	Files []ChatFile `json:"files,omitempty"`
+}
+
+// ChatFile is a file attached to a chat message.
+type ChatFile struct {
+	FileID      string `json:"file_id"`
+	Name        string `json:"name"`
+	ContentType string `json:"content_type"`
+	Size        int64  `json:"size"`
+	URL         string `json:"url,omitempty"`
+	// Path is where this machine put it, relative to the chat's folder; empty when it could not.
+	Path string `json:"-"`
 }
 
 // ChatBoard is a board a chat reaches.

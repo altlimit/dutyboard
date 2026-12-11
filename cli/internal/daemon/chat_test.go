@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,5 +153,39 @@ func TestChatDeleted(t *testing.T) {
 	d.removeChatFolder("chat_..")
 	if _, err := os.Stat(root); err != nil {
 		t.Error("an id that is not a chat's removes nothing")
+	}
+}
+
+func TestChatFiles(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/missing" {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, "bytes of "+r.URL.Path)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	msgs := []board.ChatMessage{{Role: "user", Text: "See these.", Files: []board.ChatFile{
+		{FileID: "cf_01ABCDEF", Name: "../../shot.png", ContentType: "image/png", Size: 2048, URL: srv.URL + "/a"},
+		{FileID: "cf_01GHIJKL", Name: "shot.png", ContentType: "image/png", Size: 10, URL: srv.URL + "/b"},
+		{FileID: "cf_01MNOPQR", Name: "gone.txt", ContentType: "text/plain", Size: 10, URL: srv.URL + "/missing"},
+	}}}
+	fetchChatFiles(context.Background(), dir, msgs)
+	f := msgs[0].Files
+	if f[0].Path != "files/shot.png" || f[1].Path != "files/shot-ghijkl.png" || f[2].Path != "" {
+		t.Fatalf("paths: %q %q %q", f[0].Path, f[1].Path, f[2].Path)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "files", "shot.png")); string(b) != "bytes of /a" {
+		t.Errorf("a file is put in the chat's folder, nowhere above it: %q", b)
+	}
+	got := chatTask(&board.ChatTurn{Pending: msgs}, false)
+	for _, want := range []string{"See these.\n\nAttached:\n", "- files/shot.png — image/png, 2 KB, file_id cf_01ABCDEF", "- gone.txt (could not be fetched to this machine) — text/plain, 10 bytes, file_id cf_01MNOPQR"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	if chatFileName(`a<b>:c|d?.txt`) != "a_b__c_d_.txt" || chatFileName("..") != "file" {
+		t.Error("names are made safe on every system")
 	}
 }

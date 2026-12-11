@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +50,7 @@ type chatRun struct {
 	deleted atomic.Bool
 	mu      sync.Mutex
 	turn    string
+	dir     string // the chat's folder, where the person's files are put for the agent
 }
 
 func (c *chatRun) turnID() string {
@@ -163,6 +166,12 @@ func (d *Daemon) takeSteer(ctx context.Context, c *chatRun) string {
 		}
 		return ""
 	}
+	c.mu.Lock()
+	dir := c.dir
+	c.mu.Unlock()
+	if dir != "" {
+		fetchChatFiles(ctx, dir, msgs)
+	}
 	return steerText(msgs)
 }
 
@@ -175,6 +184,7 @@ func steerText(msgs []board.ChatMessage) string {
 	b.WriteString("The person wrote while you are answering:\n")
 	for _, m := range msgs {
 		b.WriteString("- " + strings.ReplaceAll(strings.TrimSpace(m.Text), "\n", "\n  ") + "\n")
+		writeFiles(&b, m.Files, "  ")
 	}
 	b.WriteString("Take it into account from here on, and answer it in this reply.")
 	return b.String()
@@ -232,6 +242,10 @@ func (d *Daemon) answerChat(dctx, rctx context.Context, c *chatRun) {
 		reply("This machine could not make the chat's folder: "+err.Error(), "", true)
 		return
 	}
+	c.mu.Lock()
+	c.dir = dir // read by the bridge, for files sent mid-turn
+	c.mu.Unlock()
+	fetchChatFiles(rctx, dir, turn.Pending)
 	folders := d.chatFolders(turn.Boards)
 	system := chatInstructions(turn, machine, dir, folders)
 	d.log.Printf("chat %s: answering %s with %s", c.ID, turn.Person, optionName(turn.Option))
@@ -403,7 +417,15 @@ func chatTask(turn *board.ChatTurn, fresh bool) string {
 				case "card":
 					who = "You (a card)"
 				}
-				fmt.Fprintf(&b, "**%s:** %s\n\n", who, m.Text)
+				text := m.Text
+				if len(m.Files) > 0 {
+					names := make([]string, len(m.Files))
+					for i, f := range m.Files {
+						names[i] = f.Name + " (file_id " + f.FileID + ")"
+					}
+					text = strings.TrimSpace(text + " [attached: " + strings.Join(names, ", ") + "]")
+				}
+				fmt.Fprintf(&b, "**%s:** %s\n\n", who, text)
 			}
 			b.WriteString("Now they say:\n\n")
 		}
@@ -424,6 +446,133 @@ func chatTask(turn *board.ChatTurn, fresh bool) string {
 			b.WriteString("\n\n")
 		}
 		b.WriteString(m.Text)
+		if len(m.Files) > 0 {
+			if m.Text != "" {
+				b.WriteString("\n\n")
+			}
+			writeFiles(&b, m.Files, "")
+		}
 	}
-	return b.String()
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// maxChatFileBytes is the most this machine fetches of one file: the board's own limit.
+const maxChatFileBytes = 50 << 20
+
+// writeFiles lists a message's files as the agent reads them: where each is, and its id for the tools
+// that attach it to a duty.
+func writeFiles(b *strings.Builder, files []board.ChatFile, indent string) {
+	if len(files) == 0 {
+		return
+	}
+	b.WriteString(indent + "Attached:\n")
+	for _, f := range files {
+		where := f.Path
+		if where == "" {
+			where = f.Name + " (could not be fetched to this machine)"
+		}
+		fmt.Fprintf(b, "%s- %s — %s, %s, file_id %s\n", indent, where, f.ContentType, sizeText(f.Size), f.FileID)
+	}
+}
+
+func sizeText(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%d KB", n/(1<<10))
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
+
+// fetchChatFiles puts the messages' files in the chat's folder, under files/, and sets each one's Path.
+// A file that cannot be fetched is left without one, and the agent is told so.
+func fetchChatFiles(ctx context.Context, dir string, msgs []board.ChatMessage) {
+	for i := range msgs {
+		for j := range msgs[i].Files {
+			f := &msgs[i].Files[j]
+			if f.URL == "" {
+				continue
+			}
+			rel, err := fetchChatFile(ctx, dir, f)
+			if err != nil {
+				continue
+			}
+			f.Path = rel
+		}
+	}
+}
+
+func fetchChatFile(ctx context.Context, dir string, f *board.ChatFile) (string, error) {
+	folder := filepath.Join(dir, "files")
+	if err := os.MkdirAll(folder, 0o755); err != nil {
+		return "", err
+	}
+	name := chatFileName(f.Name)
+	path := filepath.Join(folder, name)
+	if _, err := os.Stat(path); err == nil {
+		ext := filepath.Ext(name)
+		id := f.FileID
+		if len(id) > 6 {
+			id = id[len(id)-6:]
+		}
+		name = strings.TrimSuffix(name, ext) + "-" + strings.ToLower(id) + ext
+		path = filepath.Join(folder, name)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, f.URL, nil)
+	if err != nil {
+		return "", err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("fetching %s: %s", f.Name, res.Status)
+	}
+	tmp, err := os.CreateTemp(folder, ".fetch-*")
+	if err != nil {
+		return "", err
+	}
+	n, err := io.Copy(tmp, io.LimitReader(res.Body, maxChatFileBytes+1))
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > maxChatFileBytes {
+		err = fmt.Errorf("%s is larger than %d MB", f.Name, maxChatFileBytes>>20)
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	return filepath.ToSlash(filepath.Join("files", name)), nil
+}
+
+// chatFileName is a file's name made safe for any filesystem this runs on.
+func chatFileName(name string) string {
+	name = filepath.Base(strings.ReplaceAll(name, `\`, "/"))
+	name = strings.Map(func(r rune) rune {
+		if r < 32 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return '_'
+		}
+		return r
+	}, name)
+	name = strings.Trim(name, ". ")
+	if name == "" {
+		name = "file"
+	}
+	if len(name) > 120 {
+		ext := filepath.Ext(name)
+		if len(ext) > 20 {
+			ext = ""
+		}
+		name = name[:120-len(ext)] + ext
+	}
+	return name
 }

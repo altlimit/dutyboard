@@ -297,7 +297,9 @@ if (/You are chatting with/.test(instructions)) {
   record({
     event: "chat", resumed, session, tools, cwd: process.cwd(), prompt: prompt.trim(), folder, repoWrite, sandboxProbe: writeOutside(),
     boards: reached, filed: filed?.data || null, filedError: filed?.isError ? filed.text : null, cancelRefused: cancel.isError,
-    steered, proposed: proposed?.data || null, proposeError: proposed?.isError ? proposed.text : null,
+    steered, proposed: proposed?.data || null,
+    // The files the person attached, as the prompt lists them, and what is in each.
+    files: [...prompt.matchAll(/^\s*- (files\/\S+) — /gm)].map((m) => ({ path: m[1], text: (() => { try { return readFileSync(join(process.cwd(), m[1]), "utf8"); } catch (err) { return err.code; } })() })), proposeError: proposed?.isError ? proposed.text : null,
     decided: (prompt.match(/^- (approved|declined|failed): .*$/gm) || []),
     permissionMode: opt("--permission-mode"), allowedTools: (opt("--allowedTools") || "").split(","),
   });

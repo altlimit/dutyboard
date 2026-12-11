@@ -293,6 +293,10 @@
         "created_at"
       ],
       "for": "the function: sweeping a board's files when it is deleted"
+    },
+    {
+      "fields": ["blob_id"],
+      "for": "the function: whether anything still names a file before it is deleted (a duty's file shared with a chat, docs/design/chats.md)"
     }
   ],
   "agents": [
@@ -625,6 +629,26 @@
     {
       "fields": ["owner_uid", "chat_id", "seq:desc"],
       "for": "console: one chat's transcript in order; the function: a turn's recent history (descending), and deleting a chat's messages"
+    }
+  ],
+  "chat_files": [
+    {
+      "fields": ["owner_uid", "chat_id", "created_at"],
+      "for": "the function: a chat's files, and your files not sent yet"
+    },
+    {
+      "fields": ["chat_id", "created_at"],
+      "for": "the function's clock: files uploaded for a message never sent"
+    },
+    {
+      "fields": ["blob_id"],
+      "for": "the function: whether anything still names a file before it is deleted"
+    }
+  ],
+  "blob_gc": [
+    {
+      "fields": ["due_at"],
+      "for": "the function's clock: files let go of, judged once their time comes (functions/src/attachments.js)"
     }
   ],
   "chat_writes": [

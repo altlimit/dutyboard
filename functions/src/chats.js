@@ -12,7 +12,7 @@
 import { HttpError, badRequest, conflict, forbidden, notFound, unavailable, str, clip } from "./http.js";
 import { projectOfDuty, requireHuman, requireMachine, resolveProject } from "./identity.js";
 import { guardInPlace, guardedDelete, guardedPut, lostRace, rowRev } from "./row-write.js";
-import { isUniqueViolation, putOp, stripMeta } from "./store.js";
+import { deleteOp, isUniqueViolation, putOp, stripMeta } from "./store.js";
 import { ulid } from "./ids.js";
 import { enabledAgentOptions } from "./profile.js";
 import { machinesPresent, publishMachine } from "./live.js";
@@ -21,6 +21,7 @@ import { publishUser } from "./notify.js";
 import { cancelDuty, deleteDuty, reopenDuty, updateDuty } from "./duties.js";
 import { writeMemory } from "./memory.js";
 import { createSchedule, deleteSchedule, updateSchedule } from "./schedules.js";
+import { MAX_BYTES, attachStored, blobUrl, releaseBlobOps } from "./attachments.js";
 
 export const CHAT_LOCKS = "chat_writes";
 const CHAT = { locks: CHAT_LOCKS, projectOf: () => "" };
@@ -73,7 +74,136 @@ export function chatView(chat, now = Date.now()) {
   };
 }
 
-const messageView = (m) => ({ message_id: m.key, role: m.role, text: m.text, seq: m.seq, at: m.at });
+const messageView = (m) => ({ message_id: m.key, role: m.role, text: m.text, seq: m.seq, at: m.at, ...(m.files?.length ? { files: m.files } : {}) });
+
+// --- files -----------------------------------------------------------------------------------
+//
+// A person attaches files to a message: each is uploaded first (`/chats/attach`, a URL the browser PUTs
+// to, as a duty's files are), then named in the send. Until then it belongs to no chat (`chat_id: ""`)
+// and is swept after a day. A chat's file can be attached to a duty, which then shares its object
+// (attachments.js): deleting the chat lets go of its files, and an object goes only once nothing names it.
+
+const MAX_FILES_PER_MESSAGE = 10;
+const MAX_CHAT_FILES = 200;
+const MAX_STAGED = 20;
+const STAGED_FOR_MS = 24 * 60 * 60 * 1000;
+const fileId = () => "cf_" + ulid();
+const fileView = (f) => ({ file_id: f.key, name: f.name, content_type: f.content_type, size: f.size });
+
+function requireBlob(ctx) {
+  if (!ctx.env.blob || !ctx.cfg.blobInstance) throw badRequest("files are not configured for this deployment (no blob instance)");
+  return { instance: ctx.cfg.blobInstance };
+}
+
+/** The caller's file, or a 404. */
+async function ownFile(ctx, caller, id) {
+  const key = str(id, "file_id", { required: true, max: 40 });
+  const file = await ctx.store.get("chat_files", key);
+  if (!file || file.owner_uid !== caller.uid) throw notFound(`file '${key}' not found`);
+  return file;
+}
+
+/** Messages with a download URL on each file, for an agent about to read them. */
+async function withFileUrls(ctx, messages) {
+  if (!messages.some((m) => m.files?.length) || !ctx.env.blob || !ctx.cfg.blobInstance) return messages;
+  const ids = [...new Set(messages.flatMap((m) => (m.files || []).map((f) => f.file_id)))];
+  const rows = await ctx.store.getMany("chat_files", ids);
+  const urls = new Map(await Promise.all(ids.map(async (id) => [id, rows.get(id) ? await blobUrl(ctx, rows.get(id).blob_id) : null])));
+  return messages.map((m) => (m.files?.length ? { ...m, files: m.files.map((f) => ({ ...f, url: urls.get(f.file_id)?.url || null })) } : m));
+}
+
+/**
+ * `POST /chats/attach` — `{ name, content_type, size, chat_id? }`. A file for the next message: answers
+ * its id and the URL to PUT the bytes to. It joins a chat when a message names it.
+ */
+export async function attachChatFile(ctx, body) {
+  const caller = requireHuman(ctx.caller);
+  const target = requireBlob(ctx);
+  if (body.chat_id) await ownChat(ctx, caller, body.chat_id);
+  const name = str(body.name, "name", { required: true, max: 200 });
+  const contentType = str(body.content_type, "content_type", { max: 120, fallback: "application/octet-stream" }) || "application/octet-stream";
+  const size = Number(body.size);
+  if (!Number.isFinite(size) || size <= 0) throw badRequest("'size' must be the file's size in bytes");
+  if (size > MAX_BYTES) throw badRequest(`'${name}' is ${(size / 1048576).toFixed(1)}MB — the limit is ${MAX_BYTES / 1048576}MB`);
+  const staged = await ctx.store.countAtMost("chat_files", [{ field: "owner_uid", op: "=", value: caller.uid }, { field: "chat_id", op: "=", value: "" }], MAX_STAGED);
+  if (staged >= MAX_STAGED) throw conflict(`${MAX_STAGED} files are waiting to be sent — send or remove some first`);
+  const stored = await ctx.env.blob.uploadUrl(target, { name, size, contentType, public: false, meta: { chat_owner: caller.uid } });
+  const key = fileId();
+  await ctx.store.putOne("chat_files", key, { owner_uid: caller.uid, chat_id: "", blob_id: stored.id, name, content_type: contentType, size, created_at: Date.now() });
+  return {
+    file_id: key,
+    upload_url: stored.upload_url,
+    method: "PUT",
+    required_headers: stored.required_headers || { "content-type": contentType },
+    expires_at: stored.expires_at,
+    size,
+  };
+}
+
+/** `POST /chats/file` — `{ file_id }`. A short-lived URL to one of your files. */
+export async function chatFileUrl(ctx, body) {
+  const caller = requireHuman(ctx.caller);
+  requireBlob(ctx);
+  const file = await ownFile(ctx, caller, body.file_id);
+  const found = await blobUrl(ctx, file.blob_id);
+  if (!found) throw notFound(`'${file.name}' has not finished uploading`);
+  return { ...fileView(file), ...found };
+}
+
+/** `POST /chats/file/remove` — `{ file_id }`. A file not sent yet, taken back. */
+export async function removeChatFile(ctx, body) {
+  const caller = requireHuman(ctx.caller);
+  const file = await ownFile(ctx, caller, body.file_id);
+  if (file.chat_id) throw conflict("that file was sent: it goes with its chat");
+  await ctx.store.transaction([deleteOp("chat_files", file.key), ...releaseBlobOps([file.blob_id])]);
+  return { ok: true };
+}
+
+/** A chat's file attached to a duty, as `ctx.caller`: the person, or their chat on its boards. */
+async function fileToDuty(ctx, chatKey, uid, id, dutyId) {
+  const key = str(id, "file_id", { required: true, max: 40 });
+  const file = await ctx.store.get("chat_files", key);
+  if (!file || file.owner_uid !== uid || file.chat_id !== chatKey) throw notFound(`file '${key}' is not in this chat`);
+  if (!(await blobUrl(ctx, file.blob_id))) throw conflict(`'${file.name}' has not finished uploading`);
+  return attachStored(ctx, str(dutyId, "duty_id", { required: true, max: 64 }), file, { chat_file_id: key });
+}
+
+/** `POST /chats/file/attach` — `{ chat_id, file_id, duty_id }`. One of the chat's files on a duty. */
+export async function attachFileToDuty(ctx, body) {
+  const caller = requireHuman(ctx.caller);
+  requireBlob(ctx);
+  const chat = await ownChat(ctx, caller, body.chat_id);
+  return fileToDuty(ctx, chat.key, caller.uid, body.file_id, body.duty_id);
+}
+
+/** The chat tool's half: files of the chat running this turn onto a duty. Answers what went, and what did not. */
+export async function chatFilesToDuty(ctx, dutyId, fileIds) {
+  if (!ctx.caller.chat) throw forbidden("only a chat attaches its files");
+  requireBlob(ctx);
+  const ids = Array.isArray(fileIds) ? [...new Set(fileIds.map(String))].slice(0, MAX_FILES_PER_MESSAGE) : [];
+  const attached = [];
+  const failed = [];
+  for (const id of ids) {
+    try {
+      attached.push(await fileToDuty(ctx, ctx.caller.chat, ctx.caller.uid, id, dutyId));
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+      failed.push({ file_id: id, error: err.message });
+    }
+  }
+  return { attached, ...(failed.length ? { failed } : {}) };
+}
+
+/** The clock's share: files uploaded for a message that was never sent. */
+export async function sweepStagedChatFiles(ctx, now = Date.now()) {
+  const { rows } = await ctx.store.query("chat_files", {
+    where: [{ field: "chat_id", op: "=", value: "" }, { field: "created_at", op: "<=", value: now - STAGED_FOR_MS }],
+    order: [{ field: "created_at", dir: "asc" }],
+    limit: 50,
+  });
+  if (rows.length) await ctx.store.transaction([...rows.map((r) => deleteOp("chat_files", r.key)), ...releaseBlobOps(rows.map((r) => r.blob_id), now)]);
+  return rows.length;
+}
 
 // --- cards -----------------------------------------------------------------------------------
 //
@@ -318,11 +448,26 @@ async function ownChat(ctx, caller, id) {
  */
 export async function sendChat(ctx, body) {
   const caller = requireHuman(ctx.caller);
-  const text = str(body.text, "text", { required: true, max: MAX_USER_CHARS }).trim();
-  if (!text) throw badRequest("'text' is empty");
+  const text = str(body.text, "text", { max: MAX_USER_CHARS }).trim();
   const now = Date.now();
   const existing = body.chat_id ? await ownChat(ctx, caller, body.chat_id) : null;
   let key = existing ? existing.key : null;
+  // Files uploaded for this message: the caller's, not sent with another, and all there.
+  const fileIds = Array.isArray(body.file_ids) ? [...new Set(body.file_ids.map(String))] : [];
+  if (fileIds.length > MAX_FILES_PER_MESSAGE) throw badRequest(`at most ${MAX_FILES_PER_MESSAGE} files on one message`);
+  const fileRows = fileIds.length ? await ctx.store.getMany("chat_files", fileIds) : new Map();
+  const files = [];
+  for (const id of fileIds) {
+    const f = fileRows.get(id);
+    if (!f || f.owner_uid !== caller.uid || (f.chat_id && f.chat_id !== key)) throw notFound(`file '${id}' not found`);
+    if (!(await blobUrl(ctx, f.blob_id))) throw conflict(`'${f.name}' has not finished uploading`);
+    files.push({ ...f, key: id });
+  }
+  if (!text && !files.length) throw badRequest("'text' is empty");
+  if (files.length && existing) {
+    const held = await ctx.store.countAtMost("chat_files", [{ field: "owner_uid", op: "=", value: caller.uid }, { field: "chat_id", op: "=", value: key }], MAX_CHAT_FILES);
+    if (held + files.length > MAX_CHAT_FILES) throw conflict(`this chat holds ${MAX_CHAT_FILES} files — start another`);
+  }
   const machine = await machineById(ctx, existing ? existing.machine_id : str(body.machine_id, "machine_id", { required: true, max: 40 }));
   if (!machine) throw notFound(key ? "this chat's machine was removed — start a chat on another" : "that machine was not found");
   const [reach, report] = await Promise.all([chatReach(ctx, caller.uid, machine), ctx.store.get("machine_readiness", machine.machine_id)]);
@@ -348,7 +493,7 @@ export async function sendChat(ctx, body) {
       machine_owner_name: machine.owner_name || "",
       option,
       focus_board: focus || "",
-      title: clip(text.replace(/\s+/g, " "), 80),
+      title: clip((text || files.map((f) => f.name).join(", ")).replace(/\s+/g, " "), 80),
       session: "",
       status: "idle",
       turn_id: "",
@@ -371,10 +516,14 @@ export async function sendChat(ctx, body) {
     steering = turnLive(chat, Date.now());
     if ((chat.count || 0) >= MAX_MESSAGES) throw conflict(`this chat has ${MAX_MESSAGES} messages — start another`);
     const seq = (chat.count || 0) + 1;
-    const set = { count: seq, last_user_seq: seq, last: { role: "user", text: clip(text, 200) }, updated_at: now };
+    const set = { count: seq, last_user_seq: seq, last: { role: "user", text: clip(text || `📎 ${files.map((f) => f.name).join(", ")}`, 200) }, updated_at: now };
     return {
       set: steering ? set : { ...set, status: "queued", turn_id: turn, turn_at: now },
-      ops: [putOp("chat_messages", ulid(now), { owner_uid: caller.uid, chat_id: key, role: "user", text, seq, at: now, ...(steering ? { steer: true } : {}) })],
+      ops: [
+        putOp("chat_messages", ulid(now), { owner_uid: caller.uid, chat_id: key, role: "user", text, seq, at: now, ...(steering ? { steer: true } : {}), ...(files.length ? { files: files.map(fileView) } : {}) }),
+        // The files join the chat with the message that carries them.
+        ...files.map(({ key: id, ...f }) => putOp("chat_files", id, { ...stripMeta(f), chat_id: key })),
+      ],
     };
   });
   if (!written) throw notFound(`chat '${key}' not found`);
@@ -473,6 +622,16 @@ export async function deleteChat(ctx, body) {
     await ctx.store.delete("chat_messages", rows.map((r) => r.key));
     if (rows.length < 200) break;
   }
+  // Its files are let go of: each object goes once nothing — a duty it was attached to — names it.
+  for (;;) {
+    const { rows } = await ctx.store.query("chat_files", {
+      where: [{ field: "owner_uid", op: "=", value: caller.uid }, { field: "chat_id", op: "=", value: chat.key }],
+      limit: 100,
+    });
+    if (!rows.length) break;
+    await ctx.store.transaction([...rows.map((r) => deleteOp("chat_files", r.key)), ...releaseBlobOps(rows.map((r) => r.blob_id))]);
+    if (rows.length < 100) break;
+  }
   await writeChat(ctx, chat.key, () => ({ remove: true }));
   // The machine stops a turn in flight and removes the chat's folder.
   await publishMachine(ctx, chat.machine_id, { t: "chat_deleted", chat_id: chat.key });
@@ -544,7 +703,7 @@ export async function claimChat(ctx, body) {
     option: written.option,
     person: written.owner_name || "",
     own: written.machine_owner_uid === written.owner_uid,
-    pending: recent.filter((m) => m.role === "user" && m.seq > seen && m.seq <= shown),
+    pending: await withFileUrls(ctx, recent.filter((m) => m.role === "user" && m.seq > seen && m.seq <= shown)),
     recent,
     decisions,
     focus: reach.has(chat.focus_board) ? chat.focus_board : "",
@@ -579,7 +738,7 @@ export async function steerChat(ctx, body) {
     order: [{ field: "seq", dir: "desc" }],
     limit: HISTORY,
   });
-  return { messages: rows.reverse().filter((m) => m.role === "user" && m.seq > from && m.seq <= written.seen_seq).map(messageView) };
+  return { messages: await withFileUrls(ctx, rows.reverse().filter((m) => m.role === "user" && m.seq > from && m.seq <= written.seen_seq).map(messageView)) };
 }
 
 /**

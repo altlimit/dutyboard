@@ -32,7 +32,7 @@ import { VERSION } from "./version.js";
 import { DELIVERY_GUIDANCE } from "./delivery.js";
 
 import { BOARD_OPERATIONS, linkedBoards, callWithBoardAccess } from "./board-access.js";
-import { PROPOSAL_ACTIONS, cardForDuty, chatBoards, proposeChange } from "./chats.js";
+import { PROPOSAL_ACTIONS, cardForDuty, chatBoards, chatFilesToDuty, proposeChange } from "./chats.js";
 
 const PROTOCOL_VERSION = "2025-06-18";
 const SERVER_INFO = { name: "dutyboard", title: "DutyBoard", version: VERSION };
@@ -684,6 +684,7 @@ function forChat(name, { board = true, ...over } = {}) {
     inputSchema: { type: "object", properties: board ? { project_id: boardArg, ...props } : props, required: board ? ["project_id", ...required] : required },
   };
 }
+const withProps = (tool, props) => ({ ...tool, inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, ...props } } });
 const CHAT_TOOLS = new Map([
   {
     name: "chat_boards", title: "Boards this chat reaches",
@@ -692,15 +693,26 @@ const CHAT_TOOLS = new Map([
   },
   ...["duty_list", "duty_search", "note_list", "board_memory", "board_profile", "board_rules", "board_roster", "duty_schedule_list"].map((n) => forChat(n)),
   ...["duty_get", "duty_thread", "duty_attachments"].map((n) => forChat(n, { board: false })),
-  forChat("duty_enqueue", {
+  withProps(forChat("duty_enqueue", {
     title: "File a duty",
     description: "File a duty on a board in the person's name, when they ask for it. Self-contained brief and done criteria; 'delayed' + delay_seconds for a one-time follow-up; stable external_ref.",
     handler: async (ctx, args) => {
-      const filed = await enqueueDuty(ctx, args);
-      await cardForDuty(ctx, filed, args);
-      return filed;
+      const { file_ids: fileIds, ...rest } = args;
+      const filed = await enqueueDuty(ctx, rest);
+      await cardForDuty(ctx, filed, rest);
+      return fileIds?.length ? { ...filed, files: await chatFilesToDuty(ctx, filed.duty_id, fileIds) } : filed;
     },
-  }),
+  }), { file_ids: { type: "array", items: { type: "string" }, description: "file_id of the person's chat files to attach." } }),
+  {
+    name: "chat_attach", title: "Attach the chat's files to a duty",
+    description: "Attach files the person sent in this chat (file_id from their message) to a duty on a board this chat reaches.",
+    inputSchema: {
+      type: "object",
+      properties: { duty_id: s("Duty id."), file_ids: { type: "array", items: { type: "string" }, description: "file_id of each." } },
+      required: ["duty_id", "file_ids"],
+    },
+    handler: (ctx, args) => chatFilesToDuty(ctx, args.duty_id, args.file_ids),
+  },
   {
     name: "chat_propose", title: "Propose a change for the person to approve",
     description: "Put an approve card in the chat for a change to what is on a board; it runs as the person when they approve it. Returns at once; their decision comes with their next message. args by action: duty_cancel {duty_id, reason} · duty_reopen {duty_id, note} · duty_update {duty_id, title?, brief?, priority?} · duty_delete {duty_id} · schedule_create {title, brief, cron, priority?} · schedule_update {schedule_id, title?, brief?, cron?, priority?, enabled?} · schedule_delete {schedule_id} · memory_write {body, based_on} (the whole memory).",

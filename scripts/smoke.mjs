@@ -3584,17 +3584,32 @@ async function main() {
   check("a person can chat on their own machine, with its boards", !!chatMachine && chatMachine.chats && chatMachine.options.length > 0 && chatMachine.boards.some((b) => b.project_id === projectId), chatList);
   const chatSent = await call("/chats/send", { machine_id: paired.machine_id, option: chatMachine.options[0], text: "What is on this board?" }, human);
   const chatId = chatSent.chat.chat_id;
-  const joined = await call("/chats/send", { chat_id: chatId, text: "and?" }, human);
+  // A file goes with a message: reserved, PUT straight to storage, then named in the send.
+  const chatBytes = Buffer.from("a log line\n");
+  const staged = await call("/chats/attach", { chat_id: chatId, name: "run.log", content_type: "text/plain", size: chatBytes.length }, human);
+  const unsent = await call("/chats/send", { chat_id: chatId, text: "early", file_ids: [staged.file_id] }, human, { expectStatus: true });
+  check("a file that has not arrived cannot be sent", unsent.status === 409, unsent);
+  const chatPut = await fetch(staged.upload_url, { method: "PUT", headers: staged.required_headers, body: chatBytes });
+  check("a chat's file goes straight to storage", chatPut.status === 200 || chatPut.status === 204, chatPut.status);
+  const chatFileId = staged.file_id;
+  const joined = await call("/chats/send", { chat_id: chatId, text: "and?", file_ids: [chatFileId] }, human);
   check("a message before the machine takes the turn joins it", joined.steered === true && joined.chat.status === "queued", joined);
   const chatPoll = await call("/machine/poll", {}, mkey);
   check("the machine's poll finds the chat waiting", (chatPoll.chats || []).includes(chatId), chatPoll.chats);
   const chatClaim = await call("/machine/chat/claim", { chat_id: chatId }, mkey);
+  const claimedFile = chatClaim.pending?.flatMap((m) => m.files || [])[0];
+  check("the machine gets the message's file to fetch", claimedFile?.file_id === chatFileId && !!claimedFile.url && (await fetch(claimedFile.url).then((r) => r.text())) === "a log line\n", claimedFile);
   check("a claimed turn carries the new messages and the boards", chatClaim.pending.length === 2 && chatClaim.boards.some((b) => b.project_id === projectId), chatClaim);
   const chatMcp = (body) => call("/chat/mcp", { jsonrpc: "2.0", id: 1, ...body }, mkey, { expectStatus: true, headers: { "x-dutyboard-chat": chatId } });
   const chatTools = ((await chatMcp({ method: "tools/list" })).json.result?.tools || []).map((t) => t.name);
   check("a chat's tools read and file, and change nothing else", chatTools.includes("duty_enqueue") && chatTools.includes("chat_boards") && !chatTools.includes("duty_cancel") && !chatTools.includes("duty_complete"), chatTools);
   const chatFiled = await chatMcp({ method: "tools/call", params: { name: "duty_enqueue", arguments: { project_id: projectId, title: "From a chat", brief: "Filed by the chat smoke." } } });
   const chatDutyId = chatFiled.json.result?.structuredContent?.duty_id;
+  // A duty filed with the chat's file shares it: deleting the chat later leaves it on the duty.
+  const fileDuty = await chatMcp({ method: "tools/call", params: { name: "duty_enqueue", arguments: { project_id: projectId, title: "With the log", brief: "See run.log.", file_ids: [chatFileId] } } });
+  const fileDutyId = fileDuty.json.result?.structuredContent?.duty_id;
+  const onDuty = fileDutyId ? await call("/duty/attachments", { duty_id: fileDutyId }, human) : {};
+  check("a chat attaches the person's file to the duty it files", fileDuty.json.result?.structuredContent?.files?.attached?.length === 1 && onDuty.attachments?.[0]?.name === "run.log" && !!onDuty.attachments[0].url, { fileDuty: fileDuty.json, onDuty });
   const chatDuty = chatDutyId && (await call("/duty/get", { duty_id: chatDutyId }, human));
   check("a chat files a duty in its person's name", !!chatDuty && /via chat$/.test(chatDuty.duty?.created_by_name || ""), chatDuty || chatFiled.json);
   const chatDutyRow = chatDutyId ? await dsGet("duties", chatDutyId, human) : {};
@@ -3762,6 +3777,10 @@ async function main() {
     "/chats/rename": () => ({ chat_id: chatId, title: "mine now" }),
     "/chats/delete": () => ({ chat_id: chatId }),
     "/chats/approve": () => ({ chat_id: chatId, card_id: pendingCard, approve: true }),
+    "/chats/attach": () => ({ chat_id: chatId, name: "mine.txt", size: 3 }),
+    "/chats/file": () => ({ file_id: chatFileId }),
+    "/chats/file/remove": () => ({ file_id: chatFileId }),
+    "/chats/file/attach": () => ({ chat_id: chatId, file_id: chatFileId, duty_id: fileDutyId }),
     "/machine/chat/claim": () => ({ chat_id: chatId }),
     "/machine/chat/activity": () => ({ chat_id: chatId, turn_id: "turn_nope", line: "x" }),
     "/machine/chat/steer": () => ({ chat_id: chatId, turn_id: "turn_nope" }),
@@ -3831,10 +3850,21 @@ async function main() {
   const survived = await call("/board/open", { project_id: projectId }, human, { expectStatus: true });
   check("the board survived every probe", survived.status === 200, survived.status);
   const chatAfter = await call("/chats/rename", { chat_id: chatId, title: "Smoke chat" }, human, { expectStatus: true });
-  check("the chat survived every probe", chatAfter.status === 200 && chatAfter.json.chat.messages === 7 && chatAfter.json.chat.open_cards === 1, chatAfter);
+  check("the chat survived every probe", chatAfter.status === 200 && chatAfter.json.chat.messages === 8 && chatAfter.json.chat.open_cards === 1, chatAfter);
   const declined = await call("/chats/approve", { chat_id: chatId, card_id: pendingCard, approve: false }, human, { expectStatus: true });
   check("a declined card runs nothing", declined.json?.card?.state === "declined", declined);
+  const fileBefore = await call("/chats/file", { file_id: chatFileId }, human, { expectStatus: true });
+  check("the chat's file survived every probe", fileBefore.status === 200 && !!fileBefore.json.url, fileBefore);
   await call("/chats/delete", { chat_id: chatId }, human);
+  const fileGone = await call("/chats/file", { file_id: chatFileId }, human, { expectStatus: true });
+  const stillOnDuty = fileDutyId ? await call("/duty/attachments", { duty_id: fileDutyId }, human) : {};
+  const dutyFileUrl = stillOnDuty.attachments?.[0]?.url;
+  check(
+    "deleting the chat takes its files, but not one a duty still has",
+    fileGone.status === 404 && !!dutyFileUrl && (await fetch(dutyFileUrl).then((r) => r.text())) === "a log line\n",
+    { fileGone: fileGone.status, stillOnDuty },
+  );
+  if (fileDutyId) await call("/duty/delete", { duty_id: fileDutyId, confirm: fileDutyId }, human);
 
   await call("/projects/delete", { project_id: otherProject, confirm: otherProject }, other.id_token);
   await call("/machines/revoke", { machine_id: otherMachine.machine_id }, other.id_token);

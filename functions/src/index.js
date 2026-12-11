@@ -28,7 +28,7 @@ import { makePublisher, liveToken } from "./live.js";
 import { noteTokenUse, createToken, listTokens, revokeToken, updateToken } from "./tokens.js";
 import { setWebhook, testWebhook, withWebhooks } from "./webhooks.js";
 import { openBoard, createProject, listProjects, listRunners, listUpcoming, listRosters, liveBoards, renameProject, deleteProject } from "./projects.js";
-import { attachToDuty, listAttachments, deleteAttachment } from "./attachments.js";
+import { attachToDuty, listAttachments, deleteAttachment, sweepReleasedBlobs } from "./attachments.js";
 import {
   listDuties, listNotes, moveNote, createNote, addAgentNote, processNote, clearNoteSuggestions, suggestDuty,
   pollDuties,
@@ -69,7 +69,7 @@ import {
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster } from "./roster.js";
 import { getMemory, writeMemory, memoryHistory } from "./memory.js";
 import { handleMcp, callLinkedBoard } from "./mcp.js";
-import { chatAgents, sendChat, stopChat, approveCard, renameChat, deleteChat, claimChat, chatActivity, steerChat, replyChat, chatCaller } from "./chats.js";
+import { chatAgents, sendChat, stopChat, approveCard, attachChatFile, chatFileUrl, removeChatFile, attachFileToDuty, sweepStagedChatFiles, renameChat, deleteChat, claimChat, chatActivity, steerChat, replyChat, chatCaller } from "./chats.js";
 import { addMember, listMembers, removeMember, setMemberAgents, syncAccess } from "./members.js";
 import { reindexBoard, searchConfigured, searchDuties } from "./searching.js";
 import { getProfile, updateProfile, proposeProfile, getRules, setRules, acceptRules, submitRules } from "./profile.js";
@@ -286,6 +286,10 @@ const ROUTES = {
   "/chats/rename": renameChat,
   "/chats/delete": deleteChat,
   "/chats/approve": approveCard,
+  "/chats/attach": attachChatFile,
+  "/chats/file": chatFileUrl,
+  "/chats/file/remove": removeChatFile,
+  "/chats/file/attach": attachFileToDuty,
   "/machine/chat/claim": claimChat,
   "/machine/chat/activity": chatActivity,
   "/machine/chat/steer": steerChat,
@@ -454,6 +458,13 @@ export default {
           return 0;
         });
         if (notesRemoved) console.log(`notes: removed ${notesRemoved} whose work is done`);
+        // Files let go of — a chat deleted, a shared attachment removed — deleted once nothing names them.
+        await sweepStagedChatFiles(ctx, at).catch((err) => console.log("forgetting unsent chat files:", err && err.message));
+        const filesDeleted = await sweepReleasedBlobs(ctx, at).catch((err) => {
+          console.log("deleting released files:", err && err.message);
+          return 0;
+        });
+        if (filesDeleted) console.log(`files: deleted ${filesDeleted} nothing names any more`);
         return json({ ok: true, ...ran, woken, expired, note_reviews: reviews.filed, notes_removed: notesRemoved, calls: run.budget.used(), at });
       } catch (err) {
         console.log("scheduled run:", err && err.message);

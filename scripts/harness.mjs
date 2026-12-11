@@ -59,6 +59,8 @@ const FORBIDDEN_BROWSER_COLLECTIONS = [
   "duty_writes",
   "note_writes",
   "chat_writes",
+  "chat_files",
+  "blob_gc",
   "duty_deletions",
   "push_subscriptions",
 ];

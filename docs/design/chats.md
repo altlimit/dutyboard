@@ -81,6 +81,34 @@ The chat row also keeps:
 | `decisions` | what the person did with proposals since the last turn, handed to the next claim once |
 | `focus_board` | the board a chat was started about (**Ask about this board**) |
 
+### Files
+
+A person attaches files to a message: chosen, pasted (a screenshot is named `pasted-<time>.png`) or
+dropped on the composer. Each is uploaded as soon as it is added — `/chats/attach` reserves it and
+answers a URL the browser PUTs the bytes to, as a duty's files are (attachments.js) — and the send
+names them (`file_ids`, at most 10). Until then a file belongs to no chat (`chat_id: ""`), can be taken
+back (`/chats/file/remove`), and is swept after a day if never sent.
+
+`chat_files/<file_id>`: `owner_uid`, `chat_id`, `blob_id`, `name`, `content_type`, `size`, `created_at`.
+The message keeps `files: [{ file_id, name, content_type, size }]`. Read through `/chats/file`, which
+mints a short-lived URL for the owner; 200 files per chat, 50 MB each.
+
+The machine fetches a turn's files (the claim and `/machine/chat/steer` carry a URL for each) into
+`_chats/<chat_id>/files/`, and the prompt lists each one's path and `file_id`.
+
+**Shared with a duty.** The chat's tools attach its files to a duty — `file_ids` on `duty_enqueue`, or
+`chat_attach` — and so does the person, from a file in the transcript onto a duty the chat filed
+(`/chats/file/attach`). The duty's attachment row points at the same object (`shared: true`), it is not
+a copy. So an object is deleted only once nothing names it:
+
+- Deleting a chat removes its `chat_files` rows and lets go of their objects; removing a shared
+  attachment (or its duty, or its board) lets go of its object. Letting go is a `blob_gc/<blob_id>` row,
+  due an hour later.
+- The clock judges due rows: an object no `attachments` or `chat_files` row names is deleted; one still
+  named is kept, and whatever names it lets go of it in its turn. The hour means a row being written as
+  the other lets go — a file attached as its chat is deleted — is there by the time it is judged.
+- A duty's own files, never shared, are deleted at once, as before.
+
 ### Cards
 
 A card is a message the agent leaves through a tool rather than in its answer:
@@ -178,6 +206,8 @@ agent's own state. The board's folders on this machine for the reachable boards 
 - Cards in the transcript: a filed duty with its live status and link; a proposal with its fields,
   **Approve** (confirmed, then run as you) and **Decline**, and afterwards who decided and how it went.
 - While the agent answers, the composer stays open: what you send steers it.
+- **Attach**, paste or drop files on the composer; they upload at once and go with the message. Images
+  show a preview; any file opens in a new tab, and can be attached to a duty the chat filed.
 - **Ask about this board** on a board opens a new chat (`#/chats?board=<id>`) on the machines that
   reach it, about that board.
 - Delete from the chat's header or from the list.
@@ -188,7 +218,8 @@ agent's own state. The board's folders on this machine for the reachable boards 
    Chats page. Outsider and cross-tenant cases in `scripts/smoke.mjs` for every route.
 2. Done. Approve cards (`chat_propose`, `/chats/approve`), cards for filed duties with their live
    status and links, a duty's link back to its chat, **Ask about this board**, steering a running turn,
-   removing a deleted chat's folder.
+   removing a deleted chat's folder. Files on messages, shared with duties, deleted when nothing names
+   them.
 3. Streaming partial replies; moving a chat to another machine; a machine owner's switch to refuse
    other people's chats.
 
@@ -197,6 +228,7 @@ agent's own state. The board's folders on this machine for the reachable boards 
 - The agent's transcript lives on the machine. Deleting a chat deletes its rows, not the transcript
   on the machine (the agent's own state, which the daemon does not manage).
 - A machine offline when a chat is deleted keeps its folder: nothing tells it later.
+- The agent cannot attach a file it made itself; it attaches only the person's.
 - An approval whose function run dies between taking the card and recording the outcome leaves the
   card `running`; the duty or schedule shows whether it happened.
 - Codex, Cursor and Antigravity read steering only in their next DutyBoard tool's reply; one that calls

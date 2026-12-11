@@ -1,7 +1,7 @@
 // Chats with agents (docs/design/chats.md): reading them from the datastore, the function's routes, and
 // what a chat's row says about the turn in flight.
 
-import { api, getDocs, query } from "./altengine.js";
+import { api, getDocs, putSigned, query } from "./altengine.js";
 
 const flat = (doc) => ({ ...doc.data, key: String(doc.key) });
 
@@ -43,9 +43,9 @@ export async function chatMessages(chatId, cursor) {
 }
 
 export const chatAgents = () => api("/chats/agents");
-export const startChat = (machineId, option, text, boardId = "") =>
-  api("/chats/send", { machine_id: machineId, option, text, ...(boardId ? { board_id: boardId } : {}) });
-export const sendChat = (chatId, text) => api("/chats/send", { chat_id: chatId, text });
+export const startChat = (machineId, option, text, boardId = "", fileIds = []) =>
+  api("/chats/send", { machine_id: machineId, option, text, ...(boardId ? { board_id: boardId } : {}), ...(fileIds.length ? { file_ids: fileIds } : {}) });
+export const sendChat = (chatId, text, fileIds = []) => api("/chats/send", { chat_id: chatId, text, ...(fileIds.length ? { file_ids: fileIds } : {}) });
 export const stopChat = (chatId) => api("/chats/stop", { chat_id: chatId });
 export const renameChat = (chatId, title) => api("/chats/rename", { chat_id: chatId, title });
 export const deleteChat = (chatId) => api("/chats/delete", { chat_id: chatId });
@@ -66,3 +66,28 @@ export const ACTION_LABELS = {
 /** The duties a page of messages shows cards for, by id. */
 export const cardDuty = (m) => (m.role === "card" && m.card ? m.card.duty_id || (m.card.args && m.card.args.duty_id) || "" : "");
 export const cardDutyIds = (messages) => [...new Set(messages.map(cardDuty).filter(Boolean))];
+
+/** Upload a file for the next message: reserve it, then PUT the bytes straight to storage. Answers its id. */
+export async function uploadChatFile(file, chatId, onProgress) {
+  const res = await api("/chats/attach", {
+    name: file.name,
+    content_type: file.type || "application/octet-stream",
+    size: file.size,
+    ...(chatId ? { chat_id: chatId } : {}),
+  });
+  await putSigned(res.upload_url, res.required_headers, file, onProgress);
+  return res.file_id;
+}
+export const chatFileUrl = (fileId) => api("/chats/file", { file_id: fileId });
+export const removeChatFile = (fileId) => api("/chats/file/remove", { file_id: fileId });
+export const attachFileToDuty = (chatId, fileId, dutyId) => api("/chats/file/attach", { chat_id: chatId, file_id: fileId, duty_id: dutyId });
+
+/** A pasted screenshot has no name of its own: give it one. */
+export function namedFile(file, n = 0) {
+  if (file.name && file.name !== "image.png") return file;
+  const ext = (file.type.split("/")[1] || "bin").replace(/[^a-z0-9]/gi, "");
+  const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
+  return new File([file], `pasted-${stamp}${n ? `-${n}` : ""}.${ext}`, { type: file.type });
+}
+
+export const fileSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);

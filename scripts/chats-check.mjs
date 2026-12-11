@@ -4,12 +4,22 @@
 import assert from "node:assert/strict";
 import { chatAgents, sendChat, stopChat, approveCard, renameChat, deleteChat, claimChat, chatActivity, steerChat, replyChat, chatCaller, queuedChats, TURN_MS } from "../functions/src/chats.js";
 import { handleMcp } from "../functions/src/mcp.js";
+import { attachChatFile, chatFileUrl, removeChatFile, attachFileToDuty, sweepStagedChatFiles } from "../functions/src/chats.js";
+import { deleteAttachment, sweepAttachmentPage, sweepReleasedBlobs } from "../functions/src/attachments.js";
 import { testStore } from "./test-store.mjs";
 
 const { store, table } = testStore();
 const published = [];
-const env = { channel: { publish: async (_t, channel, payload) => published.push({ channel, payload }) } };
-const cfg = { channelInstance: "live" };
+// Storage: an object exists once "uploaded" (put in `blobs`).
+const blobs = new Set();
+let blobSeq = 0;
+const blob = {
+  uploadUrl: async () => ({ id: `blob-${++blobSeq}`, upload_url: "https://store/put", required_headers: {} }),
+  get: async (_t, id) => (blobs.has(id) ? { download_url: `https://store/${id}` } : null),
+  delete: async (_t, ids) => ids.forEach((id) => blobs.delete(id)),
+};
+const env = { channel: { publish: async (_t, channel, payload) => published.push({ channel, payload }) }, blob };
+const cfg = { channelInstance: "live", blobInstance: "files" };
 const ctx = (caller) => ({ caller, store, cfg, env, defaultAgentId: "", publish: async () => {} });
 
 const owner = { kind: "human", uid: "owner", name: "Owner" };
@@ -253,6 +263,96 @@ await assert.rejects(() => sendChat(ctx(owner), { machine_id: "studio", option: 
   published.length = 0;
   await deleteChat(ctx(owner), { chat_id: aboutId });
   assert.ok(published.some((p) => p.channel === "machine.studio" && p.payload.t === "chat_deleted" && p.payload.chat_id === aboutId));
+}
+
+// --- files ------------------------------------------------------------------------------------
+{
+  const upload = async (who, name, extra = {}) => {
+    const f = await attachChatFile(ctx(who), { name, content_type: "image/png", size: 10, ...extra });
+    blobs.add(table("chat_files").get(f.file_id).blob_id);
+    return f.file_id;
+  };
+  const shot = await upload(member, "shot.png");
+  const log = await upload(member, "run.log");
+  const late = (await attachChatFile(ctx(member), { name: "late.png", size: 10 })).file_id; // never uploaded
+  await assert.rejects(() => sendChat(ctx(member), { machine_id: "studio", option: options[0], file_ids: [late] }), /not finished uploading/);
+  await assert.rejects(() => sendChat(ctx(stranger), { machine_id: "studio", option: options[0], file_ids: [shot] }), /not found/);
+  const sent = await sendChat(ctx(member), { machine_id: "studio", option: options[0], file_ids: [shot, log] });
+  const fid = sent.chat.chat_id;
+  assert.equal(sent.chat.title, "shot.png, run.log", "a message of files alone is titled by them");
+  assert.equal(table("chat_files").get(shot).chat_id, fid, "files join the chat with their message");
+  await assert.rejects(() => removeChatFile(ctx(member), { file_id: shot }), /goes with its chat/);
+  await removeChatFile(ctx(member), { file_id: late });
+  assert.ok(!table("chat_files").has(late), "an unsent file can be taken back");
+  assert.match((await chatFileUrl(ctx(member), { file_id: shot })).url, /store/);
+  await assert.rejects(() => chatFileUrl(ctx(owner), { file_id: shot }), /not found/, "your files are yours, not the machine owner's");
+
+  const turn = await claimChat(ctx(machine("studio")), { chat_id: fid });
+  assert.deepEqual(turn.pending[0].files.map((f) => [f.name, !!f.url]), [["shot.png", true], ["run.log", true]], "the agent gets each file to fetch");
+
+  // The chat files a duty with one of them; the duty's attachment shares the chat's object.
+  const filed = await mcp(fid, machine("studio"), "tools/call", { name: "duty_enqueue", arguments: { project_id: "alpha", title: "Fix the crash", brief: "See shot.png.", file_ids: [shot] } });
+  assert.ok(!filed.isError, JSON.stringify(filed));
+  assert.equal(filed.structuredContent.files.attached.length, 1);
+  const dutyKey = filed.structuredContent.duty_id;
+  const att = [...table("attachments").values()].find((a) => a.duty_id === dutyKey);
+  assert.equal(att.blob_id, table("chat_files").get(shot).blob_id);
+  assert.equal(att.shared, true);
+  assert.equal(table("duties").get(dutyKey).attachment_count, 1);
+  const foreign = await mcp(fid, machine("studio"), "tools/call", { name: "chat_attach", arguments: { duty_id: dutyKey, file_ids: ["cf_nope"] } });
+  assert.match(foreign.structuredContent.failed[0].error, /not in this chat/);
+  await replyChat(ctx(machine("studio")), { chat_id: fid, turn_id: turn.turn_id, text: "Filed." });
+  // The person can attach one too.
+  await attachFileToDuty(ctx(member), { chat_id: fid, file_id: log, duty_id: dutyKey });
+  assert.equal(table("duties").get(dutyKey).attachment_count, 2);
+
+  // Deleting the chat lets go of its files; an object goes only once nothing names it.
+  const shotBlob = table("chat_files").get(shot).blob_id;
+  const logBlob = table("chat_files").get(log).blob_id;
+  await deleteChat(ctx(member), { chat_id: fid });
+  assert.equal([...table("chat_files").values()].filter((f) => f.chat_id === fid).length, 0);
+  assert.ok(blobs.has(shotBlob) && blobs.has(logBlob), "nothing is deleted at once");
+  const later = Date.now() + 2 * 60 * 60 * 1000;
+  assert.equal(await sweepReleasedBlobs(ctx(owner), later), 1, "only late.png, taken back before it was sent");
+  assert.ok(blobs.has(shotBlob) && blobs.has(logBlob), "both are still on the duty");
+  assert.equal(table("blob_gc").size, 0, "judged, and forgotten");
+
+  // Removing the duty's attachment lets go of it in turn: now nothing names it.
+  const logAtt = [...table("attachments").entries()].find(([, a]) => a.blob_id === logBlob)[0];
+  await deleteAttachment(ctx(member), { attachment_id: logAtt });
+  assert.ok(blobs.has(logBlob), "not deleted by the duty: it was shared");
+  assert.equal(await sweepReleasedBlobs(ctx(owner), later), 1);
+  assert.ok(!blobs.has(logBlob) && blobs.has(shotBlob));
+
+  // A file only ever in a chat goes with it.
+  const only = await upload(member, "only.txt");
+  const solo = await sendChat(ctx(member), { machine_id: "studio", option: options[0], text: "just this", file_ids: [only] });
+  const onlyBlob = table("chat_files").get(only).blob_id;
+  await deleteChat(ctx(member), { chat_id: solo.chat.chat_id });
+  assert.equal(await sweepReleasedBlobs(ctx(owner), Date.now()), 0, "not before its time");
+  assert.equal(await sweepReleasedBlobs(ctx(owner), later), 1);
+  assert.ok(!blobs.has(onlyBlob));
+
+  // A duty or board removed deletes its own files at once, and lets go of shared ones.
+  blobs.add("own-blob");
+  blobs.add("shared-blob");
+  await store.putOne("attachments", "a-own", { duty_id: "gone", project_id: "alpha", blob_id: "own-blob", created_at: 1 });
+  await store.putOne("attachments", "a-shared", { duty_id: "gone", project_id: "alpha", blob_id: "shared-blob", shared: true, created_at: 1 });
+  await store.putOne("chat_files", "cf-keeps", { owner_uid: "member", chat_id: "chat_other", blob_id: "shared-blob", name: "x", created_at: 1 });
+  await sweepAttachmentPage(ctx(owner), { field: "duty_id", value: "gone" });
+  assert.ok(!blobs.has("own-blob") && blobs.has("shared-blob"));
+  assert.ok(table("blob_gc").has("shared-blob"));
+  await sweepReleasedBlobs(ctx(owner), later);
+  assert.ok(blobs.has("shared-blob"), "a chat still shows it");
+  await store.delete("chat_files", ["cf-keeps"]);
+
+  // And a file uploaded but never sent is swept after a day.
+  const stale = await upload(member, "stale.png");
+  const staleBlob = table("chat_files").get(stale).blob_id;
+  assert.equal(await sweepStagedChatFiles(ctx(owner), Date.now()), 0);
+  assert.equal(await sweepStagedChatFiles(ctx(owner), Date.now() + 25 * 60 * 60 * 1000), 1);
+  assert.equal(await sweepReleasedBlobs(ctx(owner), Date.now() + 27 * 60 * 60 * 1000), 1);
+  assert.ok(!blobs.has(staleBlob));
 }
 
 // --- rename and delete ----------------------------------------------------------------------

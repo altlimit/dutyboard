@@ -418,7 +418,10 @@ async function main() {
         chatEvent,
       );
     }
-    await call("/chats/send", { chat_id: chatId, text: "And again?" }, human);
+    const noteBytes = Buffer.from("remember the README\n");
+    const staged = await call("/chats/attach", { chat_id: chatId, name: "notes.txt", content_type: "text/plain", size: noteBytes.length }, human);
+    await fetch(staged.upload_url, { method: "PUT", headers: staged.required_headers, body: noteBytes });
+    await call("/chats/send", { chat_id: chatId, text: "And again?", file_ids: [staged.file_id] }, human);
     await until("the chat's second answer", async () => {
       const c = await readChat(chatId);
       return c && c.status === "idle" && c.count === 6 && c;
@@ -426,9 +429,10 @@ async function main() {
     const chatEvents = events(log).filter((e) => e.event === "chat");
     check(
       "the next message resumes the same conversation, with only what is new",
-      chatEvents.length === 2 && chatEvents[1].resumed && chatEvents[1].session === chatEvents[0].session && chatEvents[1].prompt.endsWith("\n\nAnd again?"),
+      chatEvents.length === 2 && chatEvents[1].resumed && chatEvents[1].session === chatEvents[0].session && chatEvents[1].prompt.includes("\n\nAnd again?\n\nAttached:"),
       chatEvents.map((e) => ({ resumed: e.resumed, session: e.session, prompt: e.prompt })),
     );
+    check("a file sent with a message is in the chat's folder for the agent", JSON.stringify(chatEvents[1]?.files) === JSON.stringify([{ path: "files/notes.txt", text: "remember the README\n" }]), chatEvents[1]?.files);
     check("and it hears what the person decided", JSON.stringify(chatEvents[1]?.decided) === JSON.stringify(["- approved: Cancel the duty I just filed"]), chatEvents[1]?.decided);
     // Steering: what the person writes while the agent answers reaches that answer, not a turn after it.
     await call("/chats/send", { chat_id: chatId, text: "Take your time. [slow]" }, human);

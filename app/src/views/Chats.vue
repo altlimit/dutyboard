@@ -11,6 +11,12 @@ import { useToast } from "../lib/toast.js";
 import {
   ACTION_LABELS,
   approveCard,
+  attachFileToDuty,
+  chatFileUrl,
+  fileSize,
+  namedFile,
+  removeChatFile,
+  uploadChatFile,
   cardDuty,
   cardDutyIds,
   chatAgents,
@@ -112,6 +118,7 @@ async function loadChat({ scroll = true } = {}) {
     messages.value = page.rows.slice().reverse();
     olderCursor.value = page.cursor;
     loadDuties();
+    loadPreviews();
     if (!busy.value) activity.value = "";
   } catch (err) {
     if (mine === read) error.value = err.message || String(err);
@@ -189,21 +196,113 @@ async function decide(m, approve) {
   }
 }
 
+// Files for the next message: uploaded as soon as they are chosen, pasted or dropped, so the send only
+// names them. `id` is local; `file_id` is the board's once reserved.
+const staged = ref([]);
+const fileInput = ref(null);
+const dragging = ref(false);
+let stagedSeq = 0;
+const uploading = computed(() => staged.value.some((f) => !f.file_id || f.progress < 100));
+
+function addFiles(list) {
+  const files = [...list].map((f, i) => namedFile(f, i));
+  for (const file of files) {
+    staged.value = [...staged.value, { id: ++stagedSeq, name: file.name, size: file.size, progress: 0, file_id: "", error: "" }];
+    const entry = staged.value[staged.value.length - 1]; // the reactive one, so progress shows
+    uploadChatFile(file, chat.value?.key, (pct) => (entry.progress = pct))
+      .then((id) => {
+        entry.file_id = id;
+        entry.progress = 100;
+      })
+      .catch((err) => {
+        entry.error = err.message || String(err);
+      });
+  }
+}
+
+function pickFiles(e) {
+  addFiles(e.target.files || []);
+  e.target.value = "";
+}
+
+// A pasted image or file is attached; text in the same paste still goes into the message.
+function onPaste(e) {
+  const files = e.clipboardData && e.clipboardData.files;
+  if (!files || !files.length) return;
+  if (!e.clipboardData.types.includes("text/plain")) e.preventDefault();
+  addFiles(files);
+}
+
+function onDrop(e) {
+  dragging.value = false;
+  if (e.dataTransfer && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+}
+
+async function unstage(f) {
+  staged.value = staged.value.filter((x) => x.id !== f.id);
+  if (f.file_id) removeChatFile(f.file_id).catch(() => {});
+}
+
+async function openFile(f) {
+  // Opened before the URL is known, so the browser counts it as the click's own window.
+  const win = window.open("", "_blank");
+  try {
+    const res = await chatFileUrl(f.file_id);
+    if (win) win.location = res.url;
+    else window.location.href = res.url;
+  } catch (err) {
+    if (win) win.close();
+    error.value = err.message || String(err);
+  }
+}
+
+// Previews of the images in the transcript, fetched as they appear.
+const previews = ref({});
+async function loadPreviews() {
+  const want = messages.value
+    .flatMap((m) => m.files || [])
+    .filter((f) => /^image\//.test(f.content_type) && !(f.file_id in previews.value))
+    .slice(-12);
+  for (const f of want) {
+    previews.value = { ...previews.value, [f.file_id]: "" };
+    chatFileUrl(f.file_id)
+      .then((res) => (previews.value = { ...previews.value, [f.file_id]: res.url }))
+      .catch(() => {});
+  }
+}
+
+const filedDuties = computed(() => Object.values(duties.value).filter((d) => messages.value.some((m) => m.card?.kind === "duty" && m.card.duty_id === d.key)));
+async function toDuty(f, e) {
+  const dutyId = e.target.value;
+  e.target.value = "";
+  if (!dutyId) return;
+  try {
+    await attachFileToDuty(chat.value.key, f.file_id, dutyId);
+    notice.value = `${f.name} attached to “${duties.value[dutyId]?.title || dutyId}”.`;
+  } catch (err) {
+    error.value = err.message || String(err);
+  }
+}
+
 async function send() {
   const text = draft.value.trim();
-  if (!text || sending.value) return;
+  const ready = staged.value.filter((f) => f.file_id && !f.error);
+  if ((!text && !ready.length) || sending.value || uploading.value) return;
   sending.value = true;
   error.value = notice.value = "";
+  const fileIds = ready.map((f) => f.file_id);
   try {
     if (chat.value) {
-      const res = await sendChat(chat.value.key, text);
+      const res = await sendChat(chat.value.key, text, fileIds);
       draft.value = "";
+      staged.value = [];
       if (res.steered && state.value === "running") notice.value = "Sent to the agent at work: it reads it at its next step.";
       await loadChat();
     } else {
       if (!machine.value || !option.value) throw new Error("choose a machine and an agent first");
-      const res = await startChat(machine.value.machine_id, option.value, text, focus.value);
+      const res = await startChat(machine.value.machine_id, option.value, text, focus.value, fileIds);
       draft.value = "";
+      staged.value = [];
       if (res.machine_online === false) notice.value = `${machine.value.name} is offline: it answers when it is back.`;
       await router.push({ name: "chat", params: { chatId: res.chat.chat_id } });
     }
@@ -446,7 +545,20 @@ const fields = (card) =>
               </div>
               <div v-else-if="m.card.decided_by" class="muted small">{{ m.card.decided_by }} · {{ when(m.card.decided_at) }}</div>
             </div>
-            <div v-else class="chats-plain">{{ m.text }}</div>
+            <div v-else-if="m.text" class="chats-plain">{{ m.text }}</div>
+            <ul v-if="m.files && m.files.length" class="chats-files">
+              <li v-for="f in m.files" :key="f.file_id" class="chats-file">
+                <button type="button" class="link chats-file-open" :title="`Open ${f.name}`" @click="openFile(f)">
+                  <img v-if="previews[f.file_id]" :src="previews[f.file_id]" :alt="f.name" class="chats-thumb" />
+                  <span>📎 {{ f.name }}</span>
+                  <span class="muted small">{{ fileSize(f.size) }}</span>
+                </button>
+                <select v-if="filedDuties.length" class="chats-to-duty small" :aria-label="`Attach ${f.name} to a duty`" @change="toDuty(f, $event)">
+                  <option value="">Attach to a duty…</option>
+                  <option v-for="d in filedDuties" :key="d.key" :value="d.key">{{ d.title }}</option>
+                </select>
+              </li>
+            </ul>
           </article>
           <p v-if="state === 'queued'" class="muted small">Waiting for {{ chat.machine_name }} to pick it up…</p>
           <p v-else-if="state === 'running'" class="muted small">
@@ -459,7 +571,22 @@ const fields = (card) =>
       <p v-else-if="loadingChat" class="muted">Loading…</p>
       <p v-else class="empty">This chat was not found.</p>
 
-      <form v-if="!chatId || chat" class="chats-composer" @submit.prevent="send">
+      <form
+        v-if="!chatId || chat"
+        class="chats-composer"
+        :class="{ 'chats-composer--drop': dragging }"
+        @submit.prevent="send"
+        @dragover.prevent="dragging = true"
+        @dragleave.self="dragging = false"
+        @drop.prevent="onDrop"
+      >
+        <ul v-if="staged.length" class="chats-staged" aria-label="Files for this message">
+          <li v-for="f in staged" :key="f.id" class="chats-chip" :class="{ 'chats-chip--error': f.error }">
+            <span>📎 {{ f.name }}</span>
+            <span class="muted small">{{ f.error ? f.error : f.file_id && f.progress >= 100 ? fileSize(f.size) : `${f.progress}%` }}</span>
+            <button type="button" class="chats-chip-x" :aria-label="`Remove ${f.name}`" @click="unstage(f)">×</button>
+          </li>
+        </ul>
         <label class="sr-only" for="chat-draft">Message</label>
         <textarea
           id="chat-draft"
@@ -469,12 +596,15 @@ const fields = (card) =>
           :placeholder="busy ? 'Steer it: add to what it is doing…' : chat ? 'Reply…' : 'What would you like to know?'"
           :disabled="sending"
           @keydown="onKey"
+          @paste="onPaste"
         ></textarea>
         <div class="row">
+          <input ref="fileInput" type="file" multiple class="sr-only" tabindex="-1" @change="pickFiles" />
+          <button type="button" title="Attach files — or paste or drop them here" @click="fileInput.click()">📎 Attach</button>
           <span class="muted small">{{ busy ? "It reads what you send now at its next step" : "Enter sends · Shift+Enter for a new line" }}</span>
           <span class="spacer"></span>
           <button v-if="busy" type="button" @click="stop">Stop</button>
-          <button type="submit" class="primary" :disabled="sending || !draft.trim() || (!chat && !option)">{{ busy ? "Send now" : "Send" }}</button>
+          <button type="submit" class="primary" :disabled="sending || uploading || (!draft.trim() && !staged.some((f) => f.file_id)) || (!chat && !option)">{{ busy ? "Send now" : "Send" }}</button>
         </div>
       </form>
     </section>
@@ -559,6 +689,15 @@ const fields = (card) =>
 .chats-fields dd { margin: 0; overflow-wrap: anywhere; }
 .chats-long { margin: 0; max-height: 12rem; overflow: auto; white-space: pre-wrap; font: inherit; background: var(--surface-2); padding: 0.4rem 0.5rem; border-radius: 6px; }
 .chats-focus { gap: 0.75rem; align-items: baseline; margin: 0; }
-.chats-composer { display: grid; gap: 0.5rem; }
+.chats-composer { display: grid; gap: 0.5rem; border-radius: 8px; }
+.chats-composer--drop { outline: 2px dashed var(--accent); outline-offset: 4px; }
+.chats-staged, .chats-files { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.chats-chip { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.3rem 0.2rem 0.6rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); max-width: 100%; }
+.chats-chip--error { border-color: var(--danger); }
+.chats-chip-x { min-height: 0; padding: 0 0.4rem; border: 0; background: transparent; }
+.chats-file { display: grid; gap: 0.25rem; justify-items: start; }
+.chats-file-open { display: grid; gap: 0.2rem; justify-items: start; text-align: left; padding: 0.3rem 0.5rem; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); overflow-wrap: anywhere; }
+.chats-thumb { max-width: 14rem; max-height: 10rem; border-radius: 6px; display: block; }
+.chats-to-duty { max-width: 14rem; }
 .chats-composer textarea { width: 100%; resize: vertical; font: inherit; }
 </style>
