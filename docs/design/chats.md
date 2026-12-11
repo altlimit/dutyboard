@@ -112,7 +112,9 @@ answers the tool, not the function: it resolves the path (links included) and re
 `_chats/<chat_id>`, reserves the file with `/machine/chat/share` (the chat's and the person's from the
 start, `by_agent`, with the turn), PUTs the bytes, and names it on the answer (`file_ids` on the
 reply, which keeps only this turn's agent files that finished uploading). It answers the `file_id`, so
-`chat_attach` can put it on a duty.
+`chat_attach` can put it on a duty. A file holding a secret value the machine keeps for its boards
+is refused, and a chat's steps and answer are masked against the same values (the person need not be
+one who may see them).
 
 **Shared with a duty.** The chat's tools attach its files to a duty — `file_ids` on `duty_enqueue`, or
 `chat_attach` — and so does the person, from a file in the transcript onto a duty the chat filed

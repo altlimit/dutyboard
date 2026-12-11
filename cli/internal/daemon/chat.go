@@ -16,6 +16,7 @@ import (
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/localmcp"
+	"github.com/altlimit/dutyboard/cli/internal/redact"
 	"github.com/altlimit/dutyboard/cli/internal/runner"
 	"github.com/altlimit/dutyboard/cli/internal/state"
 )
@@ -283,6 +284,7 @@ func (d *Daemon) answerChat(dctx, rctx context.Context, c *chatRun) {
 	reply := func(text, session string, failed bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		text = d.chatMasker().String(text)
 		if err := d.api.ReplyChat(ctx, c.ID, turn.TurnID, text, session, failed, c.trail.final(text), c.sharedFiles()); err != nil {
 			d.log.Printf("chat %s: replying: %v", c.ID, err)
 		}
@@ -425,6 +427,8 @@ func (d *Daemon) chatJob(c *chatRun, turn *board.ChatTurn, dir, system, task, se
 		Env:        d.withoutHome(append(d.tools.SessionEnv(d.hidden), "DUTYBOARD_RUN_TOKEN="+c.Token, localmcp.BridgeEnv+"="+d.bridge)),
 		OnActivity: func(line string) { c.trail.add("tool", line) },
 		OnText:     func(kind, text string) { c.trail.add(kind, text) },
+		// The person may not be one who sees the boards' secrets: none reaches them, as steps or answer.
+		SecretMasker: d.chatMasker,
 	}
 }
 
@@ -613,6 +617,15 @@ func chatTask(turn *board.ChatTurn, fresh bool) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+// chatMasker matches the secret values this machine holds for its boards, as its log does: a chat's
+// person need not be someone who may see them.
+func (d *Daemon) chatMasker() *redact.Masker {
+	if d.logOutput == nil {
+		return nil
+	}
+	return d.logOutput.mask.Load()
+}
+
 // shareChatFile answers chat_share: a file from the chat's own folder, put in the chat for the answer.
 // Only the folder's own files — nothing a link in it points to outside.
 func (d *Daemon) shareChatFile(ctx context.Context, c *chatRun, id json.RawMessage, args map[string]any) json.RawMessage {
@@ -646,6 +659,9 @@ func (d *Daemon) shareChatFile(ctx context.Context, c *chatRun, id json.RawMessa
 		return toolText(id, "reading "+rel+": "+err.Error(), true)
 	}
 	name := filepath.Base(path)
+	if label, found := d.chatMasker().ContainsBytes(data); found {
+		return toolText(id, fmt.Sprintf("%s was not shared: it contains [secret:%s]", rel, label), true)
+	}
 	fileID, err := d.api.ShareChatFile(ctx, c.ID, turn, name, data)
 	if err != nil {
 		return toolText(id, "sharing "+name+": "+err.Error(), true)

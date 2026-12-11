@@ -246,6 +246,15 @@ func TestShareChatFile(t *testing.T) {
 			t.Errorf("a link out of the folder: %s", got)
 		}
 	}
+	// A file holding a secret value this machine keeps for a board is not shared.
+	d.logOutput = &daemonLog{out: io.Discard}
+	d.logOutput.mask.Store(makeMask([]secretValue{{Label: "DEPLOY_TOKEN", Value: "tok-9f8e7d6c5b4a"}}))
+	if err := os.WriteFile(filepath.Join(dir, "env.txt"), []byte("token=tok-9f8e7d6c5b4a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := text(d.shareChatFile(context.Background(), c, json.RawMessage("1"), map[string]any{"path": "env.txt"})); !strings.Contains(got, "[secret:DEPLOY_TOKEN]") || put != nil {
+		t.Errorf("a secret's file: %s", got)
+	}
 	c.setTurn("turn_2")
 	if ids := c.sharedFiles(); len(ids) != 0 {
 		t.Errorf("a new turn starts with none: %v", ids)
