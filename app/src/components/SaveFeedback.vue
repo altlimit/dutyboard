@@ -12,6 +12,7 @@ const text = ref("");
 const failed = ref(false);
 const container = ref(null);
 let returnFocus = null;
+let returnArea = null;
 
 function focusScope() {
   // The app's toast sits directly in the page or a panel; the page's main region is its scope.
@@ -25,7 +26,10 @@ function usableControl(target, scope) {
 }
 
 function rememberFocus(event) {
-  if (usableControl(event.target, focusScope())) returnFocus = event.target;
+  if (!usableControl(event.target, focusScope())) return;
+  returnFocus = event.target;
+  // The tab or dialog it is in: where focus goes back to if the action took the control away.
+  returnArea = returnFocus.closest('dialog, [role="tabpanel"]');
 }
 
 // Remember the control before an asynchronous save disables it and focus falls to BODY.
@@ -40,11 +44,14 @@ onUnmounted(() => {
 
 function dismiss() {
   if (typeof document !== "undefined" && container.value?.contains(document.activeElement)) {
-    const scope = focusScope();
-    // A successful save can remove its form. Keep the fallback inside the current modal/page.
-    const target = usableControl(returnFocus, scope) ? returnFocus : Array.from(
+    const page = focusScope();
+    // A successful save can remove its form. Keep the fallback inside the current modal/page,
+    // and in the tab or dialog the person was working in when it is still shown there.
+    const first = (scope) => Array.from(
       scope?.querySelectorAll("button, a[href], input, select, textarea, [tabindex]") || [],
-    ).find(control => usableControl(control, scope));
+    ).find(control => usableControl(control, page));
+    const area = returnArea?.isConnected && page?.contains(returnArea) ? returnArea : null;
+    const target = usableControl(returnFocus, page) ? returnFocus : first(area) || first(page);
     target?.focus({ preventScroll: true });
   }
   stopTimer();
