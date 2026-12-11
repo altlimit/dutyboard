@@ -890,7 +890,7 @@ for (const applied of [false, true]) {
   await refused(f, 403, () => fence(1, token, "m1/1"), /only the machine/);
   await assert.rejects(() => fence(1, elsewhere, "m3/1"), (err) => err.status === 404 || err.status === 403);
   for (const bad of [0, -1, 1.5, "2", null]) await refused(f, 400, () => fence(bad), /landing_fence/);
-  await refused(f, 409, () => fence(1, desktop, "m2/1"), /not an active work duty/, "not_held");
+  await refused(f, 409, () => fence(1, desktop, "m2/1"), /not an active duty/, "not_held");
   // Raised, only ever upward, and safe to ask again.
   assert.deepEqual(await fence(2), { ok: true, duty_id: id, landing_fence: 2, raised: true });
   assert.equal(f.row(id).landing_fence, 2);
@@ -915,7 +915,14 @@ for (const applied of [false, true]) {
   // A person parked it: the session is being stopped, so nothing of it lands either.
   const parked = await f.held();
   await checkpointDuty(f.ctx(), { duty_id: parked, message: "Wait.", set_status: "needs_decision" });
-  await refused(f, 409, () => fenceDuty(f.ctx(laptop), { duty_id: parked, agent_id: "m1/1", landing_fence: 1 }), /not an active work duty/, "not_held");
+  await refused(f, 409, () => fenceDuty(f.ctx(laptop), { duty_id: parked, agent_id: "m1/1", landing_fence: 1 }), /not an active duty/, "not_held");
+  // A setup duty lands work and is completed under the fence like any other, so it is fenced too: a
+  // refusal here left its session unable to land or complete it, session after session.
+  const setup = await f.held();
+  await f.store.putOne("duties", setup, { ...f.row(setup), kind: "setup" });
+  assert.equal((await fenceDuty(f.ctx(laptop), { duty_id: setup, agent_id: "m1/1", landing_fence: 1 })).raised, true);
+  await refused(f, 409, () => completeDuty(f.ctx(laptop), { duty_id: setup, agent_id: "m1/1", outcome_summary: "Sent before.", landing_fence: 0 }), /sent before its machine landed more/, "fenced");
+  assert.equal((await completeDuty(f.ctx(laptop), { duty_id: setup, agent_id: "m1/1", outcome_summary: "Installed.", landing_fence: 1 })).status, "done");
   // Finished first: the fence is refused, so nothing more lands.
   await refused(f, 409, () => fence(3), /already done/, "finished");
   // A failure is not looked at: failing lands nothing.

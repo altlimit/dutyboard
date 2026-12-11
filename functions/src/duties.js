@@ -3890,7 +3890,8 @@ function refuseFenced(duty, body) {
  *
  * Refused (409, with `reason`) when the complete took effect first, so nothing may land: the duty is
  * finished (`finished`), or waits for its deploy (`waiting_for_deploy`, with its wait). And when the duty
- * is not active and this agent's (`not_held`): its session is being stopped.
+ * is not active and this agent's (`not_held`): its session is being stopped. Every kind is fenced, as
+ * every kind's complete is checked against the fence: a setup duty lands work too.
  */
 export async function fenceDuty(ctx, body) {
   const agentId = agentIdFrom(ctx, body, { required: true });
@@ -3906,8 +3907,8 @@ export async function fenceDuty(ctx, body) {
     if (waitingForDeploy(duty)) {
       throw conflict(`duty '${duty.key}' waits for its deploy: nothing more of it lands until then`, { ...details, reason: "waiting_for_deploy", deploy_wait: deployWaitOf(duty) });
     }
-    if ((duty.kind || "work") !== "work" || duty.status !== "active" || duty.assigned_agent_id !== agentId) {
-      throw conflict(`duty '${duty.key}' is not an active work duty that '${agentId}' holds`, { ...details, reason: "not_held" });
+    if (duty.status !== "active" || duty.assigned_agent_id !== agentId) {
+      throw conflict(`duty '${duty.key}' is not an active duty that '${agentId}' holds`, { ...details, reason: "not_held" });
     }
     if ((duty.landing_fence || 0) >= fence) return { ok: true, duty_id: duty.key, landing_fence: duty.landing_fence, raised: false };
     if (attempt > 3) throw unavailable("this duty is being changed — try fencing it again");
