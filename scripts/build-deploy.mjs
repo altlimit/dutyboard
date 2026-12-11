@@ -122,16 +122,26 @@ const manifest = {
       config: {
         // Read-only row rules for the console: every write goes through the function.
         access: { "datastore:${datastore}": access },
-        // Two-step sign-in and passkeys are each person's to turn on from the console's account page;
-        // these only make them available. Email verification is required of everyone: an account
-        // that signs up with a password confirms its address before it gets a session. Turning it on
-        // for an existing deployment marks the accounts already there as confirmed, so nobody is
-        // locked out by an upgrade.
+        // People sign in with a code emailed to them and nothing else. Passwords are off: /signin
+        // is refused, and sign-up takes no password — it emails a sign-in code instead of a
+        // session, so nobody gets in as an address they cannot read. An account made earlier with a
+        // password keeps it, unused. Verification stays required, for the day an owner turns
+        // passwords back on: an account that signs up with one must confirm its address first.
+        //
+        // Who may get in by email domain is the deployment owner's list (settings/sign_in), held by
+        // the function: the auth instance's own allowedEmailDomains checks sign-up only, and the
+        // function has no way to set it.
+        //
+        // Two-step sign-in and passkeys are OFF, and said so rather than left out: a manifest only
+        // changes the settings it names, and v2.83–v2.84 of this manifest turned both on. A passkey
+        // would be a way in that is not the inbox.
         settings: {
           allowedOrigins: ["${console:origin}"],
-          totpEnabled: true,
-          passkeysEnabled: true,
+          passwordEnabled: false,
+          passwordlessEnabled: true,
           requireEmailVerification: true,
+          totpEnabled: false,
+          passkeysEnabled: false,
         },
       },
       // Only for a new deployment: the first person to sign up becomes its first owner. An owner who

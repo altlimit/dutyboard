@@ -70,6 +70,8 @@ import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRos
 import { getMemory, writeMemory, memoryHistory } from "./memory.js";
 import { handleMcp, callLinkedBoard } from "./mcp.js";
 import { addMember, listMembers, removeMember, setMemberAgents, syncAccess } from "./members.js";
+import { admitPerson } from "./domains.js";
+import { getSignInPolicy, setSignInPolicy } from "./signin-policy.js";
 import { reindexBoard, searchConfigured, searchDuties } from "./searching.js";
 import { getProfile, updateProfile, proposeProfile, getRules, setRules, acceptRules, submitRules } from "./profile.js";
 import {
@@ -233,6 +235,8 @@ const ROUTES = {
   "/schedules/sync": syncScheduleZones,
   "/schedules/history": scheduleHistory,
   "/me/access": syncAccess,
+  "/deployment/signin": getSignInPolicy,
+  "/deployment/signin/set": setSignInPolicy,
   "/projects/create": createProject,
   "/projects/list": listProjects,
   "/projects/runners": listRunners,
@@ -511,6 +515,8 @@ export default {
       }
 
       const caller = await identify(request, run.env, cfg, store);
+      // A person whose address the deployment's sign-in list leaves out gets no further, on any route.
+      await admitPerson(caller, store);
       if (caller.scope === "submit" && path !== "/mcp" && !SUBMIT_ROUTES.has(path)) {
         throw forbidden("this token files duties and follows the ones it filed — it cannot call this");
       }

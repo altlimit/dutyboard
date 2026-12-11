@@ -117,7 +117,7 @@ async function leave() {
       </button>
 
       <template v-if="signedIn">
-        <router-link class="muted small nowrap topbar__who" :to="{ name: 'account' }" title="Your account: two-step sign-in and passkeys">{{ who }}</router-link>
+        <router-link class="muted small nowrap topbar__who" :to="{ name: 'signin-settings' }" title="Who can sign in to this DutyBoard">{{ who }}</router-link>
         <button type="button" :aria-disabled="leaving || undefined" @click="leave">{{ leaving ? "Signing out…" : "Sign out" }}</button>
       </template>
     </div>

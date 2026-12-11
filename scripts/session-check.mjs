@@ -165,34 +165,44 @@ console.log("refreshing on purpose, from several places at once");
 const [a, b, c] = await Promise.all([refresh(), refresh(), refresh()]);
 check("one refresh, one answer, shared", refreshes === 1 && a === b && b === c, { refreshes, a, b, c });
 
-console.log("a wrong 2FA code is not retried");
-let mod = await signedIn({ expiresAt: seconds(3600) });
-// The auth API answers a wrong code with the same 401 a dead token gets.
-server.answer = (url) => (url.endsWith("/2fa/totp/confirm") ? reply(401, { error: { code: "UNAUTHENTICATED", message: "invalid 2FA code" } }) : null);
-const wrong = await mod.totpConfirm("000000").then(() => null, (e) => e);
-check("the call fails with the API's own words", wrong && wrong.message === "invalid 2FA code", wrong && wrong.message);
-check("sent once, so one wrong guess counts once against the lockout", calls.filter((c) => c.url.endsWith("/2fa/totp/confirm")).length === 1, calls);
-check("no refresh token is spent on it", refreshes === 0, refreshes);
-check("and the session stays", mod.isSignedIn());
-
-console.log("an ordinary call still recovers from a dead token");
-mod = await signedIn();
-token = "id-0";
-const recovered = await mod.passkeyList().then(() => true, (e) => e.message);
-check("listing passkeys refreshes and retries", recovered === true && refreshes === 1, { recovered, refreshes });
-
+let mod;
 console.log("signing up where the email must be confirmed first");
 mod = await signedIn();
 store.clear();
 mod = await import(`${outfile}?load=${++loads}`);
-server.answer = (url) => (url.endsWith("/signup") ? reply(201, { verification_required: true, user: { uid: "u2", identifier: "a@b.c" } }) : null);
-const gated = await mod.signUp({ email: "a@b.c", name: "A", password: "password1" });
+let sentPasswords = [];
+server.answer = (url, init) => {
+  if (!url.endsWith("/signup")) return null;
+  sentPasswords.push(JSON.parse(init.body).password);
+  return reply(201, { verification_required: true, user: { uid: "u2", identifier: "a@b.c" } });
+};
+const gated = await mod.signUp({ email: "a@b.c", name: "A" });
 check("says verification is required", gated.verificationRequired === true, gated);
+check("and keeps no session", !mod.isSignedIn());
+await mod.signUp({ email: "a@b.c", name: "A" });
+check(
+  "the password nobody is given is long, random, and never the same twice",
+  sentPasswords.length === 2 && sentPasswords.every((p) => typeof p === "string" && p.length >= 40) && sentPasswords[0] !== sentPasswords[1],
+  sentPasswords.map((p) => p && p.length)
+);
+check("and is kept nowhere", ![...store.values()].some((v) => sentPasswords.some((p) => String(v).includes(p))));
+
+console.log("signing up where passwords are off");
+store.clear();
+mod = await import(`${outfile}?load=${++loads}`);
+let sentBody = null;
+server.answer = (url, init) => {
+  if (!url.endsWith("/signup")) return null;
+  sentBody = JSON.parse(init.body);
+  return reply(201, { signin_code_sent: true, user: { uid: "u3", identifier: "b@c.d" } });
+};
+const codeSent = await mod.signUp({ email: "b@c.d", name: "B" }, { passwords: false });
+check("says a sign-in code is on its way", codeSent.signinCodeSent === true, codeSent);
+check("sends no password at all, which such an instance refuses", sentBody && !("password" in sentBody), sentBody);
 check("and keeps no session", !mod.isSignedIn());
 
 console.log("a first factor on an account with 2FA");
 for (const [what, call, path] of [
-  ["password", (m) => m.signIn("a@b.c", "pw"), "/signin"],
   ["emailed code", (m) => m.passwordlessVerify("a@b.c", "123456"), "/passwordless/verify"],
   ["email confirmation", (m) => m.emailVerifyConfirm("a@b.c", "123456"), "/email/verify/confirm"],
 ]) {
@@ -207,6 +217,24 @@ server.answer = (url, init) =>
   url.endsWith("/2fa/verify") && JSON.parse(init.body).mfa_token === "mfa-1" ? reply(200, { id_token: "id-7", refresh_token: "rt-7", expires_at: seconds(3600), user: { uid: "u2" } }) : null;
 await mod.verifyMfa("mfa-1", "654321");
 check("the code finishes it", mod.isSignedIn());
+
+console.log("an address this deployment does not let in");
+mod = await signedIn();
+server.answer = (url) =>
+  url.endsWith("/me/access")
+    ? reply(403, { error: { code: "DOMAIN_NOT_ALLOWED", message: "This DutyBoard only lets in addresses at acme.com" } })
+    : url.endsWith("/signout")
+      ? reply(200, {})
+      : null;
+const access = await mod.ensureAccess();
+check("is refused, with the reason", access && /acme\.com/.test(access.refused), access);
+check("and signed out", !mod.isSignedIn());
+check("and the sign-in page can say why, once", /acme\.com/.test(mod.takeRefusal()) && mod.takeRefusal() === "");
+
+console.log("any other failure of the access check");
+mod = await signedIn();
+server.answer = (url) => (url.endsWith("/me/access") ? reply(500, { error: { code: "INTERNAL", message: "boom" } }) : null);
+check("draws the page anyway, signed in", (await mod.ensureAccess()) === null && mod.isSignedIn());
 
 await rm(dir, { recursive: true, force: true });
 console.log(failed ? `\n✗ ${failed} failed` : "\n✔ all session checks passed");

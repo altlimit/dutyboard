@@ -98,6 +98,7 @@ const PATH_CHECK_RULES = [
   { match: /^functions\/src\/(machines|readiness)\.js$/, checks: ["readiness-check.mjs", "agent-options-check.mjs"] },
   { match: /^functions\/src\/(webpush|notify)\.js$/, checks: ["webpush-check.mjs"] },
   { match: /^functions\/src\/release\.js$/, checks: ["release-check.mjs"] },
+  { match: /^functions\/src\/(domains|signin-policy|members|identity)\.js$/, checks: ["signin-policy-check.mjs"] },
   { match: /^functions\/src\/(duties|duty-write|note-write|board-write|row-write|index)\.js$/, checks: ["ALL_OFFLINE_JS"] },
   { match: /^backend\//, checks: ["budget-check.mjs", "roster-check.mjs", "delivery-check.mjs"] },
   { match: /^app\//, checks: ["dashboard-check.mjs", "finished-search-check.mjs", "livesocket-check.mjs", "markdown-check.mjs", "save-feedback-check.mjs", "session-check.mjs", "team-ui-check.mjs"] },

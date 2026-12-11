@@ -5,26 +5,29 @@ import {
   authConfig,
   emailVerifyConfirm,
   emailVerifyStart,
-  passkeySignIn,
+  ensureAccess,
   passwordlessStart,
   passwordlessVerify,
-  signIn,
   signUp,
+  takeRefusal,
   verifyMfa,
 } from "../lib/altengine.js";
-import { passkeyFailure, passkeysSupported } from "../lib/webauthn.js";
 import { config } from "../config.js";
+
+// DutyBoard signs people in with a code emailed to them, and nothing else: no password is asked
+// for or shown anywhere. Owning the inbox is the credential, which is also what lets a deployment
+// be limited to one company's addresses (Who can sign in, from the name in the top bar).
 
 const route = useRoute();
 const router = useRouter();
 
-const mode = ref("signin"); // signin | signup | code (emailed sign-in code) | verify (confirm email) | mfa (2FA code)
+const mode = ref("signin"); // signin | signup | code (emailed sign-in code) | verify (confirm a new account) | mfa (2FA code)
 const cfg = ref(null);
 const email = ref("");
-const password = ref("");
 const name = ref("");
 const code = ref("");
-// The 2FA challenge a first factor came back with: it stands for that factor, for a few minutes.
+// The 2FA challenge a code came back with, for an account that turned 2FA on while DutyBoard offered
+// it. DutyBoard no longer lets anyone turn it on, but such an account still needs the step to get in.
 const mfaToken = ref("");
 const busy = ref(false);
 const error = ref("");
@@ -36,13 +39,16 @@ const status = ref("");
  * create an account that the instance will refuse, or a sign-in method that exists and is
  * never shown.
  *
- * The shape is the API's: `allow_signup` at the top, methods nested under `methods`. This
- * page used to read `cfg.passwordless`, which is never set — so the mailed-code button, the
- * only way in for an account created by an agent, did not render at all.
+ * The shape is the API's: `allow_signup` at the top, methods nested under `methods`.
  */
 const canSignUp = computed(() => !cfg.value || cfg.value.allow_signup !== false);
-const canEmailCode = computed(() => !!(cfg.value && cfg.value.methods && cfg.value.methods.passwordless));
-const canPasskey = computed(() => !!(cfg.value && cfg.value.methods && cfg.value.methods.passkeys) && passkeysSupported());
+const methods = computed(() => (cfg.value && cfg.value.methods) || {});
+// Unknown until the config arrives: the form shows rather than flashing a warning first. A magic
+// link is the same code in a link, sent by the same /passwordless/start, so either one will do.
+const canEmailCode = computed(() => !cfg.value || !!(methods.value.passwordless || methods.value.magic_link));
+// Whether sign-up must carry a password. A DutyBoard deployment turns passwords off; the emulator
+// and an altengine connected by hand may not have.
+const passwordsOn = computed(() => methods.value.password !== false);
 
 /**
  * A sign-in code carried in the link, verified without anyone typing anything.
@@ -86,6 +92,9 @@ async function trySignInLink() {
 }
 
 onMounted(async () => {
+  // Sent here because this deployment does not let that address in: say so first.
+  const refused = takeRefusal();
+  if (refused) error.value = refused;
   try {
     cfg.value = await authConfig();
     // A link straight to the sign-up form on an instance that is closed would otherwise
@@ -103,7 +112,16 @@ onMounted(async () => {
   }
 });
 
-const go = () => router.push(route.query.next || { name: "dashboard" });
+/** Signed in: on to the page asked for — unless this deployment does not let this address in. */
+async function go() {
+  const access = await ensureAccess();
+  if (access && access.refused) {
+    restart();
+    error.value = takeRefusal() || access.refused;
+    return;
+  }
+  router.push(route.query.next || { name: "dashboard" });
+}
 
 async function run(fn) {
   busy.value = true;
@@ -117,38 +135,46 @@ async function run(fn) {
   }
 }
 
-/** A first factor passed: either that signed you in, or the account's 2FA code is next. */
-function finish(res) {
+/** A code was right: either that signed you in, or the account's 2FA code is next. */
+async function finish(res) {
   if (!res.mfaRequired) return go();
   mfaToken.value = res.mfaToken;
   code.value = "";
   mode.value = "mfa";
 }
 
-/** Ask for the email-confirmation code, and say where it went. */
-async function sendVerifyCode() {
-  await emailVerifyStart(email.value);
+/** Email a sign-in code. Deliberately vague: the server never says whether the account exists. */
+async function sendSignInCode(said) {
+  await passwordlessStart(email.value);
   code.value = "";
-  mode.value = "verify";
-  status.value = `We emailed a code to ${email.value}. Enter it to confirm the address and sign in.`;
+  mode.value = "code";
+  status.value = said || `If ${email.value} has an account, a sign-in code is on its way. New here? Create an account instead.`;
 }
 
-const doSignIn = () =>
+const doStartCode = () => run(() => sendSignInCode());
+
+const doVerifyCode = () =>
   run(async () => {
-    let res;
-    try {
-      res = await signIn(email.value, password.value);
-    } catch (err) {
-      // The password was right; the address is what is still unproven. Not a dead end.
-      if (err.code === "EMAIL_UNVERIFIED") return sendVerifyCode();
-      throw err;
-    }
-    finish(res);
+    status.value = "";
+    await finish(await passwordlessVerify(email.value, code.value));
   });
 
 const doSignUp = () =>
   run(async () => {
-    const res = await signUp({ email: email.value, name: name.value, password: password.value });
+    let res;
+    try {
+      res = await signUp({ email: email.value, name: name.value }, { passwords: passwordsOn.value });
+    } catch (err) {
+      // Someone signing up twice — or who forgot they had — wants in, not an error.
+      if (err.code === "ALREADY_EXISTS") return sendSignInCode(`${email.value} already has an account. We emailed it a sign-in code.`);
+      throw err;
+    }
+    if (res.signinCodeSent) {
+      code.value = "";
+      mode.value = "code";
+      status.value = `Account created. We emailed a sign-in code to ${email.value} — enter it to sign in.`;
+      return;
+    }
     if (!res.verificationRequired) return go();
     code.value = "";
     mode.value = "verify";
@@ -158,27 +184,20 @@ const doSignUp = () =>
 const doVerifyEmail = () =>
   run(async () => {
     status.value = "";
-    finish(await emailVerifyConfirm(email.value, code.value));
+    await finish(await emailVerifyConfirm(email.value, code.value));
   });
 
-const doResendVerify = () => run(sendVerifyCode);
+const doResendVerify = () =>
+  run(async () => {
+    await emailVerifyStart(email.value);
+    status.value = `We emailed a new code to ${email.value}.`;
+  });
 
 const doMfa = () =>
   run(async () => {
     status.value = "";
     await verifyMfa(mfaToken.value, code.value);
-    go();
-  });
-
-const doPasskey = () =>
-  run(async () => {
-    try {
-      await passkeySignIn(email.value);
-    } catch (err) {
-      // The browser's own errors are DOMExceptions; the API's are ApiErrors with readable messages.
-      throw new Error(err instanceof DOMException ? passkeyFailure(err, "used") : err.message);
-    }
-    go();
+    await go();
   });
 
 /** Back to the first step, dropping a challenge or code that belonged to the one just left. */
@@ -189,20 +208,6 @@ function restart() {
   error.value = "";
   mode.value = "signin";
 }
-
-const doStartCode = () =>
-  run(async () => {
-    await passwordlessStart(email.value);
-    mode.value = "code";
-    // Deliberately vague: /start never reveals whether the account exists.
-    status.value = `If ${email.value} has an account, a sign-in code is on its way.`;
-  });
-
-const doVerifyCode = () =>
-  run(async () => {
-    status.value = "";
-    finish(await passwordlessVerify(email.value, code.value));
-  });
 </script>
 
 <template>
@@ -222,31 +227,25 @@ const doVerifyCode = () =>
     <p v-if="error" class="notice notice--error" role="alert">{{ error }}</p>
     <p v-if="status" class="notice" role="status">{{ status }}</p>
 
-    <form v-if="mode === 'signin'" class="panel stack" @submit.prevent="doSignIn">
+    <form v-if="mode === 'signin'" class="panel stack" @submit.prevent="doStartCode">
       <h2>Sign in</h2>
+      <p v-if="!canEmailCode" class="notice notice--warn" style="margin: 0">
+        This altengine does not have emailed sign-in codes turned on, and they are the only way into
+        DutyBoard. Deploy DutyBoard again from its link, which turns them on, or turn on passwordless
+        sign-in for the auth instance in the altengine console.
+      </p>
       <div class="field">
         <label for="email">Email</label>
         <input id="email" v-model="email" type="email" autocomplete="username" required />
-      </div>
-      <div class="field">
-        <label for="password">Password</label>
-        <input id="password" v-model="password" type="password" autocomplete="current-password" required />
+        <p class="hint">We email you a code to sign in with. There is no password.</p>
       </div>
       <div class="row">
-        <button class="primary" type="submit" :disabled="busy">{{ busy ? "Signing in…" : "Sign in" }}</button>
-        <button v-if="canSignUp" type="button" class="link" @click="mode = 'signup'">Create an account</button>
-        <button v-if="canEmailCode" type="button" class="link" :disabled="busy || !email" @click="doStartCode">
-          Email me a code
-        </button>
-      </div>
-      <div v-if="canPasskey" class="row">
-        <button type="button" :disabled="busy" @click="doPasskey">Sign in with a passkey</button>
-        <span class="hint">No password needed if you added one from your account page.</span>
+        <button class="primary" type="submit" :disabled="busy || !canEmailCode">{{ busy ? "Sending…" : "Email me a code" }}</button>
+        <button v-if="canSignUp" type="button" class="link" @click="mode = 'signup'; status = ''">Create an account</button>
       </div>
       <p v-if="!canSignUp" class="hint" style="margin: 0">
-        This altengine is not accepting new accounts. If yours was set up for you, sign in with
-        the email address it was created with — <strong>Email me a code</strong> works without a
-        password.
+        This DutyBoard is not taking new accounts. If yours was set up for you, enter the address it
+        was created with.
       </p>
     </form>
 
@@ -260,14 +259,11 @@ const doVerifyCode = () =>
       <div class="field">
         <label for="su-email">Email</label>
         <input id="su-email" v-model="email" type="email" autocomplete="username" required />
-      </div>
-      <div class="field">
-        <label for="su-password">Password</label>
-        <input id="su-password" v-model="password" type="password" autocomplete="new-password" required minlength="8" />
+        <p class="hint">We email it a code to confirm it's yours. That code, and every one after, is how you sign in.</p>
       </div>
       <div class="row">
         <button class="primary" type="submit" :disabled="busy">{{ busy ? "Creating…" : "Create account" }}</button>
-        <button type="button" class="link" @click="mode = 'signin'">I already have one</button>
+        <button type="button" class="link" @click="restart">I already have one</button>
       </div>
     </form>
 
@@ -290,7 +286,7 @@ const doVerifyCode = () =>
       <div class="field">
         <label for="mfa-code">Code from your authenticator app</label>
         <input id="mfa-code" v-model="code" inputmode="numeric" autocomplete="one-time-code" required autofocus />
-        <p class="hint">The six digits it shows for DutyBoard right now.</p>
+        <p class="hint">This account has two-step sign-in on: enter the six digits your app shows now.</p>
       </div>
       <div class="row">
         <button class="primary" type="submit" :disabled="busy">{{ busy ? "Checking…" : "Sign in" }}</button>
@@ -301,13 +297,14 @@ const doVerifyCode = () =>
     <form v-else class="panel stack" @submit.prevent="doVerifyCode">
       <h2>Enter your code</h2>
       <div class="field">
-        <label for="code">Six-digit code</label>
+        <label for="code">Code from the email</label>
         <input id="code" v-model="code" inputmode="numeric" autocomplete="one-time-code" required />
-        <p class="hint">Running the emulator? It prints the code to its own terminal.</p>
+        <p class="hint">Sent to {{ email }}. Running the emulator? It prints the code to its own terminal.</p>
       </div>
       <div class="row">
         <button class="primary" type="submit" :disabled="busy">{{ busy ? "Checking…" : "Sign in" }}</button>
-        <button type="button" class="link" @click="mode = 'signin'">Back</button>
+        <button type="button" class="link" :disabled="busy" @click="doStartCode">Send a new code</button>
+        <button type="button" class="link" @click="restart">Back</button>
       </div>
     </form>
   </div>
