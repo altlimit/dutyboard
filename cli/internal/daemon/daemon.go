@@ -85,6 +85,8 @@ type Daemon struct {
 	views        map[string]board.BoardView // board → profile and runner
 	runs         map[string]*Run            // duty → session in flight
 	tokens       map[string]*Run            // run token → session
+	chats        map[string]*chatRun        // chat → its turn in flight (chat.go)
+	chatTokens   map[string]*chatRun        // chat session's token → its turn
 	secretValues map[string][]secretValue   // latest credentials of each linked board
 	locks        map[string]*worktree.Lock  // board → integration lock
 	rules        map[string]rulesEntry
@@ -178,6 +180,8 @@ func New(opt Options) (*Daemon, error) {
 		views:       map[string]board.BoardView{},
 		runs:        map[string]*Run{},
 		tokens:      map[string]*Run{},
+		chats:       map[string]*chatRun{},
+		chatTokens:  map[string]*chatRun{},
 		locks:       map[string]*worktree.Lock{},
 		rules:       map[string]rulesEntry{},
 		polled:      map[string]board.PollBoard{},
@@ -496,6 +500,14 @@ func (d *Daemon) onEvent(ev live.Event) {
 			if id, _ := ev.Data["request_id"].(string); id != "" {
 				d.inputArrived(id)
 			}
+		case "chat":
+			// A person sent a message to one of this machine's agents (chat.go).
+			d.mu.Lock()
+			ctx := d.ctx
+			d.mu.Unlock()
+			d.takeChat(ctx, ev.Str("chat_id"))
+		case "chat_stop":
+			d.stopChat(ev.Str("chat_id"))
 		default: // setup, pause, resume, config
 			d.wake()
 		}
@@ -600,6 +612,10 @@ func (d *Daemon) tick(ctx context.Context) error {
 		if req.Status == "pending" {
 			d.handleRequest(ctx, req)
 		}
+	}
+	// Chats with a turn waiting: what their live events said, in case one went astray.
+	for _, id := range p.Chats {
+		d.takeChat(ctx, id)
 	}
 	// Every linked board gets its clone here, before anything is claimed on it — a board linked from
 	// the console, or whose repository just changed, is ready by the time its duties are.

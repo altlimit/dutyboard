@@ -21,7 +21,7 @@
 // clients have always had it.
 
 import { HttpError, badRequest, json, readBoundedText } from "./http.js";
-import { listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, setDutyBlocker, linksDuties, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
+import { createNote, listDeliveryChildren, waitDeliveryChildren, listNotes, listDuties, suggestDuty, pollDuties, claimDuty, enqueueDuty, setDutyBlocker, linksDuties, checkpointDuty, completeDuty, failDuty, listThread, getDuty, cancelDuty, listChanges, handoffDuty, addAgentNote, PRIORITIES, STANDARD_PRIORITIES, MAX_DELAY_SECONDS, THREAD_KINDS, MAX_NOTES_PER_DUTY } from "./duties.js";
 import { getRoster, submitRoster, LEVELS, RISKS, MAX_CHARTER_CHARS, MAX_ROLES } from "./roster.js";
 import { getMemory, writeMemory, MAX_MEMORY_CHARS } from "./memory.js";
 import { deleteAttachment, attachToDuty, listAttachments, MAX_BYTES, MAX_INLINE_BYTES } from "./attachments.js";
@@ -32,6 +32,7 @@ import { VERSION } from "./version.js";
 import { DELIVERY_GUIDANCE } from "./delivery.js";
 
 import { BOARD_OPERATIONS, linkedBoards, callWithBoardAccess } from "./board-access.js";
+import { chatBoards } from "./chats.js";
 
 const PROTOCOL_VERSION = "2025-06-18";
 const SERVER_INFO = { name: "dutyboard", title: "DutyBoard", version: VERSION };
@@ -665,9 +666,56 @@ const SUBMIT_TOOLS = new Set(["duty_enqueue", "duty_get", "duty_changes", "duty_
  *  spawned_by for it to fill in. */
 const SUBMIT_HIDDEN_FIELDS = new Set(["agent_id", "spawned_by", "delivery_parent_id"]);
 
-const allowedTool = (ctx, name) => ctx.caller.scope !== "submit" || SUBMIT_TOOLS.has(name);
+/**
+ * A chat's tools (docs/design/chats.md): the person it is talking with acts through them, on the boards
+ * the chat reaches, so each takes the board it is about. Reading, filing a duty and leaving a note —
+ * nothing that changes or removes work already on a board.
+ */
+const CHAT_INSTRUCTIONS = `You are talking with a person, not working a duty. Answer from what you find: read the boards (chat_boards first) and the repository folders you were given before answering. You cannot change a project: its changes are duties. File one with duty_enqueue only when the person asks for it — a self-contained brief with done criteria — and give its duty_id. note_add leaves a note for later instead.`;
+const CHAT_HIDDEN_FIELDS = new Set(["agent_id", "spawned_by", "delivery_parent_id", "source_note_ids", "role", "reserved_for", "project_id"]);
+const boardArg = s("Board id from chat_boards.");
+function forChat(name, { board = true, ...over } = {}) {
+  const tool = BY_NAME.get(name);
+  const props = Object.fromEntries(Object.entries(tool.inputSchema.properties || {}).filter(([k]) => !CHAT_HIDDEN_FIELDS.has(k)));
+  const required = (tool.inputSchema.required || []).filter((k) => Object.hasOwn(props, k));
+  return {
+    ...tool,
+    ...over,
+    inputSchema: { type: "object", properties: board ? { project_id: boardArg, ...props } : props, required: board ? ["project_id", ...required] : required },
+  };
+}
+const CHAT_TOOLS = new Map([
+  {
+    name: "chat_boards", title: "Boards this chat reaches",
+    description: "The boards you can read and file duties on here (project_id, name, role, description, repo_url).",
+    inputSchema: { type: "object", properties: {} }, handler: chatBoards,
+  },
+  ...["duty_list", "duty_search", "note_list", "board_memory", "board_profile", "board_rules", "board_roster", "duty_schedule_list"].map((n) => forChat(n)),
+  ...["duty_get", "duty_thread", "duty_attachments"].map((n) => forChat(n, { board: false })),
+  forChat("duty_enqueue", {
+    title: "File a duty",
+    description: "File a duty on a board in the person's name, when they ask for it. Self-contained brief and done criteria; 'delayed' + delay_seconds for a one-time follow-up; stable external_ref.",
+  }),
+  forChat("note_add", {
+    title: "Leave a note",
+    description: "Leave a note on a board's Notes in the person's name: an idea or finding for later. A note runs nothing.",
+    handler: createNote,
+  }),
+].map((t) => [t.name, t]));
+
+const isChat = (ctx) => !!ctx.caller.chat;
+/** What a tool is called with. A chat's, only the fields its schema names: one it hides (agent_id,
+ *  spawned_by…) would otherwise still reach the handler, and act on a duty some agent holds. */
+function toolArguments(ctx, tool, args) {
+  const given = args && typeof args === "object" && !Array.isArray(args) ? args : {};
+  if (!isChat(ctx)) return given;
+  return Object.fromEntries(Object.entries(given).filter(([k]) => Object.hasOwn(tool.inputSchema.properties, k)));
+}
+const allowedTool = (ctx, name) => (isChat(ctx) ? CHAT_TOOLS.has(name) : ctx.caller.scope !== "submit" || SUBMIT_TOOLS.has(name));
+const toolNamed = (ctx, name) => (isChat(ctx) ? CHAT_TOOLS.get(name) : BY_NAME.get(name));
 
 async function listing(ctx) {
+  if (isChat(ctx)) return [...CHAT_TOOLS.values()].map(({ name, title, description, inputSchema }) => ({ name, title, description, inputSchema }));
   const submit = ctx.caller.scope === "submit";
   // Not offered through a daemon that would pass it to its sessions unguarded (see `linksDuties`).
   const links = submit || await linksDuties(ctx);
@@ -695,7 +743,7 @@ async function dispatch(ctx, msg) {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
         serverInfo: SERVER_INFO,
-        instructions: ctx.caller.scope === "submit" ? SUBMIT_INSTRUCTIONS : INSTRUCTIONS,
+        instructions: isChat(ctx) ? CHAT_INSTRUCTIONS : ctx.caller.scope === "submit" ? SUBMIT_INSTRUCTIONS : INSTRUCTIONS,
       });
     case "notifications/initialized":
     case "notifications/cancelled":
@@ -706,10 +754,10 @@ async function dispatch(ctx, msg) {
       return rpcOk(id, { tools: await listing(ctx) });
     case "tools/call": {
       const name = params && params.name;
-      const tool = allowedTool(ctx, name) ? BY_NAME.get(name) : null;
+      const tool = allowedTool(ctx, name) ? toolNamed(ctx, name) : null;
       if (!tool) return rpcErr(id, -32602, `unknown tool '${name}'`);
       try {
-        const result = await tool.handler(ctx, (params && params.arguments) || {});
+        const result = await tool.handler(ctx, toolArguments(ctx, tool, params && params.arguments));
         return rpcOk(id, {
           content: [{ type: "text", text: JSON.stringify(result) }],
           structuredContent: result,

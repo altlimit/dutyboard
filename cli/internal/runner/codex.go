@@ -182,12 +182,19 @@ func codexArgs(j Job) (args, env []string) {
 		// Git metadata remains protected even inside writable roots. Let Codex's automatic
 		// reviewer approve necessary commands (including commits), without waiting for a person.
 		// "never" rejects those requests and prevents a sandboxed duty from finishing.
-		config("approval_policy", "on-request")
-		config("approvals_reviewer", "auto_review")
+		if j.Access.ReadOnly && j.Sandbox == nil {
+			// Read-only means no way out of it: nothing asks to run outside the sandbox, so nothing is approved.
+			config("approval_policy", "never")
+		} else {
+			config("approval_policy", "on-request")
+			config("approvals_reviewer", "auto_review")
+		}
 		if j.Sandbox != nil {
 			// The machine's sandbox already keeps every command to the session's folders, and Codex's own
 			// cannot start inside it: it runs commands with bwrap, whose mounts Landlock refuses.
 			config("sandbox_mode", "danger-full-access")
+		} else if j.Access.ReadOnly {
+			config("sandbox_mode", "read-only")
 		} else {
 			config("sandbox_mode", "workspace-write")
 			config("sandbox_workspace_write.network_access", true)

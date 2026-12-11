@@ -58,6 +58,7 @@ const FORBIDDEN_BROWSER_COLLECTIONS = [
   "board_writes",
   "duty_writes",
   "note_writes",
+  "chat_writes",
   "duty_deletions",
   "push_subscriptions",
 ];
@@ -74,6 +75,7 @@ const REQUIRED_UNIQUE_INDEXES = [
   ["board_writes", "replaces"],
   ["duty_writes", "replaces"],
   ["note_writes", "replaces"],
+  ["chat_writes", "replaces"],
 ];
 
 // Offline checks that require npm packages (esbuild or @vue/compiler-sfc) installed in node_modules.

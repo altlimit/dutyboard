@@ -611,6 +611,29 @@
       "for": "the function: deleting a board's note locks with it"
     }
   ],
+  "chats": [
+    {
+      "fields": ["owner_uid", "updated_at:desc"],
+      "for": "console: your chats, most recent first (docs/design/chats.md)"
+    },
+    {
+      "fields": ["machine_id", "status"],
+      "for": "the function: a machine's poll finds the chats with a turn waiting on it"
+    }
+  ],
+  "chat_messages": [
+    {
+      "fields": ["owner_uid", "chat_id", "seq:desc"],
+      "for": "console: one chat's transcript in order; the function: a turn's recent history (descending), and deleting a chat's messages"
+    }
+  ],
+  "chat_writes": [
+    {
+      "fields": ["replaces"],
+      "unique": true,
+      "for": "A CHAT ROW'S COMPARE-AND-SET (functions/src/chats.js), the same as board_writes: a send, a machine's claim and reply, and a stop each write the row under a lock naming the revision they replace, so of two that read the same revision the second is built again."
+    }
+  ],
   "unread_reports": [
     {
       "fields": ["uid", "project_id", "board_at", "finished_at:desc"],

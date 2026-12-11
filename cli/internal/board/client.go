@@ -117,14 +117,19 @@ func (c *Client) Call(ctx context.Context, path, board string, body, out any) er
 // guards header, so msg must be what the bridge decoded and checked, written out again — never the
 // bytes a session sent, which the board could read as something else.
 func (c *Client) RawMCP(ctx context.Context, board string, msg []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Server+"/mcp", bytes.NewReader(msg))
+	return c.rawMCP(ctx, "/mcp", "x-dutyboard-board", board, msg)
+}
+
+// rawMCP posts one JSON-RPC message to path, with header name set to value.
+func (c *Client) rawMCP(ctx context.Context, path, name, value string, msg []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Server+path, bytes.NewReader(msg))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("accept", "application/json")
 	req.Header.Set("authorization", "Bearer "+c.Key)
-	req.Header.Set("x-dutyboard-board", board)
+	req.Header.Set(name, value)
 	if c.Origin != "" {
 		req.Header.Set("x-dutyboard-origin", c.Origin)
 	}
@@ -548,6 +553,8 @@ type Poll struct {
 	Paused       bool                  `json:"paused"`
 	Boards       []PollBoard           `json:"boards"`
 	Requests     []Request             `json:"requests"`
+	// Chats with a turn waiting on this machine (docs/design/chats.md).
+	Chats []string `json:"chats"`
 }
 
 // Poll reads every linked board at once.

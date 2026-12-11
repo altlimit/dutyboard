@@ -96,6 +96,7 @@ async function leave() {
         <router-link class="navlink" :to="{ name: 'dashboard' }">Dashboard</router-link>
         <router-link class="navlink" :class="{ 'navlink--active': projectId }" :to="{ name: 'boards' }">Boards</router-link>
         <router-link class="navlink" :to="{ name: 'offices' }">Office</router-link>
+        <router-link class="navlink" :class="{ 'navlink--active': $route.name === 'chat' }" :to="{ name: 'chats' }">Chats</router-link>
         <router-link class="navlink" :to="{ name: 'runners' }">Machines</router-link>
         <router-link class="navlink" :to="{ name: 'notifications' }">Notifications</router-link>
       </nav>

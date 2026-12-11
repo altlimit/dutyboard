@@ -20,7 +20,8 @@ import (
 type session struct {
 	board string
 	agent string
-	run   *Run // nil for an interactive session in a linked folder
+	run   *Run     // nil for an interactive session in a linked folder
+	chat  *chatRun // a chat's session (chat.go): its tools are the chat's, answered by the board
 }
 
 // Tools that change a duty. A headless session may only change its own.
@@ -182,6 +183,9 @@ func (d *Daemon) sessionFor(runToken, cwd string) (*session, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if runToken != "" {
+		if c := d.chatTokens[runToken]; c != nil {
+			return &session{chat: c}, nil
+		}
 		run := d.tokens[runToken]
 		if run == nil {
 			return nil, errors.New("this session is not one the daemon is running — it may have been stopped")
@@ -216,6 +220,13 @@ func (d *Daemon) MCP(ctx context.Context, runToken, cwd string, raw json.RawMess
 	s, err := d.sessionFor(runToken, cwd)
 	if err != nil {
 		return nil, err
+	}
+	if s.chat != nil {
+		// Every message goes to the chat's own tools, as decoded and checked: nothing local, no board.
+		if msg.Method == "tools/call" && s.chat.stopped.Load() && len(msg.ID) > 0 && string(msg.ID) != "null" {
+			return toolText(msg.ID, "this chat turn was stopped: stop now", true), nil
+		}
+		return d.api.ChatMCP(ctx, s.chat.ID, decoded)
 	}
 
 	switch msg.Method {

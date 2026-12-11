@@ -69,6 +69,7 @@ import {
 import { getRoster, setRoster, acceptRoster, submitRoster, draftRoster, retroRoster } from "./roster.js";
 import { getMemory, writeMemory, memoryHistory } from "./memory.js";
 import { handleMcp, callLinkedBoard } from "./mcp.js";
+import { chatAgents, sendChat, stopChat, renameChat, deleteChat, claimChat, chatActivity, replyChat, chatCaller } from "./chats.js";
 import { addMember, listMembers, removeMember, setMemberAgents, syncAccess } from "./members.js";
 import { reindexBoard, searchConfigured, searchDuties } from "./searching.js";
 import { getProfile, updateProfile, proposeProfile, getRules, setRules, acceptRules, submitRules } from "./profile.js";
@@ -277,6 +278,16 @@ const ROUTES = {
   "/machine/request/report": reportRequest,
   "/machine/request/get": getRequest,
   "/machine/request/input": requestInput,
+  // Chats (docs/design/chats.md): a person's, then the machine's side of a turn. A chat's own tools are
+  // at /chat/mcp, below.
+  "/chats/agents": chatAgents,
+  "/chats/send": sendChat,
+  "/chats/stop": stopChat,
+  "/chats/rename": renameChat,
+  "/chats/delete": deleteChat,
+  "/machine/chat/claim": claimChat,
+  "/machine/chat/activity": chatActivity,
+  "/machine/chat/reply": replyChat,
 };
 
 /**
@@ -314,7 +325,7 @@ const PUBLIC_ROUTES = {
  * ownership check at all and was found by hand, months later, because nothing forced the
  * question to be asked for each new endpoint.
  */
-export const ROUTE_PATHS = [...Object.keys(ROUTES), ...Object.keys(PUBLIC_ROUTES)];
+export const ROUTE_PATHS = [...Object.keys(ROUTES), ...Object.keys(PUBLIC_ROUTES), "/chat/mcp"];
 
 /**
  * Bodies big enough to carry an inline attachment, for the two doors that can receive one.
@@ -535,6 +546,13 @@ export default {
       await noteMachineUse(ctx, caller, ctx.clientVersion);
 
       if (path === "/mcp") return await handleMcp(ctx, request, ATTACH_BODY_BYTES);
+      // A chat's tools: the machine running its turn calls them, and they act as the chat's person
+      // (chats.js `chatCaller`), with the chat's tool set only (mcp.js).
+      if (path === "/chat/mcp") {
+        ctx.caller = await chatCaller(ctx, request.headers.get("x-dutyboard-chat"));
+        ctx.defaultAgentId = "";
+        return await handleMcp(ctx, request);
+      }
 
       const handler = ROUTES[path];
       if (!handler) throw notFound(`no route '${path}' — see /health`);

@@ -186,6 +186,10 @@ type Access struct {
 	Mode string
 	// Tools are more of the agent's own tools a board allows, on top of the default.
 	Tools []string
+	// ReadOnly keeps a session from changing files, by the agent's own means, where the machine's sandbox
+	// does not: a chat (docs/design/chats.md). Claude Code gets reading tools only, Codex its read-only
+	// sandbox. Cursor and Antigravity have no such means, and the daemon does not ask them.
+	ReadOnly bool
 }
 
 // Usage is the token count reported by an agent CLI for one session, when available.
@@ -214,10 +218,10 @@ type Outcome struct {
 	// previous attempt failed before writing its conversation, or the local store was cleared).
 	SessionNotFound bool
 	Result          string
-	IsError  bool
-	Cost     float64
-	Usage    Usage
-	Session  string
+	IsError         bool
+	Cost            float64
+	Usage           Usage
+	Session         string
 	// Denied is each tool call the permission rules refused, as "Tool: input".
 	Denied []string
 }

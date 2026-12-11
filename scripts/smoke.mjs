@@ -55,7 +55,7 @@ function check(label, cond, detail) {
   }
 }
 
-async function call(path, body, token, { expectStatus, board, version, guards } = {}) {
+async function call(path, body, token, { expectStatus, board, version, guards, headers } = {}) {
   const res = await fetch(API + path, {
     method: "POST",
     headers: {
@@ -67,6 +67,7 @@ async function call(path, body, token, { expectStatus, board, version, guards } 
       ...(version ? { "x-dutyboard-version": version } : {}),
       // What the daemon's bridge guards for its sessions, said on each of its calls.
       ...(guards ? { "x-dutyboard-guards": guards } : {}),
+      ...(headers || {}),
     },
     body: JSON.stringify(body || {}),
   });
@@ -3573,6 +3574,34 @@ async function main() {
   check("a duty with a full thread can still be worked", stillWorks.status === 200, stillWorks);
   await call("/duty/delete", { duty_id: capDuty, confirm: capDuty }, human);
 
+  // --- chats (docs/design/chats.md) ----------------------------------------
+  //
+  // A turn end to end, as the daemon makes it: the person sends, the machine's poll finds it, claims
+  // it, uses the chat's tools as the person, and replies. The chat stays for the matrix below.
+  await call("/machine/readiness", { items: [{ key: "chats", label: "Chats", state: "ok" }, { key: "claude-code", label: "Claude Code", state: "ok" }] }, mkey);
+  const chatList = await call("/chats/agents", {}, human);
+  const chatMachine = chatList.machines.find((m) => m.machine_id === paired.machine_id);
+  check("a person can chat on their own machine, with its boards", !!chatMachine && chatMachine.chats && chatMachine.options.length > 0 && chatMachine.boards.some((b) => b.project_id === projectId), chatList);
+  const chatSent = await call("/chats/send", { machine_id: paired.machine_id, option: chatMachine.options[0], text: "What is on this board?" }, human);
+  const chatId = chatSent.chat.chat_id;
+  const busy = await call("/chats/send", { chat_id: chatId, text: "and?" }, human, { expectStatus: true });
+  check("a chat takes one turn at a time", busy.status === 409, busy);
+  const chatPoll = await call("/machine/poll", {}, mkey);
+  check("the machine's poll finds the chat waiting", (chatPoll.chats || []).includes(chatId), chatPoll.chats);
+  const chatClaim = await call("/machine/chat/claim", { chat_id: chatId }, mkey);
+  check("a claimed turn carries the new message and the boards", chatClaim.pending.length === 1 && chatClaim.boards.some((b) => b.project_id === projectId), chatClaim);
+  const chatMcp = (body) => call("/chat/mcp", { jsonrpc: "2.0", id: 1, ...body }, mkey, { expectStatus: true, headers: { "x-dutyboard-chat": chatId } });
+  const chatTools = ((await chatMcp({ method: "tools/list" })).json.result?.tools || []).map((t) => t.name);
+  check("a chat's tools read and file, and change nothing else", chatTools.includes("duty_enqueue") && chatTools.includes("chat_boards") && !chatTools.includes("duty_cancel") && !chatTools.includes("duty_complete"), chatTools);
+  const chatFiled = await chatMcp({ method: "tools/call", params: { name: "duty_enqueue", arguments: { project_id: projectId, title: "From a chat", brief: "Filed by the chat smoke." } } });
+  const chatDutyId = chatFiled.json.result?.structuredContent?.duty_id;
+  const chatDuty = chatDutyId && (await call("/duty/get", { duty_id: chatDutyId }, human));
+  check("a chat files a duty in its person's name", !!chatDuty && /via chat$/.test(chatDuty.duty?.created_by_name || ""), chatDuty || chatFiled.json);
+  if (chatDutyId) await call("/duty/delete", { duty_id: chatDutyId, confirm: chatDutyId }, human);
+  await call("/machine/chat/reply", { chat_id: chatId, turn_id: chatClaim.turn_id, text: "One duty.", session: "smoke-session" }, mkey);
+  const closed = await chatMcp({ method: "tools/list" });
+  check("a chat's tools close with its turn", closed.status === 409, closed);
+
   // --- every endpoint, against a caller who owns none of it ----------------
   //
   // DERIVED from the function's own route table, not from a list here: a new endpoint with
@@ -3709,10 +3738,21 @@ async function main() {
     "/machine/request/report": () => ({ request_id: "mr_nope", status: "done" }),
     "/machine/request/get": () => ({ request_id: signIn.request.request_id }),
     "/machine/request/input": () => ({ request_id: signIn.request.request_id, value: "not yours" }),
+    // A chat is its person's alone: not the machine owner's, not another machine's.
+    "/chats/send": () => ({ chat_id: chatId, text: "mine now" }),
+    "/chats/stop": () => ({ chat_id: chatId }),
+    "/chats/rename": () => ({ chat_id: chatId, title: "mine now" }),
+    "/chats/delete": () => ({ chat_id: chatId }),
+    "/machine/chat/claim": () => ({ chat_id: chatId }),
+    "/machine/chat/activity": () => ({ chat_id: chatId, turn_id: "turn_nope", line: "x" }),
+    "/machine/chat/reply": () => ({ chat_id: chatId, turn_id: "turn_nope", text: "x" }),
+    "/chat/mcp": () => ({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     // Public by design: a daemon starting a pairing has no credential to check yet.
     "/connect/start": null,
     // Acts on whoever is calling: an outsider gets their own, empty, list.
     "/machines/list": null,
+    // The machines the caller may chat on: their own world, like the list above.
+    "/chats/agents": null,
     "/machines/retry": () => ({ machine_id: paired.machine_id, project_id: projectId }),
     // These two take no target: they act on whoever is calling. An outsider calling them
     // gets their OWN empty world, which is correct rather than a leak — so they are
@@ -3757,7 +3797,7 @@ async function main() {
     const build = outsiderArgs[path];
     if (!build) continue;
     for (const [who, token, board] of outsiders) {
-      const res = await call(path, build(await freshDuty()), token, { expectStatus: true, board });
+      const res = await call(path, build(await freshDuty()), token, { expectStatus: true, board, headers: path === "/chat/mcp" ? { "x-dutyboard-chat": chatId } : undefined });
       probes++;
       // 401/403/404 are all correct refusals; which one is a separate design question
       // (404 where naming a thing would confirm it exists). Anything below 400 is a leak.
@@ -3770,6 +3810,9 @@ async function main() {
   // and /projects/delete was among them.
   const survived = await call("/board/open", { project_id: projectId }, human, { expectStatus: true });
   check("the board survived every probe", survived.status === 200, survived.status);
+  const chatAfter = await call("/chats/rename", { chat_id: chatId, title: "Smoke chat" }, human, { expectStatus: true });
+  check("the chat survived every probe", chatAfter.status === 200 && chatAfter.json.chat.messages === 2, chatAfter);
+  await call("/chats/delete", { chat_id: chatId }, human);
 
   await call("/projects/delete", { project_id: otherProject, confirm: otherProject }, other.id_token);
   await call("/machines/revoke", { machine_id: otherMachine.machine_id }, other.id_token);

@@ -34,6 +34,7 @@ import { writeDutyOps } from "./duty-write.js";
 import { isFolderBoard, isServiceBoard, agentOptions, enabledAgentOptions, mergeRunner, profileView, repoUrl, boardSecretName, SECRET_KINDS, stampProfile } from "./profile.js";
 import { createProjectFor } from "./projects.js";
 import { runDueSchedules } from "./schedules.js";
+import { queuedChats } from "./chats.js";
 import { hasRoster, rosterInForce, roleFor, dutyOptions, levelOf, ROSTER_MIN_RELEASE } from "./roster.js";
 
 const PAIRING_TTL_MS = 10 * 60 * 1000;
@@ -995,7 +996,7 @@ export async function pollMachine(ctx, body) {
       return { project, active, machines, roster, upcoming };
     }),
   );
-  const requests = await openRequests(ctx, [caller.machineId]);
+  const [requests, chats] = await Promise.all([openRequests(ctx, [caller.machineId]), queuedChats(ctx, caller.machineId)]);
   // Recurring duties, in case nothing else is watching the clock. The function's own cron is what
   // normally files these, and a deployment provisioned before recurring duties existed has none
   // until it is provisioned again — so a polling machine files what is due on the boards it works.
@@ -1060,6 +1061,8 @@ export async function pollMachine(ctx, body) {
     agent_options: enabledAgentOptions(caller.machineRow.agent_options),
     boards,
     requests: requests.map(requestView),
+    // Chats with a turn waiting here, for a daemon whose live event went astray (chats.js).
+    chats,
   };
 }
 

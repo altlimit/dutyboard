@@ -54,7 +54,7 @@ function needAuthAdmin(ctx) {
 }
 
 /** The boards `uid` is a member of, from the rows. Sorted, so two lists compare by value. */
-async function boardsOf(ctx, uid) {
+export async function boardsOf(ctx, uid) {
   const { rows } = await ctx.store.query("memberships", {
     where: [{ field: "uid", op: "=", value: uid }],
     limit: MAX_SHARED_BOARDS + 1,

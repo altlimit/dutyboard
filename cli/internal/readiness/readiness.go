@@ -166,7 +166,7 @@ func Check(ctx context.Context, linked []board.BoardView, enabled []board.AgentO
 	if it, ok := sandboxItem(); ok {
 		items = append(items, it)
 	}
-	items = append(items, dutyLinksItem())
+	items = append(items, dutyLinksItem(), chatsItem())
 	items = append(items, deployChecksItem(linked), deliveryItem())
 
 	// What a board is waiting on first, then the rest, each in the order above.
@@ -391,6 +391,15 @@ const DutyLinksKey = board.Guards
 func dutyLinksItem() Item {
 	return Item{Key: DutyLinksKey, Label: "Duty links", State: OK,
 		Detail: "a session can make its own duty wait for another on the board, or another wait for its own"}
+}
+
+// ChatsKey is the item by which this dutyboard tells the board it answers chats (docs/design/chats.md):
+// a board offers a machine for chats only while it reports this item.
+const ChatsKey = "chats"
+
+func chatsItem() Item {
+	return Item{Key: ChatsKey, Label: "Chats", State: OK,
+		Detail: "people on this machine's boards can chat with its agents; a chat reads, and files duties, but changes no project"}
 }
 
 // deployChecksItem says this dutyboard holds a duty for its deploy on a board that checks each deploy

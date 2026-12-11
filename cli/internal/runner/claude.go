@@ -85,6 +85,12 @@ func bytesTrim(b []byte) []byte {
 // work across roles and duties; boards that explicitly want them can add "Agent" to allowed_tools.
 var claudeTools = []string{"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "Glob", "Grep", "Bash", "PowerShell", "TodoWrite", "WebFetch", "WebSearch"}
 
+// claudeReadTools are a read-only session's: reading, searching, the web, and shell commands that only
+// read. Claude Code checks each command of a compound one against these, so `ls; rm x` is refused.
+var claudeReadTools = []string{"Read", "Glob", "Grep", "TodoWrite", "WebFetch", "WebSearch",
+	"Bash(ls:*)", "Bash(cat:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(wc:*)", "Bash(find:*)", "Bash(rg:*)", "Bash(grep:*)", "Bash(tree:*)",
+	"Bash(git log:*)", "Bash(git show:*)", "Bash(git diff:*)", "Bash(git status:*)", "Bash(git grep:*)", "Bash(git blame:*)", "Bash(git branch:*)", "Bash(git ls-files:*)"}
+
 func (c Claude) Run(ctx context.Context, j Job) Outcome {
 	if err := c.Check(ctx); err != nil {
 		return Outcome{Err: err}
@@ -189,6 +195,10 @@ func claudeArgs(j Job) ([]string, error) {
 	if mode == "" {
 		mode = "acceptEdits"
 	}
+	if j.Access.ReadOnly && j.Sandbox == nil {
+		// Nothing outside the allowed tools runs: in print mode a tool that would ask is refused.
+		mode = "default"
+	}
 	args = append(args, "--permission-mode", mode)
 	args = append(args, "--allowedTools", strings.Join(claudeAllowed(j), ","))
 	if j.Model != "" {
@@ -209,7 +219,11 @@ func claudeArgs(j Job) ([]string, error) {
 // claudeAllowed is the default tools, the board's own, and each MCP server's: all of a server's
 // tools by its prefix, or the ones it lists.
 func claudeAllowed(j Job) []string {
-	out := append([]string{}, claudeTools...)
+	base := claudeTools
+	if j.Access.ReadOnly && j.Sandbox == nil {
+		base = claudeReadTools
+	}
+	out := append([]string{}, base...)
 	seen := map[string]bool{}
 	for _, t := range out {
 		seen[t] = true
@@ -372,7 +386,7 @@ func readClaudeEvent(line []byte, out *Outcome) {
 		StartupFailureReason string   `json:"startup_failure_reason"`
 		IsError              bool     `json:"is_error"`
 		TotalCostUSD         float64  `json:"total_cost_usd"`
-		Usage        *struct {
+		Usage                *struct {
 			InputTokens              int64 `json:"input_tokens"`
 			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`

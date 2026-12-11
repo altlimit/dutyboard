@@ -364,6 +364,70 @@ async function main() {
     const drafted = await call("/board/rules", { project_id: boardId }, human);
     check("which leaves a draft for a person", /README/.test(drafted.draft?.body || ""), drafted);
 
+    // --- a chat (docs/design/chats.md) ---------------------------------------------
+    const readChat = async (id) => {
+      const r = await fetch(`${BASE}/v1/datastore/${process.env.DUTYBOARD_DATASTORE || "dutyboard"}/ns/_default/col/chats/documents/get`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${human}` },
+        body: JSON.stringify({ keys: [id] }),
+      }).then((res) => res.json());
+      return r.documents?.[0]?.data || null;
+    };
+    const chatMachine = await until("the machine offers chats", async () => {
+      const r = await call("/chats/agents", {}, human);
+      return r.machines.find((m) => m.machine_id === paired.machine_id && m.chats && m.options.length);
+    }, 60_000);
+    check("the daemon says it answers chats, and its agents are offered for them", !!chatMachine, chatMachine);
+    const chatOption = chatMachine.options.find((o) => o.agent === "claude-code") || chatMachine.options[0];
+    const opened = await call("/chats/send", { machine_id: paired.machine_id, option: chatOption, text: "What is on my boards? [file]" }, human);
+    const chatId = opened.chat.chat_id;
+    const answered = await until("the chat answered", async () => {
+      const c = await readChat(chatId);
+      return c && c.status === "idle" && c.count === 2 && c;
+    }, 90_000);
+    const chatEvent = events(log).find((e) => e.event === "chat");
+    check(
+      "a chat is answered by the machine's agent, in the chat's own folder",
+      answered?.last?.role === "agent" && /^Answered: What is on my boards\? \[file\] — 1 board/.test(answered.last.text) && !!chatEvent?.cwd?.endsWith(join("_chats", chatId)),
+      { answered, cwd: chatEvent?.cwd },
+    );
+    check(
+      "its tools are the chat's: it reads the board and files a duty, and cannot cancel one",
+      chatEvent?.boards?.[0]?.project_id === boardId && !!chatEvent.filed?.duty_id && chatEvent.cancelRefused && !chatEvent.tools.includes("duty_claim"),
+      chatEvent,
+    );
+    const chatDuty = chatEvent?.filed?.duty_id ? await get(chatEvent.filed.duty_id) : null;
+    check("the duty it filed is the person's, through the chat", /via chat$/.test(chatDuty?.created_by_name || ""), chatDuty);
+    if (chatDuty) await call("/duty/cancel", { duty_id: chatEvent.filed.duty_id }, human);
+    if (sandboxed) {
+      // Sessions may write the temporary folder, where this test keeps the board's folder: there the probe
+      // outside every folder a session may write says it, as it does for a duty above.
+      const boardInTmp = (chatEvent?.folder || "").startsWith(tmpdir() + sep);
+      check(
+        "sandboxed, a chat writes nowhere but its own folder: not outside, not in the board's folder",
+        !!chatEvent?.folder && (!outsideIsOutside || chatEvent.sandboxProbe === "EACCES") && (boardInTmp || chatEvent.repoWrite === "EACCES") && readdirSync(outside).length === 0,
+        { folder: chatEvent?.folder, write: chatEvent?.repoWrite, probe: chatEvent?.sandboxProbe },
+      );
+    } else {
+      check(
+        "without the sandbox, a Claude chat is held to reading tools",
+        chatEvent?.permissionMode === "default" && !chatEvent.allowedTools.includes("Bash") && !chatEvent.allowedTools.includes("Edit") && chatEvent.allowedTools.includes("Read"),
+        chatEvent,
+      );
+    }
+    await call("/chats/send", { chat_id: chatId, text: "And again?" }, human);
+    await until("the chat's second answer", async () => {
+      const c = await readChat(chatId);
+      return c && c.status === "idle" && c.count === 4 && c;
+    }, 90_000);
+    const chatEvents = events(log).filter((e) => e.event === "chat");
+    check(
+      "the next message resumes the same conversation, with only what is new",
+      chatEvents.length === 2 && chatEvents[1].resumed && chatEvents[1].session === chatEvents[0].session && chatEvents[1].prompt === "And again?",
+      chatEvents.map((e) => ({ resumed: e.resumed, session: e.session, prompt: e.prompt })),
+    );
+    await call("/chats/delete", { chat_id: chatId }, human);
+
     // --- a work duty -------------------------------------------------------------
     const done = await until("hello done", async () => {
       const d = await get(hello.duty_id);
@@ -1332,7 +1396,7 @@ async function main() {
     // As with setup: the agent records what it saw after its last call returns, just after the board says done.
     const noteEvent = await until("note review event", () => events(log).find(e => e.event === "note-review" && e.dutyId === review.duty_id), 10_000);
     const reviewStart = events(log).find(e => e.event === "start" && e.dutyId === review.duty_id);
-    check("MCP initialization describes the assigned duty across all tested agent CLIs", events(log).filter(e => e.event === "start").every(e => e.mcpAssigned));
+    check("MCP initialization describes the assigned duty across all tested agent CLIs", events(log).filter(e => e.event === "start" && e.dutyId).every(e => e.mcpAssigned));
     // The board's only link was removed above, so the review is offered no linked-board tools at all;
     // which board_call operations a review may use on a linked board is covered by the daemon's Go tests.
     check("review MCP instructions and tool discovery enforce review-only work", reviewStart?.mcpReview && reviewStart?.tools.includes("duty_suggest") && !reviewStart.tools.includes("duty_integrate") && !reviewStart.tools.includes("duty_schedule_create") && !reviewStart.tools.includes("board_call") && !reviewStart.tools.includes("board_links"), reviewStart?.tools);

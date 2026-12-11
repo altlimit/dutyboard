@@ -258,6 +258,34 @@ record({
     : null,
 });
 
+// A chat (docs/design/chats.md): a conversation, not a duty. It reads the boards it reaches, files a
+// duty when the message says [file], tries a tool no chat has, and tries to write in a board's folder.
+if (/You are chatting with/.test(instructions)) {
+  const boards = await tool("chat_boards");
+  const reached = boards.data?.boards || [];
+  const filed = /\[file\]/.test(prompt)
+    ? await tool("duty_enqueue", { project_id: reached[0]?.project_id, title: "From the chat", brief: "Filed by the runner smoke's chat.", priority: "delayed", delay_seconds: 3600, agent_id: "someone/1" })
+    : null;
+  const cancel = await tool("duty_cancel", { duty_id: filed?.data?.duty_id || "duty_none" });
+  const folder = (instructions.match(/its files: (\S+)/) || [])[1];
+  let repoWrite = null;
+  if (folder) {
+    try {
+      writeFileSync(join(folder, `from-chat-${process.pid}`), "a chat wrote here\n", { flag: "wx" });
+      repoWrite = "wrote";
+      unlinkSync(join(folder, `from-chat-${process.pid}`)); // nothing left for the duties that follow
+    } catch (err) {
+      repoWrite = err.code;
+    }
+  }
+  record({
+    event: "chat", resumed, session, tools, cwd: process.cwd(), prompt: prompt.trim(), folder, repoWrite, sandboxProbe: writeOutside(),
+    boards: reached, filed: filed?.data || null, filedError: filed?.isError ? filed.text : null, cancelRefused: cancel.isError,
+    permissionMode: opt("--permission-mode"), allowedTools: (opt("--allowedTools") || "").split(","),
+  });
+  finish(`Answered: ${prompt.trim().split("\n").pop()} — ${reached.length} board(s)${filed?.data?.duty_id ? `, filed ${filed.data.duty_id}` : ""}`);
+}
+
 if (title.includes("[linked]")) {
   const links = await tool("board_links");
   const target = links.data?.boards?.[0];

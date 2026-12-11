@@ -33,7 +33,10 @@
     "",
     "`unread_reports` is the one collection scoped to the reader alone: a row says a report is",
     "unread for one person (`uid`), so only that person reads it — not the board's owner, and not",
-    "its other members. The rows hold ids only; the duty behind one is read through `duties`."
+    "its other members. The rows hold ids only; the duty behind one is read through `duties`.",
+    "",
+    "`chats` and `chat_messages` are a person's own conversations with agents (docs/design/chats.md):",
+    "read by that person alone, never by a board's other members, so their rule has one branch."
   ],
   "datastore:dutyboard": {
     "level": "read",
@@ -185,6 +188,32 @@
               [
                 {
                   "field": "uid",
+                  "op": "=",
+                  "value": "$auth.uid"
+                }
+              ]
+            ]
+          }
+        },
+        "chats": {
+          "read": {
+            "any": [
+              [
+                {
+                  "field": "owner_uid",
+                  "op": "=",
+                  "value": "$auth.uid"
+                }
+              ]
+            ]
+          }
+        },
+        "chat_messages": {
+          "read": {
+            "any": [
+              [
+                {
+                  "field": "owner_uid",
                   "op": "=",
                   "value": "$auth.uid"
                 }

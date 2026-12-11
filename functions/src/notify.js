@@ -146,6 +146,9 @@ export async function liveMe(ctx) {
 
 // --- sending -------------------------------------------------------------------------------
 
+/** Publish to one person's own channel: what their open tabs should hear. Best-effort. */
+export const publishUser = (ctx, uid, payload) => liveTo(ctx, uid, payload);
+
 async function liveTo(ctx, uid, payload) {
   if (!liveConfigured(ctx)) return;
   try {

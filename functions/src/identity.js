@@ -185,6 +185,8 @@ export async function resolveProject(caller, requestedId, store, { ownerOnly = f
     return project;
   }
   if (!requestedId) throw forbidden("'project_id' is required");
+  // A chat acts as its person on the boards its turn reaches, and on no other (chats.js).
+  if (caller.reach && !caller.reach.has(requestedId)) throw forbidden(`this chat does not reach board '${requestedId}' — chat_boards lists the ones it does`);
   const project = await store.get("projects", requestedId);
   if (!project) throw notFound(`project '${requestedId}' not found`);
   if (project.owner_uid === caller.uid) return project;
@@ -216,6 +218,8 @@ export async function projectOfDuty(caller, duty, store, { ownerOnly = false } =
     if (duty.project_id !== caller.projectId || (caller.scope === "submit" && duty.filed_by_token !== caller.tokenKey)) {
       throw notFound(`duty '${duty.key}' not found`);
     }
+  } else if (caller.reach && !caller.reach.has(duty.project_id)) {
+    throw notFound(`duty '${duty.key}' not found`);
   } else if (duty.owner_uid !== caller.uid) {
     // Not the owner: a member, or nobody. A member costs one point read, memoised; a stranger
     // gets the same answer as a missing duty, for the same reason an agent does.

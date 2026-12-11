@@ -83,6 +83,7 @@ jobs:
       - run: node scripts/finished-search-check.mjs
       - run: node scripts/livesocket-check.mjs
       - run: node scripts/notify-check.mjs
+      - run: node scripts/chats-check.mjs
       - run: node scripts/profile-stale-check.mjs
       - run: node scripts/queued-priority-check.mjs
       - run: node scripts/report-check.mjs
