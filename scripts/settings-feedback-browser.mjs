@@ -69,9 +69,10 @@ try {
     }
     async function dismissFeedback(scope) {
       const scrollBefore = await scope.evaluate(e => [scrollX, scrollY, e.scrollLeft, e.scrollTop]);
-      const dismiss = feedback.getByRole("button", { name: "Dismiss notification" });
+      // No close button: Escape from the toast (or a click on it) dismisses it.
+      const dismiss = feedback.locator("[aria-live]:not(:empty)");
       await dismiss.focus();
-      await dismiss.press("Enter");
+      await dismiss.press("Escape");
       await feedback.waitFor({ state: "hidden" });
       assert.equal(await scope.evaluate(e => {
         const focused = document.activeElement;

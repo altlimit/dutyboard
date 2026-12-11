@@ -47,24 +47,46 @@ function dismiss() {
     ).find(control => usableControl(control, scope));
     target?.focus({ preventScroll: true });
   }
+  stopTimer();
+  hovered = false;
   text.value = "";
 }
 
+// It closes by itself, after long enough to read it (an error gets longer), or when clicked or on
+// Escape. A pointer resting on it holds it open.
+const SHOW_MS = 5000;
+const SHOW_ERROR_MS = 10000;
+let timer = null;
+let hovered = false;
+const stopTimer = () => { clearTimeout(timer); timer = null; };
+function startTimer() {
+  stopTimer();
+  if (!text.value || hovered) return;
+  const ms = Math.min(20000, Math.max(failed.value ? SHOW_ERROR_MS : SHOW_MS, text.value.length * 60));
+  timer = setTimeout(dismiss, ms);
+}
+function hold() { hovered = true; stopTimer(); }
+function release() { hovered = false; startTimer(); }
+onUnmounted(stopTimer);
+
 // Keep live regions mounted before inserting text, including identical repeat saves.
-// There is no timeout: people can read at their own pace and dismiss when ready.
 watch(() => [props.message, props.error, props.active, props.seq], async (_, __, onCleanup) => {
   let cancelled = false;
   onCleanup(() => { cancelled = true; });
+  stopTimer();
   text.value = "";
   await nextTick();
   if (cancelled || !props.active) return;
   failed.value = !!props.error;
   text.value = props.error || props.message;
+  hovered = false;
+  startTimer();
 }, { immediate: true });
 </script>
 
 <template>
-  <div ref="container" class="save-feedback" :class="{ 'save-feedback--visible': text }">
+  <div ref="container" class="save-feedback" :class="{ 'save-feedback--visible': text }" :title="text ? 'Click to dismiss' : undefined"
+       @click="text && dismiss()" @keydown.esc.stop.prevent="dismiss" @pointerenter="hold" @pointerleave="release">
     <div class="notice" :class="{ 'notice--error': failed }">
       <!-- The live regions stay mounted so text put in them is announced; the role comes with the text,
            so an empty toast — the app's is on every page — is never counted as a status or an alert. -->
@@ -72,7 +94,6 @@ watch(() => [props.message, props.error, props.active, props.seq], async (_, __,
       <div aria-live="assertive" aria-atomic="true" tabindex="-1" :role="text && failed ? 'alert' : undefined">{{ failed ? text : '' }}</div>
       <slot v-if="text && !failed" />
     </div>
-    <button v-if="text" type="button" aria-label="Dismiss notification" @click="dismiss">✕</button>
   </div>
 </template>
 
@@ -80,28 +101,32 @@ watch(() => [props.message, props.error, props.active, props.seq], async (_, __,
 .save-feedback {
   position: fixed;
   margin: 0;
-  top: max(4.5rem, env(safe-area-inset-top));
-  right: max(1rem, env(safe-area-inset-right));
-  width: min(28rem, calc(100vw - 2rem));
+  bottom: max(1.25rem, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(32rem, calc(100vw - 2rem));
   z-index: 30;
   pointer-events: none;
 }
 .save-feedback:not(.save-feedback--visible) .notice { padding: 0; border: 0; }
 .save-feedback--visible {
   pointer-events: auto;
+  cursor: pointer;
   background: var(--surface);
   border-radius: 8px;
   box-shadow: var(--shadow);
+  animation: save-feedback-in 0.15s ease-out;
 }
 .save-feedback--visible .notice {
-  padding-right: 3.5rem;
   max-height: 40dvh;
   overflow-y: auto;
   overflow-wrap: anywhere;
 }
-.save-feedback button { position: absolute; top: 0.25rem; right: 0.25rem; }
-@media (max-width: 40rem) {
-  .save-feedback { top: max(9.5rem, env(safe-area-inset-top)); }
+@keyframes save-feedback-in {
+  from { opacity: 0; translate: 0 0.5rem; }
 }
-dialog .save-feedback { top: max(4.5rem, env(safe-area-inset-top)); }
+@media (prefers-reduced-motion: reduce) {
+  .save-feedback--visible { animation: none; }
+}
 </style>

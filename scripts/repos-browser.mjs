@@ -102,7 +102,7 @@ async function settingsFlow(page, board) {
   await saved.waitFor();
   assert.deepEqual((await read()).deploy.workflows, [legacyFile]);
   assert.equal(writes.at(-1).profile.deploy.workflow, legacyFile);
-  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await page.locator(".save-feedback--visible").click();
   await workflows.fill(`${await workflows.inputValue()}, release.yml`);
   await save.click();
   await saved.waitFor();
@@ -163,7 +163,7 @@ async function settingsFlow(page, board) {
   assert.equal(await workflows.inputValue(), "release.yml, -bad.yml");
   assert.equal(await secondName.inputValue(), "docs");
   assert.deepEqual((await read()).deploy.workflows, [legacyFile, "release.yml"]);
-  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await page.locator(".save-feedback--visible").click();
   await workflows.fill("release.yml, deploy.yml");
   await save.click();
   await saved.waitFor();
@@ -198,14 +198,14 @@ async function settingsFlow(page, board) {
   assert.equal(edited.test_command, "npm test");
   assert.deepEqual(edited.deploy, { method: "ci-dispatch", workflows: ["docs.yml", "publish.yml"], command: "" });
   assert.equal((await read()).repos[0].deploy.method, "none");
-  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await page.locator(".save-feedback--visible").click();
   await method.selectOption("command");
   await second.getByLabel("Deploy command").fill("npm run deploy");
   await save.click();
   await saved.waitFor();
   assert.deepEqual((await read()).repos[1].deploy, { method: "command", workflows: [], command: "npm run deploy" });
 
-  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await page.locator(".save-feedback--visible").click();
   const remove = second.getByRole("button", { name: "Remove docs" });
   const cancelDialog = page.waitForEvent("dialog");
   await Promise.all([
@@ -227,7 +227,7 @@ async function settingsFlow(page, board) {
   await saved.waitFor();
   assert.deepEqual((await read()).repos.map((repo) => repo.name), ["project-cli"]);
 
-  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await page.locator(".save-feedback--visible").click();
   await add.click();
   await second.getByRole("button", { name: "Remove New repository" }).click();
   assert.equal(await second.count(), 0, "a pending row is removed without confirming");
@@ -325,7 +325,7 @@ async function replacementFlow(page, board) {
   const untouched = (await read()).repos[0];
   assert.deepEqual(untouched.deploy, deploy);
   assert.deepEqual(untouched.worktree, worktree);
-  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await page.locator(".save-feedback--visible").click();
 
   const dialog = page.waitForEvent("dialog");
   await Promise.all([

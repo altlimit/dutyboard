@@ -51,9 +51,11 @@ assert.equal(status(), originalStatus, "live region remains mounted");
 assert.equal(status().text, "Saved.");
 assert.equal(status().props.role, "status");
 assert.equal(alert().props.role, undefined);
-find(n => n.type === "button").props.onClick();
+assert.equal(find(n => n.type === "button"), undefined, "no close button: the toast itself dismisses");
+const toastEl = () => find(n => String(n.props.class || "").includes("save-feedback"));
+toastEl().props.onClick();
 await settle();
-assert.equal(status().text, "", "dismiss clears feedback");
+assert.equal(status().text, "", "a click dismisses feedback");
 props.message = "";
 await settle();
 props.message = "Saved.";
@@ -70,6 +72,42 @@ await settle();
 props.error = "Failed.";
 await settle();
 assert.equal(alert().text, "Failed.", "same failure returns on next save");
+props.error = "";
+await settle();
+{
+  // It closes itself; a resting pointer holds it open until it leaves.
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  const pending = new Map();
+  let ids = 0;
+  globalThis.setTimeout = (fn, ms) => { pending.set(++ids, { fn, ms }); return ids; };
+  globalThis.clearTimeout = (id) => pending.delete(id);
+  const fire = () => { const all = [...pending.values()]; pending.clear(); all.forEach(t => t.fn()); };
+  try {
+    props.message = "Auto.";
+    await settle();
+    assert.equal(pending.size, 1, "a success schedules its own close");
+    assert.ok([...pending.values()][0].ms >= 4000, "long enough to read");
+    toastEl().props.onPointerenter();
+    assert.equal(pending.size, 0, "hovering holds it open");
+    toastEl().props.onPointerleave();
+    assert.equal(pending.size, 1, "leaving restarts the clock");
+    fire();
+    await settle();
+    assert.equal(status().text, "", "it closes by itself");
+    props.message = "";
+    props.error = "Broke.";
+    await settle();
+    assert.ok([...pending.values()][0].ms > 5000, "an error stays up longer than a success");
+    fire();
+    await settle();
+    assert.equal(alert().text, "", "an error closes by itself too");
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+  }
+  props.error = "Failed.";
+  await settle();
+}
 props.active = false;
 await settle();
 assert.equal(alert().text, "", "inactive page does not announce over a modal");
@@ -82,4 +120,4 @@ props.message = "Cancelled update";
 app.unmount();
 await settle();
 assert.equal(root.children.length, 0);
-console.log("Save feedback: persistent live regions, success/error, dismissal, repeats, modal suppression, literal text and cleanup passed.");
+console.log("Save feedback: persistent live regions, success/error, click dismissal, auto-close, repeats, modal suppression, literal text and cleanup passed.");

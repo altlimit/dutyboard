@@ -95,14 +95,10 @@ try {
       }
       async function dismissTo(control) {
         const before = await scroll();
-        const dismiss = feedback.getByRole("button", { name: "Dismiss notification" });
-        if (control === edit) {
-          await page.keyboard.press("Tab");
-          assert.equal(await focused(dismiss), true, `${label}: Tab reaches feedback before links in the brief`);
-        } else {
-          await dismiss.focus();
-        }
-        await dismiss.press("Enter");
+        // No close button: Escape from the toast (or a click on it) dismisses it.
+        const dismiss = feedback.locator("[aria-live]:not(:empty)");
+        await dismiss.focus();
+        await dismiss.press("Escape");
         await feedback.waitFor({ state: "hidden" });
         assert.equal(await focused(control), true, `${label}: dismissal restores focus in the duty`);
         assert.equal(await scroll(), before, `${label}: dismissal preserves scroll`);
