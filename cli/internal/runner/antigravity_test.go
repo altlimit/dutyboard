@@ -229,7 +229,7 @@ func TestAntigravityMCPFileStaysOutOfTheWork(t *testing.T) {
 		if tracked && cfg.Servers["theirs"] == nil {
 			t.Error("the repository's own servers were dropped")
 		}
-		if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		if fi, err := os.Stat(path); err != nil || !permIs(fi.Mode(), 0o600) {
 			t.Errorf("the session's config should be private: %v %v", fi, err)
 		}
 		if status := gitIn(t, dir, "status", "--porcelain"); status != "" {
@@ -240,7 +240,7 @@ func TestAntigravityMCPFileStaysOutOfTheWork(t *testing.T) {
 		if tracked && string(after) != original || !tracked && err == nil {
 			t.Errorf("tracked=%v: not put back: %q %v", tracked, after, err)
 		}
-		if fi, err := os.Stat(path); tracked && (err != nil || fi.Mode().Perm() != 0o644) {
+		if fi, err := os.Stat(path); tracked && (err != nil || !permIs(fi.Mode(), 0o644)) {
 			t.Errorf("the repository's file did not get its own mode back: %v %v", fi, err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, ".agents")); !tracked && err == nil {

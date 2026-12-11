@@ -117,7 +117,7 @@ func (m *Manager) requireUnopenedDeliveryRepo(ctx context.Context, s Spec) error
 		return err
 	}
 	if tip != "" {
-		return fmt.Errorf("delivery repository %s has retained branch %s; restore its worktree at %q before retrying", deliveryRepoName(s.Name), s.Branch(), m.PathOf(s))
+		return fmt.Errorf("delivery repository %s has retained branch %s; restore its worktree at \"%s\" before retrying", deliveryRepoName(s.Name), s.Branch(), m.PathOf(s))
 	}
 	return nil
 }

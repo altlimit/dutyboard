@@ -54,7 +54,7 @@ func unchanged(t *testing.T, path, body string, mode os.FileMode) {
 	if err != nil {
 		t.Fatalf("%s: %v", path, err)
 	}
-	if fi.Mode().Perm() != mode || fi.Mode()&os.ModeSymlink != 0 {
+	if !permIs(fi.Mode(), mode) || fi.Mode()&os.ModeSymlink != 0 {
 		t.Errorf("%s: mode %v, want %v", path, fi.Mode(), mode)
 	}
 	if err := os.Chmod(path, 0o600); err != nil {

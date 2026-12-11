@@ -2,10 +2,20 @@ package sandbox
 
 import (
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 )
+
+// abs is the absolute path p, written with slashes, names on this system: on Windows, on drive C.
+func abs(p string) string {
+	if runtime.GOOS == "windows" {
+		return `C:` + filepath.FromSlash(p)
+	}
+	return p
+}
 
 // Landlock older than ABI 3 cannot refuse truncating a file by its path, so it sandboxes nothing:
 // sessions there run without it, as on a kernel with none, and are told why.
@@ -27,13 +37,13 @@ func TestOnlyLandlockABI3OrNewerSandboxes(t *testing.T) {
 }
 
 func TestWrapNamesEachPathOnceAndLeavesOutRelativeOnes(t *testing.T) {
-	got := Wrap("/bin/dutyboard", []string{"/w/tree", "", "relative/dir", "/w/tree/", "/tmp"}, []string{"/bin/agent", "-p", "--write"})
-	want := []string{"/bin/dutyboard", Command, "--write", "/w/tree", "--write", "/tmp", "--", "/bin/agent", "-p", "--write"}
+	got := Wrap("/bin/dutyboard", []string{abs("/w/tree"), "", "relative/dir", abs("/w/tree/"), abs("/tmp")}, []string{"/bin/agent", "-p", "--write"})
+	want := []string{"/bin/dutyboard", Command, "--write", abs("/w/tree"), "--write", abs("/tmp"), "--", "/bin/agent", "-p", "--write"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("got %q\nwant %q", got, want)
 	}
 	write, argv, err := parse(got[2:])
-	if err != nil || !slices.Equal(write, []string{"/w/tree", "/tmp"}) || !slices.Equal(argv, []string{"/bin/agent", "-p", "--write"}) {
+	if err != nil || !slices.Equal(write, []string{abs("/w/tree"), abs("/tmp")}) || !slices.Equal(argv, []string{"/bin/agent", "-p", "--write"}) {
 		t.Fatalf("read back as %q %q (%v)", write, argv, err)
 	}
 }
@@ -45,9 +55,9 @@ func TestSandboxExecRunsNothingItCannotSandbox(t *testing.T) {
 		says string
 	}{
 		{nil, exitCannotRun, "no command to run"},
-		{[]string{"--write", "/tmp"}, exitCannotRun, "no command to run"},
+		{[]string{"--write", abs("/tmp")}, exitCannotRun, "no command to run"},
 		{[]string{"--write", "relative", "--", "true"}, exitCannotRun, "not an absolute path"},
-		{[]string{"--read", "/tmp", "--", "true"}, exitCannotRun, "flag provided but not defined"},
+		{[]string{"--read", abs("/tmp"), "--", "true"}, exitCannotRun, "flag provided but not defined"},
 		{[]string{"--", "dutyboard-sandbox-test-no-such-command"}, exitNotFound, "not found"},
 	} {
 		var stderr strings.Builder

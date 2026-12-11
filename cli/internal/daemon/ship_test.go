@@ -550,9 +550,9 @@ func TestIntegrationKeepsLandedCommitsAcrossRetriesAndRestart(t *testing.T) {
 		}
 		d.github = shipGitHub{list: func(repo, commit string) ([]deploy.Run, error) {
 			switch {
-			case repo == main && commit == first.Commit:
+			case sameDir(repo, main) && commit == first.Commit:
 				return []deploy.Run{shipRun("release.yml", 42, "completed", "success")}, nil
-			case repo == tools && commit == toolsCommit:
+			case sameDir(repo, tools) && commit == toolsCommit:
 				return []deploy.Run{shipRun("tools.yml", 43, "completed", "success")}, nil
 			default:
 				t.Errorf("watched unexpected commit %s in %s", commit, repo)
@@ -626,4 +626,12 @@ func TestDeploysOwedOnlyForLandedCommandRepos(t *testing.T) {
 	if got := d.deploysOwed(ctx, child, v); len(got) != 0 {
 		t.Fatalf("a delivery child was owed %v", got)
 	}
+}
+
+// sameDir reports whether a and b are one folder. Windows names a folder by more than one path: a temp
+// folder is RUNNER~1 to the test and runneradmin to git.
+func sameDir(a, b string) bool {
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(fa, fb)
 }

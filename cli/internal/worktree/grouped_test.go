@@ -3,7 +3,9 @@ package worktree
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -100,7 +102,7 @@ func TestGroupedIntegrationTestsEveryMode(t *testing.T) {
 			if mode == ModeBranch {
 				must(t, ctx, linked, "remote", "remove", "origin")
 			}
-			t.Setenv("PATH", "/usr/bin:/bin") // no gh: the branch is pushed without a pull request
+			t.Setenv("PATH", gitOnlyPath(t)) // no gh: the branch is pushed without a pull request
 			m := &Manager{Root: t.TempDir()}
 			s := Spec{Repo: linked, Board: "web", DutyID: "duty_ROOT", Base: "main"}
 			path, _, err := m.Ensure(ctx, s)
@@ -142,4 +144,18 @@ func TestAFailedTestSaysHowTheBaseCameIn(t *testing.T) {
 			t.Fatalf("grouped %t: result %+v, %v; want a message that says %q", grouped, res, err, want)
 		}
 	}
+}
+
+// gitOnlyPath is a PATH with git and no gh. Windows keeps git in a folder of its own; elsewhere it is
+// the system's, without gh where gh is installed apart from it.
+func gitOnlyPath(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return "/usr/bin:/bin"
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Dir(git)
 }

@@ -1905,8 +1905,8 @@ func TestTheProtocolUnderFaults(t *testing.T) {
 
 		seen := f.board.seen()
 		rec, _ := f.record()
-		why := fmt.Sprintf("\nboard: %s wait %+v, %d reports applied of %d, %d holds, completes %q, fixes %v\nrequests: %s\nrecord: %+v followed %v\n%s",
-			seen.status, seen.wait, len(seen.reports), seen.asked, len(seen.holds), seen.completes, fixRefs(seen), strings.Join(seen.log, ", "), rec.Deploy, rec.Followed, f.log.String())
+		why := fmt.Sprintf("\nboard: %s wait %+v, %d reports applied of %d, %d holds, completes %q, fixes %v\nreport: %q\nrequests: %s\nrecord: %+v followed %v\n%s",
+			seen.status, seen.wait, len(seen.reports), seen.asked, len(seen.holds), seen.completes, fixRefs(seen), reportOf(seen), strings.Join(seen.log, ", "), rec.Deploy, rec.Followed, f.log.String())
 		held := len(seen.holds) > 0
 		// 1.
 		switch {

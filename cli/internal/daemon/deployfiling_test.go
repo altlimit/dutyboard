@@ -22,6 +22,10 @@ func gatheredFailure(t *testing.T, f *waitFixture) (release func()) {
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// Windows runs no shell script, and would find the real gh after it: a GitHub runner has one.
+	if err := os.WriteFile(filepath.Join(bin, "gh.cmd"), []byte("@exit /b 1\r\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	follow := deploy.Options{Poll: 3 * time.Millisecond, Grace: 30 * time.Millisecond, Late: 20 * time.Second, Within: 30 * time.Second}
 	f.d.follow = &follow
