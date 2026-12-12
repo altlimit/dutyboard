@@ -1074,6 +1074,13 @@ until there is an order. `$DUTYBOARD_STATE_DIR` is a folder kept between runs, w
 remember what it has already seen; `$DUTYBOARD_BOARD` and `$DUTYBOARD_DUTY_ID` say what it is for.
 A check has ten minutes. A run a person has written a note on is worked even if its check is quiet.
 
+**Its runs can keep one pull request.** On a board that delivers by pull request, every run opens one
+of its own, so a nightly triage nobody has reviewed for a week leaves seven. With **Keep one pull
+request** on, each run starts from the one that is still open, adds its commits to it, and says in a
+comment what it added; a run with nothing to add leaves it as it is. Once you merge or close it, the
+next run starts from the main branch and opens a new one. It needs the GitHub CLI signed in, as pull
+requests do.
+
 **Old runs can remove themselves.** A schedule (or any one duty) can say what happens once it is
 done: kept, or removed a day, three days, a week, two weeks, a month or three months later — with
 its thread and files, as if a person had deleted it. The function's clock does the removing. The
@@ -1327,7 +1334,7 @@ only when you first try it hosted.
 | `/board/rules/submit` | agent | While holding an active duty of any kind but a note review: hand in proposed rules, as a draft a person accepts. The board keeps one draft; a new one replaces it. |
 | `/board/rules/set` · `/board/rules/accept` | owner | Write the rules by hand, or put the draft in force. |
 | `/schedules/list` | any | The board's recurring duties, what each repeats and when it next comes round. |
-| `/schedules/create` · `/schedules/update` · `/schedules/delete` | human, or an agent holding a duty | Make work recur, change or pause it, stop it. Optional `report` applies to each duty the schedule files. `next_due_at` on an update moves the next run, which is how the console files one now. |
+| `/schedules/create` · `/schedules/update` · `/schedules/delete` | human, or an agent holding a duty | Make work recur, change or pause it, stop it. Optional `report` applies to each duty the schedule files; `one_pr: true` has them all add to one open pull request. `next_due_at` on an update moves the next run, which is how the console files one now. |
 | `/schedules/sync` | any | Tell the board what its schedules' timezones are worth in minutes from UTC, and read back what it believes. |
 | `/schedules/history` | any | The duties one schedule has filed, newest first, with how each went. A page at a time (`limit` up to 50, `cursor` for the rest). |
 | `/me/access` | human | Repair this person's `boards` claim; says whether their token is behind. |

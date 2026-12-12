@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -321,6 +322,22 @@ func (d *Daemon) specFor(ctx context.Context, boardID, duty string, v board.Boar
 	return s
 }
 
+var sharedBranch = regexp.MustCompile(`^duty/sch_[0-9A-Z]{1,40}$`)
+
+// landsIn is s as a duty that lands its own work has it: on a board that delivers by pull request, its
+// worktrees start from its pull request while that is open, which the runs of one schedule may share
+// (docs/design/one-pull-request.md). branch is that shared one, as the board says it.
+func landsIn(ctx context.Context, v board.BoardView, s worktree.Spec, branch string) worktree.Spec {
+	if modeFor(ctx, v, s) != worktree.ModePR {
+		return s
+	}
+	s.ByPR = true
+	if sharedBranch.MatchString(branch) {
+		s.PRBranch = branch
+	}
+	return s
+}
+
 func modeFor(ctx context.Context, v board.BoardView, s worktree.Spec) worktree.Mode {
 	if worktree.Remote(ctx, s.Repo) == "" {
 		return worktree.ModeBranch
@@ -385,6 +402,9 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		}
 	}
 	spec := stacked(d.specFor(dctx, run.Board, run.DutyID, v), duty)
+	if !run.Child {
+		spec = landsIn(dctx, v, spec, duty.PRBranch)
+	}
 	spec.MaskOutput = run.mask
 	run.repoMu.Lock()
 	run.stack = duty.Stack
@@ -532,6 +552,8 @@ func (d *Daemon) execute(dctx, rctx context.Context, run *Run, duty *board.Duty,
 		}
 		if run.Files {
 			in.Files = &files
+		} else if !run.Child {
+			in.Carried = d.wt.Carried(dctx, spec)
 		}
 		servers, _ := d.boardMCPServers(v)
 		for _, s := range servers {

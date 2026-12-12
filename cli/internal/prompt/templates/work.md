@@ -48,6 +48,14 @@ Review the combined work and test the whole. Then `duty_integrate` lands it once
 {{- end}}
 {{- end}}
 
+{{- with .Carried}}
+
+This worktree starts from the open pull request {{if $.Duty.PRBranch}}this recurring duty's runs share{{else}}this duty opened before{{end}}, and `duty_integrate` adds to it. Commits up to `{{.Start}}` are in it already: do not redo or report them.
+{{- if .Conflicts}}
+It conflicts with `{{.Base}}`: `git merge {{.Base}}` and resolve that too.
+{{- end}}
+{{- end}}
+
 {{- if .Duty.Reopened}}
 
 THIS DUTY CAME BACK. It was finished before ({{.Duty.Reopened.Times}} time(s)) and a person sent it back:

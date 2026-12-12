@@ -36,9 +36,10 @@ const GO_RACE = args.has("--race");
 const BUDGETS = {
   agentsMdBytes: 12_000,
   // system.md and work.md carry sections rendered only for a delivery child, a grouped parent whose
-  // children finished, or a duty woken by its deploy report: an ordinary session does not pay for them.
+  // children finished, a duty woken by its deploy report, or one that carries on an open pull request:
+  // an ordinary session does not pay for them.
   systemMdBytes: 26_000,
-  workMdBytes: 8_600,
+  workMdBytes: 8_900,
   daemonMcpInstructionsBytes: 4_000,
   mcpInitInstructionsBytes: 4_500,
   mcpToolsListBytes: 28_000,

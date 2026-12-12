@@ -6,6 +6,7 @@ import (
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
 	"github.com/altlimit/dutyboard/cli/internal/hints"
+	"github.com/altlimit/dutyboard/cli/internal/worktree"
 )
 
 func TestCodexGitApprovalInstructions(t *testing.T) {
@@ -151,6 +152,22 @@ func TestEveryKindRenders(t *testing.T) {
 	in.Duty.Check, in.Check = "scripts/inbox.sh", "2 new emails from billing@"
 	if out, _ := Duty(in); !strings.Contains(out, "`scripts/inbox.sh`") || !strings.Contains(out, "2 new emails from billing@") {
 		t.Errorf("what the schedule's check found is not handed to the session:\n%s", out)
+	}
+}
+
+func TestDutyPromptSaysItCarriesOnAPullRequest(t *testing.T) {
+	in := Input{Duty: board.Duty{ID: "duty_01ABC", Title: "Triage", Brief: "Fix what is new.", Kind: "work", PRBranch: "duty/sch_01S"}, Worktree: "/w", Mode: "pr"}
+	if out, err := Duty(in); err != nil || strings.Contains(out, "still open") {
+		t.Fatalf("a run that started from the base has nothing to carry on: %v\n%s", err, out)
+	}
+	in.Carried = &worktree.Carried{Start: "abc123", Base: "origin/main"}
+	out, err := Duty(in)
+	if err != nil || !strings.Contains(out, "this recurring duty's runs share") || !strings.Contains(out, "up to `abc123`") || strings.Contains(out, "git merge") {
+		t.Fatalf("it should say what is already there: %v\n%s", err, out)
+	}
+	in.Duty.PRBranch, in.Carried.Conflicts = "", true
+	if out, _ = Duty(in); !strings.Contains(out, "this duty opened before") || !strings.Contains(out, "git merge origin/main") {
+		t.Fatalf("a duty sent back is told of its own, and of the conflict:\n%s", out)
 	}
 }
 

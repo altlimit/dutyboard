@@ -240,8 +240,8 @@ const PROPOSALS = {
   duty_reopen: { duty: true, keys: ["duty_id", "note"], run: (ctx, b) => reopenDuty(ctx, b) },
   duty_update: { duty: true, keys: ["duty_id", "title", "brief", "priority"], run: (ctx, b) => updateDuty(ctx, b) },
   duty_delete: { duty: true, keys: ["duty_id"], run: (ctx, b) => deleteDuty(ctx, b) },
-  schedule_create: { keys: ["title", "brief", "cron", "priority", "expire_after_days", "check", "report"], run: (ctx, b) => createSchedule(ctx, b) },
-  schedule_update: { keys: ["schedule_id", "title", "brief", "cron", "priority", "enabled", "expire_after_days", "check", "report"], run: (ctx, b) => updateSchedule(ctx, b) },
+  schedule_create: { keys: ["title", "brief", "cron", "priority", "expire_after_days", "check", "report", "one_pr"], run: (ctx, b) => createSchedule(ctx, b) },
+  schedule_update: { keys: ["schedule_id", "title", "brief", "cron", "priority", "enabled", "expire_after_days", "check", "report", "one_pr"], run: (ctx, b) => updateSchedule(ctx, b) },
   schedule_delete: { keys: ["schedule_id"], run: (ctx, b) => deleteSchedule(ctx, b) },
   memory_write: { keys: ["body", "based_on"], run: (ctx, b) => writeMemory(ctx, b) },
 };

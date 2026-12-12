@@ -277,6 +277,9 @@ async function loadSchedules() {
   }
 }
 
+/** Only a board that delivers by pull request has one for its recurring duties to keep. */
+const opensPRs = computed(() => profile.value.git_mode === "pr");
+
 function newSchedule() {
   error.value = "";
   scheduleForm.value = { ...scheduleDraft(), expire_after_days: Number(profile.value.expire_after_days) || 0 };
@@ -1345,6 +1348,7 @@ function tabKey(event) {
               <template v-if="s.origin === 'agent'"> · set up by {{ s.created_by_name || "an agent" }}</template>
               <template v-if="s.expire_after_days"> · each removed {{ s.expire_after_days === 1 ? "a day" : `${s.expire_after_days} days` }} after it is done</template>
               <template v-if="s.report"> · a report each time</template>
+              <template v-if="s.one_pr && opensPRs"> · keeps one pull request</template>
             </p>
             <p v-if="s.runs || s.skipped" class="hint">
               Filed {{ s.runs }}<template v-if="s.runs === 1"> duty</template><template v-else> duties</template>
@@ -1485,6 +1489,13 @@ function tabKey(event) {
             </p>
           </div>
           <DutyReportField v-model="scheduleForm.report" :disabled="busy" />
+          <div v-if="opensPRs" class="field">
+            <label class="choice"><input id="sch-one-pr" v-model="scheduleForm.one_pr" type="checkbox" :disabled="busy" aria-describedby="sch-one-pr-hint" /> Keep one pull request</label>
+            <p id="sch-one-pr-hint" class="hint" style="margin: 0">
+              Each run adds its commits to the same pull request while it is open, instead of opening another.
+              Once you merge or close it, the next run starts a new one.
+            </p>
+          </div>
           <!-- Beside the submit as well as in the toast: the panel stays open to fix it. -->
           <p v-if="error" class="notice notice--error">{{ error }}</p>
           <div class="row">

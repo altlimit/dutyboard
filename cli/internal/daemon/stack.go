@@ -26,9 +26,10 @@ var stackToolDef = map[string]any{
 }
 
 // offersStack is a session that may build on another pull request: one that builds a work duty with a
-// repository, on a board that delivers by pull request, outside any delivery group.
+// repository, on a board that delivers by pull request, outside any delivery group. A run that adds to
+// its schedule's one pull request has that to build on already.
 func (d *Daemon) offersStack(ctx context.Context, run *Run) bool {
-	if run == nil || run.Files || run.Child || run.grouped.Load() || (run.Kind != "" && run.Kind != "work") {
+	if run == nil || run.Files || run.Spec.PRBranch != "" || run.Child || run.grouped.Load() || (run.Kind != "" && run.Kind != "work") {
 		return false
 	}
 	return modeFor(ctx, d.view(run.Board), run.Spec) == worktree.ModePR

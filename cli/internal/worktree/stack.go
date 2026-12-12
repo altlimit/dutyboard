@@ -113,7 +113,7 @@ func (p PR) Stackable(own string) string {
 		return fmt.Sprintf("pull request #%d is %s, not open", p.Number, strings.ToLower(p.State))
 	case p.fork:
 		return fmt.Sprintf("pull request #%d comes from a fork", p.Number)
-	case !strings.HasPrefix(p.Branch, "duty/duty_"):
+	case !strings.HasPrefix(p.Branch, "duty/duty_") && !strings.HasPrefix(p.Branch, "duty/sch_"):
 		return fmt.Sprintf("pull request #%d is not a duty's (its branch is %s)", p.Number, p.Branch)
 	case p.Branch == own:
 		return fmt.Sprintf("pull request #%d is this duty's own", p.Number)

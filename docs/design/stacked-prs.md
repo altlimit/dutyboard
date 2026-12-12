@@ -12,10 +12,11 @@ run cannot see it until a person merges #1.
 ## What a session can do
 
 `duty_stack` is a daemon tool. It is offered only to a session building a work duty that has a
-repository, outside any delivery group, on a board whose `git.mode` is `pr`. Intake roles and note
+repository, outside any delivery group, on a board whose `git.mode` is `pr`, and never to a run that
+shares its schedule's one pull request ([one-pull-request.md](one-pull-request.md)). Intake roles and note
 reviews never get it. The session decides; nothing stacks by itself.
 
-- **`duty_stack {}`** lists the open pull requests of other duties (`duty/duty_*` branches, not from
+- **`duty_stack {}`** lists the open pull requests of other duties (`duty/duty_*` branches, or a schedule's `duty/sch_*`, not from
   forks, not this duty's own, not one already built on this duty), most recently updated first, at
   most 20. It also says the board's base and what the duty builds on now.
 - **`duty_stack {pr: N}`** builds on #N. The daemon checks the pull request with `gh pr view` and

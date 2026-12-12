@@ -213,6 +213,16 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 			return &Result{OK: true, Mode: mode, Commit: g.Pushed, Message: fmt.Sprintf("pushed %.12s to %s", g.Pushed, base)}, nil
 		}
 	}
+	var pr *prPush
+	if mode == ModePR {
+		var res *Result
+		if pr, res, err = m.settlePR(ctx, s, path, remote, base, o); err != nil || res != nil {
+			return res, err
+		}
+		if head, err = commitID(ctx, path, "HEAD"); err != nil { // it may have moved the duty's commits
+			return nil, err
+		}
+	}
 	if ahead, _ := git(ctx, path, "rev-list", "--count", target+"..HEAD"); ahead == "0" {
 		return m.nothingToIntegrate(ctx, s, mode, o, "nothing to integrate: no commits on this duty that "+target+" does not already have"), nil
 	}
@@ -230,7 +240,7 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 		if failed := m.groupedTest(ctx, s, path, mode, o); failed != nil {
 			return failed, nil
 		}
-		return m.openPR(ctx, s, path, remote, base, head, o)
+		return m.openPR(ctx, s, path, remote, base, head, o, pr)
 	}
 
 	if err := lock.Acquire(ctx, s.DutyID); err != nil {
@@ -312,17 +322,22 @@ func (m *Manager) Integrate(ctx context.Context, s Spec, lock *Lock, o Integrate
 	return &Result{OK: true, Mode: mode, Commit: head, Message: fmt.Sprintf("pushed %.12s to %s", head, base)}, nil
 }
 
-// holdsWork reports whether commit has everything HEAD holds: HEAD is in its history, or (a squash
-// carries the work without the history) merging HEAD into it changes nothing.
+// holdsWork reports whether commit has everything HEAD holds.
 func holdsWork(ctx context.Context, path, commit string) bool {
-	if _, err := git(ctx, path, "merge-base", "--is-ancestor", "HEAD", commit); err == nil {
+	return holds(ctx, path, commit, "HEAD")
+}
+
+// holds reports whether commit has everything work holds: work is in its history, or (a squash
+// carries the work without the history) merging work into it changes nothing.
+func holds(ctx context.Context, dir, commit, work string) bool {
+	if isAncestor(ctx, dir, work, commit) {
 		return true
 	}
-	merged, err := git(ctx, path, "merge-tree", "--write-tree", commit, "HEAD")
+	merged, err := git(ctx, dir, "merge-tree", "--write-tree", commit, work)
 	if err != nil {
 		return false
 	}
-	tree, err := git(ctx, path, "rev-parse", commit+"^{tree}")
+	tree, err := git(ctx, dir, "rev-parse", commit+"^{tree}")
 	return err == nil && strings.SplitN(merged, "\n", 2)[0] == tree
 }
 
@@ -358,58 +373,67 @@ func (m *Manager) nothingToIntegrate(ctx context.Context, s Spec, mode Mode, o I
 // closeOwnPR closes the open pull request from the duty's own branch, if there is one, and answers its
 // URL. Only a pull request whose branch is the duty's is ever closed; without gh, nothing is.
 func (m *Manager) closeOwnPR(ctx context.Context, s Spec) string {
-	var open []ghPR
-	if err := ghJSON(ctx, s.Repo, &open, "pr", "list", "--state", "open", "--head", s.Branch(), "--json", prFields); err != nil {
-		if !errors.Is(err, ErrNoGH) {
-			m.logf("looking for an open pull request of %s: %v", s.Branch(), err)
-		}
+	prs, _ := m.branchPRs(ctx, s)
+	pr := openPROf(prs)
+	if pr == nil {
 		return ""
 	}
-	for _, g := range open {
-		if g.HeadRefName != s.Branch() || g.Cross {
-			continue
-		}
-		if err := ghJSON(ctx, s.Repo, nil, "pr", "close", fmt.Sprint(g.Number), "--comment",
-			"DutyBoard duty "+s.DutyID+" finished with no changes, so this pull request no longer applies."); err != nil {
-			m.logf("closing pull request #%d of %s: %v", g.Number, s.Branch(), err)
-			return ""
-		}
-		return g.URL
+	if err := ghJSON(ctx, s.Repo, nil, "pr", "close", fmt.Sprint(pr.Number), "--comment",
+		"DutyBoard duty "+s.DutyID+" finished with no changes, so this pull request no longer applies."); err != nil {
+		m.logf("closing pull request #%d of %s: %v", pr.Number, s.prBranch(), err)
+		return ""
 	}
-	return ""
+	return pr.URL
 }
 
-func (m *Manager) openPR(ctx context.Context, s Spec, path, remote, base, head string, o IntegrateOptions) (*Result, error) {
-	if _, err := git(ctx, path, "--no-replace-objects", "push", "--quiet", "--no-follow-tags", "--force-with-lease", remote, head+":refs/heads/"+s.Branch()); err != nil {
+func (m *Manager) openPR(ctx context.Context, s Spec, path, remote, base, head string, o IntegrateOptions, pr *prPush) (*Result, error) {
+	branch := s.prBranch()
+	// Exactly what settlePR looked at is replaced: anything pushed there since is not.
+	lease := "--force-with-lease=refs/heads/" + branch + ":" + pr.tip
+	if _, err := git(ctx, path, "--no-replace-objects", "push", "--quiet", "--no-follow-tags", lease, remote, head+":refs/heads/"+branch); err != nil {
+		if strings.Contains(err.Error(), "stale info") {
+			return &Result{Mode: ModePR, Message: "somebody pushed to " + branch + " just now, so nothing was pushed: integrate again"}, nil
+		}
 		return nil, err
 	}
+	began := s.startOf(ctx, path)
+	if began == "" {
+		began = pr.tip
+	}
+	for _, kind := range []string{"seen", "pushed"} {
+		if err := setRef(ctx, path, s.prRef(kind), head); err != nil {
+			m.logf("recording what %s pushed: %v", s.DutyID, err)
+		}
+	}
 	// An object ID as the push source cannot set an upstream on its own.
-	if _, err := git(ctx, path, "branch", "--set-upstream-to="+remote+"/"+s.Branch(), s.Branch()); err != nil {
+	if _, err := git(ctx, path, "branch", "--set-upstream-to="+remote+"/"+branch, s.Branch()); err != nil {
 		m.logf("setting the upstream of %s: %v", s.Branch(), err)
 	}
-	res := &Result{OK: true, Mode: ModePR, Branch: s.Branch(), Commit: head}
+	res := &Result{OK: true, Mode: ModePR, Branch: branch, Commit: head}
 
+	if pr.open != nil {
+		// Integrating again after a fix pushes to the open pull request rather than opening a second one.
+		res.PR, res.Message = pr.open.URL, "pull request updated: "+pr.open.URL
+		if s.PRBranch != "" && pr.first {
+			m.commentRun(ctx, s, path, pr.open, began, head)
+		}
+		return res, nil
+	}
 	if gh, err := exec.LookPath("gh"); err == nil {
 		title := o.Title
 		if title == "" {
 			title = s.DutyID
 		}
-		// An existing pull request for the branch is reused: integrating again after a fix pushes to
-		// it rather than opening a second one.
-		if url := runGH(ctx, gh, path, "pr", "view", s.Branch(), "--json", "url", "-q", ".url"); url != "" {
-			res.PR, res.Message = url, "pull request updated: "+url
-			return res, nil
-		}
-		if url := runGH(ctx, gh, path, "pr", "create", "--base", base, "--head", s.Branch(), "--title", title, "--body", o.Body); url != "" {
+		if url := runGH(ctx, gh, path, "pr", "create", "--base", base, "--head", branch, "--title", title, "--body", o.Body); url != "" {
 			res.PR, res.Message = url, "pull request: "+url
 			return res, nil
 		}
-		m.logf("gh could not open the pull request for %s", s.Branch())
+		m.logf("gh could not open the pull request for %s", branch)
 	}
-	res.Message = fmt.Sprintf("pushed branch %s; open a pull request into %s", s.Branch(), base)
+	res.Message = fmt.Sprintf("pushed branch %s; open a pull request into %s", branch, base)
 	if url, _ := git(ctx, s.Repo, "remote", "get-url", remote); url != "" {
 		if web := githubWeb(url); web != "" {
-			res.PR = fmt.Sprintf("%s/compare/%s...%s?expand=1", web, base, s.Branch())
+			res.PR = fmt.Sprintf("%s/compare/%s...%s?expand=1", web, base, branch)
 			res.Message = "pushed; open the pull request at " + res.PR
 		}
 	}

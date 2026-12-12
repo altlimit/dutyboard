@@ -403,6 +403,9 @@ twice.
   `check`: a shell command run before any agent is woken. Exit 0 and print nothing, and the run
   ends there; print what was found, and that is what the woken agent starts from. Use
   `$DUTYBOARD_STATE_DIR` to remember what was already seen.
+- Where the board delivers by pull request, `one_pr: true` has every run add to one pull request
+  while it is open, rather than open another each time. Once it is merged or closed, the next run
+  opens a new one.
 - **`duty_schedule_history`** shows what one has actually filed, newest first, with how each run
   went — a page at a time, so pass `cursor` from `next_cursor` for older ones rather than asking
   for everything.

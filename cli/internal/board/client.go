@@ -752,6 +752,8 @@ type Duty struct {
 	// Check is the command its schedule runs before waking an agent for it.
 	Check      string `json:"check"`
 	ScheduleID string `json:"schedule_id"`
+	// PRBranch is the branch the runs of its schedule keep one pull request on; "" for one of its own.
+	PRBranch string `json:"pr_branch"`
 	// Role is the id of the role on the board's team that has the duty; "" on a board with none.
 	Role string `json:"role"`
 	// Team is who this session is on the board's team for this duty, as a claim or a read of the

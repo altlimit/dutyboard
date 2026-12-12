@@ -57,6 +57,11 @@ type Spec struct {
 	// PrepLater makes the worktree without running prep: for a session that only reads the duty and
 	// passes it on. Prep runs when a session that builds takes the worktree, or before anything lands.
 	PrepLater bool
+	// ByPR is a duty whose work lands in a pull request: a worktree made while that is open starts from
+	// its branch. PRBranch is that branch on the remote when it is not the duty's own: the runs of a
+	// recurring duty that keeps one pull request share it (docs/design/one-pull-request.md).
+	ByPR     bool
+	PRBranch string
 	// MaskOutput protects command diagnostics before their tails go to a session.
 	MaskOutput func(string) string
 }
@@ -252,7 +257,7 @@ func (m *Manager) Exists(s Spec) bool {
 
 // Ensure answers the duty's worktree, creating it when it does not exist yet: from the duty's branch
 // if there is one (a snapshot left by another machine is restored on top), else a new branch from
-// the latest base. A new worktree takes the board's caches, gets the linked folder's untracked files
+// its open pull request (ByPR), else from the latest base. A new worktree takes the board's caches, gets the linked folder's untracked files
 // the profile names, and runs prep when its inputs differ from what the caches were built from.
 //
 // The base is the remote's, as just fetched — never the linked folder's own branch, which is the
@@ -319,11 +324,21 @@ func (m *Manager) addWorktree(ctx context.Context, s Spec, path string) error {
 	}
 	// The folder may be left from a worktree git no longer knows about; clear it so add can work.
 	_, _ = git(ctx, s.Repo, "worktree", "prune")
-	if _, err := git(ctx, s.Repo, "worktree", "add", "-b", s.Branch(), path, baseRef); err != nil {
+	from, tip, carry := baseRef, "", false
+	if s.ByPR && remote != "" {
+		if tip, carry, err = m.carryOn(ctx, s, remote, baseRef); err != nil {
+			return fmt.Errorf("could not read the branch of this duty's pull request: %s", s.maskOutput(err.Error()))
+		}
+		if carry {
+			from = tip
+		}
+	}
+	if _, err := git(ctx, s.Repo, "worktree", "add", "-b", s.Branch(), path, from); err != nil {
 		return err
 	}
-	if remote != "" {
-		m.restoreSnapshot(ctx, s, path, remote)
+	restored := remote != "" && m.restoreSnapshot(ctx, s, path, remote)
+	if s.ByPR && remote != "" {
+		return m.beginPR(ctx, s, path, baseRef, tip, carry, restored)
 	}
 	return nil
 }
@@ -568,6 +583,9 @@ func (m *Manager) Remove(ctx context.Context, s Spec, keepBranch bool) error {
 			_, _ = git(ctx, s.Repo, "push", "--quiet", remote, ":refs/dutyboard/wip/"+s.DutyID)
 		}
 	}
+	for _, kind := range []string{"start", "seen", "pushed"} {
+		_ = setRef(ctx, s.Repo, s.prRef(kind), "")
+	}
 	_ = os.Remove(meta)
 	return nil
 }
@@ -663,8 +681,13 @@ func (m *Manager) Handing(ctx context.Context, s Spec) (Handing, error) {
 	if remote != "" {
 		base = remote + "/" + base
 	}
-	// Against the point the duty's branch left the base, so what others landed since is not counted.
-	if fork, err := git(ctx, path, "merge-base", base, "HEAD"); err == nil && fork != "" {
+	// Against the point the duty's branch left the base, so what others landed since is not counted; or
+	// where it started in a pull request it carries on, so neither is what that already held.
+	fork, err := s.startOf(ctx, path), error(nil)
+	if fork == "" {
+		fork, err = git(ctx, path, "merge-base", base, "HEAD")
+	}
+	if err == nil && fork != "" {
 		h.Unchanged = statusErr == nil && h.Dirty == "" && h.Commit == fork
 		if out, err := git(ctx, path, "diff", "--name-only", fork); err == nil && out != "" {
 			h.Changed = strings.Split(out, "\n")

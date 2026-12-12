@@ -88,6 +88,7 @@ const SUBMIT_INSTRUCTIONS = `Files work on DutyBoard and tracks it. Use duty_enq
 
 const s = (description, extra = {}) => ({ type: "string", description, ...extra });
 const reportSchema = { type: "boolean", description: "True for report-only duties (findings in outcome_summary + attachments, no project changes)." };
+const onePrSchema = { type: "boolean", description: "PR boards: all runs share one open pull request." };
 
 const dutyOptionsSchema = {
   type: ["array", "null"], minItems: 1, maxItems: 30,
@@ -596,6 +597,7 @@ const TOOLS = [
         priority: s("Priority.", { enum: STANDARD_PRIORITIES, default: "next" }),
         reserved_for: s("Machine agent_prefix."),
         expire_after_days: { type: "integer", minimum: 0, maximum: 365, description: "Days after done before expiry (0 keeps)." },
+        one_pr: onePrSchema,
         check: s("Optional pre-wake shell check (exit 0 + empty stdout skips run; $DUTYBOARD_STATE_DIR persists)."),
         agent_id: s("Agent id."),
       },
@@ -634,6 +636,7 @@ const TOOLS = [
         priority: s("Priority.", { enum: STANDARD_PRIORITIES }),
         enabled: { type: "boolean", description: "Enable or pause schedule." },
         expire_after_days: { type: "integer", minimum: 0, maximum: 365, description: "Days after done before expiry (0 keeps)." },
+        one_pr: onePrSchema,
         check: s("Pre-wake check command (empty clears)."),
         agent_id: s("Agent id."),
       },

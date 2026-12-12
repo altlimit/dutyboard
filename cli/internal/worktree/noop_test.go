@@ -106,7 +106,7 @@ func TestNothingToIntegrateClosesTheDutysEarlierPullRequest(t *testing.T) {
 		t.Fatalf("the duty's own open pull request should be closed: %+v %v", res, err)
 	}
 	calls := ghCalls(gh)
-	if !strings.Contains(calls, "pr list --state open --head duty/duty_01R") || !strings.Contains(calls, "pr close 12 --comment") {
+	if !strings.Contains(calls, "pr list --state all --head duty/duty_01R") || !strings.Contains(calls, "pr close 12 --comment") {
 		t.Fatalf("gh should be asked for the branch's pull request and close it: %s", calls)
 	}
 

@@ -13,6 +13,7 @@ import (
 	"text/template"
 
 	"github.com/altlimit/dutyboard/cli/internal/board"
+	"github.com/altlimit/dutyboard/cli/internal/worktree"
 )
 
 //go:embed templates/*.md
@@ -30,6 +31,8 @@ type Input struct {
 	RulesAt  int
 	Branch   string
 	Worktree string
+	// Carried is set when the worktree started from a pull request already open: what it holds is done.
+	Carried  *worktree.Carried
 	Mode     string // push, pr, branch
 	Resuming bool
 	// Moved is a session resuming in a worktree that has moved since the last one: a new conversation,

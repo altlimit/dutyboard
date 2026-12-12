@@ -40,7 +40,7 @@ export function cronOf(draft) {
 /** A blank form, and the form a stored schedule fills. The preset is recovered from the
  *  expression where it can be, so a schedule made here does not come back as "custom". */
 export function scheduleDraft(row) {
-  const base = { schedule_id: "", title: "", brief: "", priority: "next", agent_options: null, expire_after_days: 0, report: false, check: "", repeat: "weekly", day: 1, date: 1, time: "09:00", cron: "0 9 * * 1", tz: browserZone() };
+  const base = { schedule_id: "", title: "", brief: "", priority: "next", agent_options: null, expire_after_days: 0, report: false, one_pr: false, check: "", repeat: "weekly", day: 1, date: 1, time: "09:00", cron: "0 9 * * 1", tz: browserZone() };
   if (!row) return base;
   const report = row.report === true;
   const draft = {
@@ -53,6 +53,7 @@ export function scheduleDraft(row) {
     expire_after_days: row.expire_after_days || 0,
     report,
     originalReport: report,
+    one_pr: row.one_pr === true,
     check: row.check || "",
     cron: row.cron,
     tz: row.tz || "UTC",
@@ -85,6 +86,7 @@ export function schedulePayload(draft) {
     expire_after_days: Number(draft.expire_after_days) || 0,
     // Omit an unchanged checkbox so editing other fields preserves a newer report setting.
     ...(draft.report !== draft.originalReport ? { report: draft.report } : {}),
+    one_pr: draft.one_pr === true,
     check: (draft.check || "").trim(),
     cron: cronOf(draft),
     tz: draft.tz,

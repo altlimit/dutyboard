@@ -246,6 +246,7 @@ export function scheduleView(row, now = Date.now()) {
     reserved_for: row.reserved_for || null,
     expire_after_days: row.expire_after_days || 0,
     report: row.report === true,
+    one_pr: row.one_pr === true,
     check: row.check || null,
     quiet_runs: row.quiet_runs || 0,
     last_quiet_at: row.last_quiet_at || null,
@@ -336,6 +337,7 @@ export async function updateSchedule(ctx, body) {
     offset_min: has(body, "offset_min") ? body.offset_min : row.offset_min,
     expire_after_days: has(body, "expire_after_days") ? body.expire_after_days : row.expire_after_days,
     report: has(body, "report") ? body.report : row.report,
+    one_pr: has(body, "one_pr") ? body.one_pr : row.one_pr,
     check: has(body, "check") ? body.check : row.check,
   };
   const fields = scheduleFields(ctx, wanted, now);
@@ -536,10 +538,18 @@ function scheduleFields(ctx, body, now) {
       // How long each duty it files stays on the board once done; 0 keeps them.
       expire_after_days: expireDays(body.expire_after_days),
       report: reportFlag(body.report) ?? false,
+      // Every run adds to one pull request while it is open, on a board that delivers by pull request.
+      one_pr: onePr(body.one_pr),
       // A command the machine runs before waking an agent for the duty; see quietDuty.
       check: str(body.check, "check", { max: 2000, fallback: "" }) || null,
     },
   };
+}
+
+function onePr(v) {
+  if (v === undefined || v === null) return false;
+  if (typeof v !== "boolean") throw badRequest("'one_pr' must be true or false");
+  return v;
 }
 
 /** Same rule as a duty's: a machine may reserve only for itself, a person for anyone. */
@@ -779,6 +789,8 @@ async function fireSchedule(ctx, row, now) {
         schedule_id: row.key,
         expire_after_days: row.expire_after_days || 0,
         report: row.report === true,
+        // The branch its runs share, kept on the duty: a run sent back later still belongs there.
+        ...(row.one_pr === true ? { pr_branch: `duty/${row.key}` } : {}),
         expires_at: null,
         check: row.check || null,
         // Straight to the role the last run was routed to. A role the team no longer has falls back

@@ -96,7 +96,7 @@ func (d *Daemon) openRepo(ctx context.Context, run *Run, v board.BoardView, name
 	if run.Child {
 		path, err = d.openChild(ctx, run, v, name)
 	} else {
-		path, _, err = d.wt.Ensure(ctx, spec)
+		path, _, err = d.wt.Ensure(ctx, landsIn(ctx, v, spec, run.Spec.PRBranch))
 	}
 	var prepErr *worktree.PrepError
 	switch {
@@ -238,6 +238,7 @@ func (d *Daemon) integrateAll(ctx context.Context, run *Run, v board.BoardView, 
 		spec := d.repoSpec(ctx, run.Board, run.DutyID, r)
 		o := opts
 		spec.MaskOutput = run.mask
+		spec = landsIn(ctx, v, spec, run.Spec.PRBranch)
 		o.Mode, o.TestCommand = modeFor(ctx, v, spec), r.TestCommand
 		repos = append(repos, integration{spec: spec, opts: o})
 	}

@@ -145,6 +145,24 @@ func stackCall(t *testing.T, d *Daemon, run *Run, args map[string]any) (string, 
 	return out.Result.Content[0].Text, out.Result.IsError
 }
 
+func TestOnlyAPullRequestBoardStartsFromAPullRequest(t *testing.T) {
+	d, run, _, _, _, _, _ := stackFixture(t)
+	ctx := context.Background()
+	v := d.views[run.Board]
+	if s := landsIn(ctx, v, run.Spec, "duty/sch_01S"); !s.ByPR || s.PRBranch != "duty/sch_01S" {
+		t.Fatalf("a recurring duty's run should land on the shared branch: %+v", s)
+	}
+	for _, branch := range []string{"", "main", "duty/sch_01S/../main", "--force"} {
+		if s := landsIn(ctx, v, run.Spec, branch); !s.ByPR || s.PRBranch != "" {
+			t.Fatalf("%q is no shared branch: %+v", branch, s)
+		}
+	}
+	v.Profile.Git.Mode = "push"
+	if s := landsIn(ctx, v, run.Spec, "duty/sch_01S"); s.ByPR || s.PRBranch != "" {
+		t.Fatalf("a board that pushes must never start from unmerged work: %+v", s)
+	}
+}
+
 func TestStackIsOfferedOnlyWhereADutyCouldBuildOnAPullRequest(t *testing.T) {
 	d, run, _, _, _, _, _ := stackFixture(t)
 	ctx := context.Background()
@@ -153,7 +171,10 @@ func TestStackIsOfferedOnlyWhereADutyCouldBuildOnAPullRequest(t *testing.T) {
 	}
 	child := &Run{Board: run.Board, DutyID: run.DutyID, Kind: "work", Spec: run.Spec, Child: true}
 	review := &Run{Board: run.Board, DutyID: run.DutyID, Kind: "note_review", Spec: run.Spec}
-	for name, r := range map[string]*Run{"child": child, "note review": review} {
+	oneSpec := run.Spec
+	oneSpec.PRBranch = "duty/sch_01S"
+	onePR := &Run{Board: run.Board, DutyID: run.DutyID, Kind: "work", Spec: oneSpec}
+	for name, r := range map[string]*Run{"child": child, "note review": review, "run that keeps one pull request": onePR} {
 		if d.offersStack(ctx, r) {
 			t.Fatalf("a %s should not be offered duty_stack", name)
 		}
